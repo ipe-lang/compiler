@@ -66,6 +66,10 @@ pins! {
     "CryptoMac" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Mac;
     #[cfg(feature = "crypto-core")]
     "CryptoDigest" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Digest;
+    #[cfg(feature = "crypto-core")]
+    "CryptoAad" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Aad;
+    #[cfg(feature = "crypto-core")]
+    "CryptoCiphertext" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Ciphertext;
     "Color" => Value: ipe_runtime_rust::color::Color;
     "ColorError" => Value: ipe_runtime_rust::color::ColorError;
     "WcagLevel" => Value: ipe_runtime_rust::color::WcagLevel;

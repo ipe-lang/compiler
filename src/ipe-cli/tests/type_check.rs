@@ -233,6 +233,27 @@ fn crypto_parsed_tag_verify_path_type_checks() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: each AEAD argument has one type, and an encryption is a `Task`.
+/// Every fixture differs from `crypto_typed_key_ok.ipe`, which checks, by one
+/// value in the wrong role.
+#[test]
+fn crypto_aead_wrong_roles_are_type_errors() -> TestResult {
+    for name in [
+        "crypto_bytes_as_ciphertext_is_type_error.ipe",
+        "crypto_bytes_as_aad_is_type_error.ipe",
+        "crypto_string_as_plaintext_is_type_error.ipe",
+        "crypto_encrypt_as_result_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(name)?;
+        assert!(!ok, "{name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{name}: expected a type mismatch, got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// SECURITY: the typed-`Key` path type-checks. A `Key` built once at the parse
 /// boundary (`keyFromString`) flows into both `hmacSha256` and the AEAD
 /// `aesGcmEncrypt` — the only sanctioned way to supply key material. This is the

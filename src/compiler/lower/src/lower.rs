@@ -4040,6 +4040,8 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         // `Locale` is non-parametric — no type var.
         | IrType::Locale
@@ -4204,6 +4206,8 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -4329,6 +4333,8 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -8591,6 +8597,8 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -9166,6 +9174,8 @@ const fn tag_carrier(tag: ipe_kernels::BuiltinTag) -> TagCarrier {
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
         | BuiltinTag::CryptoDigest
+        | BuiltinTag::CryptoAad
+        | BuiltinTag::CryptoCiphertext
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims
@@ -11014,6 +11024,8 @@ impl ProgramShapeTag {
             | BuiltinTag::CryptoKey
             | BuiltinTag::CryptoMac
             | BuiltinTag::CryptoDigest
+            | BuiltinTag::CryptoAad
+            | BuiltinTag::CryptoCiphertext
             | BuiltinTag::EmailAddress
             | BuiltinTag::Principal
             | BuiltinTag::Claims
@@ -12874,6 +12886,8 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::CryptoKey => "Key",
         IrType::CryptoMac => "Mac",
         IrType::CryptoDigest => "Digest",
+        IrType::CryptoAad => "Aad",
+        IrType::CryptoCiphertext => "Ciphertext",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",
@@ -16242,6 +16256,8 @@ impl<'a> Lowerer<'a> {
             | IrType::CryptoKey
             | IrType::CryptoMac
             | IrType::CryptoDigest
+            | IrType::CryptoAad
+            | IrType::CryptoCiphertext
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -21441,6 +21457,10 @@ impl<'a> Lowerer<'a> {
                 // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
                 // Backed by `ipe_runtime::crypto_core::Digest`.
                 "Digest" => Ok(IrType::CryptoDigest),
+                // `Ipe.Crypto`'s AEAD associated data and sealed value.
+                // Backed by `ipe_runtime::crypto_core::{Aad, Ciphertext}`.
+                "Aad" => Ok(IrType::CryptoAad),
+                "Ciphertext" => Ok(IrType::CryptoCiphertext),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -23740,6 +23760,10 @@ impl<'a> Lowerer<'a> {
                 // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
                 // Backed by `ipe_runtime::crypto_core::Digest`.
                 "Digest" => Ok(IrType::CryptoDigest),
+                // `Ipe.Crypto`'s AEAD associated data and sealed value.
+                // Backed by `ipe_runtime::crypto_core::{Aad, Ciphertext}`.
+                "Aad" => Ok(IrType::CryptoAad),
+                "Ciphertext" => Ok(IrType::CryptoCiphertext),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -39236,6 +39260,8 @@ mod tests {
             | ipe_ir::IrType::CryptoKey
             | ipe_ir::IrType::CryptoMac
             | ipe_ir::IrType::CryptoDigest
+            | ipe_ir::IrType::CryptoAad
+            | ipe_ir::IrType::CryptoCiphertext
             | ipe_ir::IrType::EmailAddress
             | ipe_ir::IrType::Locale
             | ipe_ir::IrType::Principal

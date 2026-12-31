@@ -30,12 +30,13 @@ Three knots.
   `==` on the hex. A normal equality check exits at the first differing byte, and
   that early exit leaks — through timing — how long a prefix matched, which is
   enough to forge a signature one byte at a time.
-- **AEAD is nonce-safe by construction; randomness is an effect.** `aesGcmEncrypt`
-  and `chacha20Encrypt` generate a fresh random nonce on every call and prepend it
-  to the ciphertext, so `decrypt` can recover it — you never manage a nonce, and you
-  can never reuse one by mistake. Because they draw fresh entropy, and because
-  `randomBytes` / `randomToken` do too, those are `Task Error _`: nondeterministic
-  effects, sequenced like any other.
+- **AEAD takes the nonce away and asks for the context; randomness is an effect.**
+  `aesGcmEncrypt` and `chacha20Encrypt` take a `Key`, an `Aad` and the plaintext
+  `Bytes`, and return a `Ciphertext`. Each call draws a fresh random nonce, which
+  travels inside the `Ciphertext`, so no function takes a nonce and none can be
+  reused by mistake. Because they draw entropy, as `randomBytes` and
+  `randomToken` do, they are `Task Error _`: nondeterministic effects, sequenced
+  like any other. Decryption draws nothing and returns a `Result`.
 
 ## A worked example: signing and verifying
 
@@ -84,6 +85,66 @@ signature: 2c69896ccfef8cf87755eab6f2d7525f23a4ea54455d196d952d3c64e6cbbeb9
 verify (correct): accepted
 verify (tampered): rejected
 ```
+
+## Encrypting stored values
+
+An `Aad` (associated data) is the context a value belongs to. It is authenticated
+and not stored, and decryption succeeds only under the same bytes. Bind each
+stored value to its place, here a format version, the column and the row id, so
+that a ciphertext copied into another row or column does not open:
+
+```ipe
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto exposing (Aad, Key)
+import Ipe.String as String
+import Ipe.Task as Task
+
+
+ssnBinding : String -> Aad
+ssnBinding rowId =
+    Crypto.aadFromBytes (Bytes.fromString ("v1:patient.ssn:" ++ rowId))
+
+
+sealSsn : Key -> String -> String -> Task Error String
+sealSsn key rowId ssn =
+    Crypto.aesGcmEncrypt key (ssnBinding rowId) (Bytes.fromString ssn)
+        |> Task.map (\sealed -> "v1:" ++ Bytes.toBase64 (Crypto.ciphertextToBytes sealed))
+
+
+openSsn : Key -> String -> String -> Maybe String
+openSsn key rowId stored =
+    if String.startsWith "v1:" stored then
+        case Bytes.fromBase64 (String.dropLeft 3 stored) of
+            Just bytes ->
+                case Crypto.ciphertextFromBytes bytes of
+                    Just sealed ->
+                        case Crypto.aesGcmDecrypt key (ssnBinding rowId) sealed of
+                            Ok plaintext ->
+                                Bytes.toString plaintext
+
+                            Err _ ->
+                                Nothing
+
+                    Nothing ->
+                        Nothing
+
+            Nothing ->
+                Nothing
+
+    else
+        Nothing
+```
+
+- **The key is exactly 32 bytes.** `aesKeyFromPassword` and
+  `chachaKeyFromPassword` derive one; a key of another length is refused.
+- **`ciphertextFromBytes` only checks the length** (at least 28 bytes: nonce and
+  tag). Authenticity is decided by decryption, and a wrong key, a wrong `Aad` and
+  an altered value give the same `Err`.
+- **Encode the context unambiguously.** Two different contexts must never produce
+  the same bytes. The empty `Aad` binds the value to nothing.
+- **Rotate keys.** Nonces are random, so one key should seal no more than about
+  2^32 values. A version prefix such as `v1:` in the stored text names the key
+  and format to open with.
 
 ## One-time passwords (HOTP / TOTP)
 
@@ -154,7 +215,10 @@ Forcing `constantTimeEqual` for MAC comparison rather than `==` is
 one the API hands you, and the leaky one (`==` on the raw bytes) is not even
 reachable, because a `Mac` is opaque. Generating the AEAD nonce internally is the
 same idea — the single most common way to catastrophically misuse AES-GCM (nonce
-reuse) is removed by never letting the caller supply one.
+reuse) is removed by never letting the caller supply one. The required `Aad` and
+the separate `Ciphertext` type close two more: a value cannot be sealed without
+stating what it belongs to, and stored bytes, context and plaintext cannot trade
+places in a call.
 
 [principles]: https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md
 
@@ -163,7 +227,8 @@ reuse) is removed by never letting the caller supply one.
 - **Per-symbol reference:** `ipe doc Ipe.Crypto` — hashes, `Digest` with
   `digestToBytes` / `digestToHex`, `hmacSha256` /
   `hmacSha512` / `hmacSha1`, the AEAD pairs (`aesGcmEncrypt` / `aesGcmDecrypt`,
-  `chacha20Encrypt` / `chacha20Decrypt`), `keyFromString` / `keyFromBytes`,
+  `chacha20Encrypt` / `chacha20Decrypt`) with `aadFromBytes`,
+  `ciphertextFromBytes` / `ciphertextToBytes`, `keyFromString` / `keyFromBytes`,
   `macToHex` / `macToBytes` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`, and
   `randomBytes` / `randomToken`.
 - **Sibling guides:** [Text encodings](encoding.md) — hex and base64 for rendering

@@ -127,6 +127,8 @@ impl BuiltinTag {
             | Self::CryptoKey
             | Self::CryptoMac
             | Self::CryptoDigest
+            | Self::CryptoAad
+            | Self::CryptoCiphertext
             | Self::EmailAddress
             | Self::Principal
             | Self::Claims
@@ -491,6 +493,11 @@ const fn homed(
 /// [`BuiltinRole::Reserved`] row sits at the empty home: its reservation keys
 /// on the name a user would declare.
 pub const BUILTIN_TYPES: &[BuiltinRow] = &[
+    // `Ipe.Crypto`'s AEAD associated data: a sealed byte role, no rendering.
+    bare("Aad", Reserved, SecretOrSink, Exact(0))
+        .via(&["Crypto"])
+        .tagged(BuiltinTag::CryptoAad)
+        .compares(HeadEq::Structural),
     // `Ipe.Jwt`'s signing-algorithm descriptor; sealed, no rendering of key material.
     bare("Algorithm", Reserved, SealedHandle, Exact(0))
         .tagged(BuiltinTag::Algorithm)
@@ -526,6 +533,11 @@ pub const BUILTIN_TYPES: &[BuiltinRow] = &[
     bare("ChunkEvent", Reserved, SealedHandle, Exact(0))
         .via(&["HttpStream"])
         .compares(HeadEq::ByDefinition),
+    // `Ipe.Crypto`'s sealed AEAD value: the AEAD and parse kernels are its only origin.
+    bare("Ciphertext", Reserved, SecretOrSink, Exact(0))
+        .via(&["Crypto"])
+        .tagged(BuiltinTag::CryptoCiphertext)
+        .compares(HeadEq::Structural),
     bare("CliAttr", Reserved, Opaque, Exact(1))
         .tagged(BuiltinTag::CliAttr)
         .compares(HeadEq::Never),
@@ -1493,6 +1505,8 @@ mod tests {
         for name in [
             "SqlFragment",
             "Secret",
+            "Aad",
+            "Ciphertext",
             "Algorithm",
             "Path",
             "Regex",

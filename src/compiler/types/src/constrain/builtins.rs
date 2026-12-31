@@ -466,6 +466,16 @@ pub struct Builtins {
     /// Produced by `sha256`/`sha512`/`sha1`/`md5` over `Bytes`; extracted via
     /// `digestToBytes`/`digestToHex`.  Lowered to `IrType::CryptoDigest`.
     pub crypto_digest: Symbol,
+    /// `"Aad"` — AEAD associated data (`ipe_runtime::crypto_core::Aad`).
+    ///
+    /// Built only by `Crypto.aadFromBytes`.  Lowered to `IrType::CryptoAad`.
+    pub crypto_aad: Symbol,
+    /// `"Ciphertext"` — a sealed AEAD value
+    /// (`ipe_runtime::crypto_core::Ciphertext`).
+    ///
+    /// Produced by `aesGcmEncrypt`/`chacha20Encrypt` or parsed by
+    /// `ciphertextFromBytes`.  Lowered to `IrType::CryptoCiphertext`.
+    pub crypto_ciphertext: Symbol,
     // ── Ipe.Email.EmailAddress ──────────────────────────────────────────────
     /// `"EmailAddress"` — opaque validated email address
     /// (`ipe_runtime::email::EmailAddress`).  The ONLY constructor is
@@ -888,6 +898,8 @@ impl Builtins {
             crypto_key: interner.intern("Key")?,
             crypto_mac: interner.intern("Mac")?,
             crypto_digest: interner.intern("Digest")?,
+            crypto_aad: interner.intern("Aad")?,
+            crypto_ciphertext: interner.intern("Ciphertext")?,
             // ── Ipe.Email.EmailAddress ────────────────────────────────────────────
             email_address: interner.intern("EmailAddress")?,
             // ── Ipe.Auth.Principal ────────────────────────────────────────────────

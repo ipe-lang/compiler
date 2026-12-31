@@ -340,6 +340,8 @@ fn push_children<'t>(ty: &'t IrType, out: &mut Vec<&'t IrType>) {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -451,6 +453,8 @@ fn erase(uses: &EnumParamUse, ty: IrType) -> IrType {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

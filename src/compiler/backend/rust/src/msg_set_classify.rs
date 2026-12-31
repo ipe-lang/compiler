@@ -266,6 +266,8 @@ const fn aggregate_discriminant(ty: &IrType) -> &'static str {
         IrType::CryptoKey => "CryptoKey",
         IrType::CryptoMac => "CryptoMac",
         IrType::CryptoDigest => "CryptoDigest",
+        IrType::CryptoAad => "CryptoAad",
+        IrType::CryptoCiphertext => "CryptoCiphertext",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "UrlRelative",

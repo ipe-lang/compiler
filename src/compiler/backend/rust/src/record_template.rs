@@ -392,6 +392,8 @@ fn children_mut(ty: &mut IrType) -> Vec<&mut IrType> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

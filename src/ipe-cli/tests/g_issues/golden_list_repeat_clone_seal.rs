@@ -875,6 +875,8 @@ const fn clone_family(ty: &ipe_ir::IrType) -> Option<CloneFamily> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
         | IrType::EmailAddress
         | IrType::Url
         | IrType::UrlRelative

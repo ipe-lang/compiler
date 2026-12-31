@@ -2,8 +2,8 @@
 //
 // This module holds the entropy pair (`crypto_random_bytes`/
 // `crypto_random_token`, emitted into every program via the kernel-wrapper
-// prelude), the SHA-2 hash + HMAC family, the typed `Key`/`Mac` role newtypes,
-// and the constant-time compare — the primitives the crypto floor keeps. The
+// prelude), the SHA-2 hash + HMAC family, the typed `Key`/`Mac`/`Aad`/
+// `Ciphertext` role newtypes, and the constant-time compare — the primitives the crypto floor keeps. The
 // RSA SHA-256 sign/verify pair is `cfg(feature = "crypto")`: it compiles (and
 // pulls the `rsa` crate) only when the program reaches the heavy crypto floor
 // (a `Crypto` kernel, a `Jwt` kernel, or the `Auth` surface). The heavier,
@@ -238,6 +238,116 @@ pub fn crypto_digest_to_bytes(digest: Digest) -> Vec<u8> {
 #[must_use]
 pub fn crypto_digest_to_hex(digest: Digest) -> String {
     digest.to_hex()
+}
+
+// ── AEAD roles ───────────────────────────────────────────────────────────────
+//
+// `Aad` and `Ciphertext` are the AEAD ciphers' remaining byte roles, so a
+// plaintext, an associated-data binding and a sealed value are never passable
+// for one another. Both hold public data. The sealed layout
+// `nonce || ciphertext || tag` is parsed here and nowhere else.
+
+/// The AES-256-GCM / ChaCha20-Poly1305 nonce width.
+pub(crate) const AEAD_NONCE_LEN: usize = 12;
+
+/// The AES-256-GCM / ChaCha20-Poly1305 authentication tag width.
+pub(crate) const AEAD_TAG_LEN: usize = 16;
+
+/// `Crypto.Aad` — the associated data an AEAD seal authenticates without
+/// storing: opening succeeds only under the same bytes.
+#[derive(Clone)]
+pub struct Aad(Vec<u8>);
+
+/// `Crypto.Ciphertext` — a sealed AEAD value, `nonce[12] || ciphertext ||
+/// tag[16]`.
+///
+/// Never shorter than a nonce and a tag: the seal builds it from a drawn nonce
+/// and a cipher output, and `ciphertextFromBytes` refuses a shorter buffer.
+#[derive(Clone)]
+pub struct Ciphertext(Vec<u8>);
+
+impl Aad {
+    /// The bytes the seal authenticates.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Ciphertext {
+    /// The sealed value of `body` (ciphertext and tag) under `nonce`.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn from_sealed(nonce: [u8; AEAD_NONCE_LEN], body: &[u8]) -> Self {
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(body);
+        Self(sealed)
+    }
+
+    /// The nonce, and the ciphertext-with-tag after it.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn split_nonce(&self) -> Option<(&[u8; AEAD_NONCE_LEN], &[u8])> {
+        self.0.split_first_chunk::<AEAD_NONCE_LEN>()
+    }
+}
+
+crate::ct_eq::impl_ct_eq!(Aad);
+crate::ct_eq::impl_ct_eq!(Ciphertext);
+
+impl std::fmt::Debug for Aad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Aad(<{} bytes>)", self.0.len())
+    }
+}
+
+impl std::fmt::Debug for Ciphertext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ciphertext(<{} bytes>)", self.0.len())
+    }
+}
+
+crate::stringify::show_row!(
+    "CryptoAad",
+    Redacted(Reveal),
+    [] Aad,
+    shown: |a| format!("<{} bytes>", a.0.len()),
+    dev: |a, _| crate::stringify::dev_bytes(&a.0),
+);
+
+crate::stringify::show_row!(
+    "CryptoCiphertext",
+    Redacted(Reveal),
+    [] Ciphertext,
+    shown: |c| format!("<{} bytes>", c.0.len()),
+    dev: |c, _| crate::stringify::dev_bytes(&c.0),
+);
+
+/// `Crypto.aadFromBytes : Bytes -> Aad` — any bytes, the empty ones included.
+#[must_use]
+pub fn crypto_aad_from_bytes(bytes: Vec<u8>) -> Aad {
+    Aad(bytes)
+}
+
+/// `Crypto.ciphertextFromBytes : Bytes -> Maybe Ciphertext` — the single parse
+/// boundary for a stored sealed value.
+///
+/// `Nothing` below 28 bytes, the width of a nonce and a tag. Whether the value
+/// is authentic is decided only by a decrypt.
+#[must_use]
+pub fn crypto_ciphertext_from_bytes(bytes: Vec<u8>) -> IpeMaybe<Ciphertext> {
+    if bytes.len() < AEAD_NONCE_LEN + AEAD_TAG_LEN {
+        return IpeMaybe::Nothing;
+    }
+    IpeMaybe::Just(Ciphertext(bytes))
+}
+
+/// `Crypto.ciphertextToBytes : Ciphertext -> Bytes` — the sealed bytes, for
+/// storage.
+#[must_use]
+pub fn crypto_ciphertext_to_bytes(ciphertext: Ciphertext) -> Vec<u8> {
+    ciphertext.0
 }
 
 /// Crate-internal promotion of a derived 32-byte key to a `Key`.

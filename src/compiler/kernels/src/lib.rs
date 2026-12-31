@@ -475,6 +475,11 @@ pub enum BuiltinTag {
     CryptoMac,
     /// `CryptoDigest` — the nullary opaque algorithm-tagged digest output.
     CryptoDigest,
+    /// `CryptoAad` — the nullary opaque AEAD associated data (`Crypto.Aad`).
+    CryptoAad,
+    /// `CryptoCiphertext` — the nullary opaque sealed AEAD value
+    /// (`Crypto.Ciphertext`).
+    CryptoCiphertext,
     /// `EmailAddress` — the nullary opaque validated email address.
     EmailAddress,
     /// `Principal` — the nullary opaque authenticated subject. No Ipê
@@ -4881,6 +4886,13 @@ pub enum StdlibKernel {
     CryptoDigestToHex,
     /// `Mac.fromHex : String -> Maybe Mac` — the single parse boundary for a stored tag.
     CryptoMacFromHex,
+    /// `Crypto.aadFromBytes : Bytes -> Aad` — the associated data of an AEAD seal.
+    CryptoAadFromBytes,
+    /// `Crypto.ciphertextFromBytes : Bytes -> Maybe Ciphertext` — the single
+    /// parse boundary for a stored sealed value.
+    CryptoCiphertextFromBytes,
+    /// `Crypto.ciphertextToBytes : Ciphertext -> Bytes` — the stored form.
+    CryptoCiphertextToBytes,
     /// `Crypto.hmacSha256WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA256.
     CryptoHmacSha256WithKey,
     /// `Crypto.hmacSha512WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA512.
@@ -6345,6 +6357,9 @@ impl StdlibKernel {
         Self::CryptoDigestToBytes,
         Self::CryptoDigestToHex,
         Self::CryptoMacFromHex,
+        Self::CryptoAadFromBytes,
+        Self::CryptoCiphertextFromBytes,
+        Self::CryptoCiphertextToBytes,
         Self::CryptoHmacSha256WithKey,
         Self::CryptoHmacSha512WithKey,
         Self::CryptoHmacSha1,
@@ -7745,7 +7760,9 @@ impl StdlibKernel {
     /// entropy pair (`randomBytes`/`randomToken`), and the typed `Key`/`Mac`
     /// newtype kernels (`Key.fromString` / `Key.fromBytes` / `Mac.toHex` /
     /// `Mac.toBytes` / `Mac.fromHex`), the typed tag check
-    /// `Crypto.verifyHmacSha256`, and the
+    /// `Crypto.verifyHmacSha256`, the AEAD value constructors and extractor
+    /// (`Crypto.aadFromBytes` / `ciphertextFromBytes` / `ciphertextToBytes`),
+    /// and the
     /// `Digest` extractors (`Crypto.digestToBytes` / `Crypto.digestToHex`).
     ///
     /// EXCLUDES RSA sign/verify: although their emit symbols reside in
@@ -7781,6 +7798,9 @@ impl StdlibKernel {
                 | Self::CryptoDigestToBytes
                 | Self::CryptoDigestToHex
                 | Self::CryptoMacFromHex
+                | Self::CryptoAadFromBytes
+                | Self::CryptoCiphertextFromBytes
+                | Self::CryptoCiphertextToBytes
                 | Self::CryptoVerifyHmacSha256
         )
     }
@@ -9594,6 +9614,14 @@ mod tests {
             (StdlibKernel::AuthSetRole, Some(Capability::Database)),
             (StdlibKernel::AuthSignToken, Some(Capability::Random)),
             (StdlibKernel::AuthVerifyToken, Some(Capability::Clock)),
+            // An AEAD seal draws its nonce; an open draws nothing.
+            (StdlibKernel::CryptoAesGcmEncrypt, Some(Capability::Random)),
+            (
+                StdlibKernel::CryptoChacha20Encrypt,
+                Some(Capability::Random),
+            ),
+            (StdlibKernel::CryptoAesGcmDecrypt, None),
+            (StdlibKernel::CryptoChacha20Decrypt, None),
         ];
 
         for (kernel, expected) in cases {
@@ -10283,6 +10311,12 @@ mod tests {
             // NOT a qualifier-wide allow — see `wasm_client_available`).
             StdlibKernel::CryptoSha256,
             StdlibKernel::CryptoAesGcmEncrypt,
+            StdlibKernel::CryptoAesGcmDecrypt,
+            StdlibKernel::CryptoChacha20Encrypt,
+            StdlibKernel::CryptoChacha20Decrypt,
+            StdlibKernel::CryptoAadFromBytes,
+            StdlibKernel::CryptoCiphertextFromBytes,
+            StdlibKernel::CryptoCiphertextToBytes,
             StdlibKernel::CryptoAesKeyFromPassword,
             // `Path.absolute` reads the process working directory, which a
             // browser tab has no denotation for, despite the `Path` family allow.
@@ -10457,6 +10491,12 @@ mod tests {
             // Heavy crypto (only the entropy pair is on the floor).
             StdlibKernel::CryptoSha256,
             StdlibKernel::CryptoAesGcmEncrypt,
+            StdlibKernel::CryptoAesGcmDecrypt,
+            StdlibKernel::CryptoChacha20Encrypt,
+            StdlibKernel::CryptoChacha20Decrypt,
+            StdlibKernel::CryptoAadFromBytes,
+            StdlibKernel::CryptoCiphertextFromBytes,
+            StdlibKernel::CryptoCiphertextToBytes,
             // Auth (jsonwebtoken + secret consumers) + subprocess spawn (no WASI
             // spawn mapping — but these are `Ffi`/`Server`-shaped, denied).
             StdlibKernel::AuthSignToken,

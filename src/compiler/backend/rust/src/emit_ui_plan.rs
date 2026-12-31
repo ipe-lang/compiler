@@ -1527,6 +1527,9 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoMacToHex
         | KernelFn::CryptoMacToBytes
         | KernelFn::CryptoMacFromHex
+        | KernelFn::CryptoAadFromBytes
+        | KernelFn::CryptoCiphertextFromBytes
+        | KernelFn::CryptoCiphertextToBytes
         | KernelFn::CryptoDigestToBytes
         | KernelFn::CryptoDigestToHex
         | KernelFn::CryptoHmacSha256WithKey

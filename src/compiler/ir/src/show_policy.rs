@@ -111,6 +111,8 @@ show_leaves! {
     EMAIL_ADDRESS = "EmailAddress" => Value;
     CRYPTO_MAC = "CryptoMac" => Redacted;
     CRYPTO_DIGEST = "CryptoDigest" => Redacted;
+    CRYPTO_AAD = "CryptoAad" => Redacted;
+    CRYPTO_CIPHERTEXT = "CryptoCiphertext" => Redacted;
     COLOR = "Color" => Value;
     COLOR_ERROR = "ColorError" => Value;
     WCAG_LEVEL = "WcagLevel" => Value;
@@ -329,6 +331,8 @@ impl IrType {
             Self::CryptoKey => leaf(l::CRYPTO_KEY),
             Self::CryptoMac => leaf(l::CRYPTO_MAC),
             Self::CryptoDigest => leaf(l::CRYPTO_DIGEST),
+            Self::CryptoAad => leaf(l::CRYPTO_AAD),
+            Self::CryptoCiphertext => leaf(l::CRYPTO_CIPHERTEXT),
             Self::EmailAddress => leaf(l::EMAIL_ADDRESS),
             Self::Url => leaf(l::URL),
             Self::UrlRelative => leaf(l::URL_RELATIVE),

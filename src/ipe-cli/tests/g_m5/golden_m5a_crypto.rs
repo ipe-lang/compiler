@@ -33,12 +33,15 @@
 //! * `crypto_constant_time` — `constantTimeEqual "abc" "abc"` → `true`;
 //!   `constantTimeEqual "abc" "abd"` → `false`.
 //!
-//! * `crypto_aes_roundtrip` — `aesGcmEncrypt` then `aesGcmDecrypt` recovers
-//!   the plaintext.  Nonce is random so ciphertext differs per run; only `"ok"`
-//!   is checked.
+//! * `crypto_aes_roundtrip` — `aesGcmEncrypt` then `aesGcmDecrypt` under the
+//!   same `Aad` recovers the plaintext.  Nonce is random so ciphertext differs
+//!   per run; only `"ok"` is checked.
 //!
-//! * `crypto_chacha_roundtrip` — `chacha20Encrypt` then `chacha20Decrypt`
-//!   recovers the plaintext.  Same round-trip shape as AES.
+//! * `crypto_chacha_roundtrip` — `chacha20Encrypt` then `chacha20Decrypt` over
+//!   the value read back from `ciphertextToBytes`.
+//!
+//! * `crypto_aead_kat` — NIST CAVP and RFC 8439 decryption vectors, a wrong
+//!   `Aad` refused, and a 27-byte stored value refused.
 //!
 //! * `crypto_keyfrompassword` — `aesKeyFromPassword` is deterministic:
 //!   derive the key twice; encrypt with the first, decrypt with the second;
@@ -152,8 +155,8 @@ fn crypto_constant_time() {
 
 // ── AES-GCM round-trip ───────────────────────────────────────────────────────
 
-/// `Crypto.aesGcmEncrypt key plaintext` followed by `Crypto.aesGcmDecrypt key
-/// ciphertext` recovers the original plaintext.  The nonce is random so the
+/// `Crypto.aesGcmEncrypt key aad plaintext` followed by `Crypto.aesGcmDecrypt
+/// key aad ciphertext` recovers the original plaintext.  The nonce is random so the
 /// ciphertext differs each run; only `"ok"` is asserted.
 #[test]
 fn crypto_aes_roundtrip() {
@@ -162,12 +165,21 @@ fn crypto_aes_roundtrip() {
 
 // ── ChaCha20-Poly1305 round-trip ─────────────────────────────────────────────
 
-/// `Crypto.chacha20Encrypt key plaintext` followed by `Crypto.chacha20Decrypt
-/// key ciphertext` recovers the original plaintext.  Nonce is random; only
+/// `Crypto.chacha20Encrypt key aad plaintext`, stored and read back, followed
+/// by `Crypto.chacha20Decrypt key aad ciphertext` recovers the plaintext.  Nonce is random; only
 /// `"ok"` is asserted.
 #[test]
 fn crypto_chacha_roundtrip() {
     assert_runs_and_matches_oracle("crypto_chacha_roundtrip");
+}
+
+// ── AEAD known answers ───────────────────────────────────────────────────────
+
+/// The emitted program opens the NIST and RFC 8439 stored values, and refuses
+/// a wrong `Aad` and a value shorter than a nonce and a tag.
+#[test]
+fn crypto_aead_kat() {
+    assert_runs_and_matches_oracle("crypto_aead_kat");
 }
 
 // ── Key-from-password determinism ────────────────────────────────────────────

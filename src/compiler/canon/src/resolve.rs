@@ -327,6 +327,8 @@ const STDLIB_DEFINABLE_CARRIER_TYPES: &[&str] = &[
     "Key",
     "Mac",
     "Digest",
+    "Aad",
+    "Ciphertext",
     // Opaque validated e-mail address (`Ipe.Email`). Same pattern as `Key`.
     "EmailAddress",
     // Opaque BCP-47 locale handle (`Ipe.Locale`). Same pattern as `Key`.
