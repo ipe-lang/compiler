@@ -3415,6 +3415,21 @@ mod tests {
             CanonicalPath::resolve(path).expect("canonical")
         }
 
+        /// The probe's unjailed cargo children run below this directory, so it
+        /// is a gate scratch, never a leaf of the shared OS temp root.
+        #[test]
+        fn the_probe_scratch_is_a_gate_scratch() {
+            let scratch = probe_scratch_dir(Path::new("/pkg/probe-base")).expect("probe scratch");
+            let base = crate::resolve::default_cache_base()
+                .expect("cache base")
+                .join("ipe")
+                .join("gate");
+            let base = canonical(&base);
+            let under = scratch.as_path().starts_with(base.as_path());
+            let _ = std::fs::remove_dir_all(scratch.as_path());
+            assert!(under, "{scratch:?} is not under {base:?}");
+        }
+
         /// A tool home over the absolute test path `path`, spelled as given.
         fn tool(path: &Path) -> crate::env_dir::ToolHome {
             ipe_sandbox::home::tool_home_from("CARGO_HOME", Some(path.into()), None, ".cargo")

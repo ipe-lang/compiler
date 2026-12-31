@@ -5394,6 +5394,29 @@ mod tests {
             }
         }
 
+        /// A wrapper admits a banned crate to whatever package reaches it through
+        /// the wrapping crate, so a package audit inherits no such exemption.
+        #[test]
+        fn the_emitted_bans_admit_no_wrapper() {
+            let emitted = emitted_deny_policy(GATE_DENY_POLICY, &PackageReach::default()).ok();
+            let doc = parsed(emitted.as_deref());
+            let denied = doc
+                .as_ref()
+                .and_then(|doc| doc.get("bans"))
+                .and_then(|bans| bans.get("deny"))
+                .and_then(toml_edit::Item::as_array);
+            assert!(
+                denied.is_some_and(|denied| {
+                    !denied.is_empty()
+                        && denied.iter().all(|ban| {
+                            ban.as_inline_table()
+                                .is_some_and(|ban| !ban.contains_key("wrappers"))
+                        })
+                }),
+                "every ban reaches a package audit with no wrapper: {emitted:?}"
+            );
+        }
+
         #[test]
         fn the_emitted_policy_names_no_workspace_feature() {
             let emitted = emitted_deny_policy(GATE_DENY_POLICY, &PackageReach::default()).ok();
