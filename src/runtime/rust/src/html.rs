@@ -60,10 +60,8 @@ pub enum RuntimeMarker {
     MqRules,
     /// The pseudo-class rules of an element.
     PcRules,
-    /// A transition block's value.
+    /// The transition of an element.
     TrRules,
-    /// Whether a transition block honours reduced motion.
-    TrRespect,
     /// The animations of an element.
     AnimRules,
     /// The owner of a media-query style block.
@@ -88,7 +86,6 @@ impl RuntimeMarker {
             Self::MqRules => "data-ipe-mq-rules",
             Self::PcRules => "data-ipe-pc-rules",
             Self::TrRules => "data-ipe-tr-rules",
-            Self::TrRespect => "data-ipe-tr-respect",
             Self::AnimRules => "data-ipe-anim-rules",
             Self::MqOwner => "data-ipe-mq",
             Self::PcOwner => "data-ipe-pc",

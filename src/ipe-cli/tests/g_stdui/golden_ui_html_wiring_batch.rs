@@ -138,12 +138,11 @@ fn ui_html_wiring_batch_compiles_builds_and_renders_correctly() {
     );
 
     // ── Ui.onPseudo + hover/focus/focusVisible/active/disabled ───────────────
-    // Encoded as `data-ipe-pc-rules="h|css||f|css||v|css||a|css||d|css"`
-    // (`||`-joined `tag|css` segments) — one segment per onPseudo call above.
+    // One `data-ipe-pc-rules="tag|css"` marker per onPseudo call above.
     for tag in ["h", "f", "v", "a", "d"] {
         assert!(
             ui.contains(&format!("{tag}|background-color:rgba(")),
-            "Ui.onPseudo must attach a data-ipe-pc-rules segment for wire tag \
+            "Ui.onPseudo must attach a data-ipe-pc-rules marker for wire tag \
              {tag:?}\n--- ui ---\n{ui}"
         );
     }

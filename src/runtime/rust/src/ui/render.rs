@@ -20,7 +20,9 @@
 //! `Ui.layoutWith` additionally applies `wrapperAttrs` to the outer wrapper and
 //! `rootAttrs` to the root column.
 
-use super::super::css_safety::{CssValueOrigin, SafeCssPropertyName, SafeCssValue};
+use super::super::css_safety::{
+    CssValueOrigin, MotionRule, SafeCssPropertyName, SafeCssValue, join_rule_body,
+};
 use super::super::html::{Attribute as HtmlAttribute, Html, RuntimeMarker, admit_element};
 use super::super::page_style::UI_CSS;
 use super::element::{
@@ -333,11 +335,6 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
                     decl!("overflow-y:{}", v.as_str());
                 }
             }
-            Attribute::AttrTransition(t, _respect_reduced) => {
-                if let Some(v) = SafeCssValue::parse(t) {
-                    decl!("transition:{}", v.as_str());
-                }
-            }
             Attribute::AttrGridTracks(cols, rows) => {
                 // Fixed property names; user-supplied values go through SafeCssValue.
                 if let Some(pv) = column_tracks_value(cols) {
@@ -347,18 +344,6 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
                     && let Some(pv) = SafeCssValue::parse(rows)
                 {
                     decl!("grid-template-rows:{}", pv.as_str());
-                }
-            }
-            Attribute::AttrAnimation(name, spec, keyframes, _respect) => {
-                // Emit animation name + spec; keyframes require a <style> block
-                // which this render doesn't inject (no DOM).  The `name` +
-                // `spec` provide the `animation:` property; keyframes are
-                // dropped here.
-                let _ = keyframes; // suppress unused-variable warning
-                // Gate the composed `name spec` shorthand as ONE value.
-                let shorthand = format!("{name} {spec}");
-                if let Some(v) = SafeCssValue::parse(&shorthand) {
-                    decl!("animation:{}", v.as_str());
                 }
             }
             // A closed keyword: no author text reaches the style sink.
@@ -375,12 +360,40 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
             | Attribute::AttrMarker(..)
             | Attribute::AttrChecked(_)
             | Attribute::AttrPseudoRule(_, _) => {}
+            // Motion is never inline: `motion_rules` lowers it.
+            Attribute::AttrTransition(_, _) | Attribute::AttrAnimation(..) => {}
             #[cfg(feature = "web-core")]
             Attribute::PageHref(_) => {}
         }
     }
 
     parts
+}
+
+/// The motion `attrs` ask for: the last transition, then every animation.
+///
+/// The one collector of motion, read by an element's markers
+/// (`collect_html_attrs`) and by a pseudo-class or media rule
+/// (`block_style_string`).
+fn motion_rules<M>(attrs: &[Attribute<M>]) -> Vec<MotionRule<'_>> {
+    let mut transition = None;
+    let mut animations = Vec::new();
+    for attr in attrs {
+        if let Attribute::AttrTransition(shorthand, respect) = attr {
+            transition = Some(MotionRule::Transition {
+                shorthand,
+                respect: *respect,
+            });
+        } else if let Attribute::AttrAnimation(name, tail, keyframes, respect) = attr {
+            animations.push(MotionRule::Animation {
+                name,
+                tail,
+                keyframes,
+                respect: *respect,
+            });
+        }
+    }
+    transition.into_iter().chain(animations).collect()
 }
 
 /// Collect HTML attributes (class, arbitrary attrs, event handlers, `nearby`
@@ -395,16 +408,13 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
 /// here; trust the render sink.
 fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>> {
     let mut out: Vec<HtmlAttribute<M>> = Vec::new();
-    // `AttrPseudoRule` entries (from `Ui.onPseudo` and the `hoverColor` /
+    // Each `AttrPseudoRule` entry (from `Ui.onPseudo` and the `hoverColor` /
     // `focusColor` / `activeColor` / `disabledColor` sub-module helpers that
-    // build on it) are collected into ONE `data-ipe-pc-rules` marker attr,
-    // wire-format `"<tag>|<css>||<tag2>|<css2>"` — consumed by
+    // build on it) is one `data-ipe-pc-rules` marker, wire format
+    // `"<tag>|<rule body>"` — consumed by
     // `ipe_runtime::web::style_inject::build_pc` (called post-`assign_ipe_ids`
-    // from the Ipe.Web / Ipe.WebView render pipelines), which expands it into
-    // a ipe-id-scoped `<style>` block. Multiple entries with the SAME tag are
-    // NOT merged (each keeps its own `tag|css` segment) — matches the `../ipe`
-    // reference's `injectPseudoClassStyles` wire contract.
-    let mut pseudo_rules: Vec<String> = Vec::new();
+    // from the Ipe.Web / Ipe.WebView render pipelines), which expands the
+    // markers into a ipe-id-scoped `<style>` block.
     for attr in attrs {
         match attr {
             Attribute::AttrClass(c) => {
@@ -470,9 +480,12 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
                 }
             }
             Attribute::AttrPseudoRule(pc, css) if !css.is_empty() => {
-                pseudo_rules.push(format!("{}|{css}", pc.wire_tag()));
+                out.push(HtmlAttribute::Marker(
+                    RuntimeMarker::PcRules,
+                    format!("{}|{css}", pc.wire_tag()),
+                ));
             }
-            // Styles and nearby elements are lowered elsewhere.
+            // Styles, motion and nearby elements are lowered elsewhere.
             Attribute::NoAttribute
             | Attribute::AttrWidth(_)
             | Attribute::AttrHeight(_)
@@ -512,11 +525,14 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
             | Attribute::AttrFontWhiteSpace(_) => {}
         }
     }
-    if !pseudo_rules.is_empty() {
-        out.push(HtmlAttribute::Marker(
-            RuntimeMarker::PcRules,
-            pseudo_rules.join("||"),
-        ));
+    for rule in motion_rules(attrs) {
+        let marker = match rule {
+            MotionRule::Transition { .. } => RuntimeMarker::TrRules,
+            MotionRule::Animation { .. } => RuntimeMarker::AnimRules,
+        };
+        if let Some(wire) = rule.encode() {
+            out.push(HtmlAttribute::Marker(marker, wire));
+        }
     }
     out
 }
@@ -1086,17 +1102,18 @@ fn size_css<M>(attrs: &[Attribute<M>], parent: FlexAxis) -> String {
     out
 }
 
-/// The full inline style of a node with no flex parent: its size CSS, then
-/// every parent-independent declaration.
+/// The body of a rule with no flex parent: its size CSS, every
+/// parent-independent declaration, then its motion (`join_rule_body`).
 ///
 /// `pub(crate)` for the context-free collectors in `ui::helpers`
 /// (`ui_on_pseudo_`, `ui_media_query_`), which have no parent to size against:
 /// a `fill` there emits the dimension only, never a flex portion.
 pub(crate) fn block_style_string<M>(attrs: &[Attribute<M>]) -> String {
-    join_style(
+    let declarations = join_style(
         &size_css(attrs, FlexAxis::Block),
         &build_style_string(attrs),
-    )
+    );
+    join_rule_body(&declarations, &motion_rules(attrs))
 }
 
 fn flex_axis_of<M>(attrs: &[Attribute<M>]) -> FlexAxis {
@@ -3491,13 +3508,6 @@ mod tests {
             Attribute::AttrFontDecoration("underline } .x{}".to_owned()),
             Attribute::AttrFontAlign("center;position:fixed".to_owned()),
             Attribute::AttrBorderStyle("solid } .x{color:red".to_owned()),
-            Attribute::AttrTransition("all 1s } body{}".to_owned(), true),
-            Attribute::AttrAnimation(
-                "a } body {".to_owned(),
-                "300ms".to_owned(),
-                String::new(),
-                true,
-            ),
             Attribute::AttrBgImage("x) } @import url(evil)".to_owned()),
         ];
         for attr in cases {
@@ -3537,10 +3547,6 @@ mod tests {
                 "font-family:\"Helvetica Neue\", Georgia, serif",
             ),
             (
-                Attribute::AttrTransition("all 200ms ease-in-out".to_owned(), true),
-                "transition:all 200ms ease-in-out",
-            ),
-            (
                 Attribute::AttrFontAlign("center".to_owned()),
                 "text-align:center",
             ),
@@ -3551,15 +3557,6 @@ mod tests {
             (
                 Attribute::AttrFontDecoration("underline".to_owned()),
                 "text-decoration:underline",
-            ),
-            (
-                Attribute::AttrAnimation(
-                    "fadeIn".to_owned(),
-                    "300ms ease".to_owned(),
-                    String::new(),
-                    true,
-                ),
-                "animation:fadeIn 300ms ease",
             ),
             (
                 Attribute::AttrOverflow("auto".to_owned(), "scroll".to_owned()),
@@ -3632,9 +3629,8 @@ mod tests {
     }
 
     #[test]
-    fn multiple_pseudo_rules_merge_into_one_marker() {
-        // #113 spec §1.4: two pseudo-class sugars on ONE element must merge
-        // into a single `data-ipe-pc-rules` marker with `||`-joined entries.
+    fn each_pseudo_rule_is_its_own_marker() {
+        // Two pseudo-class sugars on ONE element carry one marker each.
         // NB: `Border.focusColor` maps to `PseudoClass::FocusVisible` (wire
         // tag "v"), not `Focus` ("f") — see `ui_border_focus_color_`.
         let attrs: Vec<Attribute<TestMsg>> = vec![
@@ -3645,12 +3641,11 @@ mod tests {
         let html = ui_layout(attrs, elem);
         let s = render_html(&html);
         assert!(s.contains("h|background-color:rgba(255,0,0,1)"), "{s}");
-        assert!(s.contains("||"), "entries must be || joined: {s}");
         assert!(s.contains("v|border-color:rgba(0,0,255,1)"), "{s}");
         assert_eq!(
             s.matches("data-ipe-pc-rules").count(),
-            1,
-            "exactly ONE merged marker attr, not one per rule: {s}"
+            2,
+            "one marker attr per rule: {s}"
         );
     }
 

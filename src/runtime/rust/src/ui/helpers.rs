@@ -895,10 +895,11 @@ pub fn ui_style_<M>(property: String, value: String) -> Attribute<M> {
 
 /// `Ui.transition : String -> Bool -> Attribute msg` — the CSS `transition`
 /// shorthand (built by `Ipe.Ui.Transition.buildShorthand`) plus a
-/// respect-`prefers-reduced-motion` flag. `respect = True` (via
-/// `Transition.attribute`) auto-gates the rule behind
-/// `@media (prefers-reduced-motion: no-preference)` in the live style-injection
-/// pass; `False` (via `attributeUnsafe`) fires unconditionally.
+/// respect-`prefers-reduced-motion` flag. It is never an inline declaration:
+/// the live style-injection pass writes the rule, and `respect = True` (via
+/// `Transition.attribute`) puts it behind
+/// `@media (prefers-reduced-motion: no-preference)`; `False` (via
+/// `attributeUnsafe`) fires unconditionally.
 #[must_use]
 pub fn ui_transition_raw_<M>(shorthand: String, respect: bool) -> Attribute<M> {
     Attribute::AttrTransition(shorthand, respect)
