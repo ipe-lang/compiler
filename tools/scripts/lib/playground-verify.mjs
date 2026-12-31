@@ -19,7 +19,7 @@ if (!dir || !fs.existsSync(path.join(dir, 'index.html'))) {
   process.exit(2);
 }
 
-const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.wasm': 'application/wasm', '.css': 'text/css' };
+const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.mjs': 'application/javascript', '.wasm': 'application/wasm', '.css': 'text/css' };
 const server = createServer((req, res) => {
   const p = req.url.split('?')[0];
   const fp = path.join(dir, p === '/' ? 'index.html' : p);
