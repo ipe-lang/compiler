@@ -5,10 +5,11 @@
 // `int_of_text` or `integral_i64`, which return it exactly or refuse.
 #![deny(clippy::cast_possible_truncation)]
 use super::json::{
-    Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, int_of, int_of_text,
-    integral_i64,
+    Decoder, IntRefusal, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, int_of,
+    int_of_text, integral_i64,
 };
 use super::*;
+use crate::core::{IntFieldRefusal, RuntimeTrip, trip};
 use crate::path_core::LocalFileRefusal;
 use crate::ssrf::{
     ConfiguredHost, DialPolicy, HostResolver, SsrfRefusal, SystemResolver, UnambiguousUrl,
@@ -5338,13 +5339,13 @@ pub fn db_get_string<R: IpeRow>(field: String, row: &R) -> String {
     .to_owned()
 }
 
-/// The total `Int` getter: the field's text read by [`int_of_text`].
+/// The `Int` getter without a `Result`: the field's text read by
+/// [`int_of_text`].
 ///
-/// A text it refuses is reported on the runtime's stderr anomaly channel and
-/// reads as the contractual `0` default; it is never rounded, truncated or
-/// saturated into a value that looks like the stored one. An absent field is
-/// `0` and is reported by [`row_field`]; an empty field is `0`. The typed,
-/// fail-with-`Err` path is `db_decode_int`.
+/// A text it refuses trips [`RuntimeTrip::UnreadableIntField`], so no value
+/// stands in for the stored one. An absent field is `0` and is reported by
+/// [`row_field`]; an empty field is `0`. The typed, fail-with-`Err` path is
+/// `db_decode_int`.
 pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
     let s = row_field(
         "unsafeGetInt",
@@ -5357,12 +5358,17 @@ pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
     }
     int_of_text(s).unwrap_or_else(|refused| {
         crate::system::write_stderr_line(&format!(
-            "db: unsafeGetInt(\"{}\"): {}; returning 0 (default)",
+            "db: unsafeGetInt(\"{}\"): {}",
             crate::system::scrub_log_controls(&field),
             refused.text()
         ));
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        0
+        let refusal = match refused {
+            IntRefusal::OutOfRange => IntFieldRefusal::OutOfRange,
+            IntRefusal::Fractional | IntRefusal::Inexact | IntRefusal::NotDigits => {
+                IntFieldRefusal::NotWhole
+            }
+        };
+        trip(RuntimeTrip::UnreadableIntField { refusal })
     })
 }
 
@@ -9205,9 +9211,9 @@ mod tests {
         assert!(!db_get_bool("missing".into(), &m));
     }
 
-    // The total getter round-trips an exact i64 boundary, and fails CLOSED to
-    // the `0` default for a fraction or a magnitude outside `i64` (never
-    // surfacing a wrong value that reads like a real row value).
+    // The getter round-trips an exact i64 boundary, and trips on a fraction or
+    // a magnitude outside `i64` (never surfacing a value that reads like a real
+    // row value).
     #[test]
     fn db_get_int_rejects_out_of_range_float_no_saturation() {
         let mut m: HashMap<String, String> = HashMap::new();
@@ -9224,14 +9230,26 @@ mod tests {
         assert_eq!(db_get_int("max".into(), &m), i64::MAX);
         assert_eq!(db_get_int("min".into(), &m), i64::MIN);
 
-        // A magnitude far past each boundary, expressed in exponent form: fall
-        // back to 0, NOT the saturated boundary.
-        m.insert("over".into(), "1e30".into());
-        m.insert("under".into(), "-1e30".into());
-        assert_eq!(db_get_int("over".into(), &m), 0);
-        assert_ne!(db_get_int("over".into(), &m), i64::MAX);
-        assert_eq!(db_get_int("under".into(), &m), 0);
-        assert_ne!(db_get_int("under".into(), &m), i64::MIN);
+        // Past each boundary, and in exponent form: a trip, never a default or
+        // the saturated boundary.
+        for (text, want) in [
+            ("9223372036854775808", IntFieldRefusal::OutOfRange),
+            ("-9223372036854775809", IntFieldRefusal::OutOfRange),
+            ("1e30", IntFieldRefusal::NotWhole),
+            ("-1e30", IntFieldRefusal::NotWhole),
+        ] {
+            m.insert("past".into(), text.into());
+            assert_eq!(refused_int(&m, "past"), Some(want), "{text}");
+        }
+    }
+
+    /// The refusal `db_get_int` trips with on `field`, `None` when it returns.
+    fn refused_int(row: &HashMap<String, String>, field: &str) -> Option<IntFieldRefusal> {
+        let caught = std::panic::catch_unwind(|| db_get_int(field.into(), row));
+        match crate::core::runtime_trip(caught.err()?.as_ref()) {
+            Some(RuntimeTrip::UnreadableIntField { refusal }) => Some(refusal),
+            _ => None,
+        }
     }
 
     // An absent field is `None` at the row, distinct from a present empty
@@ -11172,15 +11190,16 @@ mod tests {
         }
     }
 
-    /// The total getter reads the same exact rule: a refused text is the `0`
-    /// default, never a truncated or rounded neighbour.
+    /// `db_get_int` reads by the same exact rule: a refused text trips, never a
+    /// truncated or rounded neighbour and never a default.
     #[test]
     fn db_get_int_never_narrows_a_cell() {
-        let read = |text: &str| {
+        let row = |text: &str| {
             let mut row: HashMap<String, String> = HashMap::new();
             row.insert("n".into(), text.to_string());
-            db_get_int("n".into(), &row)
+            row
         };
+        let read = |text: &str| db_get_int("n".into(), &row(text));
         for refused in [
             "3.7",
             "-3.7",
@@ -11188,8 +11207,13 @@ mod tests {
             "4503599627370496.2",
             "9007199254740992.5",
         ] {
-            assert_eq!(read(refused), 0, "{refused}");
+            assert_eq!(
+                refused_int(&row(refused), "n"),
+                Some(IntFieldRefusal::NotWhole),
+                "{refused}"
+            );
         }
+        assert_eq!(read(""), 0);
         assert_eq!(read("3.0"), 3);
         assert_eq!(read("9007199254740993"), 9_007_199_254_740_993);
     }
