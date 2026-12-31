@@ -1441,6 +1441,76 @@ fn feature_closure<'a>(
     on
 }
 
+/// A manifest's dependencies across `[dependencies]` and every
+/// `[target.*.dependencies]` table: each name and whether it is optional.
+fn declared_dependencies(manifest: &str) -> Result<BTreeMap<String, bool>, String> {
+    let table = manifest
+        .parse::<toml::Table>()
+        .map_err(|e| format!("the manifest parses: {e}"))?;
+    let targets = table
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values)
+        .filter_map(|target| target.get("dependencies"));
+    let mut out = BTreeMap::new();
+    for deps in table.get("dependencies").into_iter().chain(targets) {
+        let deps = deps.as_table().ok_or("a dependency table is a table")?;
+        for (name, spec) in deps {
+            let optional = spec
+                .get("optional")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            out.insert(name.clone(), optional);
+        }
+    }
+    Ok(out)
+}
+
+/// The dependencies the features `seeds` switch on: `dep:name`, `name/feature`,
+/// and an enabled name that is a dependency with no feature of its own.
+fn activated_dependencies<'a>(
+    manifest: &str,
+    seeds: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, String> {
+    let edges = feature_edges(manifest)?;
+    let declared = declared_dependencies(manifest)?;
+    let mut out = BTreeSet::new();
+    for name in feature_closure(&edges, seeds) {
+        let Some(entries) = edges.get(&name) else {
+            if declared.contains_key(&name) {
+                out.insert(name);
+            }
+            continue;
+        };
+        for entry in entries {
+            if let Some(dep) = entry.strip_prefix("dep:") {
+                out.insert(dep.to_owned());
+            } else if let Some((dep, _)) = entry.split_once('/')
+                && !dep.ends_with('?')
+            {
+                out.insert(dep.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The dependencies a build selecting `seeds` links.
+fn linked_dependencies<'a>(
+    manifest: &str,
+    seeds: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, String> {
+    let mut linked = activated_dependencies(manifest, seeds)?;
+    linked.extend(
+        declared_dependencies(manifest)?
+            .into_iter()
+            .filter(|(_, optional)| !optional)
+            .map(|(name, _)| name),
+    );
+    Ok(linked)
+}
+
 /// Every feature name a vendored source gates on.
 fn vendored_gated_features() -> BTreeSet<String> {
     let root = runtime_src();
@@ -1468,7 +1538,10 @@ fn vendored_gated_features() -> BTreeSet<String> {
 /// Reports each feature a vendored source gates on that the runtime
 /// selection enables and the augmented default leaves off (unless `exempt`
 /// names it), and each feature the augmenter switches on that the runtime
-/// selection does not.
+/// selection does not. Dependencies are compared the same way: each one the
+/// runtime selection switches on must be linked by the vendored build (unless
+/// an exempt feature switches it on), and each one the augmenter newly links
+/// must be linked by the runtime selection.
 fn mirror_drift(
     feature: &str,
     runtime: &str,
@@ -1498,6 +1571,24 @@ fn mirror_drift(
         if !runtime_on.contains(name) {
             drift.push(format!(
                 "{feature}: the vendored build enables {name:?}, the runtime does not"
+            ));
+        }
+    }
+    let exempt_deps = activated_dependencies(runtime, exempt.iter().map(|(name, _)| *name))?;
+    let before_deps = linked_dependencies(base, base_default.iter().map(String::as_str))?;
+    let after_deps = linked_dependencies(vendored, vendored_default.iter().map(String::as_str))?;
+    for dep in activated_dependencies(runtime, [feature])?.difference(&exempt_deps) {
+        if !after_deps.contains(dep) {
+            drift.push(format!(
+                "{feature}: the runtime links dependency {dep:?}, the vendored build does not"
+            ));
+        }
+    }
+    let runtime_deps = linked_dependencies(runtime, [feature])?;
+    for dep in after_deps.difference(&before_deps) {
+        if !runtime_deps.contains(dep) {
+            drift.push(format!(
+                "{feature}: the vendored build links dependency {dep:?}, the runtime does not"
             ));
         }
     }
@@ -1553,25 +1644,61 @@ fn webview_edges_mirror_the_runtime_manifest() {
 /// surgery rewrites the declaration lines, never prose quoting them.
 #[test]
 fn feature_edge_drift_is_refused() {
-    const RUNTIME: &str =
-        "[features]\na = [\"b\", \"dep:x\"]\nb = [\"c\", \"t/sub\"]\nc = []\nt = []\n";
-    const BASE: &str = "[features]\ndefault = []\na = []\nb = [\"c\"]\nc = []\nd = []\nt = []\n";
+    const RUNTIME: &str = "[features]\na = [\"b\", \"dep:x\"]\nb = [\"c\", \"t/sub\"]\nc = []\nt = []\n\
+                           [dependencies]\nx = { version = \"1\", optional = true }\nt = \"1\"\n";
+    const BASE: &str = "[features]\ndefault = []\na = []\nb = [\"c\"]\nc = []\nd = []\nt = []\n\
+                        [dependencies]\nx = { version = \"1\", optional = true }\nt = \"1\"\n";
     let gated: BTreeSet<String> = ["a", "b", "c", "d", "t"].map(str::to_owned).into();
     let check = |vendored: &str, exempt: &[(&str, &str)]| {
         mirror_drift("a", RUNTIME, BASE, vendored, exempt, &gated).expect("fixtures parse")
     };
-    let mirrored =
-        "[features]\ndefault = [\"a\"]\na = [\"b\", \"t\"]\nb = [\"c\"]\nc = []\nd = []\nt = []\n";
+    let mirrored = "[features]\ndefault = [\"a\"]\na = [\"b\", \"t\", \"dep:x\"]\nb = [\"c\"]\nc = []\nd = []\nt = []\n\
+                    [dependencies]\nx = { version = \"1\", optional = true }\nt = \"1\"\n";
     assert_eq!(check(mirrored, &[]), Vec::<String>::new());
-    let dropped = mirrored.replacen("a = [\"b\", \"t\"]", "a = [\"t\"]", 1);
+    let unlinked = mirrored.replacen(", \"dep:x\"", "", 1);
+    assert_eq!(
+        check(&unlinked, &[]).len(),
+        1,
+        "{:?}",
+        check(&unlinked, &[])
+    );
+    let dropped = mirrored.replacen("a = [\"b\", \"t\", \"dep:x\"]", "a = [\"t\", \"dep:x\"]", 1);
     assert_eq!(check(&dropped, &[]).len(), 2, "{:?}", check(&dropped, &[]));
-    let added = mirrored.replacen("a = [\"b\", \"t\"]", "a = [\"b\", \"t\", \"d\"]", 1);
+    let added = mirrored.replacen(
+        "a = [\"b\", \"t\", \"dep:x\"]",
+        "a = [\"b\", \"t\", \"d\", \"dep:x\"]",
+        1,
+    );
     assert_eq!(check(&added, &[]).len(), 1, "{:?}", check(&added, &[]));
     assert_eq!(
         check(mirrored, &[("c", "")]).len(),
         1,
         "a stale exemption is drift"
     );
+
+    let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())
+        .expect("async base must build");
+    let on_async = webview_cargo_toml(&async_base).expect("the webview manifest builds");
+    let shell_unlinked = on_async.replacen(r#""dep:gtk", "#, "", 1);
+    assert_ne!(
+        shell_unlinked, on_async,
+        "precondition: the shell names gtk"
+    );
+    for (feature, _, exempt) in MIRRORED {
+        let drift = mirror_drift(
+            feature,
+            RUNTIME_CARGO_TOML,
+            &async_base,
+            &shell_unlinked,
+            exempt,
+            &vendored_gated_features(),
+        )
+        .expect("both manifests parse");
+        assert!(
+            drift.iter().any(|d| d.contains(r#"dependency "gtk""#)),
+            "a dropped optional dependency is drift: {drift:?}"
+        );
+    }
 
     let vendored = webview_cargo_toml(CARGO_TOML).expect("the webview manifest builds");
     let lines: Vec<&str> = vendored.lines().collect();
