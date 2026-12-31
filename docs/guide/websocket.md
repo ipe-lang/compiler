@@ -178,6 +178,17 @@ when the server already holds `IPE_WS_MAX_CONNECTIONS` clients (`503`). Without
 accepts upgrades, and only from the same origin; everywhere else each upgrade
 gets `403`. A pattern matches the whole `Origin`, where `*` stands for part of
 a host, as in `https://*.example.com`; to allow any port, end it with `:*`.
+A pattern may end in `*` only that way or as `"*"` alone, which admits every
+origin. Any other pattern ending in `*` leaves the end of the origin open, so it
+admits nothing and the server reports it.
+
+A served socket does not outlive its credential. It closes with code `1008` when
+a token verified for it expires, whether the route, the upgrade handler, or
+`onMessage` verified it. Closing it sooner, on logout or revocation, needs
+revocation turned on.
+
+The server also disconnects a client that does not answer a ping, or does not
+accept a frame, within two heartbeat intervals.
 
 An incoming message over the socket's `withMaxMessageBytes` (1 MiB by default)
 is refused.
@@ -203,7 +214,7 @@ full entry on any of them.
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `IPE_WS_MAX_MESSAGE_BYTES` | 1048576 (1 MiB) | Largest message a client connection accepts or sends. A served socket uses `withMaxMessageBytes`. |
-| `IPE_WS_HEARTBEAT` | 30 | Server: seconds between pings to each client. |
+| `IPE_WS_HEARTBEAT` | 30 | Server: seconds between pings to each client. A client that does not answer one within two intervals is disconnected. |
 | `IPE_WS_MAX_CONNECTIONS` | 1024 | Server: clients held at once; a further upgrade gets `503`. |
 | `IPE_WS_SEND_BUFFER` | 256 | Server: outbound frames queued per client. |
 
