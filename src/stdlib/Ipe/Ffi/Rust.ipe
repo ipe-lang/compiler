@@ -8,9 +8,9 @@
 -- ```ipe
 -- import Ipe.Ffi.Rust as Rust
 --
--- sha256 : Bytes -> Bytes
--- sha256 =
---     Rust.fn "sha2" "Sha256::digest"
+-- shift : Int -> Result Error Int
+-- shift =
+--     Rust.fn "tm" "shift"
 -- ```
 --
 -- The build driver inspects the linked crate, generates a typed forwarder plus
@@ -69,7 +69,7 @@ import Ipe.Debug as Debug
 -- full annotation, which is the binding's whole type contract:
 --
 -- ```ipe
--- shift : Int -> Int
+-- shift : Int -> Result Error Int
 -- shift =
 --     Rust.fn "tm" "shift"
 -- ```
@@ -91,9 +91,9 @@ fn crate item =
 -- applied to nothing:
 --
 -- ```ipe
--- pi : Float
--- pi =
---     Rust.const "std" "f64::consts::PI"
+-- answer : Int
+-- answer =
+--     Rust.const "tm" "ANSWER"
 -- ```
 --
 -- The two-literal `"<crate>" "<item>"` path spelling and the crate-installed /
