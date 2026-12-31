@@ -1005,7 +1005,9 @@ fn compiler_revision_hash() -> Option<String> {
 /// `None` when the query is refused: `rustc` is missing, crosses its ceiling,
 /// exits non-zero, or prints a report [`RustcVersion::parse`] refuses.
 fn toolchain_fingerprint_hash() -> Option<String> {
-    RustcVersion::active().ok().map(toolchain_fingerprint_of)
+    crate::toolchain::ProbeDir::operator()
+        .and_then(|dir| RustcVersion::active(&dir).ok())
+        .map(toolchain_fingerprint_of)
 }
 
 /// The fingerprint of `version`'s exact report bytes.

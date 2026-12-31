@@ -9,10 +9,10 @@
 //! non-test items of `src/audit.rs`, `src/audit_native.rs` and
 //! `src/publish.rs`, and the admission functions of
 //! `src/driver/commands_pkg.rs`, and refuses any mention of a working-tree
-//! reader, macro bodies included. Each exempt function is named
-//! with the reason it certifies nothing. The capture itself is pinned too: each
-//! capture or tree walk may appear only at its one sanctioned site, once, so a
-//! second capture judged beside the first is refused like any other re-read.
+//! reader, macro bodies included. No function is exempt. The capture itself is
+//! pinned too: each capture or tree walk may appear only at its one sanctioned
+//! site, once, so a second capture judged beside the first is refused like any
+//! other re-read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,12 +88,6 @@ fn names_snapshot(ty: &syn::Type) -> bool {
 /// `Type::read` paths that re-read the package from disk.
 const BANNED_READS: &[&str] = &["PackageSourceSet", "Lockfile"];
 
-/// Functions that may read the working tree, each with why it certifies nothing.
-const EXEMPT: &[(&str, &str)] = &[(
-    "disclose_package",
-    "`ipe doc`'s disclosure: a documentation surface that admits nothing",
-)];
-
 /// Whether `meta` holds only under `cfg(test)`.
 fn test_only(meta: &Meta) -> bool {
     match meta {
@@ -153,7 +147,7 @@ fn item_attrs(item: &syn::Item) -> &[Attribute] {
 /// Which functions of a source the scan judges.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
-    /// Every non-test item but the [`EXEMPT`] functions.
+    /// Every non-test item.
     Whole,
     /// Only the named functions.
     Only(&'a [&'a str]),
@@ -186,10 +180,7 @@ impl Scan<'_> {
     /// Whether the visitor's current position is judged.
     fn judged(&self) -> bool {
         match self.scope {
-            Scope::Whole => !self
-                .fns
-                .iter()
-                .any(|name| EXEMPT.iter().any(|(exempt, _)| exempt == name)),
+            Scope::Whole => true,
             Scope::Only(names) => self.fns.iter().any(|name| names.contains(&name.as_str())),
         }
     }
@@ -440,16 +431,10 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
                 .map(|line| format!("{rel}: {line}")),
         );
     }
-    let exempt: Vec<String> = EXEMPT
-        .iter()
-        .map(|(name, why)| format!("`{name}`: {why}"))
-        .collect();
     assert!(
         refused.is_empty(),
         "every verdict of the package gate is computed over the one captured snapshot; \
-         no working-tree reader may appear outside tests and these exemptions:\n{}\n\
-         refused:\n{}",
-        exempt.join("\n"),
+         no working-tree reader may appear outside tests:\n{}",
         refused.join("\n")
     );
     Ok(())
@@ -482,6 +467,7 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         "fn run_audit_over() { crate::ffi::prepare_ffi(&mut s, Some(m)); }\n",
         "fn run_audit_over() { crate::ffi::load_catalog(c, f, root); }\n",
         "fn regenerate_ffi_bindings() { crate::ffi::project_rust_ffi(root); }\nfn run_audit_over() {}\n",
+        "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n",
         "fn run_audit_over() { capture_package(p); }\n",
         "fn run_audit_over() { let _ = vec![PackageSnapshot::capture(root)]; }\n",
         "fn run_audit_over() { Sha256Hex::of_tree_within(root, c); }\n",
@@ -501,11 +487,6 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
     assert!(
         refusals(&scan(sanctioned, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "one capture at its sanctioned site passes"
-    );
-    let exempt = "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n";
-    assert!(
-        refusals(&scan(exempt, Scope::Whole)?, &["run_audit_over"]).is_empty(),
-        "a named exemption is out of scope"
     );
     let in_tests =
         "fn run_audit_over() {}\n#[cfg(test)]\nmod tests { fn t() { parse_manifest(p); } }\n";

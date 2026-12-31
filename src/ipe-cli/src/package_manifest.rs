@@ -2256,7 +2256,7 @@ const fn control_model_ctor_name(model: crate::delivery::ControlModel) -> &'stat
 /// ctor `JsPort <WebAxis>`; every other wire name is a bare nullary ctor. An
 /// unknown wire name (never expected from a typed [`Capability`]) passes through
 /// verbatim.
-fn capability_ctor_expr(wire: &str) -> String {
+pub(crate) fn capability_ctor_expr(wire: &str) -> String {
     if let Some(suffix) = wire.strip_prefix("js-port:") {
         return format!("JsPort {}", web_capability_ctor_name(suffix));
     }

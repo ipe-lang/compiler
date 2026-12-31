@@ -297,11 +297,10 @@ pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
 /// hash is checked against the index pin, and the verified checkout directory is
 /// returned.
 ///
-/// The SP4 package gate's enforced-semver check calls this to materialise the
-/// previous published version's source as the semver baseline — the exact bytes
-/// the index registered, since nothing derived from an unverified fetch is
-/// returned (verify-before-trust, the same boundary [`resolve_and_add`] applies
-/// at install).
+/// Nothing derived from an unverified fetch is returned (verify-before-trust,
+/// the same boundary [`resolve_and_add`] applies at install). A gate, which
+/// must not write into the tree it judges, uses
+/// [`fetch_and_verify_index_version_into`] instead.
 ///
 /// # Errors
 /// [`CliError::Resolve`] on a `git` fetch failure;

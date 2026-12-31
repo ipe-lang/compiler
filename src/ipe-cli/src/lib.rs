@@ -29,6 +29,7 @@ pub mod clean;
 pub mod cli_args;
 pub mod cli_docs;
 pub mod cli_transcript;
+mod commit_export;
 mod compile_stack;
 pub mod consent_source;
 pub mod contained_path;

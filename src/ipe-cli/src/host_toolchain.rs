@@ -502,8 +502,8 @@ pub fn judge(facts: HostFacts<'_>) -> Verdict {
 #[must_use]
 pub fn probe_host() -> Verdict {
     let platform = HostPlatform::current();
-    let host_triple = crate::toolchain::RustcVersion::active()
-        .ok()
+    let host_triple = crate::toolchain::ProbeDir::operator()
+        .and_then(|dir| crate::toolchain::RustcVersion::active(&dir).ok())
         .map(crate::toolchain::RustcVersion::host);
     let program_files = registry::PROGRAM_FILES_X86.var_os();
     judge(HostFacts {
