@@ -2957,6 +2957,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&top);
     }
 
+    /// A member module on the path of a `src/` or `tests/` module refuses the
+    /// add before the manifest or the lock is written.
+    #[test]
+    fn add_refuses_a_member_module_the_project_holds_and_writes_nothing() {
+        for dir in ["src", "tests"] {
+            let top = library_source(&format!("owned-{dir}"), "top", "Lib", "");
+            let (_server, url) = served(&top);
+            let mut catalog = catalog_of(vec![(
+                "top",
+                vec![library_version("top", &top, &url, "[]")],
+            )]);
+            let proj = temp_dir(&format!("owned-{dir}"));
+            scaffold_project(&proj);
+            std::fs::create_dir_all(proj.join(dir)).expect("module dir");
+            std::fs::write(proj.join(dir).join("Lib.ipe"), "module Lib\n").expect("own module");
+            let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+            let req = "^1".parse().expect("valid req");
+            let result =
+                resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+            assert!(
+                matches!(
+                    &result,
+                    Err(CliError::DependencyRefused(refused))
+                        if matches!(
+                            refused.kind(),
+                            DepRefusalKind::OwnModule { module, own, .. }
+                                if module.join(".") == "Lib" && own.starts_with(proj.join(dir))
+                        )
+                ),
+                "{dir}: {result:?}"
+            );
+            assert_records_untouched(&proj, &manifest_before);
+            let _ = std::fs::remove_dir_all(&proj);
+            let _ = std::fs::remove_dir_all(&top);
+        }
+    }
+
+    /// A member holding a module in a reserved namespace, exposed or not,
+    /// refuses the add before the manifest or the lock is written.
+    #[test]
+    fn add_refuses_a_member_on_a_reserved_namespace() {
+        let top = library_source("reserved", "top", "Lib", "");
+        std::fs::create_dir_all(top.join("src").join("Ipe")).expect("module dir");
+        std::fs::write(
+            top.join("src").join("Ipe").join("Palette.ipe"),
+            "module Ipe.Palette\n",
+        )
+        .expect("reserved module");
+        for args in [
+            &["add", "."][..],
+            &["commit", "--quiet", "-m", "reserved"][..],
+        ] {
+            let ok = remote_ingest::fixture_git(&top)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        }
+        let (_server, url) = served(&top);
+        let mut catalog = catalog_of(vec![(
+            "top",
+            vec![library_version("top", &top, &url, "[]")],
+        )]);
+        let proj = temp_dir("reserved");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refused))
+                    if matches!(
+                        refused.kind(),
+                        DepRefusalKind::ReservedModule { module, prefix: "Ipe" }
+                            if module.join(".") == "Ipe.Palette"
+                    )
+            ),
+            "{result:?}"
+        );
+        assert_records_untouched(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
     /// A fetched tree declaring a git dependency is refused as transitively
     /// unpublishable, and the lock and manifest stay as they were.
     #[test]

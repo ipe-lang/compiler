@@ -115,7 +115,23 @@ pub enum DepRefusalKind {
     SourceRoot,
     /// The library directory holds no `src/` directory.
     NoSrc(PathBuf),
-    /// Two files are the same module path.
+    /// A dependency module's first segment is a reserved namespace.
+    ReservedModule {
+        /// The module path the dependency holds.
+        module: ModulePath,
+        /// The reserved first segment it starts with.
+        prefix: &'static str,
+    },
+    /// A dependency module is the module path of a project file.
+    OwnModule {
+        /// The module path both files are.
+        module: ModulePath,
+        /// The project's file.
+        own: PathBuf,
+        /// The dependency's file.
+        theirs: PathBuf,
+    },
+    /// Two dependency files are the same module path.
     Collision {
         /// The module path both files are.
         module: ModulePath,
@@ -295,6 +311,19 @@ impl DepRefusal {
             DepRefusalKind::Native => text::msg::dependency_native(&name),
             DepRefusalKind::SourceRoot => text::msg::dependency_source_root(&name),
             DepRefusalKind::NoSrc(path) => text::msg::dependency_no_src(&name, &path.display()),
+            DepRefusalKind::ReservedModule { module, prefix } => {
+                text::msg::dependency_module_reserved(&name, &module.join("."), prefix)
+            }
+            DepRefusalKind::OwnModule {
+                module,
+                own,
+                theirs,
+            } => text::msg::dependency_module_owned(
+                &name,
+                &module.join("."),
+                &theirs.display(),
+                &own.display(),
+            ),
             DepRefusalKind::Collision {
                 module,
                 first,
@@ -557,14 +586,14 @@ pub struct PlannedMember {
 /// Every member is opened as a build opens it ([`open_index`]: hash,
 /// identity, unpublishable edges, native code, library shape); its pinned
 /// manifest's index dependencies must be exactly the `deps` its registry
-/// entry records (the consumer's boundary over admission's); and no two members
-/// may expose one module path.
+/// entry records (the consumer's boundary over admission's); and every member
+/// module passes [`judge_claims`] against the project's own modules.
 ///
 /// # Errors
 /// Every refusal of [`index_closure`], `planned` standing for the lock;
 /// [`DepRefusalKind::IndexDepsMismatch`] for a member whose manifest declares
-/// other index dependencies than its entry records;
-/// [`DepRefusalKind::Collision`] for two members holding one module path.
+/// other index dependencies than its entry records; every refusal of
+/// [`crate::source_snapshot::own_modules`] and of [`judge_claims`].
 pub fn admit_planned(
     held: &HeldDir,
     declared: &crate::project::DeclaredDeps,
@@ -607,22 +636,88 @@ pub fn admit_planned(
             ))
         }
     })?;
-    let mut seen: BTreeMap<&ModulePath, &PathBuf> = BTreeMap::new();
-    for library in &members {
-        for (module, (path, _)) in &library.sources {
-            if let Some(first) = seen.insert(module, path) {
-                return Err(refused(
-                    &library.name,
-                    DepRefusalKind::Collision {
-                        module: module.clone(),
-                        first: first.clone(),
-                        second: path.clone(),
-                    },
-                ));
-            }
+    let own = crate::source_snapshot::own_modules(held)?;
+    let claims = members.iter().flat_map(|library| {
+        library
+            .sources
+            .iter()
+            .map(move |(module, (path, _))| ModuleClaim {
+                package: &library.name,
+                module,
+                path,
+            })
+    });
+    judge_claims(&own, claims)?;
+    Ok(members)
+}
+
+/// One module a dependency would bring into the build.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModuleClaim<'a> {
+    /// The dependency holding it.
+    pub(crate) package: &'a PackageName,
+    /// Its module path.
+    pub(crate) module: &'a ModulePath,
+    /// The file it is.
+    pub(crate) path: &'a Path,
+}
+
+/// Judge every module the dependencies bring into a project holding `own`.
+///
+/// The one rule `ipe add`, `ipe remove` and the build read share: no
+/// dependency module sits in a reserved namespace, on a project module's path,
+/// or on another dependency module's path.
+///
+/// # Errors
+/// [`DepRefusalKind::ReservedModule`], [`DepRefusalKind::OwnModule`] or
+/// [`DepRefusalKind::Collision`], for the first claim that breaks a rule.
+pub(crate) fn judge_claims<'a>(
+    own: &BTreeMap<ModulePath, PathBuf>,
+    claims: impl IntoIterator<Item = ModuleClaim<'a>>,
+) -> Result<(), CliError> {
+    let mut held: BTreeMap<&ModulePath, &Path> = BTreeMap::new();
+    for ModuleClaim {
+        package,
+        module,
+        path,
+    } in claims
+    {
+        judge_namespace(package, module)?;
+        if let Some(own) = own.get(module) {
+            return Err(refused(
+                package,
+                DepRefusalKind::OwnModule {
+                    module: module.clone(),
+                    own: own.clone(),
+                    theirs: path.to_path_buf(),
+                },
+            ));
+        }
+        if let Some(first) = held.insert(module, path) {
+            return Err(refused(
+                package,
+                DepRefusalKind::Collision {
+                    module: module.clone(),
+                    first: first.to_path_buf(),
+                    second: path.to_path_buf(),
+                },
+            ));
         }
     }
-    Ok(members)
+    Ok(())
+}
+
+/// Refuse a dependency module in a reserved namespace.
+fn judge_namespace(package: &PackageName, module: &ModulePath) -> Result<(), CliError> {
+    ipe_kernels::reserved_prefix_of(module).map_or(Ok(()), |prefix| {
+        Err(refused(
+            package,
+            DepRefusalKind::ReservedModule {
+                module: module.clone(),
+                prefix,
+            },
+        ))
+    })
 }
 
 /// The closure walk [`index_closure`] and [`admit_planned`] share, from the
@@ -779,6 +874,7 @@ pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
 /// [`DepRefusalKind::ClosureTooLarge`] when it declares more than
 /// [`max_dependencies`]; [`DepRefusalKind::Native`] and
 /// [`DepRefusalKind::NotALibrary`] as for a `depPath` library;
+/// [`DepRefusalKind::ReservedModule`] for a module in a reserved namespace;
 /// [`CliError::OutputRefused`] for a link or a non-directory on the way;
 /// every refusal of [`crate::project::PackageSnapshot::capture_from`].
 pub fn open_index(
@@ -857,6 +953,9 @@ pub fn open_index(
         return Err(refused(name, DepRefusalKind::Native));
     }
     let sources = snapshot.sources();
+    for module in sources.keys() {
+        judge_namespace(name, module)?;
+    }
     let exposed = match entry_set(manifest, entry.path(), |module| {
         Ok(if sources.contains_key(module.as_slice()) {
             Located::Found
