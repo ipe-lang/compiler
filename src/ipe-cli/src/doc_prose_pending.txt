@@ -410,7 +410,6 @@ Ipe.System.unsetenv
 Ipe.Tea.Cli.tea
 Ipe.Tea.Tui.tea
 Ipe.Tea.Worker.tea
-Ipe.Test.Fuzz.Fuzzer
 Ipe.Ui.Animation.FillMode
 Ipe.Ui.Animation.Iterations
 Ipe.Ui.Animation.Spec
