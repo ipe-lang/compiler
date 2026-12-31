@@ -216,7 +216,7 @@ fn fallbacks(name: &str, src: &str) -> Vec<String> {
 /// entry takes its base first.
 #[test]
 fn the_wasm_client_never_falls_back_to_the_root() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wasm");
+    let root = e2e_support::manifest_dir!().join("src/wasm");
     let sources = rust_sources(&root);
     assert!(
         sources.iter().any(|(name, _)| name == "mod.rs"),
