@@ -1626,6 +1626,10 @@ no sandbox mechanism is available on this host — the gate regenerates a native
 
 ipe package audit-entry: `{name}` lists {count} versions, exceeding the {max} per-entry ceiling — a single submission cannot carry this many versions.
 
+## index-entry-several-new-versions
+
+ipe package audit-entry: `{name}` adds {added} new versions, but one admission certifies exactly one. Keep only the oldest new version in this pull request and submit each later one in its own pull request once the one before it is merged.
+
 ## index-entry-version-rewritten
 
 ipe package audit-entry: `{name}` version {version} is already published and immutable, but the submitted entry rewrites it (source, rev, sha256, or capabilities differ). A published version must never be rewritten — publish a new version.
@@ -2995,9 +2999,33 @@ ipe add: `{requirement}` is not a valid version requirement: {detail}
 
 usage: ipe {command} <package>[@<version>]
 
-## publish-fork-owner-unknown
+## publish-fork-not-login
 
-ipe package publish: could not infer your GitHub fork owner from the source URL — pass `--fork <github-user>` (the owner of your fork of the index).
+ipe package publish: `--fork {raw}` is not a GitHub account ({refusal}) — pass the user or organization name that owns your fork of the index, such as `--fork octocat`.
+
+## publish-index-not-repo
+
+ipe package publish: `--index {raw}` is not a GitHub repository — pass it as `<owner>/<name>`, such as `--index ipe-lang/registry`.
+
+## publish-source-not-github
+
+ipe package publish: the source `{source}` is not a GitHub repository URL — the registry takes packages from GitHub. Push the package to GitHub, then point `origin` at it or pass `--source https://github.com/<owner>/<repo>`.
+
+## publish-source-userinfo
+
+ipe package publish: the source URL carries a user name or token, which would be recorded in the public index — remove it: pass `--source https://github.com/<owner>/<repo>`.
+
+## publish-not-repository-root
+
+{source_root} is below the root of its git repository, but the registry hashes the whole repository at the pinned commit — move the package to a repository of its own, with `package.ipe` at the root.
+
+## publish-linked-checkout
+
+{source_root} is a linked git worktree or submodule, whose `.git` file no clone holds — publish from a regular `git clone` of the repository.
+
+## publish-tree-differs
+
+the files on disk differ from the files in the commit being published ({total} path(s), starting with: {paths}). The registry hashes the committed files, so commit each file that belongs to the package and delete the rest, including ignored ones (`ipe clean` removes build output), then publish again.
 
 ## publish-no-manifest
 

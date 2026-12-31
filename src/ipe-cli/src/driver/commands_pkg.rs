@@ -1384,27 +1384,27 @@ pub fn run_validate_entry(rest: &[String]) -> Result<(), CliError> {
 ///
 /// 1. **Schema** — validate the entry via [`index::validate_entry_file`] (the same
 ///    parser `validate-entry` uses); reject on any malformation.
-/// 2. **New versions** — compare against the baseline entry at
-///    `<index-root>/packages/<name>.toml` (if it exists) and identify every
-///    `[[version]]` that is not already in the baseline. When there is no baseline,
-///    all versions are audited. A PR normally adds exactly one new version.
-/// 3. **Fetch + verify** — for each new version, `git`-fetch the source at the
-///    pinned revision and verify the fetched tree's `sha256` equals the entry's pin
-///    via [`resolve::fetch_and_verify_index_version`] (verify-before-trust; a
+/// 2. **New version** — compare against the baseline entry at
+///    `<index-root>/packages/<name>.toml` (if it exists). The submission adds
+///    exactly one `[[version]]`, above every published one; with no baseline it
+///    holds exactly one.
+/// 3. **Fetch + verify** — `git`-fetch the new version's source at the pinned
+///    revision and verify the fetched tree's `sha256` equals the entry's pin via
+///    [`resolve::fetch_and_verify_index_version`] (verify-before-trust; a
 ///    mismatch is [`CliError::HashMismatch`], never a warning).
 /// 4. **Audit** — run the full [`audit::run_audit`] gate (Tier-1 provenance,
 ///    capability consistency, enforced semver, supply-chain; Tier-2 for
-///    native-bearing packages) on each verified source tree. Reject on the first
+///    native-bearing packages) on the verified source tree. Reject on the first
 ///    failing check.
 ///
-/// Exits 0 with a per-version passing summary only when ALL steps pass for ALL new
-/// versions. Any failure is a typed [`CliError`] + non-zero exit; no step is
-/// warn-and-pass.
+/// Exits 0 with a passing summary only when ALL steps pass. Any failure is a
+/// typed [`CliError`] + non-zero exit; no step is warn-and-pass.
 ///
 /// # Errors
 /// [`CliError::Usage`] when no entry file is given; [`CliError::Usage`] on
-/// argument misuse; [`CliError::Resolve`] / [`CliError::Io`] on a schema or read
-/// failure; [`CliError::HashMismatch`] on an integrity mismatch; and
+/// argument misuse; [`CliError::ProjectRefused`] when the entry does not add
+/// exactly one version; [`CliError::Resolve`] / [`CliError::Io`] on a schema or
+/// read failure; [`CliError::HashMismatch`] on an integrity mismatch; and
 /// [`CliError::PackageAudit`] when a Tier-1 check rejects a version.
 pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
     let AuditEntryArgs {
@@ -1431,41 +1431,19 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
         index::read_entry_lookup(&index_root, submitted.name.as_str()).require_present()?;
 
     // Structural prechecks (no fetch): version-count ceiling, per-version
-    // immutability against the baseline, and source continuity (anti-squat). This
-    // is the authoritative wall (ADR 0007) — it enforces these even for an entry
-    // hand-edited around the author-side `ipe publish`, which an attacker opening
-    // the index PR directly would bypass.
-    index::admission_precheck(&submitted, baseline.as_ref(), attested_actor.as_ref())?;
+    // immutability against the baseline, source continuity (anti-squat), and
+    // exactly one new version. This is the authoritative wall (ADR 0007) — it
+    // enforces these even for an entry hand-edited around the author-side
+    // `ipe publish`, which an attacker opening the index PR directly would bypass.
+    let new_version =
+        index::admission_precheck(&submitted, baseline.as_ref(), attested_actor.as_ref())?;
 
-    let baseline_by_version: std::collections::BTreeMap<
-        &crate::published_version::PublishedVersion,
-        &index::EntryVersion,
-    > = baseline
-        .as_ref()
-        .map(|e| e.versions.iter().map(|v| (&v.version, v)).collect())
-        .unwrap_or_default();
-
-    // The new versions are those present in the submitted entry but absent from
-    // the baseline. A PR normally adds exactly one. Each is fetched, hash-verified,
-    // and audited below; an existing-number row is only the immutability check above.
-    let new_versions: Vec<&index::EntryVersion> = submitted
-        .versions
-        .iter()
-        .filter(|v| !baseline_by_version.contains_key(&v.version))
-        .collect();
-
-    if new_versions.is_empty() {
-        return Err(CliError::Usage(text::msg::audit_entry_nothing_new(
-            &submitted.name,
-        )));
-    }
-
-    // Steps 3 and 4 for every new version, in a private scratch directory under
-    // the standard per-user cache root (the write-boundary from PRINCIPLES.md).
-    let passing = certify_versions(
+    // Steps 3 and 4, in a private scratch directory under the standard per-user
+    // cache root (the write-boundary from PRINCIPLES.md).
+    let certified = certify_version(
         &resolve::default_cache_base()?,
         &submitted.name,
-        &new_versions,
+        new_version,
         &crate::remote_ingest::PACKAGE_SOURCE,
         |checkout, version| {
             // Step 4 — audit: run the full Tier-1 (+ Tier-2 where applicable) gate on
@@ -1481,12 +1459,10 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
         },
     )?;
 
-    // All new versions passed — print the certified summary.
-    let versions_list = passing.join(", ");
+    // The new version passed — print the certified summary.
     let body = format!(
-        "audit-entry: {} — {} new version(s) certified: {versions_list}",
-        submitted.name,
-        passing.len()
+        "audit-entry: {} — 1 new version(s) certified: {certified}",
+        submitted.name
     );
     crate::screen::Screen::new(crate::screen::Stream::Stdout)
         .line(crate::screen::Tone::Text, &body)
@@ -1494,9 +1470,8 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Fetch, hash-verify and `audit` each of `versions` of `name`, held to `budget`,
-/// in one private scratch directory under `cache_base`; returns the certified
-/// versions.
+/// Fetch, hash-verify and `audit` `version` of `name`, held to `budget`, in a
+/// private scratch directory under `cache_base`; returns the certified version.
 ///
 /// The directory is unpredictably named, created exclusively with owner-only
 /// access, and removed on every return — a fetch refusal, a hash mismatch or an
@@ -1505,13 +1480,13 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
 /// # Errors
 /// [`CliError::Io`] when the scratch directory cannot be created; the first
 /// fetch, verify or `audit` error otherwise.
-pub fn certify_versions(
+pub fn certify_version(
     cache_base: &Path,
     name: &crate::package_name::PackageName,
-    versions: &[&index::EntryVersion],
+    version: &index::EntryVersion,
     budget: &crate::remote_ingest::FetchBudget,
-    mut audit: impl FnMut(&Path, &index::EntryVersion) -> Result<(), CliError>,
-) -> Result<Vec<String>, CliError> {
+    audit: impl FnOnce(&Path, &index::EntryVersion) -> Result<(), CliError>,
+) -> Result<String, CliError> {
     let parent = cache_base.join("ipe");
     let scratch =
         scratch::ScratchDir::new_under(&parent, "audit-entry").map_err(|source| CliError::Io {
@@ -1519,24 +1494,14 @@ pub fn certify_versions(
             path: parent,
             source,
         })?;
-    versions
-        .iter()
-        .map(|version| {
-            // Step 3 — fetch + verify: git-fetch the source at the pinned revision
-            // and assert the fetched tree's sha256 equals the index pin. A
-            // mismatch is a CliError::HashMismatch — the fetched bytes are not the
-            // source the publisher registered, so nothing derived from them is
-            // trusted.
-            let checkout = resolve::fetch_and_verify_index_version_within(
-                scratch.path(),
-                name,
-                version,
-                budget,
-            )?;
-            audit(&checkout, version)?;
-            Ok(version.version.to_string())
-        })
-        .collect()
+    // Step 3 — fetch + verify: git-fetch the source at the pinned revision and
+    // assert the fetched tree's sha256 equals the index pin. A mismatch is a
+    // CliError::HashMismatch — the fetched bytes are not the source the publisher
+    // registered, so nothing derived from them is trusted.
+    let checkout =
+        resolve::fetch_and_verify_index_version_within(scratch.path(), name, version, budget)?;
+    audit(&checkout, version)?;
+    Ok(version.version.to_string())
 }
 
 /// Run the full package audit on the verified `checkout` of `version` of the
