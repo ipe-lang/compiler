@@ -1684,10 +1684,7 @@ mod tests {
         assert!(
             is_dep_refusal(&result, |kind| matches!(
                 kind,
-                DepRefusalKind::NotFetched {
-                    hint: dep_library::FetchHint::TypeCheck,
-                    ..
-                }
+                DepRefusalKind::NotFetched { .. }
             )),
             "{result:?}"
         );

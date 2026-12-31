@@ -603,15 +603,39 @@ impl ScopeSpec {
     }
 }
 
-/// `error` as the watch reports it: the watch never fetches, so a locked tree
-/// missing from the package cache names `ipe dev build` as its remedy.
-fn as_watch_refusal(error: CliError) -> CliError {
-    match error {
-        CliError::DependencyRefused(refusal) => {
-            CliError::DependencyRefused(Box::new((*refusal).for_watch()))
+/// The watch's fetch step: `ipe dev build`'s, run as `ipe dev watch`.
+fn watch_fetch(root: &ProjectRoot) -> Result<(), CliError> {
+    crate::driver::fetch_locked(root, crate::driver::FetchingCommand::DevWatch)
+}
+
+/// The step that fills the package cache of a held project root.
+type FetchStep<'a> = &'a dyn Fn(&ProjectRoot) -> Result<(), CliError>;
+
+/// Why a cycle has no [`ResolvedProject`].
+#[derive(Debug)]
+enum CycleRefusal {
+    /// `fetch` refused: the next filesystem event tries again. A timed retry
+    /// would repeat the network requests with nothing changed.
+    Fetch(CliError),
+    /// The project could not be read: a half-written save may read on a retry.
+    Resolve(CliError),
+}
+
+impl CycleRefusal {
+    /// The error the refusing step raised.
+    fn into_error(self) -> CliError {
+        match self {
+            Self::Fetch(error) | Self::Resolve(error) => error,
         }
-        other => other,
     }
+}
+
+/// Resolve the project at `entry` as one cycle compiles it: the locked trees
+/// the cache lacks are filled through `fetch` first.
+fn fetch_and_resolve(entry: &Path, fetch: FetchStep<'_>) -> Result<ResolvedProject, CycleRefusal> {
+    let root = ProjectRoot::resolve(RootArg::at(entry)).map_err(CycleRefusal::Resolve)?;
+    fetch(&root).map_err(CycleRefusal::Fetch)?;
+    resolve_project_sources(root).map_err(CycleRefusal::Resolve)
 }
 
 /// Resolve the modules of the held project `root` into a fresh [`ResolvedProject`].
@@ -1034,8 +1058,7 @@ fn run_inner(
     opts: &WatchOptions,
     external_stop: Option<mpsc::Receiver<()>>,
 ) -> Result<(), CliError> {
-    let initial = resolve_project_sources(ProjectRoot::resolve(RootArg::at(&opts.entry))?)
-        .map_err(as_watch_refusal)?;
+    let initial = fetch_and_resolve(&opts.entry, &watch_fetch).map_err(CycleRefusal::into_error)?;
     let out_target = EmitTarget::for_path(
         &opts.out_dir,
         opts.out_target.clone(),
@@ -1395,21 +1418,22 @@ fn run_inner(
                         .supersede();
                 }
 
-                let resolved = match ProjectRoot::resolve(RootArg::at(&opts.entry))
-                    .and_then(resolve_project_sources)
-                    .map_err(as_watch_refusal)
-                {
+                let resolved = match fetch_and_resolve(&opts.entry, &watch_fetch) {
                     Ok(r) => r,
-                    Err(e) => {
+                    Err(refusal) => {
+                        // This cycle's `generation` bump and cargo-kill
+                        // already happened above, so without a scheduled
+                        // retry a save that could not be read is lost until
+                        // an unrelated future edit.
+                        let retry = matches!(refusal, CycleRefusal::Resolve(_));
+                        let e = refusal.into_error();
                         emit_watch_line(
                             &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
                             WatchRole::Failure,
                         );
-                        // This cycle's `generation` bump and cargo-kill
-                        // already happened above, so without a scheduled
-                        // retry the save that triggered this cycle is lost
-                        // until an unrelated future edit.
-                        schedule_resolve_retry(&evt_tx);
+                        if retry {
+                            schedule_resolve_retry(&evt_tx);
+                        }
                         continue;
                     }
                 };
@@ -5916,5 +5940,149 @@ mod tests {
         assert_eq!(main_rs.matches("static IPE_CAPABILITY_FLOOR").count(), 1);
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use std::path::Path;
+
+    use super::{CycleRefusal, fetch_and_resolve};
+    use crate::CliError;
+    use crate::dep_library::DepRefusalKind;
+    use crate::index::{EntryVersion, IndexEntry};
+    use crate::materialize::{FetchRefusal, materialize_through};
+    use crate::package_name::PackageName;
+    use crate::project_root::{ProjectRoot, ScratchRoot, SourceTree};
+    use crate::resolve::{FetchCause, FetchRefused, VerifiedPackage};
+
+    const SOURCE: &str = "https://example.com/t-lib.git";
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Write into `dir` the `t-lib` 1.0.0 tree whose `Lib.value` is `value`.
+    fn write_dep_tree(dir: &Path, value: u8) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir.join("src"))?;
+        std::fs::write(
+            dir.join("package.ipe"),
+            "module Package exposing (package)\n\npackage =\n    \
+             { name = \"t-lib\", version = \"1.0.0\", exposedModules = [ \"Lib\" ] }\n",
+        )?;
+        std::fs::write(
+            dir.join("src").join("Lib.ipe"),
+            format!("module Lib exposing (value)\n\nvalue =\n    {value}\n"),
+        )
+    }
+
+    /// A consumer of `t-lib` with nothing cached, locked to the tree of value
+    /// `1`; with it the locked sha256 and the `ipe.lock` bytes written.
+    fn locked_consumer() -> (ScratchRoot, String, Vec<u8>) {
+        let scratch = SourceTree::main(
+            "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.value\n",
+        )
+        .field("dependencies = [ dep \"t-lib\" \"^1.0\" ]")
+        .resolve()
+        .expect("resolve the consumer");
+        let published = crate::scratch::ScratchDir::new("watch-published").expect("scratch");
+        write_dep_tree(published.path(), 1).expect("write the published tree");
+        let sha = crate::resolve::hash_source_tree(published.path()).expect("hash");
+        let sha = sha.as_str().to_owned();
+        let lock = format!(
+            "# ipe.lock\n\n[[package]]\nname = \"t-lib\"\nversion = \"1.0.0\"\n\
+             source = \"{SOURCE}\"\nrev = \"{REV}\"\nsha256 = \"{sha}\"\nkind = \"index\"\n"
+        );
+        std::fs::write(scratch.root().path().join("ipe.lock"), &lock).expect("write ipe.lock");
+        (scratch, sha, lock.into_bytes())
+    }
+
+    /// The materialiser over a registry publishing `t-lib` 1.0.0 at `sha`,
+    /// whose source serves the tree of value `served` or refuses with a cause.
+    fn fetch_from(
+        root: &ProjectRoot,
+        sha: &str,
+        served: Result<u8, FetchCause>,
+    ) -> Result<(), CliError> {
+        let index = crate::scratch::ScratchDir::new("watch-index").expect("scratch");
+        std::fs::create_dir_all(index.path().join("packages")).expect("packages dir");
+        std::fs::write(
+            index.path().join("packages").join("t-lib.toml"),
+            format!(
+                "name = \"t-lib\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
+                 source = \"{SOURCE}\"\nrev = \"{REV}\"\nsha256 = \"{sha}\"\n\
+                 capabilities = []\ndeps = []\n"
+            ),
+        )
+        .expect("write the entry");
+        let entry = |_: &PackageName| -> Result<Option<IndexEntry>, CliError> {
+            crate::index::read_entry(index.path(), "t-lib").map(Some)
+        };
+        let fetch = |_: &PackageName,
+                     _: &EntryVersion,
+                     dest: &Path|
+         -> Result<VerifiedPackage, FetchRefused> {
+            let io = |e| CliError::io(crate::PathRole::Cache, dest, e);
+            let value = served.map_err(|cause| {
+                FetchRefused::Failed(cause, io(std::io::Error::other("refused")))
+            })?;
+            write_dep_tree(dest, value).map_err(|e| FetchRefused::Local(io(e)))?;
+            Ok(VerifiedPackage::staged_for_test(dest.to_path_buf()))
+        };
+        materialize_through(root, &entry, &fetch).map(|_| ())
+    }
+
+    fn lock_bytes(root: &Path) -> Vec<u8> {
+        std::fs::read(root.join("ipe.lock")).expect("read ipe.lock")
+    }
+
+    /// A cycle fetches the locked tree the cache lacks, reads it, and leaves
+    /// `ipe.lock` as it was.
+    #[test]
+    fn a_cycle_fetches_a_locked_tree_the_cache_lacks() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let resolved = fetch_and_resolve(root, &|held: &ProjectRoot| fetch_from(held, &sha, Ok(1)))
+            .map_err(CycleRefusal::into_error)
+            .expect("the locked tree is fetched and read");
+        assert!(resolved.snapshot.module(&["Lib".to_owned()]).is_some());
+        assert!(root.join(".ipe/packages/t-lib-1.0.0/src/Lib.ipe").is_file());
+        assert_eq!(lock_bytes(root), lock);
+    }
+
+    /// A fetch whose tree does not hash to the lock refuses the cycle without
+    /// a timed retry, caching nothing and leaving `ipe.lock` as it was.
+    #[test]
+    fn a_cycle_refuses_a_fetch_with_a_hash_mismatch() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let result = fetch_and_resolve(root, &|held: &ProjectRoot| {
+            fetch_from(held, &sha, Err(FetchCause::HashMismatch))
+        });
+        assert!(matches!(
+            result,
+            Err(CycleRefusal::Fetch(CliError::DependencyFetchRefused(ref refusal)))
+                if matches!(
+                    **refusal,
+                    FetchRefusal::DependencyFetchFailed {
+                        cause: FetchCause::HashMismatch,
+                        ..
+                    }
+                )
+        ));
+        assert!(!root.join(".ipe/packages/t-lib-1.0.0").exists());
+        assert_eq!(lock_bytes(root), lock);
+    }
+
+    /// A cached tree that does not hash to the lock is never compiled, however
+    /// it reached the cache.
+    #[test]
+    fn a_cycle_refuses_a_cached_tree_that_is_not_the_locked_one() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let result = fetch_and_resolve(root, &|held: &ProjectRoot| fetch_from(held, &sha, Ok(2)));
+        assert!(matches!(
+            result,
+            Err(CycleRefusal::Resolve(CliError::DependencyRefused(ref refusal)))
+                if matches!(refusal.kind(), DepRefusalKind::Tampered { .. })
+        ));
+        assert_eq!(lock_bytes(root), lock);
     }
 }

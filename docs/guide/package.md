@@ -64,12 +64,12 @@ offers in `exposedModules`, and declares no dependencies of its own.
 
 A `dep` compiles from the exact tree `ipe.lock` pins, kept under
 `.ipe/packages/<name>-<version>`. `ipe dev build`, `ipe dev run`,
-`ipe release build`, `ipe release run`, `ipe test` and `ipe type-check` fetch a
-pinned tree that is missing, after checking that the index still publishes the
-locked source, revision and hash. Every other command, `ipe dev watch` and the
-editor never fetch: they refuse a missing tree and name the command that
-fetches it. A cached tree that no longer hashes to the lock is refused, never
-refetched; remove its directory and build again.
+`ipe dev watch`, `ipe release build`, `ipe release run`, `ipe test` and
+`ipe type-check` fetch a pinned tree that is missing, after checking that the
+index still publishes the locked source, revision and hash. Every other command
+and the editor never fetch: they refuse a missing tree and name the command
+that fetches it. A cached tree that no longer hashes to the lock is refused,
+never refetched; remove its directory and build again.
 
 `ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`;
 `depGit`/`depPath` lines are author-written and never rewritten. Rust crates
