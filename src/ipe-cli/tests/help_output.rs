@@ -51,6 +51,7 @@ const DEV_VERBS: &[&str] = &["build", "run", "watch"];
 const SECTIONS: &[&str] = &[
     "Development",
     "Quality",
+    "Dependencies",
     "Package authoring",
     "Foreign-function interface (FFI)",
     "Tools",
@@ -115,23 +116,22 @@ fn top_level_help_lists_every_command_and_section() {
 }
 
 #[test]
-fn package_authoring_section_holds_package_and_external_packages_holds_add_remove() {
+fn package_authoring_holds_package_and_dependencies_holds_add_remove() {
     let r = run(&["--help"]);
     assert!(r.ok);
 
-    // Slice the two adjacent sections out of the screen by their headings so we
-    // can assert which commands live under each.
+    // Slice the sections out of the screen by their headings so we can assert
+    // which commands live under each.
     let authoring = section_body(&r.stdout, "Package authoring");
     assert!(
         authoring.contains("ipe package"),
         "`package` must sit under `Package authoring`, got:\n{authoring}"
     );
 
-    // `add`/`remove` are de-advertised: still dispatchable, but never shown on
-    // the top-level screen.
+    let dependencies = section_body(&r.stdout, "Dependencies");
     assert!(
-        !r.stdout.contains("ipe add ") && !r.stdout.contains("ipe remove "),
-        "`add`/`remove` must not be advertised on the top-level screen, got:\n{}",
+        dependencies.contains("ipe add") && dependencies.contains("ipe remove"),
+        "`add`/`remove` must sit under `Dependencies`, got:\n{}",
         r.stdout
     );
 }

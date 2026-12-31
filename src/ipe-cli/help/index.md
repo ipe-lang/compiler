@@ -11,6 +11,11 @@
 - test
 - verify
 
+## Dependencies
+
+- add
+- remove
+
 ## Package authoring
 
 - login

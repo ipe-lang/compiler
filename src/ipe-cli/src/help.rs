@@ -1323,33 +1323,26 @@ mod tests {
         );
     }
 
-    /// `add`/`remove` are withheld from the top-level screen while their only
-    /// outcome is a manual-step message, yet they stay dispatchable and keep a
-    /// `--help` page — de-advertised, never removed.
+    /// A consumer finds how to add and remove a dependency on the top-level
+    /// screen: both are advertised, dispatchable and keep a `--help` page.
     #[test]
-    fn add_and_remove_are_hidden_but_dispatchable() {
+    fn add_and_remove_are_advertised_and_dispatchable() {
+        let plain = render_top_level(&Palette::PLAIN);
         for name in ["add", "remove"] {
             let found = find(name);
             assert!(found.is_some(), "{name} must stay in the registry");
             let Some(cmd) = found else {
                 return;
             };
-            assert!(
-                cmd.hidden,
-                "{name} must be hidden from the top-level screen"
-            );
+            assert!(!cmd.hidden, "{name} must be on the top-level screen");
             assert!(handler(name).is_some(), "{name} must stay dispatchable");
-            // Its per-command help page still renders (documentation survives).
+            assert!(
+                plain.contains(&format!("ipe {name}")),
+                "{name} must be advertised:\n{plain}"
+            );
             let page = render_command(Entry::Command(cmd), &Palette::PLAIN);
             assert!(page.contains(&format!("ipe {name}")));
         }
-        // Neither appears on the top-level screen.
-        let plain = render_top_level(&Palette::PLAIN);
-        assert!(!plain.contains("ipe add "), "add must not be advertised");
-        assert!(
-            !plain.contains("ipe remove "),
-            "remove must not be advertised"
-        );
     }
 
     // The single-source-of-truth invariant: dispatch and advertisement are the
