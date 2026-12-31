@@ -61,21 +61,11 @@ fn refusal(derived: ControlModel, entry_module: &str) -> CliError {
     // The prose names the model by its lowercase word; the remedy names the
     // capitalised constructor the manifest `acceptsControl` list expects.
     let model = derived.word();
-    let ctor = control_model_ctor(derived);
+    let ctor = crate::package_manifest::control_model_ctor_name(derived);
     let body = crate::text::msg::control_model_consent_refusal(&entry_module, &model, &ctor);
     CliError::consent_refused(ConsentError::ControlModelUncovered {
         body: body.to_string(),
     })
-}
-
-/// The `Ipe.Package` constructor spelling for a control model — the capitalised
-/// token the manifest `acceptsControl` list uses. Kept beside the refusal so the
-/// remedy names exactly what the reader must type.
-const fn control_model_ctor(model: ControlModel) -> &'static str {
-    match model {
-        ControlModel::Tea => "Tea",
-        ControlModel::Direct => "Direct",
-    }
 }
 
 #[cfg(test)]
