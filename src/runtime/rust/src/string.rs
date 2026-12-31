@@ -2335,6 +2335,9 @@ mod foreign {
         /// A streamed HTTP client response body.
         #[cfg(feature = "http_client")]
         ResponseStream,
+        /// An inbound server request body.
+        #[cfg(feature = "server")]
+        RequestBody,
         /// A child process's stdout and stderr captured together.
         CombinedOutput,
         /// A child process's stdout captured alone.
@@ -2357,6 +2360,8 @@ mod foreign {
                 Self::ResponseBody => "http: response body",
                 #[cfg(feature = "http_client")]
                 Self::ResponseStream => "http stream: response body",
+                #[cfg(feature = "server")]
+                Self::RequestBody => "http: request body",
                 Self::CombinedOutput => "process: output",
                 Self::Stdout => "process: stdout",
                 Self::Stderr => "process: stderr",

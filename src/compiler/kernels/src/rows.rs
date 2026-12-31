@@ -5788,7 +5788,22 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::REQ_TO_STRING),
+                Schemed(&s::REQ_TO_RESULT_STRING),
+            ),
+            Self::ServerBodyBytes => row!(
+                d(
+                    "Server",
+                    "bodyBytes",
+                    1,
+                    Server,
+                    "server_body_bytes",
+                    IpeOrder,
+                ),
+                Some(Capability::Network),
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::REQ_TO_BYTES),
             ),
             Self::ServerPath => row!(
                 d("Server", "path", 1, Server, "server_path", IpeOrder),

@@ -3695,6 +3695,18 @@ fn type_record_no_such_field() {
     assert_rejected("type_no_such_field", &src, "IPE-T0012");
 }
 
+/// A server request has no `body` field: the body is bytes, read through
+/// `Server.bodyBytes` or `Server.body`.
+#[test]
+fn type_server_request_has_no_body_field() {
+    let src = format!(
+        "{HEAD}import Ipe.Http.Server as Server\nimport Ipe.Task\n\n\
+         main =\n    Server.listen 8000\n        \
+         [ Server.post \"/\" (\\req -> Task.succeed (Server.text req.body)) ]\n"
+    );
+    assert_rejected("type_server_request_has_no_body_field", &src, "IPE-T0012");
+}
+
 /// A field the record settled through a higher-order kernel's callback result
 /// does not have: waiting on the result variable never invents the field.
 #[test]

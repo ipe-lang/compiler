@@ -1480,6 +1480,8 @@ pub const RESULT_ERROR_COOKIE: TyShape = TyShape::Con(BuiltinTag::Result, &[ERRO
 pub const STRING_TO_STRING_TO_RESULT_COOKIE: TyShape =
     TyShape::Fun(&STRING, &TyShape::Fun(&STRING, &RESULT_ERROR_COOKIE));
 pub const REQ_TO_STRING: TyShape = TyShape::Fun(&SERVER_REQUEST, &STRING);
+pub const REQ_TO_RESULT_STRING: TyShape = TyShape::Fun(&SERVER_REQUEST, &RESULT_ERR_STRING);
+pub const REQ_TO_BYTES: TyShape = TyShape::Fun(&SERVER_REQUEST, &BYTES);
 pub const STRING_TO_REQ_TO_MAYBE_STRING: TyShape =
     TyShape::Fun(&STRING, &TyShape::Fun(&SERVER_REQUEST, &MAYBE_STRING));
 // Jwt builder.

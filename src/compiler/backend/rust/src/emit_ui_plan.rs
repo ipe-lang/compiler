@@ -1053,6 +1053,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::ServerHeader
         | KernelFn::ServerGetCookie
         | KernelFn::ServerBody
+        | KernelFn::ServerBodyBytes
         | KernelFn::ServerPath
         | KernelFn::ServerMethod
         | KernelFn::ServerCookieNew

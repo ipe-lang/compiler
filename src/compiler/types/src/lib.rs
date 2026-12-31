@@ -3469,6 +3469,8 @@ fn refusal_naming(
 /// `runtime::ServerRequest` struct directly — every field name + type here
 /// matches that struct (`String` scalars; `HashMap<String, String>` = Ipê
 /// `Dict String String` for the four map fields).
+/// The request body is not a field: it is read through `Server.body` (text) or
+/// `Server.bodyBytes`.
 struct RequestFields {
     /// The `"Request"` type-constructor symbol (opaque server request Con).
     con: Symbol,
@@ -3493,7 +3495,6 @@ impl RequestFields {
         for (name, is_dict) in [
             ("method", false),
             ("path", false),
-            ("body", false),
             ("remoteAddr", false),
             ("headers", true),
             ("params", true),
