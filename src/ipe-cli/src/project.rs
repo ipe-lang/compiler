@@ -1819,8 +1819,8 @@ pub type ModuleSources = BTreeMap<Vec<String>, (PathBuf, String)>;
 
 /// One bounded read of a package directory: what a verdict judges and the digest that pins it.
 ///
-/// The manifest, the lockfile, every module's source and the tree digest all come
-/// from a single walk, so a verdict over a snapshot and the digest the package
+/// The manifest, the lockfile, every module's source, what the sidecar `ipe.toml`
+/// says and the tree digest all come from a single walk, so a verdict over a snapshot and the digest the package
 /// ships under describe the same bytes, never two reads of one path. The walk is
 /// held to the package-source ceilings; a symlink, a special file or a name that
 /// is not UTF-8 refuses it. Fields are private: a snapshot is minted only by
@@ -1832,6 +1832,7 @@ pub struct PackageSnapshot {
     sources: ModuleSources,
     tree: crate::cache::TreeDigest,
     files: BTreeSet<String>,
+    sidecar: crate::ffi::SidecarRustFfi,
 }
 
 impl PackageSnapshot {
@@ -1940,6 +1941,16 @@ impl PackageSnapshot {
             )?;
 
         let prefix = src_root_prefix(root, &spelled_src_root, &manifest.src_root, &capture)?;
+        // Judged by the verdict, not refused here: a capture also serves callers
+        // that pass no verdict on the sidecar.
+        let sidecar = if capture.has_dir(IPE_TOML) {
+            crate::ffi::SidecarRustFfi::NotRegularFile
+        } else {
+            capture.take(IPE_TOML).map_or(
+                crate::ffi::SidecarRustFfi::Silent,
+                crate::ffi::SidecarRustFfi::of_kept,
+            )
+        };
         let (tree, kept) = capture.into_parts();
         let (modules, sources) = snapshot_modules(&manifest.src_root, &prefix, kept)?;
         Ok(Self {
@@ -1949,6 +1960,7 @@ impl PackageSnapshot {
             sources,
             tree,
             files: files.into_inner(),
+            sidecar,
         })
     }
 
@@ -1993,16 +2005,22 @@ impl PackageSnapshot {
     pub const fn files(&self) -> &BTreeSet<String> {
         &self.files
     }
+
+    /// What the captured `ipe.toml` says about Rust FFI.
+    #[must_use]
+    pub const fn sidecar_rust_ffi(&self) -> &crate::ffi::SidecarRustFfi {
+        &self.sidecar
+    }
 }
 
 /// The byte cap the walk keeps the file at tree-relative `rel` under, or `None` for a file it only hashes.
 ///
-/// The manifest, the lockfile and every `.ipe` file whose name is a module
-/// segment are kept; the source root is known only once the manifest is parsed,
+/// The manifest, the lockfile, the sidecar `ipe.toml` and every `.ipe` file whose
+/// name is a module segment are kept; the source root is known only once the manifest is parsed,
 /// so which of those files are modules is decided afterwards.
 fn snapshot_keep_cap(rel: &str) -> Option<u64> {
     use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP, SOURCE_READ_CAP};
-    if rel == crate::package_manifest::PACKAGE_IPE {
+    if rel == crate::package_manifest::PACKAGE_IPE || rel == IPE_TOML {
         Some(MANIFEST_READ_CAP)
     } else if rel == crate::lockfile::LOCKFILE_NAME {
         Some(SMALL_FILE_READ_CAP)

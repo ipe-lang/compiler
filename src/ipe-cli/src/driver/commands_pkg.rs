@@ -3927,17 +3927,23 @@ impl PackageSourceSet {
 
     /// The source set of a captured package: its modules as the snapshot holds them, never re-read.
     ///
+    /// The FFI bindings are prepared over `catalog`, the caller's: no FFI cache
+    /// or sidecar file is read here.
+    ///
     /// # Errors
-    /// The FFI catalog errors of [`ffi::prepare_ffi`];
+    /// The FFI preparation errors of [`ffi::prepare`];
     /// [`CliError::DependencyNotCompiled`] when the captured manifest declares
     /// a dependency.
-    pub fn from_snapshot(snapshot: &project::PackageSnapshot) -> Result<Self, CliError> {
+    pub fn from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        catalog: &ffi::Catalog,
+    ) -> Result<Self, CliError> {
         let deps = snapshot.manifest().compiled_dependencies()?;
-        Ok(Self::assemble(
+        Ok(Self::assemble_over(
             snapshot.sources().clone(),
             snapshot.modules().to_vec(),
-            Some(snapshot.manifest()),
             deps,
+            |sources| ffi::prepare(sources, catalog),
         )?
         .searched_in(manifest_looked_in(snapshot.manifest())))
     }
@@ -4042,18 +4048,32 @@ impl PackageSourceSet {
     /// # Errors
     /// The FFI catalog errors of [`ffi::prepare_ffi`].
     pub fn assemble(
-        mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
-        mut entries: Vec<project::DiscoveredModule>,
+        sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+        entries: Vec<project::DiscoveredModule>,
         package: Option<&project::ProjectManifest>,
         deps: project::CompiledDeps,
+    ) -> Result<Self, CliError> {
+        Self::assemble_over(sources, entries, deps, |sources| {
+            ffi::prepare_ffi(sources, package)
+        })
+    }
+
+    /// The one assembly of a source set: the stdlib closure, then the FFI seam `prepare_ffi_seam` injects.
+    fn assemble_over(
+        mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+        mut entries: Vec<project::DiscoveredModule>,
+        deps: project::CompiledDeps,
+        prepare_ffi_seam: impl FnOnce(
+            &mut BTreeMap<Vec<String>, (PathBuf, String)>,
+        ) -> Result<ffi::FfiPrep, CliError>,
     ) -> Result<Self, CliError> {
         // `injected` is the driver's unforgeable record of which module paths
         // are trusted stdlib source, the only inputs that earn
         // `ModuleOrigin::EmbeddedStdlib`.
         let injected = project::inject_compiled_std_closure(&mut sources, &mut entries);
-        // The catalog-load, nominal-unification, interface-inject and
-        // emit-assemble sequence `watch` and `lsp` share.
-        let ffi = ffi::prepare_ffi(&mut sources, package)?;
+        // The nominal-unification, interface-inject and emit-assemble sequence
+        // `watch` and `lsp` share.
+        let ffi = prepare_ffi_seam(&mut sources)?;
         Ok(Self {
             sources,
             entries,

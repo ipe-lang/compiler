@@ -38,6 +38,11 @@ const BANNED: &[&str] = &[
     "scan_foreign_defines",
     "read_source_tree",
     "read_beneath",
+    "refuse_sidecar_rust_ffi",
+    "project_rust_ffi",
+    "prepare_ffi",
+    "load_catalog",
+    "open_cache",
 ];
 
 /// The captures and tree walks of the package, each with the one function it
@@ -79,16 +84,10 @@ fn names_snapshot(ty: &syn::Type) -> bool {
 const BANNED_READS: &[&str] = &["PackageSourceSet", "Lockfile"];
 
 /// Functions that may read the working tree, each with why it certifies nothing.
-const EXEMPT: &[(&str, &str)] = &[
-    (
-        "disclose_package",
-        "`ipe doc`'s disclosure: a documentation surface that admits nothing",
-    ),
-    (
-        "regenerate_ffi_bindings",
-        "writes the generated FFI bindings the build then reads from the snapshot's set",
-    ),
-];
+const EXEMPT: &[(&str, &str)] = &[(
+    "disclose_package",
+    "`ipe doc`'s disclosure: a documentation surface that admits nothing",
+)];
 
 /// Whether `meta` holds only under `cfg(test)`.
 fn test_only(meta: &Meta) -> bool {
@@ -468,6 +467,10 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         "fn run_audit_over() { crate::resolve::verify_lockfile_hashes(root); }\n",
         "fn run_audit_over() { crate::driver::read_package_modules(m); }\n",
         "fn run_audit_over() { crate::driver::build_project_into(m); }\n",
+        "fn run_audit_over() { crate::ffi::refuse_sidecar_rust_ffi(root); }\n",
+        "fn run_audit_over() { crate::ffi::prepare_ffi(&mut s, Some(m)); }\n",
+        "fn run_audit_over() { crate::ffi::load_catalog(c, f, root); }\n",
+        "fn regenerate_ffi_bindings() { crate::ffi::project_rust_ffi(root); }\nfn run_audit_over() {}\n",
         "fn run_audit_over() { capture_package(p); }\n",
         "fn run_audit_over() { let _ = vec![PackageSnapshot::capture(root)]; }\n",
         "fn run_audit_over() { Sha256Hex::of_tree_within(root, c); }\n",

@@ -976,9 +976,9 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// library is refused, because the Tier-2 probe judges an emitted program and a
 /// library has none to probe.
 ///
-/// The regeneration set is `package.ipe`'s parsed `rustDependencies` alone: an
-/// `ipe.toml` beside it that carries a `rust` table, or does not parse, is
-/// refused before any other step.
+/// The regeneration set is `package.ipe`'s parsed `rustDependencies` alone: a
+/// captured `ipe.toml` beside it that carries a `rust` table, or does not parse,
+/// is refused before the package tree is touched or any foreign code runs.
 ///
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] when the
@@ -993,7 +993,7 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // A declared dependency is refused before any step touches the package
     // tree or runs its foreign code; the source set below re-mints the proof.
     let _compiled = manifest.compiled_dependencies()?;
-    refuse_sidecar_rust_ffi(&manifest.root)?;
+    refuse_sidecar(&snapshot)?;
 
     // Reject wrapper-only packages: the gate cannot regenerate wrapper bindings
     // from an independent pinned source, so a committed `_bindings.rs` must
@@ -1040,17 +1040,19 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // the compiler finds `Rust.<Crate>` interface modules. The regeneration runs
     // the package's foreign crates' build scripts, so it is reachable only
     // behind the proof that this process holds a jail and no host-side escape.
-    if !manifest.rust_ffi.dependencies.is_empty() {
+    let catalog = if manifest.rust_ffi.dependencies.is_empty() {
+        crate::ffi::Catalog::default()
+    } else {
         let posture = GatePosture::establish()?;
-        regenerate_ffi_bindings(&posture, &manifest_path, &manifest.rust_ffi)?;
-    }
+        regenerate_ffi_bindings(&posture, &snapshot)?
+    };
 
     // `audit_scratch_dir` creates the directory exclusively with 128-bit OS
     // entropy — no stale-dir removal needed; a fresh exclusive dir is always empty.
     let emitted_dir = audit_scratch_dir(manifest.name.as_str())?;
     // The FFI interface modules and `src/ffi.rs` text are assembled AFTER the
     // regeneration above, so the set holds the gate-owned bindings.
-    let sources = crate::driver::PackageSourceSet::from_snapshot(&snapshot)?;
+    let sources = crate::driver::PackageSourceSet::from_snapshot(&snapshot, &catalog)?;
     // The gate's emit takes no runtime and no options: the emitted project links
     // the runtime embedded in this binary, bundled into the emitted project, never
     // an `IPE_RUNTIME_DIR` override, an `IPE_RUNTIME_VENDORED` tree, or a runtime
@@ -1127,14 +1129,16 @@ mod posture {
     }
 }
 
-/// Regenerate FFI bindings for a native-bearing package into the project's own
-/// `.ipe/cache/ffi/rust`, so the gate audits bindings it derived from the pinned
-/// crate rather than any the publisher may have committed.
+/// Regenerate FFI bindings for a native-bearing package from its captured
+/// inputs, so the gate audits bindings it derived from the pinned crate rather
+/// than any the publisher may have committed.
+///
+/// The returned catalog is what the gate prepares over: it is derived from the
+/// documents the jailed inspector reported, never read back from the
+/// `.ipe/cache/ffi/rust` they are also written to.
 ///
 /// Any committed cache in the fetched source tree is removed first — the gate
-/// never reads publisher-supplied bindings. The freshly generated cache is
-/// owned by the invoking process's uid and no other user can write it, so the
-/// FFI loader's ownership check passes for all subsequent reads.
+/// never reads publisher-supplied bindings.
 ///
 /// Build scripts are always enabled here (equivalent to `--allow-build-scripts`)
 /// because the bwrap jail (network-denied) is the sole confinement boundary;
@@ -1153,12 +1157,10 @@ mod posture {
 /// cannot be removed.
 fn regenerate_ffi_bindings(
     _posture: &GatePosture,
-    manifest_path: &Path,
-    rust_ffi: &crate::project::RustFfi,
-) -> Result<(), CliError> {
-    let project_root = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    purge_committed_ffi_cache(project_root)?;
-    crate::ffi::install_registry_deps_for_project(project_root, rust_ffi, true).map_err(|e| {
+    snapshot: &PackageSnapshot,
+) -> Result<crate::ffi::Catalog, CliError> {
+    purge_committed_ffi_cache(&snapshot.manifest().root)?;
+    crate::ffi::install_registry_deps_for_project(snapshot, true).map_err(|e| {
         reject(
             Check::NativeBindingRegen,
             format!(
@@ -1171,19 +1173,22 @@ fn regenerate_ffi_bindings(
     })
 }
 
-/// Refuse an `ipe.toml` beside the package's `package.ipe` that carries a
-/// `rust` table or does not parse: the regeneration set is `package.ipe`'s.
+/// Refuse a captured `ipe.toml` beside the package's `package.ipe` that carries
+/// a `rust` table or does not parse: the regeneration set is `package.ipe`'s.
 ///
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] naming the
 /// refused sidecar.
-fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
-    crate::ffi::refuse_sidecar_rust_ffi(project_root).map_err(|e| {
-        reject(
-            Check::NativeBindingRegen,
-            format!("the package's Rust FFI set is `package.ipe` alone: {e}"),
-        )
-    })
+fn refuse_sidecar(snapshot: &PackageSnapshot) -> Result<(), CliError> {
+    snapshot
+        .sidecar_rust_ffi()
+        .refuse(&snapshot.manifest().root)
+        .map_err(|e| {
+            reject(
+                Check::NativeBindingRegen,
+                format!("the package's Rust FFI set is `package.ipe` alone: {e}"),
+            )
+        })
 }
 
 /// Remove any `.ipe/cache/ffi/rust` the package tree ships, so the gate never
@@ -4082,7 +4087,10 @@ mod tests {
     fn snapshot_capability_verdict(
         snapshot: &PackageSnapshot,
     ) -> Result<BTreeSet<Capability>, CliError> {
-        let sources = crate::driver::PackageSourceSet::from_snapshot(snapshot)?;
+        let sources = crate::driver::PackageSourceSet::from_snapshot(
+            snapshot,
+            &crate::ffi::Catalog::default(),
+        )?;
         capability_verdict(snapshot.manifest(), &sources)
     }
 
