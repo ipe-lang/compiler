@@ -463,8 +463,8 @@ impl WatchScope {
     /// count is the build's read set, never a separate look at the disk. No directory is walked or
     /// listed: the entry's directory and each real (non-symlink) directory
     /// leading to a module file are watched non-recursively, and only the
-    /// entry, the module files, those directories and a `package.ipe` beside
-    /// the entry are relevant. A path in `module_files` or `loaded_files`
+    /// entry, the module files, those directories and a `package.ipe` or
+    /// `ipe.lock` beside the entry are relevant. A path in `module_files` or `loaded_files`
     /// that is absolute or holds a `..` or root component is ignored.
     ///
     /// # Errors
@@ -489,8 +489,11 @@ impl WatchScope {
         let root_watch = WatchedPath::confine(&canon_root, &canon_root)
             .ok_or_else(|| ScopeError::RootNotFound(entry_dir.to_path_buf()))?;
 
-        let mut relevant =
-            BTreeSet::from([canon_root.join(entry_name), canon_root.join(MANIFEST_FILE)]);
+        let mut relevant = BTreeSet::from([
+            canon_root.join(entry_name),
+            canon_root.join(MANIFEST_FILE),
+            canon_root.join(LOCK_FILE),
+        ]);
         let mut roots_to_watch = vec![root_watch];
         let mut watched_dirs = BTreeSet::from([canon_root.clone()]);
         for module_file in module_files {
@@ -569,8 +572,8 @@ impl WatchScope {
 
     /// Whether a raw filesystem-event path is IN scope: confinable to the
     /// root, not under an excluded directory, and (for files) either a
-    /// `.ipe` source, `package.ipe`, or an `.ipei`/`kernel.json` FFI interface
-    /// file (H13 — the cross-terminal `ipe add` observation seam).
+    /// `.ipe` source, `package.ipe`, the project root's `ipe.lock` (the
+    /// cross-terminal `ipe add` observation seam), or a file under `tests/`.
     ///
     /// This is the drop-at-the-source filter (design doc: "drop excluded-dir
     /// events at the source") — called on every raw event BEFORE it reaches
@@ -618,7 +621,7 @@ impl WatchScope {
         if confined.under_excluded_dir() {
             return false;
         }
-        is_watchable_leaf(tests_root, confined.as_path())
+        is_watchable_leaf(&self.root, tests_root, confined.as_path())
     }
 }
 
@@ -644,7 +647,7 @@ fn is_real_dir(path: &Path) -> bool {
 
 /// Whether a (canonicalised, in-root, non-excluded) leaf path is one of the
 /// file kinds a confined watch actually reacts to: `.ipe` sources,
-/// `package.ipe`, or a file under the root-level `tests/` watch root (any
+/// `package.ipe`, `<root>/ipe.lock`, or a file under the root-level `tests/` watch root (any
 /// extension — a fixture asset under `tests/` still belongs to the
 /// allowlist even without a `.ipe` extension, mirroring the reference
 /// project's "tests/ if present" scope).
@@ -655,11 +658,11 @@ fn is_real_dir(path: &Path) -> bool {
 /// outputs or logs under its OWN nested `tests/` dir (e.g.
 /// `examples/foo/tests/output.log`) must not self-trigger the watch loop by
 /// virtue of a path SEGMENT matching that word.
-fn is_watchable_leaf(tests_root: Option<&Path>, path: &Path) -> bool {
+fn is_watchable_leaf(root: &Path, tests_root: Option<&Path>, path: &Path) -> bool {
     if is_temp_sibling(path) {
         return false;
     }
-    if path.file_name().and_then(|n| n.to_str()) == Some("package.ipe") {
+    if is_manifest_file(path) || path == root.join(LOCK_FILE) {
         return true;
     }
     if is_source_file(path) {
@@ -687,6 +690,10 @@ fn is_temp_sibling(path: &Path) -> bool {
 /// config file, not a source module, so it is watched yet excluded from the
 /// source-module count that bounds the `DoS` guard.
 pub const MANIFEST_FILE: &str = "package.ipe";
+
+/// The lockfile filename at a project root. It pins the dependency closure a
+/// build compiles, so a change to it starts a watch cycle.
+pub const LOCK_FILE: &str = "ipe.lock";
 
 /// Whether `path`'s extension is the `.ipe` source extension.
 fn is_source_file(path: &Path) -> bool {
@@ -916,6 +923,40 @@ mod tests {
         let scope = WatchScope::build(&root, &src, &[]).unwrap();
         assert!(scope.is_relevant(&root.join("package.ipe")));
         assert!(!scope.is_relevant(&src.join("notes.txt")));
+    }
+
+    /// The lockfile pins the closure a cycle compiles, so writing or removing
+    /// it starts a cycle; only the project root's own lockfile does.
+    #[test]
+    fn a_lock_change_is_relevant() {
+        let root = tmp_dir("scope_lock");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let scope = WatchScope::build(&root, &root, &[]).unwrap();
+        let lock = root.join("ipe.lock");
+        fs::write(&lock, "").unwrap();
+        assert!(scope.is_relevant(&lock), "a written lockfile");
+        fs::remove_file(&lock).unwrap();
+        assert!(scope.is_relevant(&lock), "a removed lockfile");
+        let nested = src.join("ipe.lock");
+        fs::write(&nested, "").unwrap();
+        assert!(
+            !scope.is_relevant(&nested),
+            "not the project root's lockfile"
+        );
+    }
+
+    #[test]
+    fn a_file_under_dot_ipe_is_not_relevant() {
+        let root = tmp_dir("scope_dot_ipe");
+        let cache = root.join(".ipe");
+        fs::create_dir_all(&cache).unwrap();
+        let scope = WatchScope::build(&root, &root, &[]).unwrap();
+        for name in ["ipe.lock", "Dep.ipe", "package.ipe"] {
+            let path = cache.join(name);
+            fs::write(&path, "").unwrap();
+            assert!(!scope.is_relevant(&path), "{name} under .ipe");
+        }
     }
 
     #[test]
@@ -1184,6 +1225,7 @@ mod tests {
         );
         assert!(scope.is_relevant(&canon_dir.join("Ipe").join("Io.ipe")));
         assert!(scope.is_relevant(&canon_dir.join("package.ipe")));
+        assert!(scope.is_relevant(&canon_dir.join("ipe.lock")));
         assert!(!scope.is_relevant(&deep.join("Hidden.ipe")));
         assert!(!scope.is_relevant(&dir.join("Other.ipe")));
         assert!(!scope.is_relevant(&locked));

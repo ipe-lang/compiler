@@ -396,6 +396,24 @@ fn approved_version(dep: &LockedIndex, entry: EntryReader<'_>) -> Result<EntryVe
     }
 }
 
+/// A materialiser run through a test's registry reader and fetch step.
+#[cfg(test)]
+pub(crate) fn materialize_through(
+    root: &ProjectRoot,
+    entry: EntryReader<'_>,
+    fetch: Fetcher<'_>,
+) -> Result<Materialized, CliError> {
+    materialize_with(
+        root,
+        &Seams {
+            entry,
+            fetch,
+            wait: Duration::from_secs(5),
+            before_move: &|_, _| {},
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};

@@ -157,8 +157,6 @@ pub enum DepRefusalKind {
     NotFetched {
         /// The locked version.
         version: PublishedVersion,
-        /// The command that would fetch it.
-        hint: FetchHint,
     },
     /// The cached tree no longer hashes to the locked `sha256`.
     Tampered {
@@ -230,24 +228,7 @@ pub enum EdgeFault {
 }
 
 /// The fetching command a [`DepRefusalKind::NotFetched`] refusal names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchHint {
-    /// `ipe type-check`, named by every non-fetching command but the watch.
-    TypeCheck,
-    /// `ipe dev build`, named by the watch.
-    DevBuild,
-}
-
-impl FetchHint {
-    /// The command as the user types it.
-    #[must_use]
-    pub const fn command(self) -> &'static str {
-        match self {
-            Self::TypeCheck => "ipe type-check",
-            Self::DevBuild => "ipe dev build",
-        }
-    }
-}
+const FETCH_REMEDY: &str = "ipe type-check";
 
 impl DepRefusal {
     /// The refusal of dependency `name` for `kind`.
@@ -342,8 +323,8 @@ impl DepRefusal {
             DepRefusalKind::LockStale { req, locked } => {
                 text::msg::dependency_lock_stale(&name, &req, &locked)
             }
-            DepRefusalKind::NotFetched { version, hint } => {
-                text::msg::dependency_not_fetched(&name, &version, &hint.command())
+            DepRefusalKind::NotFetched { version } => {
+                text::msg::dependency_not_fetched(&name, &version, &FETCH_REMEDY)
             }
             DepRefusalKind::Tampered { version, dir } => {
                 text::msg::dependency_tampered(&name, &version, &dir.display())
@@ -380,16 +361,6 @@ impl DepRefusal {
                 text::msg::dependency_index_deps_mismatch(&name, &version)
             }
         }
-    }
-
-    /// This refusal as the watch reports it: a tree it may not fetch names
-    /// `ipe dev build`, the command that rebuilds what the watch runs.
-    #[must_use]
-    pub fn for_watch(mut self) -> Self {
-        if let DepRefusalKind::NotFetched { hint, .. } = &mut self.kind {
-            *hint = FetchHint::DevBuild;
-        }
-        self
     }
 }
 
@@ -859,7 +830,7 @@ pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
 /// The cache entry `.ipe/packages/{name}-{version}` is opened component by
 /// component from the project's held handle without following a link, and
 /// captured in one walk under the package-source ceilings. Nothing here
-/// fetches: an absent tree is refused, and the hint names a fetching command.
+/// fetches: an absent tree is refused, and the refusal names a fetching command.
 /// There is no owner check on the cache: integrity rests on the locked hash,
 /// so a cache another user can write yields at worst a refusal, never foreign
 /// bytes compiled.
@@ -890,7 +861,6 @@ pub fn open_index(
             name,
             DepRefusalKind::NotFetched {
                 version: locked.version.clone(),
-                hint: FetchHint::TypeCheck,
             },
         )
     };

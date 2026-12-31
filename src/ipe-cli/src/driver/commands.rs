@@ -357,7 +357,7 @@ fn group_required(attempted: &str, forms: &'static [Verb], tail: &[String]) -> C
 ///
 /// Whatever the verb's handler returns, with usage errors mapped to
 /// [`CliError::CommandUsage`].
-pub fn dispatch(verb: Verb, args: &[String]) -> Result<(), CliError> {
+fn dispatch(verb: Verb, args: &[String]) -> Result<(), CliError> {
     let result = match verb {
         Verb::Dev(DevVerb::Build) => run_build(args),
         Verb::Dev(DevVerb::Run) => run_run(args),
@@ -561,7 +561,9 @@ pub fn build_label<'a>(
 /// only misuse / setup failures propagate.
 pub fn run_watch(rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_watch(rest)?;
-    let held = HeldBuild::read(build_root(args.entry.as_deref(), Verb::DEV_WATCH)?)?;
+    let root = build_root(args.entry.as_deref(), Verb::DEV_WATCH)?;
+    super::fetch_locked(&root, super::FetchingCommand::DevWatch)?;
+    let held = HeldBuild::read(root)?;
 
     // Validate the delivery grammar against the shape `main` pins: the `[shape]`
     // cross-check and the `[runtime] [host]` tail. `ipe dev watch` is a dev
