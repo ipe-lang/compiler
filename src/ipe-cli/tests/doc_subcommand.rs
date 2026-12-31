@@ -760,6 +760,16 @@ fn undocumented_member_resolves_bare_and_qualified() -> io::Result<()> {
     Ok(())
 }
 
+/// `println` opens `Ipe.Io.println`: the one module that exposes it.
+#[test]
+fn bare_println_opens_the_io_member() -> io::Result<()> {
+    let dir = fresh_dir("bare_println")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "println", "--plain"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Ipe.Io.println : "), "{stdout}");
+    Ok(())
+}
+
 /// A member opens under the alias `import … as` binds by default for a nested
 /// module, its last path segment.
 #[test]
