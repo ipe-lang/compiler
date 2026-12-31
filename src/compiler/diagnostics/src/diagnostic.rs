@@ -932,9 +932,9 @@ pub enum NameError {
     /// An asserted foreign call (`Rust.Ffi.call`) is malformed at its use
     /// site: applied to a non-literal path, referenced without application,
     /// carrying an invalid Rust path, or placed anywhere other than the whole
-    /// body of an annotated top-level definition. `detail` names the specific
+    /// body of an annotated top-level definition. `cause` names the specific
     /// rule broken. [IPE-N0038]
-    AssertedCallMalformed { detail: Box<str> },
+    AssertedCallMalformed { cause: AssertedCallRefusal },
     /// A `CustomElement down up` boundary type parameter is not a plain, closed,
     /// concrete value type — the SEAL. Every value crossing the Ipê↔JS seam is
     /// encoded down / decoded up as canonical JSON, so a boundary parameter must
@@ -1291,6 +1291,132 @@ pub enum CodecAutoRejection {
         max: usize,
     },
 }
+
+/// Which asserted-call surface a callee names.
+///
+/// Both spellings mint the SAME [`AssertedPath`] and the same generated
+/// forwarder; they differ only in how the path is written at the call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertedCallee {
+    /// The legacy single-literal spelling `Rust.Ffi.call "<crate>::<path>"`.
+    Call,
+    /// The taxonomy-native two-literal spelling
+    /// `Rust.fn "<crate>" "<path>"` (`import Ipe.Ffi.Rust as Rust`).
+    RustFn,
+    /// The native-constant two-literal spelling
+    /// `Rust.const "<crate>" "<path>"` — an infallible bare-scalar read.
+    RustConst,
+}
+
+/// Why an IPE-N0038 asserted call is refused.
+///
+/// Carried by [`NameError::AssertedCallMalformed`] and rendered in one place,
+/// so no producer lays out its own prose.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AssertedCallRefusal {
+    /// The definition takes parameters on the left of the `=`.
+    TakesParameters,
+    /// The definition has no type annotation to assert.
+    NoAnnotation,
+    /// The call is only part of the definition's body.
+    NotWholeBody,
+    /// `Rust.Ffi.call` is referenced without being applied.
+    BareReference,
+    /// `Rust.Ffi.call` is applied to no arguments at all.
+    NoArguments,
+    /// The call does not take the literal arguments its spelling names a path with.
+    PathArity(AssertedCallee),
+    /// A path argument is not a string literal.
+    NonLiteralArgument,
+    /// The path the literals spell breaks a path rule.
+    Path(AssertedPathDefect),
+    /// Another import owns the `Ffi` qualifier the binding resolves through.
+    ForeignFfiQualifier {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// No generated binding exists for the path.
+    NoBinding {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// `Rust.const` is applied to value arguments.
+    ConstTakesArguments,
+}
+
+/// The closed set of rules an asserted-call path can break.
+///
+/// Its rendered text is the detail of the IPE-N0038 diagnostic at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssertedPathDefect {
+    /// The path is empty.
+    Empty,
+    /// The path has leading or trailing whitespace.
+    SurroundingWhitespace,
+    /// The path has no `::` separating the crate from the item.
+    NoCrateSeparator {
+        /// The path as written.
+        raw: String,
+    },
+    /// The path has an empty `::` segment.
+    EmptySegment {
+        /// The path as written.
+        raw: String,
+    },
+    /// A segment is not a plain Rust identifier.
+    NotAPlainSegment {
+        /// The offending segment.
+        segment: String,
+    },
+    /// A segment is the lone `_` wildcard token.
+    WildcardSegment,
+    /// A segment is spelled as a Rust keyword.
+    RustKeyword {
+        /// The offending segment.
+        segment: String,
+    },
+    /// The crate half of the two-literal form is itself a `::` path.
+    CrateNotSingleIdent {
+        /// The crate half as written.
+        krate: String,
+    },
+}
+
+impl std::fmt::Display for AssertedPathDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the path is empty"),
+            Self::SurroundingWhitespace => {
+                f.write_str("the path has leading or trailing whitespace")
+            }
+            Self::NoCrateSeparator { raw } => write!(
+                f,
+                "`{raw}` has no `::` — the path must name both the crate and the function \
+                 (`<crate>::<function>`)"
+            ),
+            Self::EmptySegment { raw } => write!(f, "`{raw}` has an empty path segment"),
+            Self::NotAPlainSegment { segment } => write!(
+                f,
+                "`{segment}` is not a plain Rust path segment (letters, digits, `_`; \
+                 no generics or spaces)"
+            ),
+            Self::WildcardSegment => {
+                f.write_str("`_` is not an identifier and cannot be a path segment")
+            }
+            Self::RustKeyword { segment } => write!(
+                f,
+                "`{segment}` is a Rust keyword and cannot be a path segment"
+            ),
+            Self::CrateNotSingleIdent { krate } => write!(
+                f,
+                "the crate `{krate}` must be a single identifier, not a `::` path — \
+                 name the item beneath it in the second argument"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AssertedPathDefect {}
 
 /// Why an IPE-N0044 `CustomElement.fromFile` use is refused.
 ///
