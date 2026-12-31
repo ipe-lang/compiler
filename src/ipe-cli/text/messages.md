@@ -1654,6 +1654,14 @@ ipe package audit-entry: `{name}` drops the published version {version}, but the
 
 ipe package audit-entry: `{name}` version {version} declares source `{source}`, but this package's established source is `{expected}`. A package name is bound to one source repository; a version pointing elsewhere is a name-squat and is refused.
 
+## index-entry-publisher-changed
+
+ipe package audit-entry: `{name}` declares publisher `{publisher}`, but its published publisher is `{expected}`. A package's publisher never changes through a publisher pull request; an ownership transfer is a curator edit to the index.
+
+## index-entry-publisher-not-attested
+
+ipe package audit-entry: `{name}` declares publisher `{publisher}`, but the pull request was opened by `{attested}`. Only the declared publisher may submit an entry for its package.
+
 # Tooling commands
 
 ## clean-no-manifest

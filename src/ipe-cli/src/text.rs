@@ -1465,6 +1465,10 @@ messages! {
         "index-entry-version-dropped-reset-refused";
     /// An index entry moves a package's source repository.
     index_entry_source_moved(name: &crate::package_name::PackageName, version, source, expected) = "index-entry-source-moved";
+    /// An index entry rewrites a published package's publisher.
+    index_entry_publisher_changed(name: &crate::package_name::PackageName, publisher, expected) = "index-entry-publisher-changed";
+    /// An index entry's publisher is not the attested pull-request author.
+    index_entry_publisher_not_attested(name: &crate::package_name::PackageName, publisher, attested) = "index-entry-publisher-not-attested";
     /// `ipe clean` ran outside a project root.
     clean_no_manifest = "clean-no-manifest";
     /// `ipe diff` was given a version the package index would refuse.

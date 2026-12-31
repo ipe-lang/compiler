@@ -644,6 +644,55 @@ fn precheck_denies_a_reserved_blessed_rewrite() {
     assert!(format!("{err}").contains("immutable"), "{err}");
 }
 
+#[test]
+fn precheck_denies_an_update_that_rewrites_the_publisher() {
+    // Same source, a faithful new version, but the recorded owner is rewritten:
+    // a publisher PR never transfers ownership.
+    let src = "https://example.invalid/pkg";
+    let baseline = entry_with_publisher("pkg", "tester", vec![version("1.0.0", src, VALID_REV)]);
+    let submitted = entry_with_publisher(
+        "pkg",
+        "attacker",
+        vec![
+            version("1.0.0", src, VALID_REV),
+            version("1.1.0", src, VALID_REV),
+        ],
+    );
+    let err = index::admission_precheck(&submitted, Some(&baseline), None)
+        .expect_err("a rewritten publisher must be denied");
+    let msg = format!("{err}");
+    assert!(msg.contains("published publisher is `tester`"), "{msg}");
+    // Attested as the new claim does not launder the transfer either.
+    let err = index::admission_precheck(&submitted, Some(&baseline), Some(&attested("attacker")))
+        .expect_err("an attested rewrite must still be denied");
+    assert!(format!("{err}").contains("published publisher"), "{err}");
+}
+
+#[test]
+fn precheck_denies_an_entry_whose_publisher_is_not_the_attested_author() {
+    let src = "https://example.invalid/pkg";
+    // Update: baseline and submission agree on `tester`, the PR author is not tester.
+    let baseline = entry("pkg", vec![version("1.0.0", src, VALID_REV)]);
+    let submitted = entry(
+        "pkg",
+        vec![
+            version("1.0.0", src, VALID_REV),
+            version("1.1.0", src, VALID_REV),
+        ],
+    );
+    let err = index::admission_precheck(&submitted, Some(&baseline), Some(&attested("attacker")))
+        .expect_err("an update by another account must be denied");
+    assert!(format!("{err}").contains("opened by `attacker`"), "{err}");
+    // First publish under someone else's name.
+    let first = entry("pkg", vec![version("1.0.0", src, VALID_REV)]);
+    let err = index::admission_precheck(&first, None, Some(&attested("attacker")))
+        .expect_err("a first publish under another's name must be denied");
+    assert!(format!("{err}").contains("opened by `attacker`"), "{err}");
+    // Control: the declared publisher submitting its own update passes.
+    index::admission_precheck(&submitted, Some(&baseline), Some(&attested("tester")))
+        .expect("the declared publisher's own update passes");
+}
+
 // ── ephemeral local git index E2E: resolve + verify, then tamper ────────────
 
 #[test]
