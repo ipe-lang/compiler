@@ -576,10 +576,3 @@ Ipe.Ui.Transition.easingToCss
 Ipe.Ui.Transition.linear
 Ipe.Ui.Transition.property
 Ipe.Ui.gridColumns
-Ipe.Web.Head.canonical
-Ipe.Web.Head.link
-Ipe.Web.Head.meta
-Ipe.Web.Head.metaProperty
-Ipe.Web.Head.rss
-Ipe.Web.Head.themeColor
-Ipe.Web.Head.title
