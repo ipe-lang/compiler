@@ -504,6 +504,36 @@ fn field_read_borrows_its_record_instead_of_cloning_it() {
     assert_accepted("field_read_borrows_record_run", src, "abaab\n");
 }
 
+/// A nested string-literal pattern is matched through a borrowing slot, so a
+/// scrutinee that cannot be cloned stays whole for the match that follows.
+#[test]
+fn string_literal_slot_borrows_so_scrutinee_stays_usable() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        import Ipe.Task\n\
+        run : ( String, Task Error Int ) -> Task Error ()\n\
+        run p =\n\
+        \x20   let\n\
+        \x20       bonus =\n\
+        \x20           case p of\n\
+        \x20               ( \"go\", _ ) ->\n\
+        \x20                   1\n\
+        \x20               _ ->\n\
+        \x20                   0\n\
+        \x20   in\n\
+        \x20   case p of\n\
+        \x20       ( _, job ) ->\n\
+        \x20           Task.andThen (\\n -> Io.println (String.fromInt (n + bonus))) job\n\
+        main = run ( \"go\", Task.succeed 41 )\n";
+    let emitted = emit_main_rs("string_literal_slot_borrows", src);
+    assert!(
+        emitted.contains("ref __sg"),
+        "a literal slot in by-value position must borrow. Emitted:\n{emitted}"
+    );
+    assert_accepted("string_literal_slot_borrows_run", src, "42\n");
+}
+
 // ===========================================================================
 // Signature wildcard `any` — a parameter wildcard lowers to a generic bounded
 // by exactly its solved obligations, or to the one ground type the body pinned
