@@ -12493,7 +12493,7 @@ h x =
 #[cfg(test)]
 mod canonicalize_tests {
     use super::*;
-    use ipe_diagnostics::{NameError, ParseError};
+    use ipe_diagnostics::NameError;
     use std::num::NonZeroU32;
 
     fn syms<const N: usize>(names: [&str; N]) -> Result<[Symbol; N], String> {
