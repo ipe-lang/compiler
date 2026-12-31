@@ -628,15 +628,19 @@ pub struct NativeAudit<'a> {
     pub declared: &'a BTreeSet<Capability>,
     /// Whether the manifest binds any `[rust.dependencies]` crate.
     pub has_rust_deps: bool,
-    /// The package root (the FFI wrapper cache lives under `.ipe/cache/ffi/rust`).
+    /// The package root. It names the probe's scratch directory; no judged
+    /// input is read below it.
     pub root: &'a Path,
+    /// The FFI wrapper Rust the emitted app crate carries, as derived from the
+    /// captured package; `None` when it binds no crate.
+    pub bindings: Option<&'a str>,
     /// The directory the package's app crate was emitted into (`src/main.rs`,
     /// `src/ffi.rs` carrying the FFI wrappers, and `Cargo.toml`). The Tier-2 probe
     /// crate is emitted into it and its `cargo build` is the untrusted exercise.
     pub emitted_dir: &'a Path,
 }
 
-/// The static-scan reachability over the package's author FFI wrapper Rust.
+/// The static-scan reachability over the package's FFI wrapper Rust.
 ///
 /// Re-uses [`ipe_ffi::capability_scan`] — the laundering-path cross-check for the
 /// declared-but-unused reject. A wrapper the scan cannot enumerate (an opacity
@@ -648,54 +652,27 @@ pub struct WrapperScan {
 }
 
 impl WrapperScan {
-    /// Scan every `_bindings.rs` under the package's FFI cache. Any opacity
-    /// trigger (native FFI, unenumerable module, non-lexing source) is
-    /// conservatively read as reaching all tightenable axes.
+    /// Scan the wrapper Rust the app crate compiles. Any opacity trigger
+    /// (native FFI, unenumerable module, non-lexing source) is conservatively
+    /// read as reaching all tightenable axes.
     ///
-    /// Every level of the cache and every binding is opened from its parent's
-    /// handle without following a link, and a link or special file named as a
-    /// binding is refused, so no binding goes unscanned.
-    ///
-    /// # Errors
-    /// [`CliError::Io`] or [`CliError::SourceRefused`] on a failure to read the
-    /// FFI wrapper cache; [`CliError::FileTooLarge`] for a binding past its cap.
-    pub fn over_package(root: &Path) -> Result<Self, CliError> {
-        let Some(cache) = crate::ffi::open_project_dir(
-            crate::PathRole::Cache,
-            root,
-            &ipe_ffi::driver::FFI_CACHE_COMPONENTS,
-        )?
-        else {
-            // No author wrapper Rust: the static scan sees no reachable axis, so
-            // it cannot veto a declared-but-unused reject. That is the correct
-            // conservative reading — with no wrapper source, a declared axis that
-            // the probe never demands is genuinely over-broad.
-            return Ok(Self {
-                reaches: BTreeSet::new(),
-            });
-        };
-        let sources: Vec<(String, String)> = crate::ffi::read_source_tree(
-            crate::PathRole::Cache,
-            cache,
-            &crate::ffi::joined(root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS),
-            crate::ffi::BINDING_SOURCES,
-            crate::io_bounded::FFI_CACHE_CAP,
-            crate::ffi::Unreadable::Refuse,
-        )?
-        .into_iter()
-        .map(|(file, src)| (file.display().to_string(), src))
-        .collect();
-        let outcome = ipe_ffi::capability_scan::scan_sources(
-            sources.iter().map(|(f, s)| (f.as_str(), s.as_str())),
-        );
-        let mut reaches: BTreeSet<Capability> = outcome.proposed.clone();
+    /// It takes the derived text, never a path: a file written after the
+    /// capture can neither add a reach that vetoes a declared-but-unused reject
+    /// nor remove one.
+    #[must_use]
+    pub fn over_bindings(bindings: Option<&str>) -> Self {
+        // No wrapper Rust reaches no axis, so it vetoes no declared-but-unused
+        // reject: a declared axis the probe never demands is then over-broad.
+        let outcome =
+            ipe_ffi::capability_scan::scan_sources(bindings.map(|source| ("src/ffi.rs", source)));
+        let mut reaches: BTreeSet<Capability> = outcome.proposed;
         if !outcome.opacities.is_empty() {
             // An unenumerable wrapper: assume it reaches every tightenable axis
             // so it can never license a declared-but-unused reject.
             reaches.insert(Capability::Network);
             reaches.insert(Capability::Filesystem);
         }
-        Ok(Self { reaches })
+        Self { reaches }
     }
 }
 
@@ -974,7 +951,7 @@ fn native_tier2_over(
         vec![TightenableAxis::Network, TightenableAxis::Filesystem],
         exercise,
     )?;
-    let static_scan = WrapperScan::over_package(audit.root)?;
+    let static_scan = WrapperScan::over_bindings(audit.bindings);
 
     let verdict = reconcile_native(audit.declared, &runner, &static_scan, &scoped);
     // Best-effort scratch cleanup; a leftover scratch is inert.
@@ -3193,60 +3170,34 @@ mod tests {
         );
     }
 
-    /// The static scan refuses a linked binding, a linked directory in the
-    /// cache, and a linked cache level, never following or skipping one: a
-    /// binding the scan never reads is source the reachability cross-check
-    /// never weighs.
-    #[cfg(unix)]
+    /// The static scan weighs the captured wrapper Rust: the axes it reaches,
+    /// every axis when it cannot be enumerated, none when there is no wrapper.
     #[test]
-    #[allow(clippy::expect_used)] // test fixture: a failed write, rename or symlink IS the failure
-    fn the_static_scan_refuses_every_linked_cache_entry() {
-        let root = ipe_test_temp::temp_root()
-            .join(format!("ipe-scan-linked-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("cache dir");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&outside).expect("outside dir");
-        std::fs::write(outside.join("hidden_bindings.rs"), "pub fn h() {}\n")
-            .expect("write link target");
-        std::fs::write(cache.join("real_bindings.rs"), "pub fn g() {}\n").expect("write binding");
-        let regular = WrapperScan::over_package(&root).is_ok();
+    fn the_static_scan_weighs_the_captured_bindings() {
+        let reading =
+            WrapperScan::over_bindings(Some("pub fn f() { std::fs::read(\"x\").ok(); }\n"));
+        assert!(reading.reaches(TightenableAxis::Filesystem));
+        assert!(!reading.reaches(TightenableAxis::Network));
 
-        let file_link = cache.join("linked_bindings.rs");
-        std::os::unix::fs::symlink(outside.join("hidden_bindings.rs"), &file_link)
-            .expect("plant file link");
-        let file_refused = WrapperScan::over_package(&root).err();
-        std::fs::remove_file(&file_link).expect("remove file link");
+        let opaque = WrapperScan::over_bindings(Some("use std as s;\n"));
+        assert!(opaque.reaches(TightenableAxis::Filesystem));
+        assert!(opaque.reaches(TightenableAxis::Network));
 
-        let dir_link = cache.join("linked");
-        std::os::unix::fs::symlink(&outside, &dir_link).expect("plant dir link");
-        let dir_refused = WrapperScan::over_package(&root).err();
-        std::fs::remove_file(&dir_link).expect("remove dir link");
+        let absent = WrapperScan::over_bindings(None);
+        assert!(!absent.reaches(TightenableAxis::Filesystem));
+        assert!(!absent.reaches(TightenableAxis::Network));
+    }
 
-        let moved = root.join("moved-cache");
-        std::fs::rename(&cache, &moved).expect("move cache level");
-        std::os::unix::fs::symlink(&moved, &cache).expect("plant level link");
-        let level_refused = WrapperScan::over_package(&root).err();
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert!(regular, "a cache of regular bindings scans");
-        for (what, refused) in [
-            ("a linked binding", file_refused),
-            ("a linked cache directory", dir_refused),
-            ("a linked cache level", level_refused),
-        ] {
-            assert!(
-                matches!(
-                    refused,
-                    Some(CliError::SourceRefused {
-                        reason: crate::io_bounded::SourceRefusal::Symlink,
-                        ..
-                    })
-                ),
-                "{what} is refused as a symlink, got: {refused:?}"
-            );
-        }
+    /// A declared axis the probe never demands is rejected when the captured
+    /// wrapper Rust does not reach it.
+    #[test]
+    fn captured_bindings_that_reach_nothing_leave_an_unused_axis_rejected() {
+        let declared = set(&[Capability::Network]);
+        let runner = scripted(JailOutcome::Clean, &[("network", JailOutcome::Clean)]);
+        let captured = WrapperScan::over_bindings(Some("pub fn f() {}\n"));
+        let r = reconcile_native(&declared, &runner, &captured, &profile())
+            .expect_err("an unused declared axis must reject");
+        assert!(r.message.contains("over-broad"), "{}", r.message);
     }
 
     #[cfg(any(

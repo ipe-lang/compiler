@@ -6,9 +6,10 @@
 //! over the one `PackageSnapshot` the gate captured. A working-tree reader
 //! called beside it would judge bytes the snapshot never saw, so a file swapped
 //! mid-gate could change one verdict and not another. This scan parses the
-//! non-test items of `src/audit.rs` and `src/publish.rs`, and the admission
-//! functions of `src/driver/commands_pkg.rs`, and refuses any mention of a
-//! working-tree reader, macro bodies included. Each exempt function is named
+//! non-test items of `src/audit.rs`, `src/audit_native.rs` and
+//! `src/publish.rs`, and the admission functions of
+//! `src/driver/commands_pkg.rs`, and refuses any mention of a working-tree
+//! reader, macro bodies included. Each exempt function is named
 //! with the reason it certifies nothing. The capture itself is pinned too: each
 //! capture or tree walk may appear only at its one sanctioned site, once, so a
 //! second capture judged beside the first is refused like any other re-read.
@@ -38,6 +39,11 @@ const BANNED: &[&str] = &[
     "scan_foreign_defines",
     "read_source_tree",
     "read_beneath",
+    "refuse_sidecar_rust_ffi",
+    "project_rust_ffi",
+    "prepare_ffi",
+    "load_catalog",
+    "open_cache",
 ];
 
 /// The captures and tree walks of the package, each with the one function it
@@ -66,6 +72,10 @@ const CAPTURE_NAMES: &[&str] = &[
 /// non-UTF-8 path names another directory.
 const ADMISSION_BANNED: &[&str] = &["run_audit_as", "to_string_lossy"];
 
+/// Identifiers refused only in the native tier: it judges the wrapper Rust
+/// derived from the snapshot, so it names no on-disk FFI cache.
+const NATIVE_BANNED: &[&str] = &["FFI_CACHE_COMPONENTS", "FFI_CACHE_REL"];
+
 /// The captured snapshot's type: a second name for it would hide a capture
 /// from [`CAPTURES`], so an alias of it is refused.
 const SNAPSHOT: &str = "PackageSnapshot";
@@ -79,16 +89,10 @@ fn names_snapshot(ty: &syn::Type) -> bool {
 const BANNED_READS: &[&str] = &["PackageSourceSet", "Lockfile"];
 
 /// Functions that may read the working tree, each with why it certifies nothing.
-const EXEMPT: &[(&str, &str)] = &[
-    (
-        "disclose_package",
-        "`ipe doc`'s disclosure: a documentation surface that admits nothing",
-    ),
-    (
-        "regenerate_ffi_bindings",
-        "writes the generated FFI bindings the build then reads from the snapshot's set",
-    ),
-];
+const EXEMPT: &[(&str, &str)] = &[(
+    "disclose_package",
+    "`ipe doc`'s disclosure: a documentation surface that admits nothing",
+)];
 
 /// Whether `meta` holds only under `cfg(test)`.
 fn test_only(meta: &Meta) -> bool {
@@ -415,6 +419,12 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             &["run_audit_over", "capture_package", "disclose_package"][..],
             &[][..],
         ),
+        (
+            "audit_native.rs",
+            Scope::Whole,
+            &["native_tier2", "over_bindings"][..],
+            NATIVE_BANNED,
+        ),
         ("publish.rs", Scope::Whole, &["run_publish"][..], &[][..]),
         (
             "driver/commands_pkg.rs",
@@ -468,6 +478,10 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         "fn run_audit_over() { crate::resolve::verify_lockfile_hashes(root); }\n",
         "fn run_audit_over() { crate::driver::read_package_modules(m); }\n",
         "fn run_audit_over() { crate::driver::build_project_into(m); }\n",
+        "fn run_audit_over() { crate::ffi::refuse_sidecar_rust_ffi(root); }\n",
+        "fn run_audit_over() { crate::ffi::prepare_ffi(&mut s, Some(m)); }\n",
+        "fn run_audit_over() { crate::ffi::load_catalog(c, f, root); }\n",
+        "fn regenerate_ffi_bindings() { crate::ffi::project_rust_ffi(root); }\nfn run_audit_over() {}\n",
         "fn run_audit_over() { capture_package(p); }\n",
         "fn run_audit_over() { let _ = vec![PackageSnapshot::capture(root)]; }\n",
         "fn run_audit_over() { Sha256Hex::of_tree_within(root, c); }\n",
@@ -515,6 +529,17 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         let found = scan_banning(source, Scope::Only(ADMISSION), ADMISSION_BANNED)?;
         assert!(
             !refusals(&found, &["audit_version"]).is_empty(),
+            "refused:\n{source}"
+        );
+    }
+    for source in [
+        "fn over_bindings() { open_project_dir(role, root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS); }\n",
+        "fn over_bindings() { let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL); }\n",
+        "fn over_bindings() { crate::ffi::read_source_tree(role, cache, at, select, cap, rule); }\n",
+    ] {
+        let found = scan_banning(source, Scope::Whole, NATIVE_BANNED)?;
+        assert!(
+            !refusals(&found, &["over_bindings"]).is_empty(),
             "refused:\n{source}"
         );
     }
