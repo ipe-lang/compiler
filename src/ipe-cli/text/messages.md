@@ -3419,6 +3419,10 @@ ipe {current} → {latest} available
 
 Upgrade now? [Y/n]
 
+## upgrade-needs-yes
+
+ipe upgrade: no terminal to ask on, so nothing was installed; pass `--yes` to run the installer without a prompt
+
 ## upgrade-agents-alone
 
 `--agents` upgrades only this project's guide; it does not combine with `{flag}`

@@ -1370,6 +1370,8 @@ messages! {
     upgrade_available(current, latest) = "upgrade-available";
     /// `ipe upgrade`'s confirmation prompt.
     upgrade_confirm = "upgrade-confirm";
+    /// `ipe upgrade` without `--yes` and without a terminal to ask on.
+    upgrade_needs_yes = "upgrade-needs-yes";
     /// `ipe upgrade --agents` given a flag of the binary upgrade.
     upgrade_agents_alone(flag) = "upgrade-agents-alone";
     /// `ipe upgrade --agents`'s question before replacing a hand-edited guide.
