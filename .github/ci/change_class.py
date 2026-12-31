@@ -97,6 +97,8 @@ SCOPES: dict[str, tuple[str, ...]] = {
         REFERENCE_DOCS + "**",
         "src/compiler/canon/**",
         "src/compiler/ffi/**",
+        # The `clippy.toml` reader the sandbox config test includes by path.
+        "src/compiler/db/tests/support/clippy_config.rs",
         "src/compiler/fs_open/**",
         "src/compiler/sandbox/**",
         "src/compiler/types/**",
