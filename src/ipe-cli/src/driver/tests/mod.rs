@@ -1090,6 +1090,22 @@ fn typo_suggests_grouped_verb() {
 }
 
 #[test]
+fn another_toolchains_word_suggests_the_command_that_does_it() {
+    for (word, command) in [
+        ("new", "init"),
+        ("format", "fmt"),
+        ("install", "add"),
+        ("uninstall", "remove"),
+        ("publish", "package publish"),
+    ] {
+        assert_eq!(nearest_command(word), Some(command), "{word}");
+        let first = command.split(' ').next().unwrap_or(command);
+        assert!(crate::help::is_command(first), "{command}");
+        assert!(!crate::help::is_command(word), "{word} is a real command");
+    }
+}
+
+#[test]
 fn far_token_suggests_nothing() {
     assert_eq!(nearest_command("definitely-not-a-command"), None);
     assert_eq!(nearest_command("zq"), None);
