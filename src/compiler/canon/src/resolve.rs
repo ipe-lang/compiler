@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
+use ipe_diagnostics::nesting::{TYPE_DEPTH_LIMIT, TYPE_LEVELS_PER_ARROW};
 use ipe_diagnostics::suggest::{Cap, Hit, Policy, Query, Shape, Spelling, Threshold, rank};
 use ipe_diagnostics::{
     AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
@@ -4658,6 +4659,17 @@ fn call_expr(f: canon::Expr, args: Vec<canon::Expr>, span: Span) -> canon::Expr 
     Located::new(span, canon::Expr_::Call(Box::new(f), args))
 }
 
+/// Whether the constructor of a record of `fields` fields is deeper than
+/// [`TYPE_DEPTH_LIMIT`] whatever its field types: one arrow per field, plus the
+/// record itself.
+fn record_ctor_exceeds_type_depth(fields: usize) -> bool {
+    u16::try_from(fields)
+        .unwrap_or(u16::MAX)
+        .saturating_mul(TYPE_LEVELS_PER_ARROW)
+        .saturating_add(1)
+        > TYPE_DEPTH_LIMIT
+}
+
 #[allow(clippy::too_many_arguments)] // qualifier paths threaded through the resolution context
 fn synthesize_record_alias_ctors(
     m: &src::Module,
@@ -4749,6 +4761,13 @@ fn synthesize_record_alias_ctors(
             .iter()
             .any(|(_, t)| field_type_nonderivable(interner, t))
         {
+            continue;
+        }
+
+        // Width gate: a constructor is one arrow per field over the record, so
+        // past the type-depth ceiling it can never be typed. Declining keeps the
+        // alias usable as a type at any width.
+        if record_ctor_exceeds_type_depth(can_fields.len()) {
             continue;
         }
 

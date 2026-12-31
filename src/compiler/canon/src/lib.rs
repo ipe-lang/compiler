@@ -3504,6 +3504,30 @@ mod tests {
     }
 
     #[test]
+    fn record_alias_past_the_depth_ceiling_has_no_ctor() {
+        // 63 fields: the constructor is exactly as deep as the ceiling. One
+        // field more and it could never be typed, so none is synthesised.
+        for (width, has_ctor) in [(63_usize, true), (64, false), (65, false)] {
+            let fields = (0..width)
+                .map(|k| format!("f{k} : Int"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let src = format!(
+                "module Main exposing (main)\ntype alias Wide =\n    {{ {fields} }}\n\nmain = 0\n"
+            );
+            let mut i = Interner::new();
+            let m = canon_ok(&mut i, &src);
+            assert!(m.is_some(), "{width} fields: module must canonicalise");
+            let Some(m) = m else { return };
+            assert_eq!(
+                find_def(&m, &i, "Wide").is_some(),
+                has_ctor,
+                "{width} fields"
+            );
+        }
+    }
+
+    #[test]
     fn nested_function_in_derive_carrier_has_no_ctor() {
         // SEAL FIX. A field whose function is NESTED inside a derive carrier
         // — `List (Int -> Bool)` (head `Con "List"`, not `Lambda`) — was MISSED by
