@@ -104,18 +104,27 @@ mod tests {
         }
     }
 
-    /// The `ipe doc` help names every command that fetches a missing package.
+    /// Every page that lists the commands fetching a missing package names
+    /// each of them.
     #[test]
-    fn the_doc_help_names_every_fetching_command() {
-        let help = include_str!("../../help/doc.md");
-        let mut next = Some(FetchingCommand::DevBuild);
-        while let Some(command) = next {
-            let (spelling, after) = spelled(command);
-            assert!(
-                help.contains(&format!("`{spelling}`")),
-                "help/doc.md does not name `{spelling}`"
-            );
-            next = after;
+    fn the_fetch_lists_name_every_fetching_command() {
+        let pages = [
+            ("help/doc.md", include_str!("../../help/doc.md")),
+            (
+                "docs/guide/publishing.md",
+                include_str!("../../../../docs/guide/publishing.md"),
+            ),
+        ];
+        for (page, text) in pages {
+            let mut next = Some(FetchingCommand::DevBuild);
+            while let Some(command) = next {
+                let (spelling, after) = spelled(command);
+                assert!(
+                    text.contains(&format!("`{spelling}`")),
+                    "{page} does not name `{spelling}`"
+                );
+                next = after;
+            }
         }
     }
 

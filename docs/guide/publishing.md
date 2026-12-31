@@ -270,10 +270,11 @@ byte of it, writes the requirement into the `dependencies` list of `package.ipe`
 and the exact revisions into `ipe.lock`, and prints the capabilities of each package
 it newly pins. Commit both files: a fresh clone then resolves the same code.
 
-`ipe type-check`, `ipe test`, `ipe dev build` and `ipe release build` fetch a
-locked tree into `.ipe/packages` when it is missing, verify it against
-`ipe.lock`, and compile your project against the library's exposed modules. A
-cached tree that no longer matches the lock is refused.
+`ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`,
+`ipe release build` and `ipe release run` fetch a locked tree into
+`.ipe/packages` when it is missing (`ipe verify` does too, through its steps),
+verify it against `ipe.lock`, and compile your project against the library's
+exposed modules. A cached tree that no longer matches the lock is refused.
 
 **You grant what a library reaches for, at release.** `ipe release` refuses until
 your own `capabilities` record says yes to each of these, wherever the code that
