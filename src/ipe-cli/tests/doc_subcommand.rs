@@ -97,6 +97,26 @@ fn fence_info_never_printed() {
     );
 }
 
+/// Generating the site says how to read the documentation from the terminal,
+/// and every exact lookup it names opens.
+#[test]
+fn generate_says_where_to_start_reading() -> io::Result<()> {
+    let pkg = documented_package("generate_hint")?;
+    let out = pkg.join("out");
+    let (ok, stdout, stderr) = run(&["doc", as_str(&pkg), "--out", as_str(&out)]);
+    assert!(ok, "generate must succeed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("ipe doc <word>"), "{stdout}");
+    for term in ["guide:getting-started", "Ipe.List", "list"] {
+        assert!(
+            stdout.contains(&format!("ipe doc {term}")),
+            "the output names `ipe doc {term}`:\n{stdout}"
+        );
+        let (ok, _page, stderr) = run_in(&pkg, &["doc", term, "--plain"]);
+        assert!(ok, "`ipe doc {term}` opens:\n{stderr}");
+    }
+    Ok(())
+}
+
 #[test]
 fn generate_writes_docs_json_and_markdown() -> io::Result<()> {
     let pkg = documented_package("generate")?;
