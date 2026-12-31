@@ -2340,7 +2340,7 @@ messages! {
     /// `ipe add` was given a malformed version requirement.
     pkg_invalid_requirement(requirement, detail) = "pkg-invalid-requirement";
     /// The usage line of `ipe add` / `ipe remove`.
-    pkg_usage(command) = "pkg-usage";
+    pkg_usage(command, argument) = "pkg-usage";
     /// `ipe package publish`'s `--fork` is not a GitHub account.
     publish_fork_not_login(raw, refusal) = "publish-fork-not-login";
     /// `ipe package publish`'s `--index` is not an `owner/name` repository.

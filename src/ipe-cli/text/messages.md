@@ -2997,7 +2997,7 @@ ipe add: `{requirement}` is not a valid version requirement: {detail}
 
 ## pkg-usage
 
-usage: ipe {command} <package>[@<version>]
+usage: ipe {command} {argument}
 
 ## publish-fork-not-login
 
