@@ -61,9 +61,9 @@ pub use ty::{
 };
 
 use constrain::{
-    Builder, CallbackResultCheck, FieldAccess, RecordUpdate, RouteWitnessCheck, RoutedWebCheck,
-    SchemeApp, SuperVar, measure_type_depth, promote_untyped_boundaries, reify_scheme, zonk,
-    zonk_emitted, zonk_reported,
+    Builder, CallbackResultCheck, FieldAccess, FormHandlerCheck, RecordUpdate, RouteWitnessCheck,
+    RoutedWebCheck, SchemeApp, SuperVar, measure_type_depth, promote_untyped_boundaries,
+    reachable_flex_roots, reify_scheme, zonk, zonk_emitted, zonk_reported,
 };
 use solve::solve_attributed;
 use ty::{Content, Duty, DutyOrigin, FlatType};
@@ -795,7 +795,25 @@ fn infer_core(
     // freshly-instantiated (not the stale program-wide-shared) structure to
     // resolve correctly. See
     // `docs/adr/0001-language-semantics-and-types.md`.
-    let untyped_schemes = promote_untyped_boundaries(&mut uf, budget, interner, &generated)?;
+    // Tie every `onSubmit` handler whose shape the main solve settled BEFORE
+    // generalization, so the tie is part of each untyped scheme. A handler only
+    // the deferred passes can settle stays pending and is tied after them.
+    let awaiting = deferred_result_roots(&mut uf, budget, &generated)?;
+    let pending_form_handlers = settle_form_handlers(
+        &mut uf,
+        budget,
+        interner,
+        &generated.form_handler_checks.iter().collect::<Vec<_>>(),
+        &awaiting,
+    )?;
+
+    let untyped_schemes = promote_untyped_boundaries(
+        &mut uf,
+        budget,
+        interner,
+        &generated,
+        &pending_form_handlers,
+    )?;
 
     // Discharge deferred field accesses and record updates in a joint fixpoint.
     // These two passes must interleave because a record update can pin the
@@ -830,6 +848,15 @@ fn infer_core(
         &builtin_field_tables,
         &generated.field_accesses,
         &generated.record_updates,
+    )?;
+
+    // Every `onSubmit` handler the deferred passes settled.
+    settle_form_handlers(
+        &mut uf,
+        budget,
+        interner,
+        &pending_form_handlers,
+        &std::collections::BTreeSet::new(),
     )?;
 
     // Per-route page witnesses: each `Web.route pattern ctor`
@@ -4263,6 +4290,88 @@ fn resolve_route_witness_checks(
         )?;
     }
     Ok(())
+}
+
+/// The variables a deferred field access or record update can still settle.
+fn deferred_result_roots(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    generated: &constrain::Generated,
+) -> Result<std::collections::BTreeSet<VarId>, InferError> {
+    let accesses = generated
+        .field_accesses
+        .iter()
+        .flat_map(|fa| [(fa.record, &fa.home), (fa.result, &fa.home)]);
+    let updates = generated.record_updates.iter().flat_map(|ru| {
+        std::iter::once(ru.record)
+            .chain(ru.fields.iter().map(|&(_, value)| value))
+            .map(|var| (var, &ru.home))
+    });
+    let mut roots = std::collections::BTreeSet::new();
+    for (var, home) in accesses.chain(updates) {
+        let reachable =
+            reachable_flex_roots(uf, budget, var).map_err(|d| InferError::sited(d, home))?;
+        roots.extend(reachable);
+    }
+    Ok(roots)
+}
+
+/// Tie each `Events.onSubmit` handler to its attribute's message type.
+///
+/// A handler solved to `T -> r` is a decoder, so `r` is the message; any other
+/// handler is the message itself. Lowering reads the same split. Decoders are
+/// tied first, so no open handler is taken as a message while another check can
+/// still make it a function. A handler in `awaiting` is returned untied.
+///
+/// A mismatch is IPE-T0001 at the `onSubmit` reference.
+fn settle_form_handlers<'c>(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    interner: &Interner,
+    checks: &[&'c FormHandlerCheck],
+    awaiting: &std::collections::BTreeSet<VarId>,
+) -> Result<Vec<&'c FormHandlerCheck>, InferError> {
+    let mut open = Vec::new();
+    for &check in checks {
+        let root = uf.find(check.handler_var).map_err(InferError::unsited)?;
+        if let Content::Structure(FlatType::Fun(_, ret)) =
+            uf.content(root).map_err(InferError::unsited)?
+        {
+            unify_at(
+                uf,
+                budget,
+                interner,
+                &check.home,
+                check.span,
+                ret,
+                check.msg_var,
+            )?;
+        } else {
+            open.push(check);
+        }
+    }
+    let mut pending = Vec::new();
+    for check in open {
+        let root = uf.find(check.handler_var).map_err(InferError::unsited)?;
+        if awaiting.contains(&root) {
+            pending.push(check);
+            continue;
+        }
+        let tied = match uf.content(root).map_err(InferError::unsited)? {
+            Content::Structure(FlatType::Fun(_, ret)) => ret,
+            _ => root,
+        };
+        unify_at(
+            uf,
+            budget,
+            interner,
+            &check.home,
+            check.span,
+            tied,
+            check.msg_var,
+        )?;
+    }
+    Ok(pending)
 }
 
 /// For routed `Web.tea` calls: if the settled Model type has a `page` field,

@@ -3871,6 +3871,26 @@ fn effect_illtyped_event_handler() {
     assert_rejected("effect_illtyped_event", &src, "IPE-T0001");
 }
 
+/// `Ipe.Html.Events.onSubmit` must build the view's own message type, whether
+/// the handler is a fixed value or a payload decoder.
+#[test]
+fn effect_onsubmit_handler_of_another_msg_type() {
+    for (name, handler) in [
+        ("effect_onsubmit_fixed", "\"x\""),
+        ("effect_onsubmit_decoder", "(\\name -> name)"),
+    ] {
+        let src = format!(
+            "{HEAD}import Ipe.Html as Html\n\
+             import Ipe.Html.Events as Event\n\
+             type Msg = Saved\n\
+             view : Html.Html Msg\n\
+             view =\n    Html.form [ Event.onSubmit {handler} ] []\n\
+             main = 1\n"
+        );
+        assert_rejected(name, &src, "IPE-T0001");
+    }
+}
+
 /// A `Secret` concatenated with `++` into a plain `String` — `Secret` does not
 /// satisfy the append obligation, so the accidental-leak path is a compile-time
 /// type mismatch, never a silent stringification of a secret.

@@ -191,6 +191,8 @@ pub struct Builder<'a> {
     /// Deferred per-route page-witness checks (one per `Web.route` reference),
     /// resolved after the main solve, BEFORE the routed-Web.tea checks.
     pub route_witness_checks: Vec<RouteWitnessCheck>,
+    /// Deferred `Events.onSubmit` handler checks, one per reference.
+    pub form_handler_checks: Vec<FormHandlerCheck>,
     /// Body result var of every typed top-level binding whose RETURN annotation
     /// is the bare wildcard `any`. Keyed by `(home_module_path, bare_name)`.
     /// A wildcard `any` return severs the body's settled type from every use
@@ -515,6 +517,23 @@ pub struct RouteWitnessCheck {
     pub home: ModuleHome,
 }
 
+/// A deferred handler check for a raw-shaped Html event (`Events.onSubmit`).
+///
+/// `Events.onSubmit : b -> Html.Attribute msg` accepts a decoder `T -> msg`
+/// or a fixed `msg`. The handler is tied to `msg` by whichever of the two its
+/// solved type is, the same split lowering reads, so a handler building another
+/// message type is refused here rather than at `cargo build`.
+pub struct FormHandlerCheck {
+    /// The handler argument's variable.
+    pub handler_var: VarId,
+    /// The message variable of the built attribute.
+    pub msg_var: VarId,
+    /// The kernel reference.
+    pub span: Span,
+    /// The module owning `span`.
+    pub home: ModuleHome,
+}
+
 /// A super-type obligation minted for an operator or kernel variable.
 pub struct SuperVar {
     /// The obligated variable.
@@ -585,6 +604,8 @@ pub struct Generated {
     /// Deferred per-route page-witness checks, resolved after the main solve
     /// (before `routed_web_checks`).
     pub route_witness_checks: Vec<RouteWitnessCheck>,
+    /// Deferred `Events.onSubmit` handler checks.
+    pub form_handler_checks: Vec<FormHandlerCheck>,
     pub typed_rigids: Vec<PolyVarEntry>,
     pub scheme_apps: Vec<SchemeApp>,
     pub super_vars: Vec<SuperVar>,
