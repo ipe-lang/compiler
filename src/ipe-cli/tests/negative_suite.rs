@@ -6427,6 +6427,10 @@ fn lower_user_generic_task_refused() {
 /// A `WebReq` is not a row: the stringly accessors, reached through a wildcard
 /// `any` helper, would read a misspelt key as `""`. Its typed record fields are
 /// the only way to read it.
+///
+/// The accessor's row argument pins the helper's wildcard to `Dict String
+/// String`, so the use at `WebReq` is a type mismatch; the `IpeRow` bound in
+/// lowering is the second boundary.
 #[test]
 fn lower_web_req_as_unsafe_row_refused() {
     let src = format!(
@@ -6456,5 +6460,20 @@ fn lower_web_req_as_unsafe_row_refused() {
          \x20       , notFound = HomePage\n\
          \x20       }}\n"
     );
-    assert_rejected("web_req_as_unsafe_row", &src, "IPE-L0164");
+    let fixture = write_fixture(&src);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-out")
+        .join("web_req_as_unsafe_row");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, &BuildOptions::default());
+    assert!(
+        matches!(
+            &built,
+            Err(CliError::Pipeline { diag, .. })
+                if diag.code().as_str() == "IPE-T0001" && format!("{diag:?}").contains("WebReq")
+        ),
+        "a `WebReq` passed as a row must be a type mismatch naming it, got {:?}",
+        built.err()
+    );
 }
