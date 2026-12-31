@@ -168,11 +168,7 @@ fn emit_console_inner(
 /// under its `debugger` feature, which `ctx.debugger` selects, so the arity
 /// always matches. The `Model` is read from `view`'s parameter, falling back to
 /// `update`'s second.
-pub(crate) fn session_codec_suffix(
-    ctx: &EmitCtx,
-    update_e: &Expr,
-    view_e: &Expr,
-) -> DResult<String> {
+pub fn session_codec_suffix(ctx: &EmitCtx, update_e: &Expr, view_e: &Expr) -> DResult<String> {
     if !ctx.debugger {
         return Ok(String::new());
     }

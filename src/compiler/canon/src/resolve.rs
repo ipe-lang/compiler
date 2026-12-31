@@ -41,14 +41,14 @@ use ctor_clause::{
 ///
 /// Every resolution point records the occurrence it resolved into `names` as
 /// it resolves it, so the index and the canonical module come from one pass.
-pub(crate) struct ResolveCx<'a> {
+pub struct ResolveCx<'a> {
     /// The build's symbol table.
-    pub(crate) interner: &'a mut Interner,
+    pub interner: &'a mut Interner,
     /// The recorder of every resolved name occurrence.
-    pub(crate) names: &'a mut NameSink,
+    pub names: &'a mut NameSink,
     /// The module's next synthetic span, shared by every rewrite so no two
     /// synthesised nodes of one module take the same span.
-    pub(crate) syn_next: u32,
+    pub syn_next: u32,
 }
 
 /// The most `did you mean` names attached to an unresolved name, so a wall of
@@ -4069,7 +4069,7 @@ fn canonicalise_codec_auto(
 /// byte range placed above `SYN_SPAN_BASE` — beyond any real file's length — so
 /// it cannot alias a source span. One counter per module keeps every rewrite's
 /// spans disjoint.
-pub(crate) struct SynSpan {
+pub struct SynSpan {
     next: u32,
     /// The real call-site span, used only as the location of a fail-closed
     /// diagnostic (synthetic node spans are content-free and point at nothing).
@@ -4082,13 +4082,13 @@ const SYN_SPAN_BASE: u32 = 0xF000_0000;
 
 impl SynSpan {
     /// Continue the module's counter for the rewrite at `call`.
-    pub(crate) const fn resume(next: u32, call: Span) -> Self {
+    pub const fn resume(next: u32, call: Span) -> Self {
         Self { next, diag: call }
     }
 
     /// A fresh unique span. Content-free (`[n, n]`); its only role is to be a
     /// distinct region key.
-    pub(crate) const fn fresh(&mut self) -> Span {
+    pub const fn fresh(&mut self) -> Span {
         let n = self.next;
         // Saturating, so an exhausted range never wraps into source offsets;
         // [`Self::finish`] then refuses the rewrite.
@@ -4102,7 +4102,7 @@ impl SynSpan {
     ///
     /// [`Diagnostic::CompilerBug`] when the synthetic range is exhausted, so a
     /// repeated span never reaches inference.
-    pub(crate) fn finish(&self) -> DResult<u32> {
+    pub fn finish(&self) -> DResult<u32> {
         if self.next == u32::MAX {
             return Err(Diagnostic::CompilerBug {
                 where_: "canon.synthetic_spans",
@@ -6042,11 +6042,7 @@ fn canonicalise_pattern(
 
 /// Canonicalise an expression, resolving every name.
 #[allow(clippy::too_many_lines)] // one arm per source expression form
-pub(crate) fn canonicalise_expr(
-    e: &src::Expr,
-    env: &Env,
-    cx: &mut ResolveCx<'_>,
-) -> DResult<canon::Expr> {
+pub fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
     let span = e.span;
     let node = match &e.value {
         src::Expr_::Int(n) => canon::Expr_::Int(n.value()),
@@ -6225,7 +6221,7 @@ fn canonicalise_fields(
 /// # Errors
 ///
 /// [`NameError::DuplicateValue`] at the second writing of a label.
-pub(crate) fn reject_duplicate_label(
+pub fn reject_duplicate_label(
     seen: &mut BTreeMap<Symbol, Span>,
     name: &Located<Symbol>,
     interner: &Interner,
@@ -6286,7 +6282,7 @@ fn resolve_var(
 /// A value of this module is declared here. An imported one is declared in the
 /// one source module it was imported from; a value two modules bring in, or one
 /// from a kernel module or the ambient prelude, has no single Ipê declaration.
-pub(crate) fn bare_declaring_module<'o>(
+pub fn bare_declaring_module<'o>(
     origin: &'o Origin<ExprTarget>,
     tier: Tier,
     env: &'o Env,
@@ -6312,7 +6308,7 @@ pub(crate) fn bare_declaring_module<'o>(
 }
 
 /// The source module a qualifier spelling resolves into, when it is an Ipê module.
-pub(crate) fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
+pub fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
     env.import_scope
         .qualifier_owner
         .get(&qualifier)
@@ -6328,7 +6324,7 @@ pub(crate) fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option
 /// kernel takes it as the declaration of its alias. A module-level table never
 /// holds a lexical binder, so a [`VarHome::Local`] there carries no site and is
 /// not recorded.
-pub(crate) fn record_value(
+pub fn record_value(
     names: &mut NameSink,
     span: Span,
     name: Symbol,
@@ -6953,7 +6949,7 @@ fn resolve_or_bug<'a>(
 
 /// A binder the compiler wraps around user sub-expressions, with its site.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SiteBinder {
+pub enum SiteBinder {
     /// The parameter of a `>>` or `<<` desugaring over the operator's span.
     Compose(Span),
     /// The record parameter of a derived record codec.
@@ -6994,11 +6990,7 @@ impl SiteBinder {
 /// [`Diagnostic::CompilerBug`] when no free name exists within the bound
 /// the visible bindings imply (unreachable: each taken candidate is a
 /// distinct bound name), or when the interner is full.
-pub(crate) fn mint_site_binder(
-    site: SiteBinder,
-    env: &Env,
-    interner: &mut Interner,
-) -> DResult<Symbol> {
+pub fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
     let taken = |interner: &Interner, name: &str| {
         interner.lookup(name).is_some_and(|sym| {
             env.locals.contains_key(&sym)

@@ -57,7 +57,7 @@ const fn refusal(span: Span, cause: FormFieldsFault) -> Diagnostic {
 /// # Errors
 ///
 /// IPE-N0056 when `name` resolved to `Ipe.Ui.Form.fields`.
-pub(crate) fn reject_value_use(
+pub fn reject_value_use(
     name: Symbol,
     home: &VarHome,
     span: Span,
@@ -107,7 +107,7 @@ fn callee_module(callee: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> Optio
 /// IPE-N0056 unless the call has exactly one non-empty record literal; the
 /// duplicate-field diagnostic for a label written twice; any error of a field
 /// value.
-pub(crate) fn canonicalise_call(
+pub fn canonicalise_call(
     callee: &src::Expr,
     args: &[src::Expr],
     span: Span,
