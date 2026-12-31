@@ -559,14 +559,16 @@ pub struct PlannedMember {
 /// Every member is opened as a build opens it ([`open_index`]: hash,
 /// identity, unpublishable edges, native code, library shape); its pinned
 /// manifest's index dependencies must be exactly the `deps` its registry
-/// entry records (the consumer's boundary over admission's); and every member
-/// module passes [`judge_claims`] against the project's own modules.
+/// entry records (the consumer's boundary over admission's); and every module
+/// of a member and of a `depPath` library `declared` names passes
+/// [`judge_claims`] against the project's own modules, as a build judges them.
 ///
 /// # Errors
 /// Every refusal of [`index_closure`], `planned` standing for the lock;
 /// [`DepRefusalKind::IndexDepsMismatch`] for a member whose manifest declares
-/// other index dependencies than its entry records; every refusal of
-/// [`crate::source_snapshot::own_modules`] and of [`judge_claims`].
+/// other index dependencies than its entry records; every refusal [`resolve`]
+/// makes of a `depPath` library; every refusal of
+/// [`crate::source_snapshot::disk_modules`] and of [`judge_claims`].
 pub fn admit_planned(
     held: &HeldDir,
     declared: &crate::project::DeclaredDeps,
@@ -609,8 +611,18 @@ pub fn admit_planned(
             ))
         }
     })?;
-    let own = crate::source_snapshot::own_modules(held)?;
-    let claims = members.iter().flat_map(|library| {
+    let dirs = crate::source_snapshot::SourceDirs::open(held)?;
+    let libraries = path_libraries(held, dirs.src.as_ref(), dirs.tests.as_ref(), declared)?;
+    let disk = crate::source_snapshot::disk_modules(&dirs, &libraries)?;
+    let path_claims = disk
+        .libraries
+        .iter()
+        .map(|(package, module, path)| ModuleClaim {
+            package,
+            module,
+            path,
+        });
+    let member_claims = members.iter().flat_map(|library| {
         library
             .sources
             .iter()
@@ -620,7 +632,7 @@ pub fn admit_planned(
                 path,
             })
     });
-    judge_claims(&own, claims)?;
+    judge_claims(&disk.own, path_claims.chain(member_claims))?;
     Ok(members)
 }
 
@@ -1077,7 +1089,7 @@ impl DepLibrary {
 /// The directory identities of the project the overlap rules compare against.
 struct OwnIds {
     root: DirId,
-    src: DirId,
+    src: Option<DirId>,
     tests: Option<DirId>,
     /// The project directory and every directory above it.
     ancestry: Vec<DirId>,
@@ -1105,33 +1117,52 @@ struct Opened {
 /// `src/`; [`CliError::Io`] on another failure.
 pub fn resolve(root: &ProjectRoot) -> Result<Vec<DepLibrary>, CliError> {
     let declared = root.manifest().declared();
-    let mut paths: Vec<(&PackageName, &DepPath)> = Vec::with_capacity(declared.len());
-    for (name, dep) in declared {
-        match dep {
-            IpeDep::Path(path) => paths.push((name, path)),
-            // Pinned by `locked_index` and read from the package cache.
-            IpeDep::Index(_) => {}
-            IpeDep::Git { .. } => {
-                return Err(CliError::DependencyNotCompiled {
-                    name: name.clone(),
-                    kind: dep.kind(),
-                });
-            }
-        }
+    if let Some((name, dep)) = declared
+        .iter()
+        .find(|(_, dep)| matches!(dep, IpeDep::Git { .. }))
+    {
+        return Err(CliError::DependencyNotCompiled {
+            name: name.clone(),
+            kind: dep.kind(),
+        });
     }
+    path_libraries(root.held_dir(), Some(root.src()), root.tests(), declared)
+}
+
+/// Open and admit every `depPath` library `declared` names, from the project held at `project`.
+///
+/// `src` and `tests` are the project's held source directories, which no
+/// library may overlap. Index dependencies are read from the package cache,
+/// and a git dependency brings no module.
+///
+/// # Errors
+/// As [`resolve`], the git refusal aside.
+fn path_libraries(
+    project: &HeldDir,
+    src: Option<&HeldDir>,
+    tests: Option<&HeldDir>,
+    declared: &crate::project::DeclaredDeps,
+) -> Result<Vec<DepLibrary>, CliError> {
+    let paths: Vec<(&PackageName, &DepPath)> = declared
+        .iter()
+        .filter_map(|(name, dep)| match dep {
+            IpeDep::Path(path) => Some((name, path)),
+            IpeDep::Index(_) | IpeDep::Git { .. } => None,
+        })
+        .collect();
     let Some(&(first, _)) = paths.first() else {
         return Ok(Vec::new());
     };
     let trust = DepTrust::current(first)?;
     let own = OwnIds {
-        root: root.held_dir().id()?,
-        src: root.src().id()?,
-        tests: root.tests().map(HeldDir::id).transpose()?,
-        ancestry: ancestry(root.held_dir(), first)?,
+        root: project.id()?,
+        src: src.map(HeldDir::id).transpose()?,
+        tests: tests.map(HeldDir::id).transpose()?,
+        ancestry: ancestry(project, first)?,
     };
     let mut opened = Vec::with_capacity(paths.len());
     for (name, path) in paths {
-        opened.push(open(root, &own, name, path, trust)?);
+        opened.push(open(project, &own, name, path, trust)?);
     }
     refuse_overlaps(&own, &opened)?;
     Ok(opened.into_iter().map(|opened| opened.library).collect())
@@ -1139,17 +1170,17 @@ pub fn resolve(root: &ProjectRoot) -> Result<Vec<DepLibrary>, CliError> {
 
 /// Open and admit the library dependency `name` declares at `path`.
 fn open(
-    root: &ProjectRoot,
+    project: &HeldDir,
     own: &OwnIds,
     name: &PackageName,
     path: &DepPath,
     trust: DepTrust,
 ) -> Result<Opened, CliError> {
-    let shown = root.path().join(path.as_str());
+    let shown = project.path().join(path.as_str());
     let mut walked: Option<HeldDir> = None;
     let mut components = path.as_str().split('/').peekable();
     while let Some(component) = components.next() {
-        let from = walked.as_ref().unwrap_or_else(|| root.held_dir());
+        let from = walked.as_ref().unwrap_or(project);
         let next = if component == ".." {
             from.parent()?
                 .ok_or_else(|| refused(name, DepRefusalKind::AboveRoot(shown.clone())))?
@@ -1281,7 +1312,7 @@ fn refuse_overlaps(own: &OwnIds, opened: &[Opened]) -> Result<(), CliError> {
         if dep
             .ancestry
             .iter()
-            .any(|id| *id == own.src || Some(*id) == own.tests)
+            .any(|id| Some(*id) == own.src || Some(*id) == own.tests)
         {
             return Err(overlaps());
         }
