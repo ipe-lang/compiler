@@ -389,6 +389,7 @@ mod tests {
     /// A canary that overruns its wall is a refusal, never a `Failed` exit.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::disallowed_methods)] // a bare sleeper stands in for a hung canary
     fn an_overrunning_canary_is_refused_not_read_as_a_refused_fork() {
         use std::process::{Command, Stdio};
         use std::time::Duration;

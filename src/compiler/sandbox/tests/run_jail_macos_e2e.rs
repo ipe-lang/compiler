@@ -55,6 +55,7 @@ fn which_sandbox_exec() -> Option<std::path::PathBuf> {
 /// launcher contract) — so what this jailed runner confines on the env axis is
 /// exactly what the shipped app runs under. `host` provides the inherited host
 /// environment the scrub filters (the `env` axis's input).
+#[allow(clippy::disallowed_methods)] // drives `sandbox-exec` with the launcher's argv
 fn run_jailed_with_host(
     profile: &SandboxProfile,
     scratch: &Path,
@@ -85,6 +86,7 @@ fn run_jailed(profile: &SandboxProfile, scratch: &Path, script: &str) -> Option<
 }
 
 /// Run the same script unjailed — the control half of the duality.
+#[allow(clippy::disallowed_methods)] // the unjailed control runs a bare child
 fn run_control(script: &str) -> Option<i32> {
     Command::new("sh")
         .arg("-c")
@@ -287,6 +289,7 @@ fn declared_subprocess_spawn_succeeds_under_the_run_jail() {
 const SECRET_PRESENT: &str = "test -n \"${IPE_E2E_SECRET-}\"";
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the unjailed control runs a bare child
 fn a_non_allowlisted_env_var_is_absent_under_the_run_jail_but_present_under_control() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;

@@ -1942,6 +1942,7 @@ mod tests {
     /// A junction `.git` is a name-surrogate reparse point, refused like a link.
     #[cfg(windows)]
     #[test]
+    #[allow(clippy::disallowed_methods)] // `mklink` builds the junction fixture
     fn a_junction_git_entry_refuses() {
         let fixture = fixture("junction");
         let real = fixture.root.join("real.git");
