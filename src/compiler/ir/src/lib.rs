@@ -50,8 +50,8 @@ pub use ir::{
     SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, carrier_is_clone,
     carrier_is_clone_bounded, carrier_leaf, collect_generics, field_read_moves,
     fun_value_arc_promotable, head_alternatives, heads_slice, ir_type_feature_requirement,
-    ir_type_has_effect_carrier, ir_type_is_derivable, ir_type_is_serde, is_dispatch_free,
-    is_irrefutable, refuse_self_clone_lets,
+    ir_type_has_effect_carrier, ir_type_is_copy, ir_type_is_derivable, ir_type_is_serde,
+    is_dispatch_free, is_irrefutable, refuse_self_clone_lets,
 };
 pub use pairing::{PairedChildren, paired_children};
 pub use pretty::{MAX_IR_RENDER_DEPTH, pretty};

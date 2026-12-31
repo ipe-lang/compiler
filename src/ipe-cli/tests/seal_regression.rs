@@ -504,6 +504,42 @@ fn field_read_borrows_its_record_instead_of_cloning_it() {
     assert_accepted("field_read_borrows_record_run", src, "abaab\n");
 }
 
+/// A field whose tuple type is `Copy` is read without a clone, directly and
+/// through a row witness getter; a tuple holding a `String` still clones.
+#[test]
+fn copy_tuple_field_read_is_not_cloned() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        total : ( Int, Int ) -> Int\n\
+        total pair =\n\
+        \x20   case pair of\n\
+        \x20       ( a, b ) ->\n\
+        \x20           a + b\n\
+        second : ( Int, String ) -> String\n\
+        second pair =\n\
+        \x20   case pair of\n\
+        \x20       ( _, s ) ->\n\
+        \x20           s\n\
+        rowTotal : { r | at : ( Int, Int ) } -> Int\n\
+        rowTotal row =\n\
+        \x20   total row.at\n\
+        render : { at : ( Int, Int ), named : ( Int, String ) } -> String\n\
+        render pin =\n\
+        \x20   String.fromInt (total pin.at + rowTotal pin) ++ second pin.named ++ second pin.named\n\
+        main = Io.println (render { at = ( 1, 2 ), named = ( 0, \"x\" ) })\n";
+    let emitted = emit_main_rs("copy_tuple_field_read", src);
+    assert!(
+        !emitted.contains(".at.clone()") && !emitted.contains(".ipe_at().clone()"),
+        "a `Copy` tuple field must be copied, not cloned. Emitted:\n{emitted}"
+    );
+    assert!(
+        emitted.contains(".named.clone()"),
+        "a tuple field holding a `String` must still clone. Emitted:\n{emitted}"
+    );
+    assert_accepted("copy_tuple_field_read_run", src, "6xx\n");
+}
+
 /// A nested string-literal pattern is matched through a borrowing slot, so a
 /// scrutinee that cannot be cloned stays whole for the match that follows.
 #[test]

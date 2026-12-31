@@ -26,7 +26,7 @@ use super::signature_bounds::generics_are_clone;
 //
 // Classifies an `IrType` for the capture-clone rewrite that makes closures
 // `Fn` (not `FnOnce`). Rules:
-//   CopyLeaf  — scalar types that are `Copy`; reads are bare moves (copies).
+//   CopyLeaf  — types `ipe_ir::ir_type_is_copy` accepts; reads are copies.
 //   CloneOk   — types that derive `Clone` in the runtime; reads inside closures
 //               must use `{name}.clone()` so the closure is re-callable.
 //   NonClone  — types that do NOT implement `Clone` (functions, tasks, decoders,
@@ -100,25 +100,12 @@ fn payload_leaf_is_nonclone(env: CloneEnv<'_>, t: &IrType) -> bool {
 }
 
 pub(super) fn clone_class(env: CloneEnv<'_>, t: &IrType) -> CloneClass {
+    if ipe_ir::ir_type_is_copy(t) {
+        return CloneClass::CopyLeaf;
+    }
     match t {
-        // Scalars — primitive Copy types.
-        // `Decimal` is `#[derive(Copy)]` — treat as CopyLeaf.
-        // StreamWriter is `#[derive(Clone, Copy)]` — an i64 id wrapper
-        // (server_stream.rs:38). Bare capture is sound.
-        // `WsHandle` is `#[derive(Clone, Copy)]` — an i64 id wrapper.
-        IrType::Int
-        | IrType::Float
-        | IrType::Bool
-        | IrType::Char
-        | IrType::Unit
-        | IrType::BackoffStrategy
-        | IrType::Order
-        | IrType::HttpMethod
-        | IrType::Decimal
-        | IrType::ErrorKind
-        | IrType::StreamWriter
-        | IrType::WebSocketServer => CloneClass::CopyLeaf,
-        // Runtime-verified Clone types.
+        // Runtime-verified Clone types. The `Copy` scalars are answered above;
+        // listed here, they would only ever over-clone.
         // Str(String), Bytes(Vec<u8>), Json(serde_json::Value), Db(Arc-backed),
         // UiPlain (element.rs derives Clone), WebReq (req.rs derives Clone).
         // Error: IpeError derives Clone (not Copy — carries a heap `String`).
@@ -137,7 +124,19 @@ pub(super) fn clone_class(env: CloneEnv<'_>, t: &IrType) -> CloneClass {
         // ServerRoute (server.rs:136), HttpRequest (http_client.rs:64) all
         // `#[derive(Clone, …)]`.
         // `WsServerCfg` holds Arc<dyn Fn> callbacks — Clone via Arc.
-        IrType::Str
+        IrType::Int
+        | IrType::Float
+        | IrType::Bool
+        | IrType::Char
+        | IrType::Unit
+        | IrType::BackoffStrategy
+        | IrType::Order
+        | IrType::HttpMethod
+        | IrType::Decimal
+        | IrType::ErrorKind
+        | IrType::StreamWriter
+        | IrType::WebSocketServer
+        | IrType::Str
         | IrType::Bytes
         | IrType::Json
         | IrType::Db

@@ -8,12 +8,12 @@ use super::{
     emit_process_run_with_call, emit_record, emit_server_call, emit_shared_lambda,
     emit_task_loop_call, emit_task_retry_call, emit_tea_call, emit_ui_call, emit_ui_template,
     emit_update, float_literal, free_vars, indent_of, infix, inlined_let_body, int_literal,
-    ir_type_is_definitely_copy, nesting_refusal, once_closure_bug, render_type, rust_str_lit,
-    swapped_container_clone_rewrite,
+    nesting_refusal, once_closure_bug, render_type, rust_str_lit, swapped_container_clone_rewrite,
 };
 use crate::EmitCtx;
 use crate::runtime_items::RuntimeItem;
 use ipe_intern::rust_char_lit;
+use ipe_ir::ir_type_is_copy;
 use ipe_ir::once_closure::{ClosureSite, admitted_once_parts};
 
 /// The base of a field read that leaves the field in place: a place expression.
@@ -766,14 +766,14 @@ pub fn emit_expr_at(
                     });
                 }
                 let getter = crate::naming::field_witness_getter_name(ctx.resolve_ident(*field)?);
-                if ir_type_is_definitely_copy(field_ty) {
+                if ir_type_is_copy(field_ty) {
                     // The getter borrows; a `Copy` field is copied out by deref.
                     return Ok(format!("*({base}).{getter}()"));
                 }
                 return Ok(format!("({base}).{getter}().clone()"));
             }
             let field = ctx.emit_member_ident(*field)?;
-            if moves || ir_type_is_definitely_copy(field_ty) {
+            if moves || ir_type_is_copy(field_ty) {
                 Ok(format!("({base}).{field}"))
             } else {
                 Ok(format!("({base}).{field}.clone()"))

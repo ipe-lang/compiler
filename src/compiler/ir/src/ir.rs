@@ -2866,6 +2866,108 @@ pub fn carrier_leaf(ty: &IrType) -> CarrierLeaf<'_> {
     }
 }
 
+/// Is the emitted Rust type of `ty` unconditionally `Copy`?
+///
+/// The one `Copy` fact: the lowerer's clone classifier and the backend's
+/// field-read emission both read it. `true` for a non-`Copy` type drops a needed
+/// `.clone()` (E0382 after `ipe` accepts), so the `true` set is exactly the
+/// leaves whose runtime type derives `Copy`, plus a tuple of such parts. Every
+/// named composite is `false`, and so is a type variable, whose emitted bound is
+/// `Clone` only.
+#[must_use]
+pub fn ir_type_is_copy(ty: &IrType) -> bool {
+    match ty {
+        IrType::Int
+        | IrType::Float
+        | IrType::Bool
+        | IrType::Char
+        | IrType::Unit
+        | IrType::BackoffStrategy
+        | IrType::Order
+        | IrType::HttpMethod
+        | IrType::Decimal
+        | IrType::ErrorKind
+        | IrType::StreamWriter
+        | IrType::WebSocketServer => true,
+        IrType::Tuple(parts) => parts.iter().all(ir_type_is_copy),
+        IrType::Str
+        | IrType::Bytes
+        | IrType::Json
+        | IrType::Db
+        | IrType::UiPlain(_)
+        | IrType::WebReq
+        | IrType::SessionHandle
+        | IrType::CustomElement { .. }
+        | IrType::Error
+        | IrType::ErrorDetails
+        | IrType::ErrorInfo
+        | IrType::PanicInfo
+        | IrType::TypeInfo
+        | IrType::SqlFragment
+        | IrType::Secret
+        | IrType::Path
+        | IrType::Url
+        | IrType::UrlRelative
+        | IrType::Dsn
+        | IrType::DbLocation
+        | IrType::Connection
+        | IrType::ConnReadOnly
+        | IrType::ConnReadWrite
+        | IrType::Setting
+        | IrType::ShapeWeb
+        | IrType::ShapeWebView
+        | IrType::ShapeTerminal
+        | IrType::ServerRequest
+        | IrType::ServerResponse
+        | IrType::ServerRoute
+        | IrType::ServerCookie
+        | IrType::HttpRequest
+        | IrType::Regex
+        | IrType::WebSocketServerCfg
+        | IrType::ProcessRunWithCfg
+        | IrType::ProcessRunInPtyCfg
+        | IrType::CacheCfg
+        | IrType::WebSocketClientCfg
+        | IrType::CacheStats
+        | IrType::CsvDoc
+        | IrType::EmailMessage
+        | IrType::EmailAttachment
+        | IrType::EmailSesConfig
+        | IrType::EmailSmtpConfig
+        | IrType::EmailProvider
+        | IrType::CryptoKey
+        | IrType::CryptoMac
+        | IrType::CryptoDigest
+        | IrType::EmailAddress
+        | IrType::Locale
+        | IrType::Principal
+        | IrType::AuthConfig
+        | IrType::TokenSource
+        | IrType::SharedFun(_, _)
+        | IrType::Decoder(_)
+        | IrType::Fun(_, _)
+        | IrType::FnOnceChain(_, _)
+        | IrType::Task(_)
+        | IrType::Cmd(_)
+        | IrType::Sub(_)
+        | IrType::Generic(_)
+        | IrType::RowGeneric(_)
+        | IrType::WebApp
+        | IrType::TuiApp
+        | IrType::CliApp
+        | IrType::WorkerApp
+        | IrType::Maybe(_)
+        | IrType::List(_)
+        | IrType::Set(_)
+        | IrType::Result(_, _)
+        | IrType::Dict(_, _)
+        | IrType::Record(_)
+        | IrType::Enum { .. }
+        | IrType::Ui { .. }
+        | IrType::WebRoute(_) => false,
+    }
+}
+
 /// A type's own `Clone` verdict under [`carrier_leaf`], before any carried element is consulted.
 #[derive(Clone, Copy, Debug)]
 pub enum CarrierLeaf<'a> {
@@ -6865,5 +6967,36 @@ mod capture_clone_tests {
         );
         assert!(text.contains("CaptureClones b, a"), "{text}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod copy_fact_tests {
+    use super::{IrType, ir_type_is_copy};
+
+    /// A tuple is `Copy` iff every part is; no named composite is, even over
+    /// `Copy` parts, and no heap-backed leaf is.
+    #[test]
+    fn copy_holds_for_scalar_tuples_only() {
+        assert!(ir_type_is_copy(&IrType::Int));
+        assert!(ir_type_is_copy(&IrType::Tuple(vec![])));
+        assert!(ir_type_is_copy(&IrType::Tuple(vec![
+            IrType::Bool,
+            IrType::Tuple(vec![IrType::Char, IrType::Decimal]),
+        ])));
+        for refused in [
+            IrType::Str,
+            IrType::Tuple(vec![IrType::Int, IrType::Str]),
+            IrType::Tuple(vec![
+                IrType::Int,
+                IrType::Tuple(vec![IrType::List(Box::new(IrType::Int))]),
+            ]),
+            IrType::List(Box::new(IrType::Int)),
+            IrType::Maybe(Box::new(IrType::Int)),
+            IrType::Result(Box::new(IrType::Int), Box::new(IrType::Int)),
+            IrType::Task(Box::new(IrType::Int)),
+        ] {
+            assert!(!ir_type_is_copy(&refused), "{refused:?} must not be Copy");
+        }
     }
 }
