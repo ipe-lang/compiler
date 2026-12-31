@@ -263,6 +263,111 @@ fn icon_refusal(raw: &str, refusal: &PwaIconRefusal) -> text::Message {
     }
 }
 
+/// One field of the top-level `package` record.
+#[derive(Clone, Copy)]
+enum PackageField {
+    /// `name`: the package name.
+    Name,
+    /// `version`: the semver version.
+    Version,
+    /// `sourceRoot`: the source root; only `src` is accepted.
+    SourceRoot,
+    /// `icon`: the application icon path.
+    Icon,
+    /// `dependencies`: the Ipê packages depended on.
+    Dependencies,
+    /// `rustDependencies`: the crates.io crates bound.
+    RustDependencies,
+    /// `capabilities`: the capability record.
+    Capabilities,
+    /// `exposedModules`: the modules a library exposes.
+    ExposedModules,
+    /// `programs`: the extra entry programs.
+    Programs,
+    /// `wasm`: the wasm client setting.
+    Wasm,
+    /// `wrapper`: the local Rust-crate wrapper.
+    Wrapper,
+    /// `build`: the build settings.
+    Build,
+    /// `delivery`: the per-host delivery settings.
+    Delivery,
+}
+
+/// The top-level `package` fields [`Reader::read_package_record`] accepts, by name.
+const PACKAGE_FIELDS: [(&str, PackageField); 13] = [
+    ("name", PackageField::Name),
+    ("version", PackageField::Version),
+    ("sourceRoot", PackageField::SourceRoot),
+    ("icon", PackageField::Icon),
+    ("dependencies", PackageField::Dependencies),
+    ("rustDependencies", PackageField::RustDependencies),
+    ("capabilities", PackageField::Capabilities),
+    ("exposedModules", PackageField::ExposedModules),
+    ("programs", PackageField::Programs),
+    ("wasm", PackageField::Wasm),
+    ("wrapper", PackageField::Wrapper),
+    ("build", PackageField::Build),
+    ("delivery", PackageField::Delivery),
+];
+
+/// One field of the `capabilities` record.
+#[derive(Clone, Copy)]
+enum CapabilitiesField {
+    /// `declares`: the capabilities the package declares.
+    Declares,
+    /// `accepts`: the capabilities the project accepts.
+    Accepts,
+}
+
+/// The `capabilities` fields [`Reader::read_capabilities_record`] accepts, by name.
+const CAPABILITIES_FIELDS: [(&str, CapabilitiesField); 2] = [
+    ("declares", CapabilitiesField::Declares),
+    ("accepts", CapabilitiesField::Accepts),
+];
+
+/// One field of the `build` record.
+#[derive(Clone, Copy)]
+enum BuildField {
+    /// `database`: the SQL driver.
+    Database,
+    /// `static`: whether to link statically.
+    Static,
+    /// `target`: the build target.
+    Target,
+    /// `allocator`: the static-link allocator.
+    Allocator,
+    /// `cFree`: whether the build admits no C code.
+    CFree,
+}
+
+/// The `build` fields [`Reader::read_build_record`] accepts, by name.
+const BUILD_FIELDS: [(&str, BuildField); 5] = [
+    ("database", BuildField::Database),
+    ("static", BuildField::Static),
+    ("target", BuildField::Target),
+    ("allocator", BuildField::Allocator),
+    ("cFree", BuildField::CFree),
+];
+
+/// One field of the `Wrapper` record.
+#[derive(Clone, Copy)]
+enum WrapperField {
+    /// `path`: the local crate path.
+    Path,
+    /// `expose`: the functions exposed.
+    Expose,
+    /// `capabilities`: the capabilities granted.
+    Capabilities,
+}
+
+/// The `Wrapper` fields [`Reader::read_wrapper_options`] accepts, by name.
+const WRAPPER_FIELDS: [(&str, WrapperField); 3] = [
+    ("path", WrapperField::Path),
+    ("expose", WrapperField::Expose),
+    ("capabilities", WrapperField::Capabilities),
+];
+
 /// One field of the `delivery` record.
 #[derive(Clone, Copy)]
 enum DeliveryField {
@@ -301,18 +406,87 @@ const PROGRAM_SHAPE_REMOVED: &str = "`shape` is not a program field — a progra
 const ACCEPTS_CONTROL_REMOVED: &str = "`acceptsControl` is not a capabilities field — a \
      program's control model is the type of its `main`; remove this field";
 
-/// The accepted `delivery` field names, quoted, as one English list.
-fn delivery_field_names() -> String {
-    let quoted: Vec<String> = DELIVERY_FIELDS
+/// The field names of a record `table`, quoted, as one English list.
+fn field_names<F>(table: &[(&str, F)]) -> String {
+    let quoted: Vec<String> = table
         .iter()
         .map(|(known, _)| format!("`{known}`"))
         .collect();
-    match quoted.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{}, or {last}", rest.join(", ")),
-        None => String::new(),
+    match quoted.as_slice() {
+        [first, second] => format!("{first} or {second}"),
+        [rest @ .., last] if !rest.is_empty() => format!("{}, or {last}", rest.join(", ")),
+        _ => quoted.concat(),
     }
 }
+
+/// One field of the `delivery.desktop` record.
+#[derive(Clone, Copy)]
+enum DesktopField {
+    /// `title`: the window title.
+    Title,
+    /// `width`: the window width.
+    Width,
+    /// `height`: the window height.
+    Height,
+}
+
+/// The `delivery.desktop` fields [`Reader::read_desktop`] accepts, by name.
+const DESKTOP_FIELDS: [(&str, DesktopField); 3] = [
+    ("title", DesktopField::Title),
+    ("width", DesktopField::Width),
+    ("height", DesktopField::Height),
+];
+
+/// One field of the `delivery.mobile` record.
+#[derive(Clone, Copy)]
+enum MobileField {
+    /// `bundleId`: the application identifier.
+    BundleId,
+    /// `orientation`: the screen orientation.
+    Orientation,
+    /// `push`: the push identifiers.
+    Push,
+}
+
+/// The `delivery.mobile` fields [`Reader::read_mobile`] accepts, by name.
+const MOBILE_FIELDS: [(&str, MobileField); 3] = [
+    ("bundleId", MobileField::BundleId),
+    ("orientation", MobileField::Orientation),
+    ("push", MobileField::Push),
+];
+
+/// One field of the `delivery.mobile.push` record.
+#[derive(Clone, Copy)]
+enum PushField {
+    /// `apns`: the APNs environment.
+    Apns,
+    /// `fcm`: the FCM identifiers.
+    Fcm,
+}
+
+/// The `delivery.mobile.push` fields [`Reader::read_push`] accepts, by name.
+const PUSH_FIELDS: [(&str, PushField); 2] = [("apns", PushField::Apns), ("fcm", PushField::Fcm)];
+
+/// One field of the `delivery.mobile.push.fcm` record.
+#[derive(Clone, Copy)]
+enum FcmField {
+    /// `projectId`: the FCM project id.
+    ProjectId,
+    /// `applicationId`: the FCM application id.
+    ApplicationId,
+    /// `apiKey`: the FCM API key.
+    ApiKey,
+    /// `senderId`: the FCM sender id.
+    SenderId,
+}
+
+/// The `delivery.mobile.push.fcm` fields [`Reader::read_fcm`] accepts, by name.
+const FCM_FIELDS: [(&str, FcmField); 4] = [
+    ("projectId", FcmField::ProjectId),
+    ("applicationId", FcmField::ApplicationId),
+    ("apiKey", FcmField::ApiKey),
+    ("senderId", FcmField::SenderId),
+];
 
 /// One field of the `delivery.browser` record.
 #[derive(Clone, Copy)]
@@ -330,6 +504,43 @@ enum BrowserField {
 const BROWSER_FIELDS: [(&str, BrowserField); 2] = [
     ("basePath", BrowserField::BasePath),
     ("installable", BrowserField::Installable),
+];
+
+/// One field of the `programs` entry record.
+#[derive(Clone, Copy)]
+enum ProgramField {
+    /// `name`: the build target name.
+    Name,
+    /// `entry`: the entry module file.
+    Entry,
+}
+
+/// The `programs` entry fields [`Reader::read_one_program`] accepts, by name.
+const PROGRAM_FIELDS: [(&str, ProgramField); 2] =
+    [("name", ProgramField::Name), ("entry", ProgramField::Entry)];
+
+/// One field of the `wasm = On` record.
+#[derive(Clone, Copy)]
+enum WasmField {
+    /// `mode`: the rendering strategy.
+    Mode,
+    /// `entry`: the client entry module.
+    Entry,
+    /// `mount`: the mount point.
+    Mount,
+    /// `publicEnv`: the environment names the bundle may read.
+    PublicEnv,
+    /// `optLevel`: the optimisation level.
+    OptLevel,
+}
+
+/// The `wasm = On` fields [`Reader::read_wasm_options`] accepts, by name.
+const WASM_FIELDS: [(&str, WasmField); 5] = [
+    ("mode", WasmField::Mode),
+    ("entry", WasmField::Entry),
+    ("mount", WasmField::Mount),
+    ("publicEnv", WasmField::PublicEnv),
+    ("optLevel", WasmField::OptLevel),
 ];
 
 /// `installable = True` as the manifest wrote it, at the field's span.
@@ -576,6 +787,30 @@ impl Reader<'_> {
         located_refusal(self.src, self.manifest_path, span, reason)
     }
 
+    /// The field `name` selects in a record's `table`.
+    ///
+    /// Every record reader dispatches through this, so it accepts exactly its
+    /// table's names; any other is refused at `span`, naming them all. `what`
+    /// is the record's field noun with its article.
+    fn table_field<F: Copy>(
+        &self,
+        span: Span,
+        name: &str,
+        what: &str,
+        table: &[(&str, F)],
+    ) -> Result<F, CliError> {
+        table
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, field)| *field)
+            .ok_or_else(|| {
+                self.reject(
+                    span,
+                    &format!("`{name}` is not {what} — expected {}", field_names(table)),
+                )
+            })
+    }
+
     /// Walk a whole parsed module into the accumulated [`ManifestFields`],
     /// enforcing the module-shape rules: only the schema import (ignored),
     /// exactly one top-level `package` value binding with no parameters, and no
@@ -661,9 +896,10 @@ impl Reader<'_> {
         let mut fields = ManifestFields::default();
         let mut delivery_span = None;
         for (fname, value) in record {
-            match self.text(fname.value) {
-                "name" => fields.name = Some(self.read_package_name(value)?),
-                "version" => {
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a package field", &PACKAGE_FIELDS)? {
+                PackageField::Name => fields.name = Some(self.read_package_name(value)?),
+                PackageField::Version => {
                     let raw = self.expect_string(value)?;
                     let version = semver::Version::parse(&raw).map_err(|e| {
                         self.reject(
@@ -673,36 +909,32 @@ impl Reader<'_> {
                     })?;
                     fields.version = Some(version);
                 }
-                "sourceRoot" => fields.src_rel = Some(self.expect_string(value)?),
-                "icon" => {
+                PackageField::SourceRoot => fields.src_rel = Some(self.expect_string(value)?),
+                PackageField::Icon => {
                     fields.icon = Some(IconField {
                         raw: self.expect_string(value)?,
                         span: value.span,
                     });
                 }
-                "dependencies" => fields.dependencies = self.read_dependencies(value)?,
-                "rustDependencies" => {
+                PackageField::Dependencies => {
+                    fields.dependencies = self.read_dependencies(value)?;
+                }
+                PackageField::RustDependencies => {
                     fields.rust_dependencies = self.read_rust_dependencies(value)?;
                 }
-                "capabilities" => self.read_capabilities_record(value, &mut fields)?,
-                "exposedModules" => fields.exposed_modules = self.read_exposed_modules(value)?,
-                "programs" => fields.programs = self.read_programs(value)?,
-                "wasm" => fields.wasm = self.read_wasm(value)?,
-                "wrapper" => fields.rust_wrapper = self.read_wrapper(value)?,
-                "build" => self.read_build_record(value, &mut fields)?,
-                "delivery" => {
+                PackageField::Capabilities => {
+                    self.read_capabilities_record(value, &mut fields)?;
+                }
+                PackageField::ExposedModules => {
+                    fields.exposed_modules = self.read_exposed_modules(value)?;
+                }
+                PackageField::Programs => fields.programs = self.read_programs(value)?,
+                PackageField::Wasm => fields.wasm = self.read_wasm(value)?,
+                PackageField::Wrapper => fields.rust_wrapper = self.read_wrapper(value)?,
+                PackageField::Build => self.read_build_record(value, &mut fields)?,
+                PackageField::Delivery => {
                     (fields.delivery, fields.install_request) = self.read_delivery(value)?;
                     delivery_span = Some(value.span);
-                }
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a package field — expected one of name, version, \
-                             sourceRoot, icon, dependencies, rustDependencies, capabilities, \
-                             exposedModules, programs, wasm, wrapper, build, delivery"
-                        ),
-                    ));
                 }
             }
         }
@@ -731,20 +963,17 @@ impl Reader<'_> {
         fields: &mut ManifestFields,
     ) -> Result<(), CliError> {
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "declares" => fields.capabilities = self.read_capability_set(value)?,
-                "accepts" => fields.capabilities_accept = self.read_capability_set(value)?,
-                "acceptsControl" => {
-                    return Err(self.reject(fname.span, ACCEPTS_CONTROL_REMOVED));
+            let name = self.text(fname.value);
+            if name == "acceptsControl" {
+                return Err(self.reject(fname.span, ACCEPTS_CONTROL_REMOVED));
+            }
+            let what = "a capabilities field";
+            match self.table_field(fname.span, name, what, &CAPABILITIES_FIELDS)? {
+                CapabilitiesField::Declares => {
+                    fields.capabilities = self.read_capability_set(value)?;
                 }
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a capabilities field — expected `declares` or \
-                             `accepts`"
-                        ),
-                    ));
+                CapabilitiesField::Accepts => {
+                    fields.capabilities_accept = self.read_capability_set(value)?;
                 }
             }
         }
@@ -755,21 +984,13 @@ impl Reader<'_> {
     /// static-request / driver fields.
     fn read_build_record(&self, expr: &Expr, fields: &mut ManifestFields) -> Result<(), CliError> {
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "database" => fields.driver = Some(self.read_database(value)?),
-                "static" => fields.static_build = Some(self.expect_bool(value)?),
-                "target" => fields.target = self.read_target(value)?,
-                "allocator" => fields.allocator = Some(self.read_allocator(value)?),
-                "cFree" => fields.c_free = Some(self.expect_bool(value)?),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a build field — expected one of database, static, \
-                             target, allocator, cFree"
-                        ),
-                    ));
-                }
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a build field", &BUILD_FIELDS)? {
+                BuildField::Database => fields.driver = Some(self.read_database(value)?),
+                BuildField::Static => fields.static_build = Some(self.expect_bool(value)?),
+                BuildField::Target => fields.target = self.read_target(value)?,
+                BuildField::Allocator => fields.allocator = Some(self.read_allocator(value)?),
+                BuildField::CFree => fields.c_free = Some(self.expect_bool(value)?),
             }
         }
         Ok(())
@@ -1203,18 +1424,12 @@ impl Reader<'_> {
         let mut expose: Vec<String> = Vec::new();
         let mut capabilities: Vec<String> = Vec::new();
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "path" => path = Some(self.expect_string(value)?),
-                "expose" => expose = self.expect_string_list(value)?,
-                "capabilities" => capabilities = self.read_capability_wire_names(value)?,
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a wrapper field — expected `path`, `expose`, or \
-                             `capabilities`"
-                        ),
-                    ));
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a wrapper field", &WRAPPER_FIELDS)? {
+                WrapperField::Path => path = Some(self.expect_string(value)?),
+                WrapperField::Expose => expose = self.expect_string_list(value)?,
+                WrapperField::Capabilities => {
+                    capabilities = self.read_capability_wire_names(value)?;
                 }
             }
         }
@@ -1236,16 +1451,7 @@ impl Reader<'_> {
         let mut frames_span = None;
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
-            let Some((_, field)) = DELIVERY_FIELDS.iter().find(|(known, _)| *known == name) else {
-                return Err(self.reject(
-                    fname.span,
-                    &format!(
-                        "`{name}` is not a delivery field — expected {}",
-                        delivery_field_names()
-                    ),
-                ));
-            };
-            match field {
+            match self.table_field(fname.span, name, "a delivery field", &DELIVERY_FIELDS)? {
                 DeliveryField::Ships => config.set_ships(self.read_ships(value)?),
                 DeliveryField::Desktop => config.desktop = self.read_desktop(value)?,
                 DeliveryField::Mobile => config.mobile = self.read_mobile(value)?,
@@ -1434,19 +1640,11 @@ impl Reader<'_> {
     fn read_desktop(&self, expr: &Expr) -> Result<DesktopDelivery, CliError> {
         let mut d = DesktopDelivery::default();
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "title" => d.title = self.expect_string(value)?,
-                "width" => d.width = self.expect_positive_int(value, "width")?,
-                "height" => d.height = self.expect_positive_int(value, "height")?,
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a desktop field — expected `title`, `width`, or \
-                             `height`"
-                        ),
-                    ));
-                }
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a desktop field", &DESKTOP_FIELDS)? {
+                DesktopField::Title => d.title = self.expect_string(value)?,
+                DesktopField::Width => d.width = self.expect_positive_int(value, "width")?,
+                DesktopField::Height => d.height = self.expect_positive_int(value, "height")?,
             }
         }
         Ok(d)
@@ -1456,19 +1654,11 @@ impl Reader<'_> {
     fn read_mobile(&self, expr: &Expr) -> Result<MobileDelivery, CliError> {
         let mut m = MobileDelivery::default();
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "bundleId" => m.bundle_id = Some(self.bundle_id_field(value)?),
-                "orientation" => m.orientation = self.read_orientation(value)?,
-                "push" => m.push = Some(self.read_push(value)?),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a mobile field — expected `bundleId`, \
-                             `orientation`, or `push`"
-                        ),
-                    ));
-                }
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a mobile field", &MOBILE_FIELDS)? {
+                MobileField::BundleId => m.bundle_id = Some(self.bundle_id_field(value)?),
+                MobileField::Orientation => m.orientation = self.read_orientation(value)?,
+                MobileField::Push => m.push = Some(self.read_push(value)?),
             }
         }
         Ok(m)
@@ -1479,15 +1669,10 @@ impl Reader<'_> {
         let mut apns = None;
         let mut fcm = None;
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "apns" => apns = Some(self.read_apns(value)?),
-                "fcm" => fcm = Some(self.read_fcm(value)?),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!("`{other}` is not a push field — expected `apns` or `fcm`"),
-                    ));
-                }
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a push field", &PUSH_FIELDS)? {
+                PushField::Apns => apns = Some(self.read_apns(value)?),
+                PushField::Fcm => fcm = Some(self.read_fcm(value)?),
             }
         }
         match (apns, fcm) {
@@ -1527,23 +1712,16 @@ impl Reader<'_> {
         let mut sender_id = None;
         for (fname, value) in self.expect_record(expr)? {
             let key = self.text(fname.value);
-            match key {
-                "projectId" => {
+            match self.table_field(fname.span, key, "an fcm field", &FCM_FIELDS)? {
+                FcmField::ProjectId => {
                     project_id = Some(self.fcm_field(value, key, FcmProjectId::parse)?);
                 }
-                "applicationId" => {
+                FcmField::ApplicationId => {
                     application_id = Some(self.fcm_field(value, key, FcmApplicationId::parse)?);
                 }
-                "apiKey" => api_key = Some(self.fcm_field(value, key, FcmApiKey::parse)?),
-                "senderId" => sender_id = Some(self.fcm_field(value, key, FcmSenderId::parse)?),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not an fcm field — expected `projectId`, \
-                             `applicationId`, `apiKey`, or `senderId`"
-                        ),
-                    ));
+                FcmField::ApiKey => api_key = Some(self.fcm_field(value, key, FcmApiKey::parse)?),
+                FcmField::SenderId => {
+                    sender_id = Some(self.fcm_field(value, key, FcmSenderId::parse)?);
                 }
             }
         }
@@ -1616,18 +1794,7 @@ impl Reader<'_> {
         let mut install_request = None;
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
-            let Some((_, field)) = BROWSER_FIELDS.iter().find(|(known, _)| *known == name) else {
-                let expected = BROWSER_FIELDS
-                    .iter()
-                    .map(|(known, _)| format!("`{known}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ");
-                return Err(self.reject(
-                    fname.span,
-                    &format!("`{name}` is not a browser field — expected {expected}"),
-                ));
-            };
-            match field {
+            match self.table_field(fname.span, name, "a browser field", &BROWSER_FIELDS)? {
                 BrowserField::BasePath => {
                     let raw = self.expect_string(value)?;
                     b.base = MountBase::parse(&raw).map_err(|refusal| {
@@ -1693,21 +1860,13 @@ impl Reader<'_> {
         let mut public_env = PublicEnvAllowlist::default();
         let mut opt_level = None;
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "mode" => mode = Some(self.read_wasm_mode(value)?),
-                "entry" => entry = Some(self.expect_string(value)?),
-                "mount" => mount = Some(self.expect_string(value)?),
-                "publicEnv" => public_env = self.read_public_env(value)?,
-                "optLevel" => opt_level = Some(self.expect_string(value)?),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a wasm field — expected mode, entry, mount, \
-                             publicEnv, or optLevel"
-                        ),
-                    ));
-                }
+            let name = self.text(fname.value);
+            match self.table_field(fname.span, name, "a wasm field", &WASM_FIELDS)? {
+                WasmField::Mode => mode = Some(self.read_wasm_mode(value)?),
+                WasmField::Entry => entry = Some(self.expect_string(value)?),
+                WasmField::Mount => mount = Some(self.expect_string(value)?),
+                WasmField::PublicEnv => public_env = self.read_public_env(value)?,
+                WasmField::OptLevel => opt_level = Some(self.expect_string(value)?),
             }
         }
         let Some(mode) = mode else {
@@ -1775,16 +1934,13 @@ impl Reader<'_> {
         let mut name: Option<ProgramName> = None;
         let mut entry: Option<String> = None;
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "name" => name = Some(self.read_program_name(value)?),
-                "entry" => entry = Some(self.expect_string(value)?),
-                "shape" => return Err(self.reject(fname.span, PROGRAM_SHAPE_REMOVED)),
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!("`{other}` is not a program field — expected `name` or `entry`"),
-                    ));
-                }
+            let key = self.text(fname.value);
+            if key == "shape" {
+                return Err(self.reject(fname.span, PROGRAM_SHAPE_REMOVED));
+            }
+            match self.table_field(fname.span, key, "a program field", &PROGRAM_FIELDS)? {
+                ProgramField::Name => name = Some(self.read_program_name(value)?),
+                ProgramField::Entry => entry = Some(self.expect_string(value)?),
             }
         }
         let name =
@@ -3351,40 +3507,94 @@ mod tests {
         );
     }
 
-    /// The field names of `BrowserConfig` in the `Ipe.Package` schema are the fields the reader accepts.
-    #[test]
-    fn browser_fields_match_the_package_schema() {
-        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stdlib/Ipe/Package.ipe");
-        let schema = std::fs::read_to_string(&schema_path).expect("read Ipe.Package schema");
-        let (_, alias) = schema
-            .split_once("type alias BrowserConfig =")
-            .expect("BrowserConfig alias in the schema");
-        let (record, _) = alias.split_once('}').expect("BrowserConfig record closes");
-        let schema_fields: Vec<&str> = record
-            .split(['{', ','])
-            .filter_map(|field| field.split_once(':'))
-            .map(|(name, _)| name.trim())
-            .collect();
-        let reader_fields: Vec<&str> = BROWSER_FIELDS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(schema_fields, reader_fields);
+    /// The field names of one record table, in order.
+    fn table_names<F>(table: &[(&'static str, F)]) -> Vec<&'static str> {
+        table.iter().map(|(name, _)| *name).collect()
     }
 
-    /// The field names of `Delivery` in the `Ipe.Package` schema are the fields the reader accepts.
+    /// Every record reader accepts exactly the fields of its `Ipe.Package`
+    /// alias, and every record alias of the schema has its table here.
     #[test]
-    fn delivery_fields_match_the_package_schema() {
+    fn every_record_reader_matches_its_schema_alias() {
         let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stdlib/Ipe/Package.ipe");
         let schema = std::fs::read_to_string(&schema_path).expect("read Ipe.Package schema");
-        let (_, alias) = schema
-            .split_once("type alias Delivery =")
-            .expect("Delivery alias in the schema");
-        let (record, _) = alias.split_once('}').expect("Delivery record closes");
-        let schema_fields: Vec<&str> = record
-            .split(['{', ','])
-            .filter_map(|field| field.split_once(':'))
-            .map(|(name, _)| name.trim())
+        let readers = [
+            ("Package", table_names(&PACKAGE_FIELDS)),
+            ("Capabilities", table_names(&CAPABILITIES_FIELDS)),
+            ("Build", table_names(&BUILD_FIELDS)),
+            ("WrapperOptions", table_names(&WRAPPER_FIELDS)),
+            ("Delivery", table_names(&DELIVERY_FIELDS)),
+            ("DesktopConfig", table_names(&DESKTOP_FIELDS)),
+            ("MobileConfig", table_names(&MOBILE_FIELDS)),
+            ("PushConfig", table_names(&PUSH_FIELDS)),
+            ("FcmConfig", table_names(&FCM_FIELDS)),
+            ("BrowserConfig", table_names(&BROWSER_FIELDS)),
+            ("Program", table_names(&PROGRAM_FIELDS)),
+            ("WasmOptions", table_names(&WASM_FIELDS)),
+        ];
+        for (alias, reader_fields) in &readers {
+            let header = format!("type alias {alias} =\n");
+            let (_, body) = schema.split_once(header.as_str()).unwrap_or_default();
+            let (record, _) = body.split_once('}').unwrap_or_default();
+            let schema_fields: Vec<&str> = record
+                .split(['{', ','])
+                .filter_map(|field| field.split_once(':'))
+                .map(|(name, _)| name.trim())
+                .collect();
+            assert_eq!(&schema_fields, reader_fields, "{alias}");
+        }
+        // Dependencies are written as builder calls, never as record literals.
+        let mut covered: Vec<&str> = readers
+            .iter()
+            .map(|(alias, _)| *alias)
+            .chain(["Dependency", "RustDependency"])
             .collect();
-        let reader_fields: Vec<&str> = DELIVERY_FIELDS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(schema_fields, reader_fields);
+        let mut declared: Vec<&str> = schema
+            .lines()
+            .filter_map(|line| line.strip_prefix("type alias "))
+            .filter_map(|line| line.split_once(' '))
+            .map(|(alias, _)| alias)
+            .collect();
+        covered.sort_unstable();
+        declared.sort_unstable();
+        assert_eq!(declared, covered);
+    }
+
+    /// An unknown field is refused where it is written, in every record.
+    #[test]
+    fn every_record_refuses_an_unknown_field() {
+        for (record, what) in [
+            ("bogus = 1", "a package field"),
+            ("capabilities = { bogus = 1 }", "a capabilities field"),
+            ("build = { bogus = 1 }", "a build field"),
+            ("wrapper = Wrapper { bogus = 1 }", "a wrapper field"),
+            ("delivery = { bogus = 1 }", "a delivery field"),
+            ("delivery = { desktop = { bogus = 1 } }", "a desktop field"),
+            ("delivery = { mobile = { bogus = 1 } }", "a mobile field"),
+            (
+                "delivery = { mobile = { push = { bogus = 1 } } }",
+                "a push field",
+            ),
+            (
+                "delivery = { mobile = { push = { fcm = { bogus = 1 } } } }",
+                "an fcm field",
+            ),
+            ("delivery = { browser = { bogus = 1 } }", "a browser field"),
+            ("programs = [ { bogus = 1 } ]", "a program field"),
+            ("wasm = On { bogus = 1 }", "a wasm field"),
+        ] {
+            let source = format!("{HEADER}package =\n    {{ name = \"x\", {record} }}\n");
+            let test_name = format!("unknown_{}", what.replace(' ', "_"));
+            let at = located_at(&source, "bogus");
+            let expected = format!("`bogus` is not {what} — expected `");
+            let result = read(&test_name, &source);
+            assert!(
+                matches!(&result, Err(CliError::ProjectRefused(msg))
+                    if msg.contains(&expected) && msg.contains(&at)),
+                "{record}: {:?}",
+                result.map(|m| m.name)
+            );
+        }
     }
 
     /// Read a manifest whose `delivery.browser.basePath` is the string `raw`.
