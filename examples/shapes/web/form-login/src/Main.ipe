@@ -89,7 +89,8 @@ view : Model -> Element Msg
 view model =
     Ui.column []
         [ Ui.text model.notice
-        , Ui.form [ Form.onSubmit loginForm SignIn ]
+        , Ui.form
+            [ Form.onSubmit loginForm SignIn ]
             [ Form.input model.form emailField "Email"
             , Form.secretInput model.form passwordField "Password"
             , Ui.input [ Ui.htmlAttribute "type" "submit" ]
