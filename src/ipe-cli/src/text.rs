@@ -126,6 +126,7 @@ relayable!(
     crate::pack::desktop::DesktopRefusal,
     crate::driver::ClientDesktopRefusal,
     crate::ffi::WrapperRefusal,
+    crate::ffi::StageRefusal,
     crate::wrapper_manifest::ManifestRefusal,
     crate::ffi::BuildScriptsBanner,
     ipe_watch::ScopeError,

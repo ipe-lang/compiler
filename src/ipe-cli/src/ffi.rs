@@ -2541,20 +2541,44 @@ impl std::fmt::Display for WrapperRefusal {
     }
 }
 
-fn enforce_wrapper_capabilities(
-    wrapper_dir: &Path,
-    declared: &BTreeSet<ipe_ffi::capability_scan::Capability>,
-) -> Result<(), CliError> {
-    // Read every `.rs` under the wrapper crate (incl. `build.rs`, `bin/`,
-    // nested modules). A single unscanned file is a hole, so the walk is
-    // recursive and unfiltered, and the manifest may name no source outside
-    // it. The crate is held once: its manifest and every
-    // source are opened from that handle, no link followed, and a link where a
-    // source or directory could be is refused, so nothing hides from the scan.
+/// One wrapper crate exactly as one held read saw it: its admitted manifest,
+/// that manifest's text, and every source file it compiles, each keyed by its
+/// path relative to the crate directory.
+pub(crate) struct HeldWrapperCrate {
+    /// The admitted manifest.
+    manifest: WrapperManifest,
+    /// The manifest's text, the bytes `manifest` was parsed from.
+    manifest_text: String,
+    /// Every source file, relative to the crate directory, sorted by path.
+    sources: Vec<(PathBuf, String)>,
+}
+
+/// Read the wrapper crate at `wrapper_dir` through one held handle.
+///
+/// Every `.rs` under the wrapper crate (incl. `build.rs`, `bin/`, nested
+/// modules) is read: a single unread file is a hole, so the walk is recursive
+/// and unfiltered, and the manifest may name no source outside it. The crate
+/// is held once: its manifest and every source are opened from that handle,
+/// no link followed, and a link where a source or directory could be is
+/// refused, so nothing hides from the read.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] for a missing or refused manifest, or one
+/// naming a source the walk did not read; the [`refusal_error`] of an absent
+/// crate or a refused entry.
+pub(crate) fn read_wrapper_crate(wrapper_dir: &Path) -> Result<HeldWrapperCrate, CliError> {
     let wrapper = open_project_dir(crate::PathRole::Project, wrapper_dir, &[])?
         .ok_or_else(|| refusal_error(crate::PathRole::Project, wrapper_dir, OpenRefusal::Absent))?;
-
-    let manifest = read_wrapper_manifest(&wrapper, wrapper_dir)?;
+    let manifest_text = read_held_file(
+        crate::PathRole::Project,
+        &wrapper,
+        wrapper_dir,
+        "Cargo.toml",
+        SMALL_FILE_CAP,
+    )?
+    .ok_or_else(|| manifest_refused(&ManifestRefusal::Missing))?;
+    let manifest =
+        WrapperManifest::parse(&manifest_text).map_err(|refusal| manifest_refused(&refusal))?;
     let has_build_script = held_entry_kind(
         crate::PathRole::Project,
         &wrapper,
@@ -2567,25 +2591,141 @@ fn enforce_wrapper_capabilities(
     } else {
         WRAPPER_SOURCES
     };
-
-    let files = read_source_tree(
+    let mut sources = Vec::new();
+    for (file, src) in read_source_tree(
         crate::PathRole::Project,
         wrapper,
         wrapper_dir,
         select,
         FFI_CACHE_CAP,
         Unreadable::Refuse,
-    )?;
-    let read: BTreeSet<PathBuf> = files
-        .iter()
-        .filter_map(|(file, _)| file.strip_prefix(wrapper_dir).ok().map(Path::to_path_buf))
-        .collect();
+    )? {
+        let rel = file
+            .strip_prefix(wrapper_dir)
+            .map_err(|_| refusal_error(crate::PathRole::Project, &file, OpenRefusal::Absent))?
+            .to_path_buf();
+        sources.push((rel, src));
+    }
+    let read: BTreeSet<PathBuf> = sources.iter().map(|(rel, _)| rel.clone()).collect();
     manifest
         .require_read(&read)
         .map_err(|refusal| manifest_refused(&refusal))?;
-    let sources: Vec<(String, String)> = files
+    Ok(HeldWrapperCrate {
+        manifest,
+        manifest_text,
+        sources,
+    })
+}
+
+/// Why a held wrapper crate cannot be staged as a standalone copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StageRefusal {
+    /// The manifest text is not a TOML document.
+    Unparseable,
+    /// A manifest field takes its value from a workspace the copy leaves behind.
+    InheritsWorkspace(String),
+    /// A source path is not a plain relative path below the crate.
+    NotBelow(PathBuf),
+}
+
+impl std::fmt::Display for StageRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable => f.write_str("the wrapper's `Cargo.toml` is not a TOML document"),
+            Self::InheritsWorkspace(key) => write!(
+                f,
+                "the wrapper's `Cargo.toml` field `{key}` is inherited from a workspace; \
+                 write its value in the wrapper's own manifest"
+            ),
+            Self::NotBelow(path) => write!(
+                f,
+                "the wrapper source `{}` is not a plain path below the wrapper crate",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl HeldWrapperCrate {
+    /// The manifest the copy carries: the held text without its own
+    /// `[workspace]` table, so the copy joins the crate that depends on it.
+    ///
+    /// # Errors
+    /// [`StageRefusal::Unparseable`] for text that is not TOML;
+    /// [`StageRefusal::InheritsWorkspace`] for a `[package]` field or `[lints]`
+    /// table taken from a workspace, whose value the copy would not carry.
+    pub(crate) fn staged_manifest(&self) -> Result<String, StageRefusal> {
+        let mut doc: toml_edit::DocumentMut = self
+            .manifest_text
+            .parse()
+            .map_err(|_| StageRefusal::Unparseable)?;
+        let inherits = |item: &toml_edit::Item| {
+            item.as_table_like()
+                .is_some_and(|table| table.contains_key("workspace"))
+        };
+        if let Some(package) = doc.get("package").and_then(toml_edit::Item::as_table_like)
+            && let Some((key, _)) = package.iter().find(|(_, item)| inherits(item))
+        {
+            return Err(StageRefusal::InheritsWorkspace(format!("package.{key}")));
+        }
+        if doc.get("lints").is_some_and(inherits) {
+            return Err(StageRefusal::InheritsWorkspace("lints".to_owned()));
+        }
+        doc.remove("workspace");
+        Ok(doc.to_string())
+    }
+
+    /// Write the held crate as a fresh standalone copy at `dest`, which must not exist.
+    ///
+    /// Every byte written is one the held read returned, so the copy is the
+    /// crate as read, whatever happens to the original afterwards.
+    ///
+    /// # Errors
+    /// [`CliError::ProjectRefused`] carrying a [`StageRefusal`];
+    /// [`CliError::Io`] when `dest` exists or a write fails.
+    pub(crate) fn stage_at(&self, dest: &Path) -> Result<(), CliError> {
+        use std::io::Write as _;
+        let refused = |r: &StageRefusal| CliError::ProjectRefused(text::Message::relay(r));
+        let manifest = self.staged_manifest().map_err(|r| refused(&r))?;
+        let io =
+            |path: &Path, e: std::io::Error| CliError::io(crate::PathRole::BuildOutput, path, e);
+        std::fs::create_dir(dest).map_err(|e| io(dest, e))?;
+        let write_new = |path: &Path, text: &str| -> Result<(), CliError> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| io(path, e))?;
+            file.write_all(text.as_bytes()).map_err(|e| io(path, e))
+        };
+        write_new(&dest.join("Cargo.toml"), &manifest)?;
+        for (rel, src) in &self.sources {
+            if rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(refused(&StageRefusal::NotBelow(rel.clone())));
+            }
+            let path = dest.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+            }
+            write_new(&path, src)?;
+        }
+        Ok(())
+    }
+}
+
+fn enforce_wrapper_capabilities(
+    wrapper_dir: &Path,
+    declared: &BTreeSet<ipe_ffi::capability_scan::Capability>,
+) -> Result<(), CliError> {
+    let HeldWrapperCrate {
+        manifest, sources, ..
+    } = read_wrapper_crate(wrapper_dir)?;
+    let sources: Vec<(String, String)> = sources
         .into_iter()
-        .map(|(file, src)| (file.display().to_string(), src))
+        .map(|(rel, src)| (wrapper_dir.join(rel).display().to_string(), src))
         .collect();
     let scan = ipe_ffi::capability_scan::scan_sources(
         sources.iter().map(|(f, s)| (f.as_str(), s.as_str())),
@@ -2656,27 +2796,6 @@ fn enforce_wrapper_capabilities(
             crate::text::Message::relay(&WrapperRefusal { reasons, proposed }),
         )),
     }
-}
-
-/// The wrapper crate's parsed `Cargo.toml`.
-///
-/// # Errors
-/// [`CliError::ProjectRefused`] for a missing manifest or one naming source the
-/// scan cannot prove it reads; the [`refusal_error`] of a manifest that is a
-/// link, not a regular file, past its cap, or unreadable.
-fn read_wrapper_manifest(
-    wrapper: &HeldDir,
-    wrapper_dir: &Path,
-) -> Result<WrapperManifest, CliError> {
-    let text = read_held_file(
-        crate::PathRole::Project,
-        wrapper,
-        wrapper_dir,
-        "Cargo.toml",
-        SMALL_FILE_CAP,
-    )?
-    .ok_or_else(|| manifest_refused(&ManifestRefusal::Missing))?;
-    WrapperManifest::parse(&text).map_err(|refusal| manifest_refused(&refusal))
 }
 
 /// The refusal of a wrapper whose manifest cannot be admitted.
@@ -4569,6 +4688,46 @@ mod tests {
     /// The module slug spelled `raw`.
     fn test_slug(raw: &str) -> ipe_ffi::driver::FfiSlug {
         ipe_ffi::driver::FfiSlug::parse_canonical(raw).expect("a fixture slug")
+    }
+
+    /// A held wrapper crate whose manifest text is `manifest`, with no sources.
+    fn held_wrapper(manifest: &str) -> HeldWrapperCrate {
+        HeldWrapperCrate {
+            manifest: WrapperManifest::parse("[package]\nname = \"w\"\nversion = \"0.1.0\"\n")
+                .expect("a plain wrapper manifest"),
+            manifest_text: manifest.to_owned(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_staged_wrapper_copy_drops_its_own_workspace_and_refuses_inherited_fields() {
+        let own = held_wrapper(
+            "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[workspace]\nresolver = \"2\"\n",
+        );
+        let staged = own
+            .staged_manifest()
+            .expect("an own workspace table is dropped");
+        assert!(!staged.contains("[workspace]"), "{staged}");
+        assert!(staged.contains("name = \"w\""), "{staged}");
+        assert_eq!(
+            held_wrapper("[package]\nname = \"w\"\nversion = { workspace = true }\n")
+                .staged_manifest(),
+            Err(StageRefusal::InheritsWorkspace(
+                "package.version".to_owned()
+            ))
+        );
+        assert_eq!(
+            held_wrapper(
+                "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n"
+            )
+            .staged_manifest(),
+            Err(StageRefusal::InheritsWorkspace("lints".to_owned()))
+        );
+        assert_eq!(
+            held_wrapper("[package\n").staged_manifest(),
+            Err(StageRefusal::Unparseable)
+        );
     }
 
     #[test]

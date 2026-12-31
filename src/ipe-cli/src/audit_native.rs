@@ -562,6 +562,225 @@ fn declared_but_unused(axis: TightenableAxis) -> Rejection {
     }
 }
 
+/// The directory, inside the emitted crate, that holds each staged wrapper copy.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+const STAGED_WRAPPERS_DIR: &str = "ipe-staged-wrappers";
+
+/// The reject of a wrapper crate the jailed build could only read by name.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn wrapper_unstageable(reason: &str) -> Rejection {
+    Rejection {
+        check: Check::NativeTier2,
+        message: format!(
+            "a wrapper crate could not be copied for the jailed build, which builds only a copy \
+             taken in one read: {reason}"
+        ),
+    }
+}
+
+/// Bind every wrapper crate the emitted `[dependencies]` name under the package
+/// `root` to a copy, inside `emitted_dir`, written from one held read of it.
+///
+/// The jailed build then compiles exactly the bytes that read returned: an
+/// edit to the package tree after the read cannot reach the build. Any other
+/// absolute path dependency left under `root`, in any table, is refused, so
+/// no wrapper is ever built from the package tree by name.
+///
+/// # Errors
+/// [`CliError::PackageAudit`] carrying a [`Check::NativeTier2`] [`Rejection`]
+/// for an unparseable emitted manifest, a wrapper path that does not resolve,
+/// a dependency key or copy path that cannot be spelled, or a path left
+/// under `root`; the refusals of [`crate::ffi::read_wrapper_crate`] and
+/// [`crate::ffi::HeldWrapperCrate::stage_at`]; [`CliError::Io`] on a write.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn stage_wrapper_copies(emitted_dir: &Path, root: &Path) -> Result<(), CliError> {
+    let reject = |reason: &str| CliError::PackageAudit(wrapper_unstageable(reason));
+    let manifest_path = emitted_dir.join("Cargo.toml");
+    let Some(text) = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
+        emitted_dir,
+        &[],
+        "Cargo.toml",
+        crate::io_bounded::SMALL_FILE_CAP,
+    )?
+    else {
+        return Ok(());
+    };
+    let root =
+        std::fs::canonicalize(root).map_err(|e| CliError::io(crate::PathRole::Project, root, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|_| reject("the emitted `Cargo.toml` is not a TOML document"))?;
+    let stage_root = emitted_dir.join(STAGED_WRAPPERS_DIR);
+    let mut staged = false;
+    if let Some(deps) = doc
+        .get_mut("dependencies")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (key, item) in deps.iter_mut() {
+            let Some(path) = item.get("path").and_then(toml_edit::Item::as_str) else {
+                continue;
+            };
+            let path = Path::new(path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|_| reject("a wrapper path dependency does not resolve"))?;
+            if !canonical.starts_with(&root) {
+                continue;
+            }
+            let name = key.get();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(reject(
+                    "a wrapper dependency key is not a Cargo package name",
+                ));
+            }
+            let held = crate::ffi::read_wrapper_crate(&canonical)?;
+            if !staged {
+                if stage_root.exists() {
+                    std::fs::remove_dir_all(&stage_root)
+                        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &stage_root, e))?;
+                }
+                std::fs::create_dir(&stage_root)
+                    .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &stage_root, e))?;
+                staged = true;
+            }
+            let dest = stage_root.join(name);
+            held.stage_at(&dest)?;
+            let dest = dest
+                .to_str()
+                .ok_or_else(|| reject("the staged wrapper path is not UTF-8"))?
+                .to_owned();
+            if let Some(slot) = item.get_mut("path") {
+                *slot = toml_edit::value(dest);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    toml_path_values(doc.as_item(), &mut paths);
+    for path in paths {
+        let path = Path::new(&path);
+        let under_root = path.is_absolute()
+            && std::fs::canonicalize(path)
+                .map_or_else(|_| path.starts_with(&root), |c| c.starts_with(&root));
+        if under_root {
+            return Err(reject(
+                "the emitted `Cargo.toml` names a path dependency inside the package outside \
+                 `[dependencies]`",
+            ));
+        }
+    }
+    let rewritten = doc.to_string();
+    if staged {
+        std::fs::write(&manifest_path, rewritten)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &manifest_path, e))?;
+    }
+    Ok(())
+}
+
+/// Every string value keyed `path` anywhere in the TOML `item`, decoded.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn toml_path_values(item: &toml_edit::Item, out: &mut Vec<String>) {
+    match item {
+        toml_edit::Item::Table(table) => {
+            for (key, value) in table.iter() {
+                if key == "path"
+                    && let Some(path) = value.as_str()
+                {
+                    out.push(path.to_owned());
+                }
+                toml_path_values(value, out);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(tables) => {
+            for table in tables.iter() {
+                for (key, value) in table.iter() {
+                    if key == "path"
+                        && let Some(path) = value.as_str()
+                    {
+                        out.push(path.to_owned());
+                    }
+                    toml_path_values(value, out);
+                }
+            }
+        }
+        toml_edit::Item::Value(value) => toml_value_path_values(value, out),
+        toml_edit::Item::None => {}
+    }
+}
+
+/// Every string value keyed `path` anywhere in the TOML `value`, decoded.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn toml_value_path_values(value: &toml_edit::Value, out: &mut Vec<String>) {
+    match value {
+        toml_edit::Value::InlineTable(table) => {
+            for (key, value) in table.iter() {
+                if key == "path"
+                    && let Some(path) = value.as_str()
+                {
+                    out.push(path.to_owned());
+                }
+                toml_value_path_values(value, out);
+            }
+        }
+        toml_edit::Value::Array(values) => {
+            for value in values.iter() {
+                toml_value_path_values(value, out);
+            }
+        }
+        toml_edit::Value::String(_)
+        | toml_edit::Value::Integer(_)
+        | toml_edit::Value::Float(_)
+        | toml_edit::Value::Boolean(_)
+        | toml_edit::Value::Datetime(_) => {}
+    }
+}
+
 /// Build the build-fails-in-jail reject (an ordinary compile/link/test error,
 /// distinct from a capability denial).
 fn build_failed(reason: &str) -> Rejection {
@@ -925,6 +1144,7 @@ fn native_tier2_over(
     //    the binds, the build argv, and the payload env all derive from these.
     let scratch = probe_scratch_dir(audit.root)?;
     let emitted_dir = canonical_jail_path(audit.emitted_dir)?;
+    stage_wrapper_copies(emitted_dir.as_path(), audit.root)?;
     let build_argv = emit_probe_and_build_argv(&emitted_dir, &link_paths, &scratch, roots)?;
     // Resolved after the unpack, so a `registry` tree the unpack created is bound.
     let toolchain = ToolchainHomes::from_roots(roots)?;
@@ -3316,6 +3536,123 @@ mod tests {
             posix, windows,
             "the two platform wrappers are distinct sources"
         );
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    ))]
+    mod staged_wrapper_copy {
+        use super::*;
+        use crate::scratch::ScratchDir;
+
+        /// A scratch holding a package root with one wrapper crate `w`, and an
+        /// empty emitted crate directory.
+        fn fixture(label: &str) -> (ScratchDir, PathBuf, PathBuf) {
+            let dir = ScratchDir::new(label).expect("scratch");
+            let root = dir.path().join("pkg");
+            let wrapper = root.join("w");
+            std::fs::create_dir_all(wrapper.join("src")).expect("wrapper src");
+            std::fs::write(
+                wrapper.join("Cargo.toml"),
+                "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("wrapper manifest");
+            std::fs::write(wrapper.join("src").join("lib.rs"), "pub fn read() {}\n")
+                .expect("wrapper lib");
+            let emitted = dir.path().join("emitted");
+            std::fs::create_dir_all(emitted.join("src")).expect("emitted src");
+            (dir, root, emitted)
+        }
+
+        fn write_emitted(emitted: &Path, body: &str) {
+            std::fs::write(emitted.join("Cargo.toml"), body).expect("emitted manifest");
+        }
+
+        #[test]
+        fn the_build_reads_the_copy_not_the_later_edited_package_tree() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-held");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n\n[workspace]\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            stage_wrapper_copies(&emitted, &root).expect("a plain wrapper stages");
+            std::fs::write(
+                wrapper.join("src").join("lib.rs"),
+                "edited after the read\n",
+            )
+            .expect("edit original");
+            let copy = emitted.join(STAGED_WRAPPERS_DIR).join("w");
+            assert_eq!(
+                std::fs::read_to_string(copy.join("src").join("lib.rs")).expect("copy lib"),
+                "pub fn read() {}\n",
+                "the copy keeps the bytes the held read returned"
+            );
+            let manifest = std::fs::read_to_string(emitted.join("Cargo.toml")).expect("manifest");
+            assert!(
+                manifest.contains(copy.to_str().expect("utf-8")),
+                "the emitted manifest binds the copy: {manifest}"
+            );
+            assert!(
+                manifest_path_dependencies(&manifest)
+                    .iter()
+                    .all(|p| !p.starts_with(&wrapper)),
+                "no dependency still names the package tree: {manifest}"
+            );
+        }
+
+        #[test]
+        fn a_package_path_outside_dependencies_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-dev");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &root);
+            assert!(
+                matches!(refused, Err(CliError::PackageAudit(ref r)) if matches!(r.check, Check::NativeTier2)),
+                "a wrapper bound by name outside `[dependencies]` is refused: {refused:?}"
+            );
+        }
+
+        #[test]
+        fn a_wrapper_inheriting_a_workspace_field_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-inherit");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            std::fs::write(
+                wrapper.join("Cargo.toml"),
+                "[package]\nname = \"w\"\nversion.workspace = true\nedition = \"2021\"\n",
+            )
+            .expect("inheriting manifest");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &root);
+            assert!(
+                matches!(refused, Err(CliError::ProjectRefused(_))),
+                "a field the copy would lose is refused: {refused:?}"
+            );
+            assert!(
+                !emitted
+                    .join(STAGED_WRAPPERS_DIR)
+                    .join("w")
+                    .join("Cargo.toml")
+                    .exists(),
+                "nothing is staged for a refused wrapper"
+            );
+        }
     }
 
     #[cfg(unix)]
