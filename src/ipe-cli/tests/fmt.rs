@@ -714,7 +714,7 @@ fn a_missing_path_writes_nothing() {
     for args in [vec![arg(&a), arg(&missing)], vec![arg(&missing), arg(&a)]] {
         let res = fmt::run_fmt(&args);
         assert!(
-            matches!(res, Err(CliError::Usage(ref m)) if m.contains("NoSuch.ipe")),
+            matches!(res, Err(CliError::ProjectRefused(ref m)) if m.contains("NoSuch.ipe")),
             "a missing path must refuse by name: {res:?}"
         );
         assert_eq!(fs::read_to_string(&a).unwrap(), dirty_module("A"));

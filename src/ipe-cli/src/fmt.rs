@@ -73,7 +73,8 @@ use crate::output_dir::held::{HeldDir, RelativeLeaf, Replaced};
 /// Run the `fmt` subcommand.
 ///
 /// # Errors
-/// [`CliError::Usage`] on flag misuse; [`CliError::Io`] on a filesystem
+/// [`CliError::Usage`] on flag misuse; [`CliError::ProjectRefused`] when the
+/// named paths cannot be formatted; [`CliError::Io`] on a filesystem
 /// failure; [`CliError::Pipeline`] when a file cannot be parsed or the
 /// formatter's round-trip guard trips; [`CliError::FmtOutputTooLarge`] when a
 /// file's formatted output would pass its cap. Under `--check`, an unformatted
@@ -183,7 +184,11 @@ fn run_fmt_inplace(
             .map(|r| r.display().to_string())
             .collect::<Vec<_>>()
             .join(" ");
-        return Err(sink.finish(CliError::Usage(crate::text::msg::fmt_no_files(&named))));
+        return Err(
+            sink.finish(CliError::ProjectRefused(crate::text::msg::fmt_no_files(
+                &named,
+            ))),
+        );
     }
     if check {
         let mut unformatted: Vec<PathBuf> = Vec::new();
@@ -268,10 +273,9 @@ fn hold_rewrite(
     let size = u64::try_from(source.len().saturating_add(formatted.len())).unwrap_or(u64::MAX);
     *held = held.saturating_add(size);
     if *held > cap {
-        return Err(CliError::Usage(crate::text::msg::fmt_held_bytes_limit(
-            &cap,
-            &path.display(),
-        )));
+        return Err(CliError::ProjectRefused(
+            crate::text::msg::fmt_held_bytes_limit(&cap, &path.display()),
+        ));
     }
     Ok(())
 }
@@ -300,7 +304,7 @@ fn write_rewrites(plan: Vec<Rewrite<'_>>, sink: RefusalSink) -> Result<(), CliEr
             crate::text::TerminalBlock::lines(changed.iter().map(|p| format!("  {}", p.display())));
         sink.keep(
             &mut refusal,
-            CliError::Usage(crate::text::msg::fmt_changed_while_formatting(&list)),
+            CliError::ProjectRefused(crate::text::msg::fmt_changed_while_formatting(&list)),
         );
     }
     refusal.map_or(Ok(()), Err)
@@ -630,9 +634,9 @@ impl FmtWalk {
             return Ok(vec![FmtFile::named(root)?]);
         }
         if !root.is_dir() {
-            return Err(CliError::Usage(crate::text::msg::fmt_no_such_path(
-                &root.display(),
-            )));
+            return Err(CliError::ProjectRefused(
+                crate::text::msg::fmt_no_such_path(&root.display()),
+            ));
         }
         let mut out: Vec<FmtFile> = Vec::new();
         let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
@@ -788,13 +792,13 @@ mod tests {
         assert_eq!(held, 10);
         let past = hold_rewrite(&mut held, 10, path, "", "x");
         assert!(
-            matches!(&past, Err(CliError::Usage(m)) if m.contains("A.ipe")),
+            matches!(&past, Err(CliError::ProjectRefused(m)) if m.contains("A.ipe")),
             "{past:?}"
         );
 
         let mut held = 0;
         let over = hold_rewrite(&mut held, 10, path, "abcde", "fghijk");
-        assert!(matches!(over, Err(CliError::Usage(_))), "{over:?}");
+        assert!(matches!(over, Err(CliError::ProjectRefused(_))), "{over:?}");
     }
 
     /// A fresh scratch directory for one test.
@@ -867,7 +871,7 @@ mod tests {
 
     /// Whether `res` is the changed-while-formatting refusal naming `name`.
     fn left_and_named(res: &Result<(), CliError>, name: &str) -> bool {
-        matches!(res, Err(CliError::Usage(m)) if m.contains(name))
+        matches!(res, Err(CliError::ProjectRefused(m)) if m.contains(name))
     }
 
     /// A write that fails leaves the files after it written, and is reported.
