@@ -4578,7 +4578,7 @@ pub struct WsServerCfg<E> {
     pub onClose: Arc<dyn Fn(WsHandle) -> IpeTask<E, ()> + Send + Sync>,
     pub onError: Arc<dyn Fn(WsHandle, E) -> IpeTask<E, ()> + Send + Sync>,
     pub maxMessageBytes: i64,
-    pub originPatterns: Vec<String>,
+    pub originPatterns: Vec<OriginPattern>,
 }
 
 crate::stringify::show_row!("WebSocketServerCfg", Internals, [E] WsServerCfg<E>, |_| "<Ipe.Http.Server.WebSocket.Config>".to_owned());
@@ -5298,66 +5298,134 @@ fn ws_resp(status: i64, body: &str) -> ServerResponse {
     }
 }
 
-/// Glob match with `*` wildcards (e.g. "https://*.example.com"). `*` matches any
-/// run of characters; all other chars are literal. Used for WS origin allowlists.
+/// One entry of a served WebSocket's origin allowlist, parsed once when the
+/// allowlist is set.
 ///
-/// Security (CSWSH glob bypass): when a `*` is followed by a non-empty literal
-/// anchor (a middle segment, or the trailing domain suffix), the region the `*`
-/// covers MUST be a syntactic host fragment — `[A-Za-z0-9.:-]` only. Without this
-/// a pattern like `https://*.example.com` would wrongly accept a forged origin
-/// such as `https://evil.com/.example.com` or `https://evil.com@x.example.com`,
-/// where the trusted suffix sits behind a path / userinfo delimiter. The explicit
-/// allow-all pattern `*` (and any pattern ending in `*`) keeps matching anything —
-/// that region has no literal anchor after it, so the user has opted into it.
-fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
-    // A `*`-covered span that precedes a literal anchor may only contain host
-    // characters — never a `/`, `@`, `?`, `#`, whitespace, or control byte that
-    // could push the trusted literal behind a URL delimiter.
-    fn host_safe(span: &str) -> bool {
-        span.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+/// A `*` covers a run of host characters only (`[A-Za-z0-9.:-]`), never a `/`,
+/// `@`, `?`, `#`, whitespace or control byte that would put the literal after it
+/// behind a URL delimiter. A pattern may end in `*` only as the whole pattern
+/// (`*`, every origin) or as the port (`:*`, any port of the host before it).
+/// Any other trailing `*` leaves the end of the origin unchecked, so such a
+/// pattern admits nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginPattern(OriginRule);
+
+/// What an [`OriginPattern`] admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OriginRule {
+    /// `*`: every origin.
+    Any,
+    /// The whole origin matches the glob.
+    Whole(OriginGlob),
+    /// The origin is `<host>:<decimal port>` and `<host>` matches the glob.
+    AnyPort(OriginGlob),
+    /// A trailing `*` in any other place: nothing.
+    Refused,
+}
+
+/// The literals of a glob: the one before the first `*`, then the one after
+/// each `*`. No `*` leaves `rest` empty and the glob exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginGlob {
+    first: String,
+    rest: Vec<String>,
+}
+
+impl OriginGlob {
+    fn split(pattern: &str) -> Self {
+        let mut literals = pattern.split('*').map(str::to_owned);
+        Self {
+            first: literals.next().unwrap_or_default(),
+            rest: literals.collect(),
+        }
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == origin; // no wildcard → exact
-    }
-    let mut rest = origin;
-    // First segment must be a prefix (unless pattern starts with '*').
-    if let Some(first) = parts.first() {
-        if !rest.starts_with(first) {
+
+    fn matches(&self, text: &str) -> bool {
+        fn host_safe(span: &str) -> bool {
+            span.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        }
+        let Some((last, middle)) = self.rest.split_last() else {
+            return text == self.first;
+        };
+        let Some(mut rest) = text.strip_prefix(self.first.as_str()) else {
             return false;
-        }
-        rest = rest.get(first.len()..).unwrap_or("");
-    }
-    // Middle segments must appear in order. (parts.len() >= 2 here — the
-    // len == 1 case returned early — so the slice is total.)
-    for seg in parts.get(1..parts.len() - 1).unwrap_or(&[]) {
-        if seg.is_empty() {
-            continue;
-        }
-        match rest.find(seg) {
-            Some(i) => {
-                // `rest[..i]` was covered by the preceding `*`, and `seg` is a
-                // literal anchor after it → enforce host-only.
-                if !host_safe(rest.get(..i).unwrap_or("")) {
-                    return false;
-                }
-                rest = rest.get(i + seg.len()..).unwrap_or("");
+        };
+        for literal in middle.iter().filter(|literal| !literal.is_empty()) {
+            let Some((covered, after)) = rest.split_once(literal.as_str()) else {
+                return false;
+            };
+            if !host_safe(covered) {
+                return false;
             }
-            None => return false,
+            rest = after;
+        }
+        // An empty last literal is the `*` before a `:*` port.
+        if last.is_empty() {
+            return host_safe(rest);
+        }
+        rest.strip_suffix(last.as_str()).is_some_and(host_safe)
+    }
+}
+
+impl OriginPattern {
+    /// The rule `pattern` states; a pattern outside the grammar admits nothing.
+    #[must_use]
+    pub fn parse(pattern: &str) -> Self {
+        if pattern == "*" {
+            return Self(OriginRule::Any);
+        }
+        if let Some(host) = pattern.strip_suffix(":*") {
+            // A host ending in `*` is checked only when that `*` is all of it.
+            if host.ends_with('*') && !host.ends_with("://*") {
+                return Self(OriginRule::Refused);
+            }
+            return Self(OriginRule::AnyPort(OriginGlob::split(host)));
+        }
+        if pattern.ends_with('*') {
+            return Self(OriginRule::Refused);
+        }
+        Self(OriginRule::Whole(OriginGlob::split(pattern)))
+    }
+
+    /// Whether this entry admits `origin`, the whole `Origin` header value.
+    fn admits(&self, origin: &str) -> bool {
+        match &self.0 {
+            OriginRule::Any => true,
+            OriginRule::Whole(glob) => glob.matches(origin),
+            OriginRule::AnyPort(host) => origin.rsplit_once(':').is_some_and(|(front, port)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && host.matches(front)
+            }),
+            OriginRule::Refused => false,
         }
     }
-    // Last segment must be a suffix (unless pattern ends with '*').
-    let last = parts.last().copied().unwrap_or("");
-    if last.is_empty() {
-        // Pattern ends with `*` → trailing region unrestricted (explicit allow-all).
-        return true;
+}
+
+/// Most distinct refused origin patterns one process reports.
+const REFUSED_ORIGIN_REPORTS_MAX: usize = 16;
+
+/// Report that `pattern` admits no origin: once per distinct text, since a
+/// handler may build its config on every request.
+fn report_refused_origin_pattern(pattern: &str) {
+    static REPORTED: std::sync::Mutex<Vec<RefusedText>> = std::sync::Mutex::new(Vec::new());
+    let text = RefusedText::new(pattern);
+    {
+        let mut reported = REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported.len() >= REFUSED_ORIGIN_REPORTS_MAX || reported.contains(&text) {
+            return;
+        }
+        reported.push(text.clone());
     }
-    if !rest.ends_with(last) {
-        return false;
-    }
-    // The span the trailing `*` covered (before the literal suffix) must be a host.
-    host_safe(rest.get(..rest.len() - last.len()).unwrap_or(""))
+    crate::system::emit_runtime_log(
+        "ws",
+        &format!(
+            "origin pattern `{}` admits no origin: `*` may end a pattern only alone (`*`) \
+             or as the port after a complete host (`:*`)",
+            text.raw()
+        ),
+    );
 }
 
 /// True when `Origin` is present and does not match `authority`, the
@@ -5429,11 +5497,7 @@ pub fn server_web_socket_upgrade<E: crate::FromIpeError + Send + 'static>(
                 crate::http_header::OriginHeader::One(origin) => Some(origin),
                 crate::http_header::OriginHeader::Refused => None,
             }
-            .is_some_and(|origin| {
-                cfg.originPatterns
-                    .iter()
-                    .any(|p| ws_origin_matches(p, origin))
-            });
+            .is_some_and(|origin| cfg.originPatterns.iter().any(|p| p.admits(origin)));
             if !allowed {
                 return ok_res(ws_resp(403, "websocket: origin not allowed"));
             }
@@ -5722,15 +5786,26 @@ pub fn ws_server_with_max_message_bytes<E: crate::FromIpeError + Send + 'static>
     }
 }
 
-/// `Ws.withOriginPatterns` — set the origin allowlist.  Empty list = dev
-/// allow-all; production mode with an empty list causes `upgrade` to return
-/// 403 (see `server_web_socket_upgrade`).
+/// `Ws.withOriginPatterns` — set the origin allowlist, parsing each entry into
+/// an [`OriginPattern`]. An entry outside the grammar admits nothing and is
+/// reported on stderr. An empty list is no allowlist: `upgrade` then admits
+/// only a same-origin request under a dev surface and answers 403 otherwise.
 pub fn ws_server_with_origin_patterns<E: crate::FromIpeError + Send + 'static>(
     ps: Vec<String>,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
+    let patterns = ps
+        .iter()
+        .map(|text| {
+            let pattern = OriginPattern::parse(text);
+            if pattern == OriginPattern(OriginRule::Refused) {
+                report_refused_origin_pattern(text);
+            }
+            pattern
+        })
+        .collect();
     WsServerCfg {
-        originPatterns: ps,
+        originPatterns: patterns,
         ..cfg
     }
 }
@@ -5865,7 +5940,10 @@ mod ws_adapter_tests {
     fn with_origin_patterns_sets_field() {
         let cfg = ws_server_default_cfg::<String>();
         let cfg2 = ws_server_with_origin_patterns(vec!["https://example.com".into()], cfg);
-        assert_eq!(cfg2.originPatterns, vec!["https://example.com"]);
+        assert_eq!(
+            cfg2.originPatterns,
+            vec![OriginPattern::parse("https://example.com")]
+        );
     }
 
     #[test]
@@ -10171,6 +10249,18 @@ mod tests {
             "http://app.example.com"
         ));
         assert!(ws_origin_matches("*", "anything://x"));
+        assert!(ws_origin_matches(
+            "http://localhost:*",
+            "http://localhost:3000"
+        ));
+        assert!(ws_origin_matches(
+            "https://*.example.com:*",
+            "https://app.example.com:8443"
+        ));
+        assert!(ws_origin_matches(
+            "https://*:*",
+            "https://app.example.com:8443"
+        ));
         assert!(ws_origin_matches("*.local", "x.local"));
         assert!(!ws_origin_matches("*.local", "x.remote"));
         // CSWSH glob-bypass: the trusted suffix must not be reachable behind a
@@ -10191,11 +10281,67 @@ mod tests {
             "https://*.example.com",
             "https://evil.com#.example.com"
         ));
-        // A trailing `*` is an explicit allow-all of the remainder (opt-in).
-        assert!(ws_origin_matches(
+    }
+
+    /// A trailing `*` that is neither the whole pattern nor the port admits no
+    /// origin, not even the text before it.
+    #[test]
+    fn origin_pattern_with_an_unchecked_end_admits_nothing() {
+        let refused = [
             "https://app.example.com*",
-            "https://app.example.com/anything"
-        ));
+            "https://app.example.com/*",
+            "https://app.example.com:80*",
+            "https://app.example.com**",
+            "https://*",
+            "https://*.example.*",
+            "**",
+            "*:*",
+            "https://app.example.com*:*",
+        ];
+        let origins = [
+            "https://app.example.com",
+            "https://app.example.com:80",
+            "https://app.example.com:8080",
+            "https://app.example.company",
+            "https://app.example.company:443",
+            "https://app.example.com.attacker.net",
+            "https://app.example.com@attacker.net",
+            "https://app.example.com/anything",
+            "",
+        ];
+        for pattern in refused {
+            for origin in origins {
+                assert!(
+                    !ws_origin_matches(pattern, origin),
+                    "{pattern} must not admit {origin:?}"
+                );
+            }
+        }
+    }
+
+    /// `:*` stands for a decimal port and nothing else.
+    #[test]
+    fn origin_port_wildcard_admits_only_a_port() {
+        let pattern = "https://app.example.com:*";
+        assert!(ws_origin_matches(pattern, "https://app.example.com:8443"));
+        for origin in [
+            "https://app.example.com",
+            "https://app.example.com:",
+            "https://app.example.com:8443/path",
+            "https://app.example.com:8443@attacker.net",
+            "https://app.example.com:8443.attacker.net",
+            "https://app.example.com.attacker.net:8443",
+        ] {
+            assert!(
+                !ws_origin_matches(pattern, origin),
+                "{pattern} must not admit {origin}"
+            );
+        }
+    }
+
+    /// Whether the allowlist entry `pattern` admits `origin`.
+    fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
+        OriginPattern::parse(pattern).admits(origin)
     }
 
     fn mk_ws_req(headers: &[(&str, &str)]) -> ServerRequest {
@@ -10302,7 +10448,7 @@ mod tests {
     async fn ws_allowlist_refuses_a_repeated_or_undecodable_origin() {
         let status = |pattern: &str, headers: &[(&str, &str)]| {
             let mut cfg = ws_server_default_cfg::<String>();
-            cfg.originPatterns = vec![pattern.to_owned()];
+            cfg.originPatterns = vec![OriginPattern::parse(pattern)];
             let req = mk_ws_req(headers);
             async move {
                 match server_web_socket_upgrade::<String>(req, cfg).await {
@@ -10318,12 +10464,14 @@ mod tests {
             status(exact, &[("Origin", exact), ("origin", exact)]).await,
             403
         );
-        let open_tail = "https://victim.example*";
-        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 400);
+        assert_eq!(status("*", &[("Origin", exact)]).await, 400);
         assert_eq!(
-            status(open_tail, &[("Origin", "https://victim.example\u{1}")]).await,
+            status("*", &[("Origin", "https://victim.example\u{1}")]).await,
             403
         );
+        // A refused entry keeps the allowlist in force and admits nothing.
+        let open_tail = "https://victim.example*";
+        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 403);
     }
 
     /// The authority a request carries reaches the upgrade's origin check: an
