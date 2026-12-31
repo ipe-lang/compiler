@@ -630,6 +630,7 @@ fn audit_gate(
         declared: &manifest.capabilities,
         has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
         root: &manifest.root,
+        bindings: prepared.sources.bindings_source(),
         emitted_dir: &prepared.emitted_dir,
     })?;
 

@@ -1297,6 +1297,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            bindings: None,
             emitted_dir: provisioned.dir(),
         });
         assert_probe_crate_compiles(&provisioned, &base.join("probe-target"));
@@ -1374,6 +1375,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            bindings: None,
             emitted_dir: provisioned.dir(),
         });
         assert!(
@@ -1591,6 +1593,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            bindings: None,
             emitted_dir: &out,
         });
         match verdict {
@@ -1722,6 +1725,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            bindings: None,
             emitted_dir: provisioned.dir(),
         });
 

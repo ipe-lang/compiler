@@ -6,9 +6,10 @@
 //! over the one `PackageSnapshot` the gate captured. A working-tree reader
 //! called beside it would judge bytes the snapshot never saw, so a file swapped
 //! mid-gate could change one verdict and not another. This scan parses the
-//! non-test items of `src/audit.rs` and `src/publish.rs`, and the admission
-//! functions of `src/driver/commands_pkg.rs`, and refuses any mention of a
-//! working-tree reader, macro bodies included. Each exempt function is named
+//! non-test items of `src/audit.rs`, `src/audit_native.rs` and
+//! `src/publish.rs`, and the admission functions of
+//! `src/driver/commands_pkg.rs`, and refuses any mention of a working-tree
+//! reader, macro bodies included. Each exempt function is named
 //! with the reason it certifies nothing. The capture itself is pinned too: each
 //! capture or tree walk may appear only at its one sanctioned site, once, so a
 //! second capture judged beside the first is refused like any other re-read.
@@ -70,6 +71,10 @@ const CAPTURE_NAMES: &[&str] = &[
 /// checkout path itself, never an argv string of it, since a lossy string of a
 /// non-UTF-8 path names another directory.
 const ADMISSION_BANNED: &[&str] = &["run_audit_as", "to_string_lossy"];
+
+/// Identifiers refused only in the native tier: it judges the wrapper Rust
+/// derived from the snapshot, so it names no on-disk FFI cache.
+const NATIVE_BANNED: &[&str] = &["FFI_CACHE_COMPONENTS", "FFI_CACHE_REL"];
 
 /// The captured snapshot's type: a second name for it would hide a capture
 /// from [`CAPTURES`], so an alias of it is refused.
@@ -414,6 +419,12 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             &["run_audit_over", "capture_package", "disclose_package"][..],
             &[][..],
         ),
+        (
+            "audit_native.rs",
+            Scope::Whole,
+            &["native_tier2", "over_bindings"][..],
+            NATIVE_BANNED,
+        ),
         ("publish.rs", Scope::Whole, &["run_publish"][..], &[][..]),
         (
             "driver/commands_pkg.rs",
@@ -518,6 +529,17 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         let found = scan_banning(source, Scope::Only(ADMISSION), ADMISSION_BANNED)?;
         assert!(
             !refusals(&found, &["audit_version"]).is_empty(),
+            "refused:\n{source}"
+        );
+    }
+    for source in [
+        "fn over_bindings() { open_project_dir(role, root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS); }\n",
+        "fn over_bindings() { let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL); }\n",
+        "fn over_bindings() { crate::ffi::read_source_tree(role, cache, at, select, cap, rule); }\n",
+    ] {
+        let found = scan_banning(source, Scope::Whole, NATIVE_BANNED)?;
+        assert!(
+            !refusals(&found, &["over_bindings"]).is_empty(),
             "refused:\n{source}"
         );
     }

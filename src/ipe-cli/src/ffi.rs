@@ -270,11 +270,6 @@ fn is_ipe_source(name: &OsStr) -> bool {
     Path::new(name).extension() == Some(OsStr::new("ipe"))
 }
 
-/// Whether `name` is an FFI binding file name.
-fn is_binding_source(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.ends_with("_bindings.rs"))
-}
-
 /// Every directory is walked.
 const fn every_dir(_name: &OsStr) -> bool {
     true
@@ -300,13 +295,6 @@ const WRAPPER_SOURCES_WITH_TARGET: TreeSelect = TreeSelect {
 /// Every `.ipe` source under a project's `src`.
 const IPE_SOURCES: TreeSelect = TreeSelect {
     keep: is_ipe_source,
-    descend: every_dir,
-    skip_at_top: None,
-};
-
-/// Every `_bindings.rs` under an FFI cache.
-pub const BINDING_SOURCES: TreeSelect = TreeSelect {
-    keep: is_binding_source,
     descend: every_dir,
     skip_at_top: None,
 };
@@ -7982,48 +7970,42 @@ mod tests {
         assert!(msg.contains("kind"), "names the refused field: {msg}");
     }
 
-    /// A `_bindings.rs` that is a symlink is refused, never followed: the
-    /// read of the FFI cache is the scan's whole input, so a link that could
-    /// point it elsewhere fails the read with the link refusal itself.
+    /// A source file that is a symlink is refused, never followed: a link
+    /// could point the read outside the tree being judged.
     #[cfg(unix)]
     #[test]
     #[allow(clippy::expect_used)] // test fixture: a failed write or symlink IS the failure
-    fn a_symlinked_ffi_cache_binding_is_refused() {
-        let root = ipe_test_temp::temp_root()
-            .join(format!("ipe-held-binding-link-{}", std::process::id()));
+    fn a_symlinked_source_file_is_refused() {
+        let root =
+            ipe_test_temp::temp_root().join(format!("ipe-held-source-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("cache dir");
+        let wrapper = root.join("wrapper");
+        std::fs::create_dir_all(&wrapper).expect("wrapper dir");
         let outside = root.join("outside.rs");
         std::fs::write(&outside, "pub fn elsewhere() {}\n").expect("write link target");
-        std::fs::write(cache.join("real_bindings.rs"), "pub fn f() {}\n").expect("write binding");
+        std::fs::write(wrapper.join("real.rs"), "pub fn f() {}\n").expect("write source");
         let held = || {
-            open_project_dir(
-                crate::PathRole::Cache,
-                &root,
-                &ipe_ffi::driver::FFI_CACHE_COMPONENTS,
-            )
-            .expect("open cache")
-            .expect("cache present")
+            open_project_dir(crate::PathRole::Cache, &root, &["wrapper"])
+                .expect("open wrapper")
+                .expect("wrapper present")
         };
         let read = read_source_tree(
             crate::PathRole::Cache,
             held(),
-            &cache,
-            BINDING_SOURCES,
+            &wrapper,
+            WRAPPER_SOURCES,
             FFI_CACHE_CAP,
             Unreadable::Refuse,
         )
-        .expect("a cache of regular bindings reads");
-        assert_eq!(read.len(), 1, "the one regular binding is read: {read:?}");
+        .expect("a tree of regular sources reads");
+        assert_eq!(read.len(), 1, "the one regular source is read: {read:?}");
 
-        std::os::unix::fs::symlink(&outside, cache.join("linked_bindings.rs"))
-            .expect("plant symlink");
+        std::os::unix::fs::symlink(&outside, wrapper.join("linked.rs")).expect("plant symlink");
         let refused = read_source_tree(
             crate::PathRole::Cache,
             held(),
-            &cache,
-            BINDING_SOURCES,
+            &wrapper,
+            WRAPPER_SOURCES,
             FFI_CACHE_CAP,
             Unreadable::Refuse,
         );
@@ -8035,9 +8017,9 @@ mod tests {
                     ref path,
                     reason: crate::io_bounded::SourceRefusal::Symlink,
                     ..
-                }) if path.ends_with("linked_bindings.rs")
+                }) if path.ends_with("linked.rs")
             ),
-            "a symlinked binding is refused as a symlink, got: {refused:?}"
+            "a symlinked source is refused as a symlink, got: {refused:?}"
         );
     }
 
