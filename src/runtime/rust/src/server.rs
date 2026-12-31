@@ -5080,6 +5080,26 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
     }
 }
 
+/// Pings left unanswered before a WebSocket peer counts as dead.
+const WS_UNANSWERED_PINGS_MAX: u8 = 2;
+
+/// Send `frame`; `false` once the peer refuses it or takes longer than `bound`
+/// to accept it.
+async fn ws_send_within<S>(
+    socket: &mut S,
+    frame: axum::extract::ws::Message,
+    bound: std::time::Duration,
+) -> bool
+where
+    S: futures_util::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    matches!(
+        tokio::time::timeout(bound, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Serve one upgraded WebSocket until either side closes it.
 ///
 /// Every callback runs inside `credentials`, so a token it verifies binds to
@@ -5089,6 +5109,10 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
 /// joined and a revocation whose coalesced recheck is due; it also ends on a
 /// coalesced revocation and at the earliest deadline. A denial sends close
 /// code 1008 and ends the loop.
+///
+/// A dead peer ends the loop too: one that sends nothing for
+/// [`WS_UNANSWERED_PINGS_MAX`] heartbeats after a Ping, or does not accept a
+/// frame within that time.
 ///
 /// The drain counts the socket until `onClose` returns. Once it drains, the
 /// socket sends close code 1001 and ends the loop. Every close frame goes
@@ -5112,7 +5136,7 @@ async fn ws_loop<E, S>(
         + Unpin,
 {
     use axum::extract::ws::Message;
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::StreamExt;
     use std::time::Duration;
     let max_bytes: usize = ws_max_message_bytes(cfg.maxMessageBytes);
     // Framing-layer enforcement lives on the `WebSocketUpgrade` builder, applied
@@ -5163,12 +5187,16 @@ async fn ws_loop<E, S>(
         ws_close_cancelled(socket, id, work).await;
         return;
     }
-    // Heartbeat: send a Ping every `ceilings.heartbeat_secs` seconds to keep the
-    // connection alive through proxies and detect silent drops.  Mirrors
-    // `wsDefaultPingInterval = 30s` + `wsPingTimeout = 10s` pattern in
-    // ``.  axum auto-replies to incoming Pong
-    // frames on our behalf, so we only need to send the Ping here.
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(ceilings.heartbeat_secs));
+    // A Ping goes out every `ceilings.heartbeat_secs` seconds and any inbound
+    // frame answers it. A peer silent for two intervals after a Ping, or one
+    // that takes two intervals to accept a frame, is disconnected.
+    let interval = Duration::from_secs(ceilings.heartbeat_secs);
+    let silence_bound = interval.saturating_mul(u32::from(WS_UNANSWERED_PINGS_MAX));
+    let mut unanswered_pings: u8 = 0;
+    let mut heartbeat = tokio::time::interval(interval);
+    // A tick missed while a callback ran never fires in a burst, so the peer
+    // always has a whole interval to answer.
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // consume the immediate first tick
     loop {
         if channel_unsettled(&mut gate) {
@@ -5185,7 +5213,11 @@ async fn ws_loop<E, S>(
                 ws_send_close(&mut socket, ws_away_close()).await;
                 break;
             },
-            incoming = socket.next() => match incoming {
+            incoming = socket.next() => match incoming.inspect(|frame| {
+                if frame.is_ok() {
+                    unanswered_pings = 0;
+                }
+            }) {
                 Some(Ok(Message::Text(t))) => {
                     if t.len() > max_bytes {
                         ws_send_close(&mut socket, Message::Close(None)).await;
@@ -5230,8 +5262,8 @@ async fn ws_loop<E, S>(
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => break,
-                // Incoming Ping/Pong frames are auto-handled by axum; no user
-                // callback needed.
+                // axum answers an incoming Ping itself; no user callback
+                // runs for a Ping or a Pong.
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     let error = E::from_ipe_error(crate::IpeError::network(format!(
@@ -5246,22 +5278,33 @@ async fn ws_loop<E, S>(
                     break;
                 }
             },
-            outgoing = rx.recv() => match outgoing {
-                Some(WsOut::Text(s)) => { if socket.send(Message::Text(s.into())).await.is_err() { break; } }
-                Some(WsOut::Binary(b)) => { if socket.send(Message::Binary(b.into())).await.is_err() { break; } }
-                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
-                None => break,
-            },
+            // Ahead of the outbound queue, which would otherwise starve it.
             _ = heartbeat.tick() => {
                 if channel_refuses(&mut gate) {
                     ws_send_close(&mut socket, ws_denied_close()).await;
                     break;
                 }
-                // Send a Ping frame; if the peer has gone away the send will
-                // fail and we break, triggering onClose cleanup.
-                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                if unanswered_pings >= WS_UNANSWERED_PINGS_MAX {
+                    ws_send_close(&mut socket, Message::Close(None)).await;
                     break;
                 }
+                let ping = Message::Ping(axum::body::Bytes::new());
+                if !ws_send_within(&mut socket, ping, silence_bound).await {
+                    break;
+                }
+                unanswered_pings = unanswered_pings.saturating_add(1);
+            },
+            outgoing = rx.recv() => match outgoing {
+                Some(WsOut::Text(s)) => {
+                    let frame = Message::Text(s.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Binary(b)) => {
+                    let frame = Message::Binary(b.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
+                None => break,
             },
         }
     }
@@ -10678,7 +10721,7 @@ mod tests {
             }
         }
         let mut cfg = ws_server_default_cfg::<String>();
-        cfg.originPatterns = vec!["https://victim.example".to_owned()];
+        cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
         let req = mk_ws_req(&[
             ("origin", "https://victim.example"),
             ("host", "victim.example"),
@@ -13207,6 +13250,154 @@ mod tests {
         );
     }
 
+    /// A socket whose peer answers every Ping with a Pong and takes every frame.
+    struct AnsweringSocket {
+        pongs: tokio::sync::mpsc::UnboundedReceiver<axum::extract::ws::Message>,
+        peer: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+    }
+
+    impl futures_util::Stream for AnsweringSocket {
+        type Item = Result<axum::extract::ws::Message, axum::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.pongs.poll_recv(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<axum::extract::ws::Message> for AnsweringSocket {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: Pin<&mut Self>,
+            item: axum::extract::ws::Message,
+        ) -> Result<(), Self::Error> {
+            if let axum::extract::ws::Message::Ping(payload) = item {
+                let _ = self.peer.send(axum::extract::ws::Message::Pong(payload));
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// How long `ws_loop` serves `socket` under a 30 second heartbeat, or
+    /// `None` when it is still serving after ten minutes.
+    async fn heartbeat_lifetime<S>(
+        socket: S,
+        cfg: WsServerCfg<String>,
+    ) -> Option<std::time::Duration>
+    where
+        S: futures_util::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
+            + futures_util::Sink<axum::extract::ws::Message>
+            + Unpin,
+    {
+        let ceilings = WsCeilings {
+            send_buffer: 16,
+            max_connections: usize::MAX,
+            heartbeat_secs: 30,
+        };
+        let id = WS_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let served = ws_loop(
+            socket,
+            cfg,
+            id,
+            ceilings,
+            ChannelCredentials::of_request(),
+            None,
+            shutdown::Drain::never(),
+        );
+        let began = tokio::time::Instant::now();
+        let lived = tokio::time::timeout(std::time::Duration::from_secs(600), served)
+            .await
+            .ok()
+            .map(|()| began.elapsed());
+        // A socket still served when the wait ends leaves no registry entry.
+        ws_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        lived
+    }
+
+    /// Whether `lived` is `secs` seconds, to the timer's granularity.
+    fn lasted(lived: Option<std::time::Duration>, secs: u64) -> bool {
+        lived.is_some_and(|lived| {
+            lived >= std::time::Duration::from_secs(secs)
+                && lived < std::time::Duration::from_secs(secs + 1)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_is_disconnected_after_two_unanswered_pings() {
+        use axum::extract::ws::Message;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lived = heartbeat_lifetime(
+            RecordingSocket(Arc::clone(&sent)),
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert!(lasted(lived, 90), "closed two intervals on: {lived:?}");
+        let frames = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Message::Ping(_), Message::Ping(_), Message::Close(None)]
+            ),
+            "two pings then the close; sent {frames:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_answers_each_ping_stays_connected() {
+        let (peer, pongs) = tokio::sync::mpsc::unbounded_channel();
+        let lived = heartbeat_lifetime(
+            AnsweringSocket { pongs, peer },
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert_eq!(lived, None, "an answering peer is never dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_ping_is_disconnected() {
+        let lived = heartbeat_lifetime(StalledSocket, ws_server_default_cfg::<String>()).await;
+        assert!(lasted(lived, 90), "a stalled ping is bounded: {lived:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_message_is_disconnected() {
+        let cfg = WsServerCfg {
+            onConnect: Arc::new(|handle: WsHandle| {
+                ws_server_send_to_client::<String>(handle, "unread".to_string())
+            }),
+            ..ws_server_default_cfg::<String>()
+        };
+        let lived = heartbeat_lifetime(StalledSocket, cfg).await;
+        assert!(lasted(lived, 60), "a stalled message is bounded: {lived:?}");
+    }
+
     // ── authenticated routes (fail-closed) ────────────────────────────
     #[cfg(feature = "jwt")]
     mod authed {
@@ -14522,7 +14713,7 @@ mod tests {
                 crate::revocation::revoke_session("ws-upgrade-jti".to_string(), cap)
                     .expect("revoke");
                 let mut cfg = ws_server_default_cfg::<String>();
-                cfg.originPatterns = vec!["https://victim.example".to_owned()];
+                cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
                 let req = mk_ws_req(&[
                     ("origin", "https://victim.example"),
                     ("host", "victim.example"),
