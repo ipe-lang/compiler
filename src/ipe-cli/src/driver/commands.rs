@@ -433,12 +433,14 @@ impl HeldBuild {
     ///
     /// Fixing consumes a held read, so the files are rewritten only for a
     /// project a caller has already read and judged; the returned read holds
-    /// the rewritten bytes and is the one to judge again and build.
+    /// the rewritten bytes and is the one to judge again and build. The fix
+    /// reports are status, so they go to stderr: a build's stdout carries only
+    /// its record.
     ///
     /// # Errors
     /// The refusals of [`apply_fixes_cmd`] and [`HeldBuild::read`].
     pub fn fixed(self) -> Result<Self, CliError> {
-        apply_fixes_cmd(&self.root, None, true, &mut crate::progress::Door::Stdout)?;
+        apply_fixes_cmd(&self.root, None, true, &mut crate::progress::Door::Stderr)?;
         Self::read(self.root)
     }
 
