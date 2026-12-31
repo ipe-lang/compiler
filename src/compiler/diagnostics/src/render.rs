@@ -2812,14 +2812,18 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "a `Web.pageLink` table is not the routed app's `routes` binding".to_string()
         }
-        LowerError::UndecodableFormHandler { call, field } => match field {
-            Some(field) => format!(
-                "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
-            ),
-            None => format!(
-                "the `{call}` handler's argument is neither a record nor a `Dict String String`"
-            ),
-        },
+        LowerError::UndecodableFormHandler { call, field } => field.as_ref().map_or_else(
+            || {
+                format!(
+                    "the `{call}` handler's argument is neither a record nor a `Dict String String`"
+                )
+            },
+            |field| {
+                format!(
+                    "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
+                )
+            },
+        ),
         LowerError::CalleeBoundUnmet {
             callee,
             demand,

@@ -3769,7 +3769,9 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::Unsupported(f) => feature_code(*f),
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
-        LowerError::FormTypeNotDecodable { .. } => IPE_L0167,
+        LowerError::FormTypeNotDecodable { .. } | LowerError::UndecodableFormHandler { .. } => {
+            IPE_L0167
+        }
         LowerError::SecretFromStringLiteral => IPE_L0150,
         LowerError::SecretFromStringUnapplied => IPE_L0151,
         LowerError::BackendNestingTooDeep { .. } => IPE_L0200,
@@ -3790,7 +3792,6 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::CalleeBoundUnmet { .. } => IPE_L0164,
         LowerError::PageLinkTableOpaque | LowerError::PageLinkTableOpenPage => IPE_L0165,
         LowerError::PageLinkTableNotAppRoutes => IPE_L0166,
-        LowerError::UndecodableFormHandler { .. } => IPE_L0167,
         LowerError::DevOnlyKernelInProduction { .. } => IPE_L0140,
         LowerError::UiCellsInWebShape(_) => IPE_L0132,
         LowerError::UiCellsInCliShape(_) => IPE_L0153,
