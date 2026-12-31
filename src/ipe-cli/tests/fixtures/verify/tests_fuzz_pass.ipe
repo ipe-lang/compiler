@@ -1,0 +1,88 @@
+module Main exposing (main)
+
+-- Properties that hold: each must pass every run, and the runs ceiling must
+-- accept both of its ends.
+
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.Test as Test exposing (Test)
+import Ipe.Test.Fuzz as Fuzz exposing (Fuzzer)
+
+
+minInt : Int
+minInt =
+    -9223372036854775808
+
+
+maxInt : Int
+maxInt =
+    9223372036854775807
+
+
+isEven : Int -> Bool
+isEven x =
+    modBy 2 x == 0
+
+
+bounded : Fuzzer ( Int, Int )
+bounded =
+    Fuzz.andThen (\n -> Fuzz.map (\k -> ( n, k )) (Fuzz.intRange 0 n)) (Fuzz.intRange 0 100)
+
+
+mixed : Fuzzer ( Bool, Maybe Int )
+mixed =
+    Fuzz.pair Fuzz.bool (Fuzz.maybe (Fuzz.oneOf [ Fuzz.constant 1, Fuzz.constant 2 ]))
+
+
+tests : List Test
+tests =
+    [ Test.fuzz
+        (Fuzz.intRange minInt maxInt)
+        "the whole Int range draws without a trip"
+        (\x -> Test.isTrue (x >= minInt && x <= maxInt))
+    , Test.fuzz
+        (Fuzz.intRange minInt (-1))
+        "a negative range draws only negatives"
+        (\x -> Test.isTrue (x < 0))
+    , Test.fuzz Fuzz.int
+        "int draws without a trip"
+        (\x -> Test.equal x (x + 0))
+    , Test.fuzz Fuzz.float
+        "float stays in its range"
+        (\f -> Test.isTrue (f >= (-1000000.0) && f < 1000001.0))
+    , Test.fuzz
+        (Fuzz.list (Fuzz.intRange 0 255))
+        "a list stays under its length ceiling"
+        (\xs -> Test.isTrue (List.length xs <= 64 && List.all (\x -> x >= 0 && x <= 255) xs))
+    , Test.fuzz
+        (Fuzz.filter isEven (Fuzz.intRange 0 1000))
+        "a filtered value keeps the filter"
+        (\x -> Test.isTrue (isEven x))
+    , Test.fuzz bounded
+        "andThen draws from the fuzzer its value chose"
+        (\( n, k ) -> Test.isTrue (k >= 0 && k <= n))
+    , Test.fuzz mixed
+        "maybe and oneOf draw only their choices"
+        (\( _, choice ) ->
+            case choice of
+                Nothing ->
+                    Test.pass
+
+                Just v ->
+                    Test.isTrue (v == 1 || v == 2)
+        )
+    , Test.fuzzWith
+        { runs = 1, seed = Just 7 }
+        Fuzz.bool
+        "one run is accepted"
+        (\_ -> Test.pass)
+    , Test.fuzzWith
+        { runs = 10000, seed = Nothing }
+        Fuzz.bool
+        "ten thousand runs are accepted"
+        (\_ -> Test.pass)
+    ]
+
+
+main =
+    Test.runMain tests

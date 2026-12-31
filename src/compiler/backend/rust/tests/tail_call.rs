@@ -1,6 +1,7 @@
-//! TCO emission goldens: a `TailLoop` body emits `let mut`-shadowed
-//! params + `loop { … }` with temporaries-first `continue` jumps; an ordinary
-//! (non-`TailLoop`) recursive body emits ordinary recursion, no loop.
+//! TCO emission goldens: a `TailLoop` body emits one mutable slot per param,
+//! a `loop { … }` that re-binds each param from its slot, and jumps that write
+//! the slots then `continue`; an ordinary (non-`TailLoop`) recursive body emits
+//! ordinary recursion, no loop.
 
 use ipe_backend::Backend;
 use ipe_backend_rust::RustBackend;
@@ -199,21 +200,36 @@ fn body_of(fn_src: &str) -> &str {
 }
 
 #[test]
-fn tco_emits_loop_continue_and_mut_shadows() -> DResult<()> {
+fn tco_emits_loop_continue_and_param_slots() -> DResult<()> {
     let src = emit_count_main_rs(true)?;
     let count_src = slice_fn(&src, "pub fn main_count");
     assert!(count_src.contains("loop {"), "no loop:\n{count_src}");
     assert!(count_src.contains("continue;"), "no continue:\n{count_src}");
-    assert!(
-        count_src.contains("let mut n = n;"),
-        "no mut shadow n:\n{count_src}"
-    );
-    assert!(
-        count_src.contains("let mut acc = acc;"),
-        "no mut shadow acc:\n{count_src}"
-    );
-    // Temporaries-first jump.
-    assert!(count_src.contains("__tco_0"), "no jump temp:\n{count_src}");
+    let loop_at = count_src.find("loop {");
+    // Each param seeds its slot before the loop and is re-bound from it inside;
+    // a jump writes the slot, never the param by name (a body binder could
+    // shadow the param).
+    for (idx, param) in ["n", "acc"].iter().enumerate() {
+        let seed = format!("let mut __tco_{idx} = {param};");
+        let bind = format!("let mut {param} = __tco_{idx};");
+        let by_name = format!("{param} = __tco_{idx};");
+        assert!(
+            count_src.find(seed.as_str()) < loop_at && loop_at.is_some(),
+            "no slot seed `{seed}` before the loop:\n{count_src}"
+        );
+        assert!(
+            count_src.find(bind.as_str()) > loop_at,
+            "no slot bind `{bind}` inside the loop:\n{count_src}"
+        );
+        assert!(
+            count_src.contains(format!("__tco_{idx} = ").as_str()),
+            "no write to slot {idx}:\n{count_src}"
+        );
+        assert!(
+            !count_src.lines().any(|line| line.trim() == by_name),
+            "a jump wrote `{param}` by name:\n{count_src}"
+        );
+    }
     // No self-recursive call survives in the BODY (the signature line naturally
     // contains `main_count(`, so exclude it).
     assert!(

@@ -20,6 +20,37 @@ test : String -> (() -> TestResult) -> Test
 suite : String -> List Test -> Test
 ```
 
+## `fuzz`
+
+```ipe
+fuzz : Fuzzer a -> String -> (a -> TestResult) -> Test
+```
+
+`fuzz fuzzer name property` — a test that checks `property` on 100 values
+drawn by `fuzzer`. The values are the same on every run: the seed is
+derived from `name`. On a failure the report names the seed and run, and
+shows the smallest counterexample shrinking found.
+
+    Test.fuzz (Fuzz.list (Fuzz.intRange 0 255)) "reverse twice is the list"
+        (\bytes -> Test.equal bytes (List.reverse (List.reverse bytes)))
+
+## `fuzzWith`
+
+```ipe
+fuzzWith : FuzzOptions -> Fuzzer a -> String -> (a -> TestResult) -> Test
+```
+
+`fuzzWith options fuzzer name property` — `fuzz` with the number of runs
+and the first seed taken from `options`. A `runs` outside `1..=10000` fails
+the test, naming the range.
+
+## `FuzzOptions`
+
+How `fuzzWith` runs a property: `runs` is the number of drawn values to
+check, from 1 to 10000; `seed` is the seed of the first run, or `Nothing`
+to derive it from the test name. A failure report prints the seed of the
+failing run, so `{ runs = 1, seed = Just thatSeed }` replays it.
+
 ## `pass`
 
 ```ipe

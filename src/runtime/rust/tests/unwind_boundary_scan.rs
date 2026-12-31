@@ -312,6 +312,13 @@ const CATCH_SITES: &[CatchSite] = &[
         ),
     },
     CatchSite {
+        file: "core.rs",
+        function: "test_catch_trip",
+        shape: "catch_unwind",
+        count: 1,
+        route: Route::Typed("ipe_error_from_unwind"),
+    },
+    CatchSite {
         file: "list.rs",
         function: "sort_by_total",
         shape: "catch_unwind",

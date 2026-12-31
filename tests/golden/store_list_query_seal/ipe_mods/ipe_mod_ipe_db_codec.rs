@@ -125,10 +125,13 @@ pub(crate) fn user_ipe_db_codec_cell_to_value(
     cell: IpeDbCodecCell,
 ) -> IpeResult<ipe_runtime::error::IpeError, JsonVal> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut name = name;
-    let mut colType = colType;
-    let mut cell = cell;
+    let mut __tco_0 = name;
+    let mut __tco_1 = colType;
+    let mut __tco_2 = cell;
     loop {
+        let mut name = __tco_0;
+        let mut colType = __tco_1;
+        let mut cell = __tco_2;
         match colType.clone() {
             IpeCodecColType::CNull(inner) => {
                 let inner = *inner;
@@ -140,12 +143,9 @@ pub(crate) fn user_ipe_db_codec_cell_to_value(
                         return IpeResult::Err(crate::user_ipe_db_codec_missing_column_error(name));
                     }
                     IpeDbCodecCell::CellText(_) => {
-                        let __tco_0 = name;
-                        let __tco_1 = inner;
-                        let __tco_2 = cell;
-                        name = __tco_0;
-                        colType = __tco_1;
-                        cell = __tco_2;
+                        __tco_0 = name;
+                        __tco_1 = inner;
+                        __tco_2 = cell;
                         continue;
                     }
                 }
@@ -202,10 +202,13 @@ pub(crate) fn user_ipe_db_codec_scalar_cell_to_value(
     cell: String,
 ) -> IpeResult<ipe_runtime::error::IpeError, JsonVal> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut name = name;
-    let mut colType = colType;
-    let mut cell = cell;
+    let mut __tco_0 = name;
+    let mut __tco_1 = colType;
+    let mut __tco_2 = cell;
     loop {
+        let mut name = __tco_0;
+        let mut colType = __tco_1;
+        let mut cell = __tco_2;
         match colType.clone() {
             IpeCodecColType::CText => {
                 return IpeResult::Ok(json_enc_string(cell));
@@ -268,12 +271,9 @@ pub(crate) fn user_ipe_db_codec_scalar_cell_to_value(
             }
             IpeCodecColType::CNull(inner) => {
                 let inner = *inner;
-                let __tco_0 = name;
-                let __tco_1 = inner;
-                let __tco_2 = cell;
-                name = __tco_0;
-                colType = __tco_1;
-                cell = __tco_2;
+                __tco_0 = name;
+                __tco_1 = inner;
+                __tco_2 = cell;
                 continue;
             }
         }
@@ -335,8 +335,9 @@ pub(crate) fn user_ipe_db_codec_bad_cell_error(
 
 pub(crate) fn user_ipe_db_codec_col_type_name(colType: IpeCodecColType) -> String {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut colType = colType;
+    let mut __tco_0 = colType;
     loop {
+        let mut colType = __tco_0;
         match colType {
             IpeCodecColType::CText => {
                 return "text value".to_string();
@@ -364,8 +365,7 @@ pub(crate) fn user_ipe_db_codec_col_type_name(colType: IpeCodecColType) -> Strin
             }
             IpeCodecColType::CNull(inner) => {
                 let inner = *inner;
-                let __tco_0 = inner;
-                colType = __tco_0;
+                __tco_0 = inner;
                 continue;
             }
         }

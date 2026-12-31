@@ -677,6 +677,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::RandomSeededInt
         | KernelFn::RandomSeededFloat
         | KernelFn::RandomSeededChoice
+        | KernelFn::TestNameSeed
+        | KernelFn::TestCatchTrip
         | KernelFn::DictEmpty
         | KernelFn::DictIsEmpty
         | KernelFn::DictSize

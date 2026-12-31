@@ -516,7 +516,9 @@ fn merge_kernels(by_key: &mut BTreeMap<Key, StdlibSymbol>) -> Result<(), Coverag
                 // A kernel exported through its compiled-source alias's
                 // `exposing` reconciles with that (exported) row; a kernel homed
                 // in a kernel-qualifier module carries its own export facet from
-                // that module's surface, judged by the home column.
+                // that module's surface, judged by the home column; one homed in
+                // a compiled-source module that does not expose it stays private
+                // ([`is_module_private`]).
                 exported: false,
                 scheme,
                 is_higher_order,
@@ -524,6 +526,21 @@ fn merge_kernels(by_key: &mut BTreeMap<Key, StdlibSymbol>) -> Result<(), Coverag
         );
     }
     Ok(())
+}
+
+/// Whether `sym` is a value homed in a compiled-source module whose
+/// `exposing (...)` list does not name it: a private binding no importer can
+/// reference, such as a kernel the module reaches only through its own alias.
+///
+/// The row stays on the surface, so the registry columns still judge its kernel.
+pub(crate) fn is_module_private(sym: &StdlibSymbol) -> bool {
+    if sym.kind != SymbolKind::Value || sym.exported {
+        return false;
+    }
+    let dotted = sym.module.join(".");
+    ipe_stdlib::COMPILED_STD_MODULES
+        .iter()
+        .any(|module| module.dotted == dotted)
 }
 
 // ── reconciliation ────────────────────────────────────────────────────────────

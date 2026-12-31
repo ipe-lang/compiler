@@ -203,6 +203,141 @@ fn the_property_testing_probes_all_pass() -> TestResult {
     Ok(())
 }
 
+/// Every property that holds passes, and the runs ceiling accepts both ends.
+///
+/// `tests_fuzz_pass.ipe` draws over the whole `Int` range (no `hi - lo`
+/// overflow), a negative range, `int`, `float`, a list under its length
+/// ceiling, a filter, `andThen`, `maybe`/`oneOf`/`pair`, and runs of `1` and
+/// `10000`. Gated on `IPE_E2E=1` — it builds and runs the emitted test binary.
+#[test]
+fn every_holding_property_passes() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the passing-property E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_fuzz_pass", "tests_fuzz_pass.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        ok,
+        "every holding property must pass, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("10 passed, 0 failed (10 total)"),
+        "all ten properties must run and pass, got stdout:\n{stdout}"
+    );
+    Ok(())
+}
+
+/// The report lines of the failing test `name` in `stdout`, up to the next failure.
+fn failure_block<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
+    let header = format!("  FAIL  {name}\n");
+    let start = stdout.find(&header)? + header.len();
+    let rest = stdout.get(start..)?;
+    rest.get(..rest.find("  FAIL  ").unwrap_or(rest.len()))
+}
+
+/// The value printed on the `counterexample:` line of `block`.
+fn counterexample(block: &str) -> Option<&str> {
+    block
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("counterexample: "))
+}
+
+/// Failing properties are refused with their reports, the same on every run.
+///
+/// Each case of `tests_fuzz_fail.ipe` must fail with its own report:
+/// - `runs` of `0` and of `10001` fail, naming the range;
+/// - a filter rejecting every value, and an `andThen` nesting without end,
+///   fail with too many discarded examples, never a vacuous pass;
+/// - a property false for every list shrinks to `[]`, and one false from
+///   `1000` shrinks to `1000`;
+/// - a shrunk counterexample of a filter keeps the filter;
+/// - a property that trips is shrunk and reported, not the end of the binary;
+/// - a shrink that would take more than 2000 evaluations stops and says so.
+///
+/// The whole output is byte-identical across two runs. Gated on `IPE_E2E=1`
+/// — it builds and runs the emitted test binary.
+#[test]
+fn failing_properties_are_refused_with_their_reports() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the failing-property E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_fuzz_fail", "tests_fuzz_fail.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let (_, again, _) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !ok,
+        "failing properties must fail the run, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("0 passed, 9 failed (9 total)"),
+        "all nine properties must run and fail, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout, again, "a second run must print the same report");
+
+    let block = |name: &str| failure_block(&stdout, name).unwrap_or_default();
+    for (name, runs) in [
+        ("zero runs are refused", "0"),
+        ("runs past the ceiling are refused", "10001"),
+    ] {
+        assert!(
+            block(name).contains(&format!("runs must be between 1 and 10000, got {runs}")),
+            "{name}: the range must be named, got stdout:\n{stdout}"
+        );
+    }
+    for name in [
+        "a filter that rejects every value fails",
+        "an endless andThen nesting fails",
+    ] {
+        assert!(
+            block(name).contains("too many discarded examples"),
+            "{name}: the discard ceiling must fail the test, got stdout:\n{stdout}"
+        );
+    }
+    let empty = block("a property false for every list shrinks to the empty list");
+    assert_eq!(
+        counterexample(empty),
+        Some("[]"),
+        "every list must shrink to `[]`, got stdout:\n{stdout}"
+    );
+    assert!(
+        empty.contains("seed 0x") && empty.contains("of 100, shrunk in"),
+        "the report must name the seed, run and shrink steps, got stdout:\n{stdout}"
+    );
+    assert_eq!(
+        counterexample(block("a property false from 1000 shrinks to 1000")),
+        Some("1000"),
+        "the counterexample must shrink to the boundary, got stdout:\n{stdout}"
+    );
+    let filtered = counterexample(block("a shrunk filtered value keeps the filter"))
+        .and_then(|value| value.parse::<i64>().ok());
+    assert!(
+        filtered.is_some_and(|value| value % 2 == 0 && value >= 10),
+        "the shrunk value must still pass the filter, got stdout:\n{stdout}"
+    );
+    let tripped = block("a tripping property is shrunk and reported");
+    assert_eq!(
+        counterexample(tripped),
+        Some("2"),
+        "the trip must shrink to its smallest example, got stdout:\n{stdout}"
+    );
+    assert!(
+        tripped.contains("the property raised a runtime error") && tripped.contains("Int overflow"),
+        "the trip must be reported as its typed error, got stdout:\n{stdout}"
+    );
+    assert!(
+        block("shrinking stops at its evaluation ceiling")
+            .contains("stopped at the limit of 2000 shrink evaluations"),
+        "the shrink ceiling must stop and say so, got stdout:\n{stdout}"
+    );
+    Ok(())
+}
+
 /// A runtime trip inside a test unwinds to the entry's catch.
 ///
 /// The test build keeps `panic = "unwind"`, so the trip ends as its typed

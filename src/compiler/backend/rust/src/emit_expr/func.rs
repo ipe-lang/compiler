@@ -21,8 +21,8 @@ pub use ipe_ir::wants_arc_ctor;
 /// tail position) or a `continue;` (a `TailRecur` jump), so the `loop` types as
 /// `!` and unifies with any `-> R` return type (no `break value`). The tail
 /// propagators (`If` / `Match` / `Let` / `Destructure`) recurse in-tail; every
-/// other node is a leaf whose VALUE is `return`ed. `loop_params` gives each
-/// `TailRecur.args[i]` its destination parameter name.
+/// other node is a leaf whose VALUE is `return`ed. `loop_params` fixes the
+/// number of slots every `TailRecur` must write.
 ///
 /// The `other => return` arm is the intended value/statement split (the
 /// reference's `walk True` leaf case), NOT a wildcard over `Expr` variants for
@@ -87,10 +87,12 @@ pub fn emit_expr_tail(
                 .join("\n");
             Ok(format!("{joined}\n{b}"))
         }
-        // The jump: temporaries-first reassignment + `continue`. Reading EVERY
-        // next-iteration argument into a fresh `__tco_<i>` temp BEFORE any
-        // parameter write forecloses the arg-swap clobber (`go b a rest` must not
-        // read an already-overwritten `a`); each temp reads the CURRENT params.
+        // The jump: each next-iteration argument is written into its loop
+        // slot `__tco_<i>`, then `continue`. Arguments read the CURRENT
+        // iteration's bindings, which no slot write touches, so an arg swap
+        // (`go b a rest`) cannot read an overwritten value; and a slot name is
+        // outside the user namespace, so no binder on the path can shadow the
+        // variable a jump writes.
         Expr::TailRecur { args } => {
             if args.len() != loop_params.len() {
                 // Invariant broken by the rewrite — fail closed, never panic.
@@ -103,27 +105,17 @@ pub fn emit_expr_tail(
                     ),
                 });
             }
-            let mut temps = String::new();
+            let mut writes = String::new();
             for (idx, arg) in args.iter().enumerate() {
                 let a = emit_expr_at(ctx, arg, indent, child, generics)?;
-                writeln!(temps, "{pad}let __tco_{idx} = {a};").map_err(|e| {
+                writeln!(writes, "{pad}__tco_{idx} = {a};").map_err(|e| {
                     Diagnostic::CompilerBug {
                         where_: "ipe_backend_rust::emit_expr_tail",
-                        detail: format!("writing TCO jump temp failed: {e}"),
+                        detail: format!("writing TCO slot write failed: {e}"),
                     }
                 })?;
             }
-            let mut writes = String::new();
-            for (idx, (name, _ty)) in loop_params.iter().enumerate() {
-                let n = ctx.emit_local_ident(*name)?;
-                writeln!(writes, "{pad}{n} = __tco_{idx};").map_err(|e| {
-                    Diagnostic::CompilerBug {
-                        where_: "ipe_backend_rust::emit_expr_tail",
-                        detail: format!("writing TCO param reassignment failed: {e}"),
-                    }
-                })?;
-            }
-            Ok(format!("{temps}{writes}{pad}continue;"))
+            Ok(format!("{writes}{pad}continue;"))
         }
         // Every other node is a leaf tail position → return its value.
         other => {
@@ -1137,25 +1129,11 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
         let inner = emit_body_native(ctx, body_expr, generics)?;
         format!("task_from_result({{ {inner} }})")
     } else {
-        match body_expr {
-            Expr::TailLoop {
-                params: loop_params,
-                body: loop_body,
-            } => {
-                let mut shadows = String::new();
-                for (param, _ty) in loop_params {
-                    let p = ctx.emit_local_ident(*param)?;
-                    write!(shadows, "let mut {p} = {p};\n    ").map_err(|e| {
-                        Diagnostic::CompilerBug {
-                            where_: "ipe_backend_rust::emit_func",
-                            detail: format!("writing TCO param shadow failed: {e}"),
-                        }
-                    })?;
-                }
-                let inner = emit_expr_tail(ctx, loop_body, 2, 1, generics, loop_params)?;
-                format!("{shadows}loop {{\n{inner}\n    }}")
+        match split_tail_loop(body_expr) {
+            Some((prologue, loop_params, loop_body)) => {
+                emit_tail_loop(ctx, &prologue, loop_params, loop_body, generics)?
             }
-            _ => emit_body_native(ctx, body_expr, generics)?,
+            None => emit_body_native(ctx, body_expr, generics)?,
         }
     };
 
@@ -1193,6 +1171,62 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     Ok(format!(
         "{signature} {{\n    let _ipe_recursion_guard = crate::recursion_guard();\n    {lit_prologue}{body}\n}}\n"
     ))
+}
+
+/// A def body that is a tail loop behind zero or more entry `let`s: the
+/// entry bindings (in binding order), the loop variables, and the loop body.
+type SplitTailLoop<'a> = (Vec<(Symbol, &'a Expr)>, &'a [(Symbol, IrType)], &'a Expr);
+
+/// Split a def body into its entry `let`s and its [`Expr::TailLoop`], if it
+/// has one; `None` for any other body.
+fn split_tail_loop(body: &Expr) -> Option<SplitTailLoop<'_>> {
+    let mut prologue = Vec::new();
+    let mut cur = body;
+    loop {
+        match cur {
+            Expr::Let { name, value, body } => {
+                prologue.push((*name, value.as_ref()));
+                cur = body;
+            }
+            Expr::TailLoop { params, body } => return Some((prologue, params, body)),
+            _ => return None,
+        }
+    }
+}
+
+/// Emit a tail loop: the entry `let`s, one mutable slot `__tco_<i>` per loop
+/// variable seeded from it, and a `loop` that binds each variable from its
+/// slot before the body.
+///
+/// The loop types as `!` (every path ends in `return` or `continue`), so it
+/// unifies with any `-> R`; the public signature is the non-TCO one. A jump
+/// writes slots, never the variables themselves ([`emit_expr_tail`]).
+fn emit_tail_loop(
+    ctx: &EmitCtx,
+    prologue: &[(Symbol, &Expr)],
+    loop_params: &[(Symbol, IrType)],
+    loop_body: &Expr,
+    generics: GenericScope,
+) -> DResult<String> {
+    let write_bug = |e: std::fmt::Error| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::emit_tail_loop",
+        detail: format!("writing the TCO loop head failed: {e}"),
+    };
+    let mut head = String::new();
+    for (name, value) in prologue {
+        let n = ctx.emit_local_ident(*name)?;
+        let v = emit_expr_at(ctx, value, 1, 1, generics)?;
+        write!(head, "let {n} = {v};\n    ").map_err(write_bug)?;
+    }
+    let mut binds = String::new();
+    let pad = indent_of(2);
+    for (idx, (param, _ty)) in loop_params.iter().enumerate() {
+        let p = ctx.emit_local_ident(*param)?;
+        write!(head, "let mut __tco_{idx} = {p};\n    ").map_err(write_bug)?;
+        writeln!(binds, "{pad}let mut {p} = __tco_{idx};").map_err(write_bug)?;
+    }
+    let inner = emit_expr_tail(ctx, loop_body, 2, 1, generics, loop_params)?;
+    Ok(format!("{head}loop {{\n{binds}{inner}\n    }}"))
 }
 
 /// The per-view `LiteralTable` binding for a function whose body hoisted style

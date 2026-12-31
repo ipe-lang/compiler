@@ -1,0 +1,82 @@
+module Main exposing (main)
+
+-- Properties the runner must refuse, each with the report it must print: a
+-- runs value outside the ceiling, a fuzzer that only discards, failures that
+-- shrink, a property that trips, and a shrink the evaluation ceiling stops.
+
+import Ipe.List as List
+import Ipe.Test as Test exposing (Test)
+import Ipe.Test.Fuzz as Fuzz exposing (Fuzzer)
+
+
+maxInt : Int
+maxInt =
+    9223372036854775807
+
+
+isEven : Int -> Bool
+isEven x =
+    modBy 2 x == 0
+
+
+-- A fuzzer that nests `andThen` without end.
+deep : Int -> Fuzzer Int
+deep n =
+    Fuzz.andThen (\_ -> deep (n + 1)) (Fuzz.constant n)
+
+
+-- `n` independent draws over the non-negative `Int`s.
+wide : Int -> Fuzzer (List Int)
+wide n =
+    if n <= 0 then
+        Fuzz.constant []
+
+    else
+        Fuzz.map2 (\x xs -> x :: xs) (Fuzz.intRange 0 maxInt) (wide (n - 1))
+
+
+tests : List Test
+tests =
+    [ Test.fuzzWith
+        { runs = 0, seed = Nothing }
+        Fuzz.bool
+        "zero runs are refused"
+        (\_ -> Test.pass)
+    , Test.fuzzWith
+        { runs = 10001, seed = Nothing }
+        Fuzz.bool
+        "runs past the ceiling are refused"
+        (\_ -> Test.pass)
+    , Test.fuzz
+        (Fuzz.filter (\_ -> False) (Fuzz.intRange 0 10))
+        "a filter that rejects every value fails"
+        (\_ -> Test.pass)
+    , Test.fuzz
+        (deep 0)
+        "an endless andThen nesting fails"
+        (\_ -> Test.pass)
+    , Test.fuzz
+        (Fuzz.list (Fuzz.intRange 0 255))
+        "a property false for every list shrinks to the empty list"
+        (\_ -> Test.fail "always false")
+    , Test.fuzz
+        (Fuzz.intRange 0 1000000)
+        "a property false from 1000 shrinks to 1000"
+        (\x -> Test.isTrue (x < 1000))
+    , Test.fuzz
+        (Fuzz.filter isEven (Fuzz.intRange 0 1000000))
+        "a shrunk filtered value keeps the filter"
+        (\x -> Test.isTrue (x < 10))
+    , Test.fuzz
+        (Fuzz.intRange 0 1000000)
+        "a tripping property is shrunk and reported"
+        (\x -> Test.isTrue (x * maxInt >= 0))
+    , Test.fuzz
+        (wide 100)
+        "shrinking stops at its evaluation ceiling"
+        (\xs -> Test.isFalse (List.all (\x -> x >= 1000000) xs))
+    ]
+
+
+main =
+    Test.runMain tests

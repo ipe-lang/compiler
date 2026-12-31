@@ -125,6 +125,7 @@ Each module listed below links to a detail page with the full documentation and 
 - [System](#system)
 - [Task](#task)
 - [Test](#test)
+- [Test.Fuzz](#testfuzz)
 - [Time](#time)
 - [Time.Timestamp](#timetimestamp)
 - [Trace](#trace)
@@ -2899,6 +2900,9 @@ Ipe.System -- process environment + args + termination
 | `TestResult` | (no summary) |
 | `test` | (no summary) |
 | `suite` | (no summary) |
+| `fuzz` | `fuzz fuzzer name property` — a test that checks `property` on 100 values |
+| `fuzzWith` | `fuzzWith options fuzzer name property` — `fuzz` with the number of runs |
+| `FuzzOptions` | How `fuzzWith` runs a property: `runs` is the number of drawn values to |
 | `pass` | (no summary) |
 | `fail` | (no summary) |
 | `equal` | (no summary) |
@@ -2913,6 +2917,32 @@ Ipe.System -- process environment + args + termination
 | `runWithPrefix` | (no summary) |
 | `summarise` | (no summary) |
 | `runMain` | (no summary) |
+
+## Test.Fuzz
+
+[Full reference](stdlib/Test.Fuzz.md)
+
+Ipe.Test.Fuzz — fuzzers for property tests.
+
+| Export | Summary |
+|--------|----------|
+| `Fuzzer` | A recipe for drawing values of type `a`. Build one from the fuzzers and |
+| `Source` | Where a fuzzer reads its choices from. Opaque: a fuzzer is built from the |
+| `Draw` | The outcome of one draw. Opaque, like `Source`. |
+| `int` | `int` — any `Int`: mostly small magnitudes, sometimes the full 64-bit |
+| `intRange` | `intRange lo hi` — an `Int` in `lo..=hi`, shrinking toward the value |
+| `float` | `float` — a finite `Float` in `-1000000.0` to `1000001.0`, on a grid of |
+| `bool` | `bool` — `True` or `False`. Shrinks toward `False`. |
+| `list` | `list fuzzer` — a list of up to 64 elements drawn from `fuzzer`. Shrinks |
+| `maybe` | `maybe fuzzer` — `Nothing` or `Just` a value from `fuzzer`. Shrinks toward |
+| `pair` | `pair first second` — a tuple of one value from each fuzzer. |
+| `oneOf` | `oneOf fuzzers` — a value from one of `fuzzers`, shrinking toward the |
+| `constant` | `constant value` — always `value`, drawing no choices. |
+| `map` | `map f fuzzer` — draw from `fuzzer` and transform the value. |
+| `map2` | `map2 f first second` — draw from both fuzzers in turn and combine the |
+| `andThen` | `andThen f fuzzer` — draw a value, then use it to choose the fuzzer to |
+| `filter` | `filter keep fuzzer` — only the values `keep` accepts; any other draw is |
+| `runProperty` | The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead. |
 
 ## Time
 
