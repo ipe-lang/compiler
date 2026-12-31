@@ -1893,6 +1893,14 @@ dependency `{name}`: `{path}` is not a directory. A library keeps its modules in
 
 dependency `{name}`: module `{module}` at `{second}` has the same name as `{first}`. Each module name may belong to one package only; rename one of them.
 
+## dependency-module-owned
+
+dependency `{name}`: module `{module}` at `{theirs}` has the same name as your module `{own}`. Each module name may belong to one package only; rename your module or remove the dependency.
+
+## dependency-module-reserved
+
+dependency `{name}`: module `{module}` is in the reserved `{prefix}` namespace, which no dependency may use. Use a release of `{name}` that renames the module, or another package.
+
 ## dependency-ancestry-too-deep
 
 dependency `{name}`: `{path}` lies more than {max} directories below the filesystem root. Move the library to a shallower directory.

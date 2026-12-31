@@ -1584,8 +1584,12 @@ messages! {
     dependency_source_root(name) = "dependency-source-root";
     /// A `depPath` library directory without `src/`.
     dependency_no_src(name, path) = "dependency-no-src";
-    /// A `depPath` library module whose path another file already is.
+    /// A dependency module whose path another dependency's file already is.
     dependency_module_collision(name, module, first, second) = "dependency-module-collision";
+    /// A dependency module whose path a project file already is.
+    dependency_module_owned(name, module, theirs, own) = "dependency-module-owned";
+    /// A dependency module in a reserved namespace.
+    dependency_module_reserved(name, module, prefix) = "dependency-module-reserved";
     /// A `depPath` directory too deep below the filesystem root to place.
     dependency_ancestry_too_deep(name, path, max) = "dependency-ancestry-too-deep";
     /// An index dependency `ipe.lock` does not pin.

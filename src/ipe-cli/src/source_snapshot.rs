@@ -34,6 +34,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +44,7 @@ use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind};
 
 use crate::CliError;
 use crate::api_surface::ModulePath;
-use crate::dep_library::{self, DepLibrary, DepRefusalKind};
+use crate::dep_library::{self, DepLibrary, DepRefusalKind, ModuleClaim};
 use crate::ffi::{Catalog, FfiPrep, load_catalog, prepare};
 use crate::io_bounded::{self, SourceRefusal};
 use crate::output_dir::OutputRefusal;
@@ -314,8 +315,8 @@ impl SourceSnapshot {
     /// index dependency it reaches through `ipe.lock`, each tree read from the
     /// package cache once and never fetched here;
     /// [`CliError::DependencyRefused`] for a library directory or module file
-    /// another user can write, and for a library module whose module path a
-    /// `src/` module, a `tests/` module or another library's module already is.
+    /// another user can write, and for every module
+    /// [`dep_library::judge_claims`] refuses.
     pub fn read(root: &ProjectRoot, limits: Limits) -> Result<Self, CliError> {
         let libraries = dep_library::resolve(root)?;
         let index = dep_library::index_closure(root)?;
@@ -337,19 +338,16 @@ impl SourceSnapshot {
             scopes,
             ..
         } = walk;
+        dep_library::judge_claims(
+            &held_paths(&sources, &tests),
+            read_deps.iter().map(|(module, read)| ModuleClaim {
+                package: &read.package,
+                module,
+                path: &read.path,
+            }),
+        )?;
         let mut dep_modules = BTreeMap::new();
         for (module, read) in read_deps {
-            let shadowed = sources.get(&module).or_else(|| tests.get(&module));
-            if let Some((first, _)) = shadowed {
-                return Err(dep_library::refused(
-                    &read.package,
-                    DepRefusalKind::Collision {
-                        module,
-                        first: first.clone(),
-                        second: read.path,
-                    },
-                ));
-            }
             // A `depPath` library is declared by the project and declares nothing.
             let (reach, imports) = scopes
                 .get(&read.package)
@@ -692,6 +690,36 @@ fn admit(
     }
 }
 
+/// Every module of `src/` and `tests/` of the project held at `project`, with its file.
+///
+/// The walk a build reads them with, under the same ceilings and link
+/// refusals; an absent directory holds no module.
+///
+/// # Errors
+/// [`CliError::SymlinkInSource`] for a link; every other refusal of the walk.
+pub fn own_modules(project: &HeldDir) -> Result<BTreeMap<ModulePath, PathBuf>, CliError> {
+    let mut walk = Walk::new(Limits::DEFAULT);
+    for dir in [SourceDir::Src, SourceDir::Tests] {
+        let name = OsStr::new(dir.name());
+        let top = match project.child(name) {
+            Ok(Some(top)) => top,
+            Ok(None) | Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => continue,
+            Err(error) => return Err(link_refusal(error, &project.path().join(name))),
+        };
+        walk.tree(&top, Tree::Own(dir))?;
+    }
+    Ok(held_paths(&walk.src, &walk.tests))
+}
+
+/// The file of each module of `sources` and `tests`; `sources` wins a shared path.
+fn held_paths(sources: &ModuleSources, tests: &ModuleSources) -> BTreeMap<ModulePath, PathBuf> {
+    tests
+        .iter()
+        .chain(sources)
+        .map(|(module, (path, _))| (module.clone(), path.clone()))
+        .collect()
+}
+
 /// Add the dependency modules `deps` to `sources`, inject the stdlib closure and prepare FFI over `catalog`, giving each module its origin.
 ///
 /// `own` names the directory of every project module of `sources`. Each
@@ -800,7 +828,9 @@ struct Walk {
     bytes: u64,
     src: ModuleSources,
     tests: ModuleSources,
-    deps: BTreeMap<ModulePath, DepRead>,
+    /// Every dependency module read, in walk order, judged once by
+    /// [`dep_library::judge_claims`] after the walk.
+    deps: Vec<(ModulePath, DepRead)>,
     /// The reach and declared edges of each index library admitted.
     scopes: BTreeMap<PackageName, (ipe_db::Reach, ipe_db::DepImports)>,
 }
@@ -814,7 +844,7 @@ impl Walk {
             bytes: 0,
             src: ModuleSources::new(),
             tests: ModuleSources::new(),
-            deps: BTreeMap::new(),
+            deps: Vec::new(),
             scopes: BTreeMap::new(),
         }
     }
@@ -919,10 +949,6 @@ impl Walk {
     /// Read the module file `name` of `held` as `module`.
     ///
     /// A library's module file is judged on the handle it is read through.
-    ///
-    /// # Errors
-    /// [`DepRefusalKind::Collision`] when a library module's path is a
-    /// module another library's walk already read.
     fn module(
         &mut self,
         held: &HeldDir,
@@ -975,7 +1001,7 @@ impl Walk {
             }
             Tree::Dep(library) => {
                 let exposure = library.exposure(&module);
-                self.dependency(library.name(), exposure, module, path, text)?;
+                self.dependency(library.name(), exposure, module, path, text);
             }
         }
         Ok(())
@@ -984,12 +1010,12 @@ impl Walk {
     /// Admit the module text an index dependency's cached tree was captured with.
     ///
     /// Charged against the same module and byte ceilings as a walked module,
-    /// and admitted through [`Walk::dependency`], so an index module and a
-    /// `depPath` module collide, scope and count alike.
+    /// and recorded through [`Walk::dependency`], so an index module and a
+    /// `depPath` module are judged, scoped and counted alike.
     ///
     /// # Errors
     /// [`CliError::DiscoveryLimitReached`] past the module or summed byte
-    /// ceiling; every refusal of [`Walk::dependency`].
+    /// ceiling.
     fn index(&mut self, library: dep_library::IndexLibrary) -> Result<(), CliError> {
         let imports = ipe_db::DepImports::new(
             library
@@ -1018,15 +1044,12 @@ impl Walk {
                 return Err(self.total_refusal(&path));
             }
             self.read = self.read.saturating_add(1);
-            self.dependency(&package, exposure, module, path, text)?;
+            self.dependency(&package, exposure, module, path, text);
         }
         Ok(())
     }
 
-    /// Admit one dependency module, refusing a module path another dependency already holds.
-    ///
-    /// # Errors
-    /// [`DepRefusalKind::Collision`] naming both files.
+    /// Record one dependency module.
     fn dependency(
         &mut self,
         package: &PackageName,
@@ -1034,26 +1057,16 @@ impl Walk {
         module: ModulePath,
         path: PathBuf,
         text: String,
-    ) -> Result<(), CliError> {
-        match self.deps.entry(module) {
-            Entry::Vacant(slot) => {
-                slot.insert(DepRead {
-                    package: package.clone(),
-                    exposure,
-                    path,
-                    text,
-                });
-                Ok(())
-            }
-            Entry::Occupied(slot) => Err(dep_library::refused(
-                package,
-                DepRefusalKind::Collision {
-                    module: slot.key().clone(),
-                    first: slot.get().path.clone(),
-                    second: path,
-                },
-            )),
-        }
+    ) {
+        self.deps.push((
+            module,
+            DepRead {
+                package: package.clone(),
+                exposure,
+                path,
+                text,
+            },
+        ));
     }
 
     /// The refusal of a read that would sum module text past the byte ceiling.
@@ -1905,7 +1918,7 @@ mod tests {
         assert!(
             is_dep_refusal(&result, |kind| matches!(
                 kind,
-                DepRefusalKind::Collision { module, .. } if *module == path("Lib.Inner")
+                DepRefusalKind::OwnModule { module, .. } if *module == path("Lib.Inner")
             )),
             "{result:?}"
         );
@@ -1923,10 +1936,79 @@ mod tests {
         assert!(
             is_dep_refusal(&result, |kind| matches!(
                 kind,
-                DepRefusalKind::Collision { .. }
+                DepRefusalKind::OwnModule { .. }
             )),
             "{result:?}"
         );
+    }
+
+    /// A dependency module in a reserved namespace refuses the read, from the
+    /// package cache and from a `depPath` library alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_module_on_a_stdlib_path_refuses_the_build() {
+        let squat = module_source("Ipe.Palette", &[]);
+        let cached = resolve(&cached_consumer(&index_manifest("t-lib", "1.0.0")).file(
+            &format!("{CACHE_ENTRY}/src/Ipe/Palette.ipe"),
+            squat.as_bytes(),
+        ));
+        lock_cached(&cached);
+        let path_lib = resolve(
+            &library_tree(
+                SourceTree::main(PALETTE_MAIN),
+                "s-lib",
+                &[("Lib", &module_source("Lib", &[])), ("Ipe.Palette", &squat)],
+            )
+            .field(&path_dep("s-lib")),
+        );
+        for scratch in [cached, path_lib] {
+            let result = read(&scratch, Limits::DEFAULT);
+            assert!(
+                is_dep_refusal(&result, |kind| matches!(
+                    kind,
+                    DepRefusalKind::ReservedModule { module, prefix: "Ipe" }
+                        if *module == path("Ipe.Palette")
+                )),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// A dependency module on an installed crate's interface path refuses the
+    /// read; the same project without it reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_module_on_an_ffi_interface_path_refuses_the_build() {
+        let lib = module_source("Lib", &[]);
+        let squat = module_source("Rust.Tm", &[]);
+        let claimed = resolve(
+            &library_tree(
+                SourceTree::main(MAIN).field(TM_DEP),
+                "s-lib",
+                &[("Lib", &lib), ("Rust.Tm", &squat)],
+            )
+            .field(&path_dep("s-lib")),
+        );
+        install_crate(claimed.root().path(), "tm");
+        let result = read(&claimed, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::ReservedModule { module, prefix: "Rust" }
+                    if *module == path("Rust.Tm")
+            )),
+            "{result:?}"
+        );
+        let clean = resolve(
+            &library_tree(
+                SourceTree::main(MAIN).field(TM_DEP),
+                "s-lib",
+                &[("Lib", &lib)],
+            )
+            .field(&path_dep("s-lib")),
+        );
+        install_crate(clean.root().path(), "tm");
+        assert!(read(&clean, Limits::DEFAULT).is_ok());
     }
 
     /// Two libraries holding one module path refuse the read.
@@ -2100,6 +2182,21 @@ mod tests {
         plant_link(&outside, &src(&scratch).join("A"));
         let result = read(&scratch, Limits::DEFAULT);
         assert!(matches!(&result, Err(CliError::SymlinkInSource { path }) if path.ends_with("A")));
+    }
+
+    /// A link inside a hidden directory under `src/` refuses the read: the walk
+    /// judges every level.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_hidden_dir_refuses_the_snapshot() {
+        use crate::output_dir::test_links::plant_link;
+        let scratch = resolve(&SourceTree::main(MAIN));
+        let outside = scratch.root().path().join("Outside.ipe");
+        std::fs::write(&outside, module_source("Linked", &[])).expect("write target");
+        let hidden = src(&scratch).join(".hidden");
+        std::fs::create_dir(&hidden).expect("create hidden dir");
+        plant_link(&outside, &hidden.join("Linked.ipe"));
+        assert!(is_symlink_refusal(&read(&scratch, Limits::DEFAULT)));
     }
 
     /// A symbolic link under `tests/` refuses the read as one under `src/` does.

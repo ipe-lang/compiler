@@ -12,6 +12,10 @@
 //! `dependencies` block (the requirement) — and every newly locked version and
 //! its capability set printed for consent.
 //!
+//! Every cache write goes through a held handle of the cache directory, reached
+//! without following a link, so a fetch never writes outside it whatever the
+//! project tree holds.
+//!
 //! A locked `git` origin is cached under its pinned commit and held to its
 //! locked hash like an index pin ([`verify_locked_hashes`]).
 //!
@@ -20,6 +24,7 @@
 //! the source the publisher registered, so nothing derived from them is trusted.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ipe_ir::Capability;
@@ -271,18 +276,21 @@ fn index_root_from(index_dir: Option<std::ffi::OsString>) -> Result<PathBuf, Cli
 /// computes the exact hash the resolver expects, rather than reimplementing the
 /// tree walk. The walk is held to the tree ceiling of
 /// [`remote_ingest::PACKAGE_SOURCE`], the one a fetch of the published tree is
-/// verified under, so a tree that hashes here is never refused on fetch.
+/// verified under. It reads an author's tree
+/// ([`crate::cache::HiddenPolicy::Snapshot`]); a fetch additionally refuses a
+/// committed tool-configuration directory.
 ///
 /// # Errors
 /// [`CliError::LocalLimitExceeded`] when the tree crosses its tree ceiling or
 /// holds a refused entry; [`CliError::Io`] if the tree cannot be walked or a
 /// file cannot be read.
 pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
-    hash_checkout(root, remote_ingest::PACKAGE_SOURCE.tree())
+    Sha256Hex::of_tree_within(root, remote_ingest::PACKAGE_SOURCE.tree()).map_err(CliError::from)
 }
 
 /// Fetch a specific published index version's source at its pinned revision into
-/// the package cache and verify its content hash equals the index pin, returning
+/// `project_root`'s package cache (`.ipe/packages`, reached without following a
+/// link) and verify its content hash equals the index pin, returning
 /// the verified checkout directory.
 ///
 /// The SP4 package gate's enforced-semver check calls this to materialise the
@@ -296,32 +304,68 @@ pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
 /// [`CliError::RemoteIngestExceeded`] when the fetch crosses its transfer
 /// ceiling; [`CliError::LocalLimitExceeded`] when the fetched tree crosses its
 /// tree ceiling or holds a refused entry; [`CliError::HashMismatch`] when the
-/// fetched tree's hash does not equal the pinned hash; [`CliError::Io`] on a
+/// fetched tree's hash does not equal the pinned hash;
+/// [`CliError::DependencyFetchRefused`] when `.ipe` or `.ipe/packages` is a
+/// link or another kind, or the entry is raced; [`CliError::Io`] on a
 /// filesystem failure.
 pub fn fetch_and_verify_index_version(
     project_root: &Path,
     name: &str,
     version: &EntryVersion,
 ) -> Result<PathBuf, CliError> {
-    let name = PackageName::parse(name)?;
-    fetch_and_verify_index_version_within(
-        project_root,
-        &name,
-        version,
-        &remote_ingest::PACKAGE_SOURCE,
-    )
+    let cache = crate::materialize::open_packages(&held_project(project_root)?)?;
+    fetch_and_verify_index_version_into(&cache, name, version)
 }
 
 /// [`fetch_and_verify_index_version`] with the fetch and tree hash held to `budget`.
+///
+/// The package cache is `project_root`'s `.ipe/packages`, reached without
+/// following a link.
+///
+/// # Errors
+/// As [`fetch_and_verify_index_version`], plus
+/// [`CliError::DependencyFetchRefused`] when `.ipe` or `.ipe/packages` is a
+/// link or another kind.
 pub(crate) fn fetch_and_verify_index_version_within(
     project_root: &Path,
     name: &PackageName,
     version: &EntryVersion,
     budget: &FetchBudget,
 ) -> Result<PathBuf, CliError> {
-    let fetched = fetch_source(project_root, name, version, budget)?;
-    verify_hash(name, fetched.path(), &version.sha256, budget.tree())?;
-    Ok(fetched.keep())
+    let cache = crate::materialize::open_packages(&held_project(project_root)?)?;
+    fetch_and_verify_into_within(&cache, name, version, budget)
+}
+
+/// [`fetch_and_verify_index_version`] into the held cache directory `cache`:
+/// the checkout is its entry `<name>-<version>`, and nothing outside `cache`
+/// is written.
+///
+/// A gate that must not write into the tree it judges passes a directory of
+/// its own here.
+///
+/// # Errors
+/// As [`fetch_and_verify_index_version`], plus
+/// [`CliError::DependencyFetchRefused`] when the entry is raced.
+pub(crate) fn fetch_and_verify_index_version_into(
+    cache: &HeldDir,
+    name: &str,
+    version: &EntryVersion,
+) -> Result<PathBuf, CliError> {
+    let name = PackageName::parse(name)?;
+    fetch_and_verify_into_within(cache, &name, version, &remote_ingest::PACKAGE_SOURCE)
+}
+
+/// [`fetch_and_verify_index_version_into`] held to `budget`.
+fn fetch_and_verify_into_within(
+    cache: &HeldDir,
+    name: &PackageName,
+    version: &EntryVersion,
+    budget: &FetchBudget,
+) -> Result<PathBuf, CliError> {
+    let (checkout, dir) = fetch_source(cache, name, version, budget)?;
+    verify_held(name, &dir, &version.sha256, budget.tree())?;
+    drop(dir);
+    Ok(checkout.keep())
 }
 
 /// Re-verify that every locked Ipê dependency's cached source still hashes to the
@@ -501,30 +545,29 @@ fn dep_cache_dir(project_root: &Path, dep: &LockedDep) -> Option<PathBuf> {
 /// A fetched package checkout not yet verified, removed on drop unless kept.
 ///
 /// Every fetch hands its checkout back in this form, so a fetch or a
-/// verification that fails leaves nothing in the package cache.
+/// verification that fails leaves nothing in the package cache. The removal
+/// goes through the held cache directory the checkout was created in, so it
+/// follows no link.
 #[derive(Debug)]
 struct UnverifiedCheckout {
-    /// The checkout directory.
-    dir: PathBuf,
+    /// A handle of its own on the cache directory holding the checkout.
+    cache: HeldDir,
+    /// The checkout's entry name in `cache`.
+    entry: String,
     /// Whether the checkout was kept.
     kept: bool,
 }
 
 impl UnverifiedCheckout {
-    /// Take ownership of the freshly fetched `dir`.
-    const fn new(dir: PathBuf) -> Self {
-        Self { dir, kept: false }
-    }
-
     /// The checkout directory.
-    fn path(&self) -> &Path {
-        &self.dir
+    fn path(&self) -> PathBuf {
+        self.cache.path().join(&self.entry)
     }
 
     /// Keep the checkout in the cache, returning its directory.
     fn keep(mut self) -> PathBuf {
         self.kept = true;
-        std::mem::take(&mut self.dir)
+        self.path()
     }
 }
 
@@ -532,8 +575,31 @@ impl Drop for UnverifiedCheckout {
     fn drop(&mut self) {
         if !self.kept {
             // Best effort: the refusal already carries the real error.
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = self
+                .cache
+                .entry(OsStr::new(&self.entry))
+                .and_then(|name| self.cache.remove_leftover(&name));
         }
+    }
+}
+
+/// The refusal of a cache directory swapped or refilled while a fetch wrote it.
+fn cache_raced(name: &PackageName, dir: &Path) -> CliError {
+    CliError::DependencyFetchRefused(Box::new(
+        crate::materialize::FetchRefusal::PackageCacheRaced {
+            name: name.clone(),
+            dir: dir.to_path_buf(),
+        },
+    ))
+}
+
+/// A second handle on `dir`, opened by its path and proven to name the same
+/// directory: the proof a step that reaches `dir` by path (git) rests on.
+fn reheld(name: &PackageName, dir: &HeldDir) -> Result<HeldDir, CliError> {
+    let held = dir.id()?;
+    match HeldDir::open(dir.path(), crate::PathRole::Cache)? {
+        Some(again) if again.id()? == held => Ok(again),
+        _ => Err(cache_raced(name, dir.path())),
     }
 }
 
@@ -601,21 +667,32 @@ impl VerifiedPackage {
         self.0.keep()
     }
 
-    /// The tree a test staged at `dir`, treated as verified; removed on drop unless kept.
+    /// The tree a test staged as `entry` of `cache`, treated as verified;
+    /// removed on drop unless kept.
     #[cfg(test)]
-    pub(crate) const fn staged_for_test(dir: PathBuf) -> Self {
-        Self(UnverifiedCheckout::new(dir))
+    #[allow(clippy::expect_used)] // a test's own cache directory reopens
+    pub(crate) fn staged_for_test(cache: &HeldDir, entry: &str) -> Self {
+        let cache = HeldDir::open(cache.path(), crate::PathRole::Cache)
+            .expect("reopen the cache")
+            .expect("the cache exists");
+        Self(UnverifiedCheckout {
+            cache,
+            entry: entry.to_owned(),
+            kept: false,
+        })
     }
 }
 
-/// Fetch `version` of `name` into `dest` and verify it: the one
-/// fetch-and-verify function `ipe add` and a build's materialiser share.
+/// Fetch `version` of `name` into the entry `entry` of the held `cache` and
+/// verify it: the one fetch-and-verify function `ipe add` and a build's
+/// materialiser share.
 ///
 /// The fetch checks out exactly the pinned commit under `budget` (a served
 /// commit that is not it is [`FetchCause::CommitMismatch`]), walks the
-/// checkout once, runs the trust policy in force over the version's signature
-/// and holds the walked digest to the pinned `sha256`. Every failure removes
-/// `dest`. The trust policy is read before any network access.
+/// checkout once through its held handle, runs the trust policy in force over
+/// the version's signature and holds the walked digest to the pinned
+/// `sha256`. Every failure removes the entry. The trust policy is read before
+/// any network access.
 ///
 /// There is no owner-trust check on the package cache: integrity rests on the
 /// content pin, so a cache another user can write yields at worst a refusal,
@@ -624,22 +701,24 @@ pub(crate) fn fetch_verified(
     project_root: &Path,
     name: &PackageName,
     version: &EntryVersion,
-    dest: &Path,
+    cache: &HeldDir,
+    entry: &str,
     budget: &FetchBudget,
 ) -> Result<VerifiedPackage, FetchRefused> {
     let policy = crate::signing::load_trust_policy(project_root).map_err(FetchRefused::Local)?;
     let verifier = signature_verifier();
     let wanted = Wanted::of_commit(&version.rev);
-    let (checkout, served) = fetch_git_served(name, &version.source, &wanted, dest, budget)
-        .map_err(naming(name))
-        .map_err(FetchRefused::of_fetch)?;
+    let (checkout, dir, served) =
+        fetch_git_served(name, &version.source, &wanted, cache, entry, budget)
+            .map_err(naming(name))
+            .map_err(FetchRefused::of_fetch)?;
     wanted
         .check(name, &served)
         .map_err(|e| FetchRefused::Failed(FetchCause::CommitMismatch, e))?;
-    let tree = crate::cache::TreeDigest::of_tree_within(checkout.path(), budget.tree())
-        .map_err(CliError::from)
+    let tree = held_digest(&dir, budget.tree())
         .map_err(naming(name))
         .map_err(FetchRefused::of_fetch)?;
+    drop(dir);
 
     // Publisher-identity provenance over the pinned `sha256`, at the same
     // verify-before-trust seam. Deny-by-default and fail-closed: a present
@@ -676,20 +755,20 @@ pub(crate) fn fetch_verified(
     Ok(VerifiedPackage(checkout))
 }
 
-/// Fetch an index version's source at its pinned revision into the package
-/// cache under `budget`, returning the unverified checkout.
+/// Fetch an index version's source at its pinned revision into its entry of
+/// the held `cache` under `budget`: the unverified checkout and its handle.
 fn fetch_source(
-    project_root: &Path,
+    cache: &HeldDir,
     name: &PackageName,
-    entry: &EntryVersion,
+    version: &EntryVersion,
     budget: &FetchBudget,
-) -> Result<UnverifiedCheckout, CliError> {
-    let dest = cache_dir(project_root, name, CacheSlot::Index(&entry.version));
+) -> Result<(UnverifiedCheckout, HeldDir), CliError> {
     fetch_git_into(
         name,
-        &entry.source,
-        &Wanted::of_commit(&entry.rev),
-        &dest,
+        &version.source,
+        &Wanted::of_commit(&version.rev),
+        cache,
+        &cache_entry_name(name, CacheSlot::Index(&version.version)),
         budget,
     )
     .map_err(naming(name))
@@ -747,9 +826,9 @@ impl Wanted {
     }
 }
 
-/// Clone `url` into `dest` and check out exactly `wanted`, returning the
-/// checkout. A pre-existing `dest` is removed first so
-/// a re-add always fetches fresh.
+/// Clone `url` into the entry `entry` of the held `cache` and check out exactly
+/// `wanted`, returning the checkout and its handle. A pre-existing entry is
+/// removed first so a re-add always fetches fresh.
 ///
 /// `url` is a [`SourceUrl`] newtype — an `https://` or `ssh://` URL; a raw
 /// unvalidated string or a local repository cannot reach this function — and `wanted` is built only from a [`PinnedRev`], which
@@ -761,21 +840,22 @@ impl Wanted {
 /// the parse boundary, and reads no user or system configuration.
 ///
 /// The whole fetch is one [`Transfer`] under `budget`'s transfer ceilings: every step shares its
-/// deadline, `dest` (object store and working tree) is measured against its
-/// disk ceilings while git runs, and a crossing kills git with every process it
-/// started and refuses the fetch. On any failure — a served commit that is not
-/// the requested one included — `dest` is removed, so nothing partial stays in
-/// the cache.
+/// deadline, the checkout (object store and working tree) is measured against
+/// its disk ceilings while git runs, and a crossing kills git with every
+/// process it started and refuses the fetch. On any failure — a served commit
+/// that is not the requested one included — the entry is removed, so nothing
+/// partial stays in the cache.
 fn fetch_git_into(
     name: &PackageName,
     url: &SourceUrl,
     wanted: &Wanted,
-    dest: &Path,
+    cache: &HeldDir,
+    entry: &str,
     budget: &FetchBudget,
-) -> Result<UnverifiedCheckout, CliError> {
-    let (checkout, served) = fetch_git_served(name, url, wanted, dest, budget)?;
+) -> Result<(UnverifiedCheckout, HeldDir), CliError> {
+    let (checkout, dir, served) = fetch_git_served(name, url, wanted, cache, entry, budget)?;
     wanted.check(name, &served)?;
-    Ok(checkout)
+    Ok((checkout, dir))
 }
 
 /// [`fetch_git_into`] up to, and not including, the check of the served
@@ -787,12 +867,14 @@ fn fetch_git_served(
     name: &PackageName,
     url: &SourceUrl,
     wanted: &Wanted,
-    dest: &Path,
+    cache: &HeldDir,
+    entry: &str,
     budget: &FetchBudget,
-) -> Result<(UnverifiedCheckout, PinnedRev), CliError> {
-    let checkout = UnverifiedCheckout::new(dest.to_path_buf());
+) -> Result<(UnverifiedCheckout, HeldDir, PinnedRev), CliError> {
     let transfer = Transfer::begin(*budget.transfer());
-    stage_origin(name, url, dest, &transfer)?;
+    let (checkout, dir) = stage_origin(name, url, cache, entry, &transfer)?;
+    let dest = dir.path().to_path_buf();
+    let dest = dest.as_path();
     // Fetch the EXACT pinned object rather than cloning a branch and hoping it
     // contains the rev. `git init` + `fetch <sha>` pulls precisely the pinned
     // commit and its tree — a shallow, single-object fetch independent of which
@@ -827,39 +909,51 @@ fn fetch_git_served(
         Err(failed) => return Err(failed.into_cli(name, &exact)),
     }
     let served = Wanted::checked_out(name, dest, &transfer)?;
-    Ok((checkout, served))
+    Ok((checkout, dir, served))
 }
 
-/// Make `dest` an empty repository whose `origin` is `url`, as the first steps
-/// of `transfer`. A pre-existing `dest` is removed first.
+/// Make the entry `entry` of the held `cache` an empty repository whose
+/// `origin` is `url`, as the first steps of `transfer`: the checkout and its
+/// held handle.
+///
+/// An entry already there is removed through `cache` without following a link,
+/// and the directory is created through `cache`, so nothing outside `cache` is
+/// written. git reaches the directory by path, so the path is first proven to
+/// name it.
 fn stage_origin(
     name: &PackageName,
     url: &SourceUrl,
-    dest: &Path,
+    cache: &HeldDir,
+    entry: &str,
     transfer: &Transfer,
-) -> Result<(), CliError> {
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| CliError::Io {
-            role: crate::PathRole::BuildOutput,
-            path: dest.to_path_buf(),
-            source: e,
-        })?;
+) -> Result<(UnverifiedCheckout, HeldDir), CliError> {
+    let cache = reheld(name, cache)?;
+    let stale = cache.entry(OsStr::new(entry))?;
+    cache.remove_leftover(&stale)?;
+    let (dir, created) = cache.create_child(OsStr::new(entry))?;
+    if !created {
+        return Err(cache_raced(name, dir.path()));
     }
-    // `git init` runs inside `dest`, so create it now (not just its parent).
-    std::fs::create_dir_all(dest).map_err(|e| CliError::Io {
-        role: crate::PathRole::BuildOutput,
-        path: dest.to_path_buf(),
-        source: e,
-    })?;
+    let checkout = UnverifiedCheckout {
+        cache,
+        entry: entry.to_owned(),
+        kept: false,
+    };
     // `git remote add` has no option terminator; the argument is the typed
     // location's git spelling, re-judged at this sink (no leading `-`, no
     // network share or device), so it is a safe trailing arg.
     let remote = url
         .git_remote()
         .map_err(|refusal| refusal.into_cli(name, url.as_str()))?;
-    run_git(name, &["init", "--quiet"], dest, transfer)?;
-    run_git(name, &["remote", "add", "origin", remote], dest, transfer)?;
-    Ok(())
+    reheld(name, &dir)?;
+    run_git(name, &["init", "--quiet"], dir.path(), transfer)?;
+    run_git(
+        name,
+        &["remote", "add", "origin", remote],
+        dir.path(),
+        transfer,
+    )?;
+    Ok((checkout, dir))
 }
 
 /// Fetch `wanted` from a server that refused it as a raw want.
@@ -1149,7 +1243,27 @@ fn run_git(
 /// Hash the fetched source tree under `ceiling`; a crossed ceiling or refused
 /// entry is a [`CliError::LocalLimitExceeded`], a walk/read failure an IO error.
 fn hash_checkout(checkout: &Path, ceiling: &TreeCeiling) -> Result<Sha256Hex, CliError> {
-    Sha256Hex::of_tree_within(checkout, ceiling).map_err(CliError::from)
+    crate::cache::TreeDigest::of_fetched_within(checkout, ceiling)
+        .map(|tree| Sha256Hex::of_digest(&tree))
+        .map_err(CliError::from)
+}
+
+/// The content digest of the held checkout `dir` under `ceiling`, read through
+/// its handle.
+fn held_digest(dir: &HeldDir, ceiling: &TreeCeiling) -> Result<crate::cache::TreeDigest, CliError> {
+    crate::cache::TreeDigest::of_fetched_held(dir.handle(), dir.path(), ceiling)
+        .map_err(CliError::from)
+}
+
+/// [`verify_hash`] over the held checkout `dir`.
+fn verify_held(
+    name: &PackageName,
+    dir: &HeldDir,
+    expected: &Sha256Hex,
+    ceiling: &TreeCeiling,
+) -> Result<(), CliError> {
+    let tree = held_digest(dir, ceiling).map_err(naming(name))?;
+    check_pin(name.as_str(), &Sha256Hex::of_digest(&tree), expected)
 }
 
 /// Verify the fetched tree's content hash equals the index-pinned hash. This is
@@ -1331,6 +1445,7 @@ where
         crate::solve::PACKAGE_SOLVE,
     )
     .map_err(crate::solve::render::refusal)?;
+    let cache = crate::materialize::open_packages(project)?;
     let mut members = Vec::with_capacity(solved.solution.chosen.len());
     let mut planned = BTreeMap::new();
     for (name, version) in solved.solution.chosen {
@@ -1347,12 +1462,16 @@ where
             },
             sha256: listed.sha256.clone(),
         };
-        let dest = cache_dir(project_root, &name, CacheSlot::Index(&listed.version));
+        let entry = cache_entry_name(&name, CacheSlot::Index(&listed.version));
+        // A link or another kind at the entry is no cached tree: the fetch
+        // removes it and stages a fresh one.
         let cached = lock.get(name.as_str()) == Some(&locked)
-            && dest.is_dir()
-            && verify_hash(&name, &dest, &listed.sha256, budget.tree()).is_ok();
+            && matches!(
+                cache.child(OsStr::new(&entry)),
+                Ok(Some(dir)) if verify_held(&name, &dir, &listed.sha256, budget.tree()).is_ok()
+            );
         if !cached {
-            fetch_verified(project_root, &name, &listed, &dest, budget)
+            fetch_verified(project_root, &name, &listed, &cache, &entry, budget)
                 .map_err(FetchRefused::into_error)?
                 .keep();
         }
@@ -1456,13 +1575,15 @@ mod tests {
         self, CommitId, EntryVersion, EscapeSource, PinnedRev, Sha256Hex, SourceUrl,
     };
     use crate::lockfile::{LockedDep, LockedOrigin, Lockfile};
+    use crate::materialize::FetchRefusal;
+    use crate::output_dir::held::HeldDir;
     use crate::package_name::PackageName;
     use crate::published_version::PublishedVersion;
     use crate::remote_ingest::{
         self, ByteBudget, ChildStderr, FetchBudget, FixtureTrust, IngestLimit, IngestRefusal,
         IngestSource, LocalRefusal, LocalSource, PACKAGE_FILE_MAX_BYTES, PACKAGE_SOURCE,
         PACKAGE_TREE_MAX_BYTES, PACKAGE_TREE_MAX_DEPTH, PACKAGE_TREE_MAX_ENTRIES, REFS_MAX_BYTES,
-        REFS_MAX_COUNT, RefsCeiling, RunError, Stream, Transfer, TreeCeiling,
+        REFS_MAX_COUNT, RefsCeiling, RunError, Stream, ToolConfigDir, Transfer, TreeCeiling,
     };
     use crate::solve::Catalog as _;
     use git_https_fixture::GitHttpsFixture;
@@ -1905,11 +2026,13 @@ mod tests {
         let src = git_source("dash-url-clone", "module Lib\n");
         let dest = temp_dir("dash-url-dest");
         let (_server, url) = served(&src);
-        let checkout = fetch_git_into(
+        let (cache, entry) = slot(&dest);
+        let (checkout, _dir) = fetch_git_into(
             &pn("p"),
             &url,
             &commit(&head_rev(&src)),
-            &dest,
+            &cache,
+            &entry,
             &PACKAGE_SOURCE,
         )
         .expect("clone succeeds for a served repo");
@@ -1980,8 +2103,139 @@ mod tests {
     fn staged(src: &Path, dest: &Path) -> (Transfer, GitHttpsFixture) {
         let (fixture, url) = served(src);
         let transfer = Transfer::begin(*PACKAGE_SOURCE.transfer());
-        stage_origin(&pn("p"), &url, dest, &transfer).expect("origin stages");
+        let (cache, entry) = slot(dest);
+        let (checkout, _dir) =
+            stage_origin(&pn("p"), &url, &cache, &entry, &transfer).expect("origin stages");
+        let _ = checkout.keep();
         (transfer, fixture)
+    }
+
+    /// The held parent of `dest` and `dest`'s entry name, as a fetch takes them.
+    #[allow(clippy::expect_used)] // a fixture destination is a named UTF-8 entry
+    fn slot(dest: &Path) -> (HeldDir, String) {
+        let parent = dest.parent().expect("a destination has a parent");
+        let entry = dest
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("a utf-8 entry name")
+            .to_owned();
+        let parent = HeldDir::open_following(parent, crate::PathRole::Cache)
+            .expect("open the parent")
+            .expect("the parent exists");
+        (parent, entry)
+    }
+
+    /// A directory holding one file, which a fetch must leave untouched.
+    #[cfg(unix)]
+    fn victim() -> PathBuf {
+        let victim = temp_dir("victim");
+        std::fs::write(victim.join("sentinel"), "keep").expect("sentinel");
+        victim
+    }
+
+    /// `victim` still holds its one file, unchanged.
+    #[cfg(unix)]
+    fn assert_untouched(victim: &Path) {
+        let names: Vec<OsString> = std::fs::read_dir(victim)
+            .expect("read the victim")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [OsString::from("sentinel")]);
+        assert_eq!(
+            std::fs::read_to_string(victim.join("sentinel")).expect("sentinel"),
+            "keep"
+        );
+    }
+
+    /// A published tree committing a tool-configuration directory is refused at
+    /// fetch, even when its pin matches the bytes it publishes.
+    #[test]
+    fn a_fetch_of_a_tree_committing_a_tool_config_dir_is_refused() {
+        let src = git_source("tool-dir", "module Lib\n");
+        std::fs::create_dir(src.join(".cargo")).expect("tool dir");
+        std::fs::write(src.join(".cargo").join("config.toml"), "[build]\n").expect("config");
+        for args in [&["add", "."][..], &["commit", "--quiet", "-m", "tool"][..]] {
+            let ok = remote_ingest::fixture_git(&src)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        }
+        let sha = hash_source_tree(&src).expect("hash source");
+        let (version, _server) = index_version("tooled", &src, sha.as_str());
+        let proj = temp_dir("tool-dir");
+        scaffold_project(&proj);
+
+        let result =
+            fetch_and_verify_index_version_within(&proj, &pn("tooled"), &version, &PACKAGE_SOURCE);
+        assert!(
+            matches!(&result, Err(CliError::LocalLimitExceeded(refusal))
+                if refusal.limit == IngestLimit::ToolConfigDir(ToolConfigDir::Cargo)),
+            "{result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    /// A project whose `.ipe/packages` is a link is refused before anything is
+    /// fetched, and nothing under the link's target is written or removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_packages_dir_under_the_project_is_refused_unwritten() {
+        let src = git_source("linked-cache", "module Lib\n");
+        let sha = hash_source_tree(&src).expect("hash source");
+        let (version, _server) = index_version("linked", &src, sha.as_str());
+        let proj = temp_dir("linked-cache");
+        scaffold_project(&proj);
+        let victim = victim();
+        std::fs::create_dir(proj.join(".ipe")).expect("cache namespace");
+        std::os::unix::fs::symlink(&victim, proj.join(".ipe").join("packages")).expect("link");
+
+        let result =
+            fetch_and_verify_index_version_within(&proj, &pn("linked"), &version, &PACKAGE_SOURCE);
+        assert!(
+            matches!(&result, Err(CliError::DependencyFetchRefused(refusal))
+                if matches!(**refusal, FetchRefusal::PackageCacheNotADirectory { .. })),
+            "{result:?}"
+        );
+        assert_untouched(&victim);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&victim);
+    }
+
+    /// A stale cache entry that is a link is removed as itself and replaced by
+    /// a fresh checkout: nothing under its target is written or removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_cache_entry_that_is_a_link_is_removed_not_followed() {
+        let src = git_source("linked-entry", "module Lib\n");
+        let sha = hash_source_tree(&src).expect("hash source");
+        let (version, _server) = index_version("linked", &src, sha.as_str());
+        let proj = temp_dir("linked-entry");
+        scaffold_project(&proj);
+        let victim = victim();
+        let entry = cache_dir(&proj, &pn("linked"), CacheSlot::Index(&version.version));
+        std::fs::create_dir_all(entry.parent().expect("packages")).expect("packages");
+        std::os::unix::fs::symlink(&victim, &entry).expect("link");
+
+        let fetched =
+            fetch_and_verify_index_version_within(&proj, &pn("linked"), &version, &PACKAGE_SOURCE)
+                .expect("the fetch replaces the link");
+        assert_eq!(fetched, entry);
+        assert!(
+            std::fs::symlink_metadata(&entry)
+                .expect("entry")
+                .file_type()
+                .is_dir(),
+            "the entry is a real directory"
+        );
+        assert_untouched(&victim);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&victim);
     }
 
     /// No object pack reached `dest`.
@@ -2184,7 +2438,15 @@ mod tests {
         run_fixture(&src, &["tag", absent], b"");
         let (_server, url) = served(&src);
         let dest = temp_dir("commit-absent-dest");
-        let result = fetch_git_into(&pn("p"), &url, &commit(absent), &dest, &PACKAGE_SOURCE);
+        let (cache, entry) = slot(&dest);
+        let result = fetch_git_into(
+            &pn("p"),
+            &url,
+            &commit(absent),
+            &cache,
+            &entry,
+            &PACKAGE_SOURCE,
+        );
         assert!(
             matches!(&result, Err(CliError::Resolve(msg)) if msg.to_string().contains(absent)),
             "{result:?}"
@@ -2687,6 +2949,93 @@ mod tests {
                 &result,
                 Err(CliError::DependencyRefused(refused))
                     if matches!(refused.kind(), DepRefusalKind::IndexDepsMismatch { .. })
+            ),
+            "{result:?}"
+        );
+        assert_records_untouched(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A member module on the path of a `src/` or `tests/` module refuses the
+    /// add before the manifest or the lock is written.
+    #[test]
+    fn add_refuses_a_member_module_the_project_holds_and_writes_nothing() {
+        for dir in ["src", "tests"] {
+            let top = library_source(&format!("owned-{dir}"), "top", "Lib", "");
+            let (_server, url) = served(&top);
+            let mut catalog = catalog_of(vec![(
+                "top",
+                vec![library_version("top", &top, &url, "[]")],
+            )]);
+            let proj = temp_dir(&format!("owned-{dir}"));
+            scaffold_project(&proj);
+            std::fs::create_dir_all(proj.join(dir)).expect("module dir");
+            std::fs::write(proj.join(dir).join("Lib.ipe"), "module Lib\n").expect("own module");
+            let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+            let req = "^1".parse().expect("valid req");
+            let result =
+                resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+            assert!(
+                matches!(
+                    &result,
+                    Err(CliError::DependencyRefused(refused))
+                        if matches!(
+                            refused.kind(),
+                            DepRefusalKind::OwnModule { module, own, .. }
+                                if module.join(".") == "Lib" && own.starts_with(proj.join(dir))
+                        )
+                ),
+                "{dir}: {result:?}"
+            );
+            assert_records_untouched(&proj, &manifest_before);
+            let _ = std::fs::remove_dir_all(&proj);
+            let _ = std::fs::remove_dir_all(&top);
+        }
+    }
+
+    /// A member holding a module in a reserved namespace, exposed or not,
+    /// refuses the add before the manifest or the lock is written.
+    #[test]
+    fn add_refuses_a_member_on_a_reserved_namespace() {
+        let top = library_source("reserved", "top", "Lib", "");
+        std::fs::create_dir_all(top.join("src").join("Ipe")).expect("module dir");
+        std::fs::write(
+            top.join("src").join("Ipe").join("Palette.ipe"),
+            "module Ipe.Palette\n",
+        )
+        .expect("reserved module");
+        for args in [
+            &["add", "."][..],
+            &["commit", "--quiet", "-m", "reserved"][..],
+        ] {
+            let ok = remote_ingest::fixture_git(&top)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        }
+        let (_server, url) = served(&top);
+        let mut catalog = catalog_of(vec![(
+            "top",
+            vec![library_version("top", &top, &url, "[]")],
+        )]);
+        let proj = temp_dir("reserved");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refused))
+                    if matches!(
+                        refused.kind(),
+                        DepRefusalKind::ReservedModule { module, prefix: "Ipe" }
+                            if module.join(".") == "Ipe.Palette"
+                    )
             ),
             "{result:?}"
         );

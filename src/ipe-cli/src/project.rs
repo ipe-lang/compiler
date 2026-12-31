@@ -1862,11 +1862,11 @@ impl PackageSnapshot {
             path: root.to_path_buf(),
             source: refusal.into_io(),
         })?;
-        Self::capture_from(&held, root, ceiling)
+        Self::capture_from(&held, root, ceiling, crate::cache::HiddenPolicy::Snapshot)
     }
 
     /// [`PackageSnapshot::capture_within`] from the already-held package root
-    /// `held`, shown as `root` in an error.
+    /// `held`, shown as `root` in an error, walked under `policy`.
     ///
     /// The walk reaches every kept byte from the handle, so a caller that opened
     /// the package one component at a time captures exactly the directory it
@@ -1879,6 +1879,7 @@ impl PackageSnapshot {
         held: &ipe_fs_open::HeldDir,
         root: &Path,
         ceiling: &crate::remote_ingest::TreeCeiling,
+        policy: crate::cache::HiddenPolicy,
     ) -> Result<Self, CliError> {
         use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP};
         use crate::lockfile::LOCKFILE_NAME;
@@ -1886,7 +1887,8 @@ impl PackageSnapshot {
 
         let manifest_path = root.join(PACKAGE_IPE);
         let lock_path = root.join(LOCKFILE_NAME);
-        let mut capture = crate::cache::capture_tree_from(held, root, ceiling, snapshot_keep_cap)?;
+        let mut capture =
+            crate::cache::capture_tree_from(held, root, ceiling, policy, snapshot_keep_cap)?;
         // The walk lists files, so a directory in a file's place would read as absent.
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
@@ -2042,9 +2044,10 @@ fn snapshot_invalid(path: &Path, reason: &'static str) -> CliError {
 /// and the walk must have met them as one visible directory: the walk refuses a
 /// link, so every level it met is a real directory and the modules read from the
 /// capture are those of the spelled one. A source root in a hidden directory is
-/// refused: the walk skips hidden directories, so modules there would be read by
-/// no walk and pinned by no hash. The live `src_root` the manifest parse resolved
-/// must name the same directory, or the tree changed while it was read.
+/// refused: the walk collects nothing under a hidden directory, so modules there
+/// would be read by no walk and pinned by no hash. The live `src_root` the manifest
+/// parse resolved must name the same directory, or the tree changed while it was
+/// read.
 fn src_root_prefix(
     root: &Path,
     spelled: &str,
