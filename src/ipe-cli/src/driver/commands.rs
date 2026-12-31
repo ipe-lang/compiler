@@ -41,7 +41,9 @@ pub struct HelpRequest;
 
 /// Recognise a help request in `args` and, when found, print the matching page
 /// to stdout. Handles the top-level screen (no args, or a leading `--help` /
-/// `-h` / `help`) and every per-command page (`<cmd> --help` or `help <cmd>`).
+/// `-h` / `help`) and every per-command page (`<cmd> --help` or `help <cmd>`,
+/// grouped verbs included). `help` naming nothing known says so above the
+/// top-level screen.
 ///
 /// When `--json` accompanies the help flag the output is one envelope rather
 /// than the human screen: `ipe.cli.help/2` for the top-level grammar,
@@ -57,35 +59,16 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
     // No arguments, or a leading bare help token: the top-level screen.
     match args.split_first() {
         None => {
-            show_top_level_help();
+            show_top_level_help(None);
             return Some(HelpRequest);
         }
         Some((first, rest)) if is_help_flag(first) => {
-            // Detect `--json` in the remaining tokens.
-            let want_json = has_json(rest);
-            // Strip --json from the token list before looking for a command name.
-            let rest_no_json: Vec<&String> =
-                rest.iter().filter(|a| a.as_str() != "--json").collect();
-
-            if want_json {
-                // `--help --json [<cmd>]` / `help --json [<cmd>]`
-                let named_json = rest_no_json
-                    .first()
-                    .and_then(|c| help::command_json(c.as_str()));
-                let json = named_json.unwrap_or_else(help::help_json);
-                screen::emit_machine(screen::Stream::Stdout, &json);
-            } else {
-                // `help <name>` / `--help <name>`: that command's page, a
-                // group's subpage, or the top-level screen — in that order.
-                let named = rest_no_json.first().and_then(|c| {
-                    help::command(c.as_str(), &std::io::stdout())
-                        .or_else(|| help::group(c.as_str(), &std::io::stdout()))
-                });
-                match named {
-                    Some(page) => show_help_page(&page),
-                    None => show_top_level_help(),
-                }
-            }
+            let words: Vec<&str> = rest
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-') && *a != "help")
+                .collect();
+            answer_help_words(&words, has_json(rest));
             return Some(HelpRequest);
         }
         _ => {}
@@ -141,6 +124,39 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
     None
 }
 
+/// The help key `ipe help <first> <rest…>` names: `dev build` for a grouped
+/// verb, else `first`. `None` for a group followed by a non-member.
+fn help_key<'a>(first: &'a str, rest: &[&str]) -> Option<&'a str> {
+    match rest.first() {
+        Some(sub) if help::is_group(first) => help::group_member(first, sub).map(Verb::name),
+        _ => Some(first),
+    }
+}
+
+/// Answer `ipe help <words…>`: the named verb's, command's or group's page, the
+/// top-level screen for no words, and that screen under an "unknown command"
+/// line for words that name nothing.
+fn answer_help_words(words: &[&str], json: bool) {
+    let key = words
+        .split_first()
+        .and_then(|(first, rest)| help_key(first, rest));
+    if json {
+        let payload = key
+            .and_then(help::command_json)
+            .unwrap_or_else(help::help_json);
+        screen::emit_machine(screen::Stream::Stdout, &payload);
+        return;
+    }
+    let page = key.and_then(|k| {
+        help::command(k, &std::io::stdout()).or_else(|| help::group(k, &std::io::stdout()))
+    });
+    match page {
+        Some(page) => show_help_page(&page),
+        None if words.is_empty() => show_top_level_help(None),
+        None => show_top_level_help(Some(&words.join(" "))),
+    }
+}
+
 /// Print a rendered help page (already guttered and styled for stdout) in the
 /// screen frame on stdout.
 fn show_help_page(page: &str) {
@@ -150,9 +166,18 @@ fn show_help_page(page: &str) {
 }
 
 /// Print the top-level overview in the screen frame on stdout, closed by the
-/// bug footer.
-fn show_top_level_help() {
+/// bug footer. `unknown` is a name asked about that names nothing; it is
+/// reported above the overview with its nearest command.
+fn show_top_level_help(unknown: Option<&str>) {
     let mut out = screen::Screen::new(screen::Stream::Stdout);
+    if let Some(name) = unknown {
+        let attempted = TerminalSafe::sanitize(name);
+        out.guttered(&text::cli_unknown_command_line(&attempted).to_string());
+        if let Some(sugg) = nearest_command(attempted.as_str()) {
+            out.guttered(&text::cli_unknown_command_suggestion(&sugg).to_string());
+        }
+        out.guttered("");
+    }
     out.guttered(&help::top_level(&std::io::stdout()))
         .with_bug_footer();
     out.emit();

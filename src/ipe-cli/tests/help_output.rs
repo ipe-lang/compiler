@@ -322,6 +322,27 @@ fn help_word_alone_and_help_of_unknown_both_succeed() {
         "`ipe help <unknown>` must fall back to the top-level, exit 0"
     );
     assert!(r.stdout.contains("Ipê language"));
+    assert!(
+        r.stdout.contains("unknown command `no-such-command`"),
+        "the fallback must say the name is unknown, got:\n{}",
+        r.stdout
+    );
+    assert!(!run(&["help"]).stdout.contains("unknown command"));
+}
+
+#[test]
+fn help_of_a_grouped_verb_is_that_verbs_own_page() {
+    for (group, verb) in [("dev", "build"), ("release", "run")] {
+        let named = run(&["help", group, verb]);
+        let flagged = run(&[group, verb, "--help"]);
+        assert!(named.ok && flagged.ok);
+        assert_eq!(
+            named.stdout, flagged.stdout,
+            "`help {group} {verb}` and `{group} {verb} --help` must agree"
+        );
+    }
+    let r = run(&["help", "dev", "nonesuch"]);
+    assert!(r.stdout.contains("unknown command `dev nonesuch`"));
 }
 
 #[test]
