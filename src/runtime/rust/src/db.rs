@@ -1037,10 +1037,9 @@ pub fn db_decode_bool<E: crate::DecodeErrorSink + 'static>(col: String) -> Decod
                         col
                     )),
                 },
-                JsonVal::String(s) => match s.as_str() {
-                    "true" | "TRUE" | "True" | "t" | "T" | "1" => decode_ok(true),
-                    "false" | "FALSE" | "False" | "f" | "F" | "0" => decode_ok(false),
-                    _ => decode_err_str(format!(
+                JsonVal::String(s) => match bool_of_text(s) {
+                    Some(b) => decode_ok(b),
+                    None => decode_err_str(format!(
                         "column {}: expected Bool, got an unrecognised string",
                         col
                     )),
@@ -5726,18 +5725,40 @@ pub fn db_close<E: Send + From<String> + crate::FromIpeError + 'static>(db: Db) 
     })
 }
 
-/// `getBool : String -> Dict String String -> Bool` — parses common
-/// truthy values (`"1"`, `"true"`, `"TRUE"`, `"t"`, `"T"`).
+/// The `Bool` a stored text spells: the one reading both `db_decode_bool` and
+/// [`db_get_bool`] use. `None` for any other text.
+fn bool_of_text(text: &str) -> Option<bool> {
+    match text {
+        "true" | "TRUE" | "True" | "t" | "T" | "1" => Some(true),
+        "false" | "FALSE" | "False" | "f" | "F" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The `Bool` getter without a `Result`: the field's text read by
+/// `bool_of_text`.
+///
+/// A text it refuses trips [`RuntimeTrip::UnreadableBoolField`], so no value
+/// stands in for the stored one. An absent field is `false` and is reported by
+/// [`row_field`]; an empty field is `false`. The typed, fail-with-`Err` path is
+/// `db_decode_bool`.
 pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
-    matches!(
-        row_field(
-            "unsafeGetBool",
-            &field,
-            row,
-            crate::system::write_stderr_line
-        ),
-        "1" | "true" | "TRUE" | "t" | "T"
-    )
+    let s = row_field(
+        "unsafeGetBool",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    );
+    if s.is_empty() {
+        return false;
+    }
+    bool_of_text(s).unwrap_or_else(|| {
+        crate::system::write_stderr_line(&format!(
+            "db: unsafeGetBool(\"{}\"): the text does not spell a Bool",
+            crate::system::scrub_log_controls(&field)
+        ));
+        trip(RuntimeTrip::UnreadableBoolField)
+    })
 }
 
 /// Every word either engine reads as a value, never as a name.
@@ -11094,6 +11115,26 @@ mod tests {
         assert!(db_get_bool("c".into(), &r));
         assert!(!db_get_bool("d".into(), &r));
         assert!(!db_get_bool("missing".into(), &r));
+    }
+
+    /// A text that spells no `Bool` trips, never reads as `false`.
+    #[test]
+    fn db_get_bool_never_reads_unrecognised_text_as_false() {
+        let row = |text: &str| {
+            let mut row: HashMap<String, String> = HashMap::new();
+            row.insert("flag".into(), text.to_string());
+            row
+        };
+        for refused in ["yes", "on", "2", "tRuE", " true", "null"] {
+            let caught = std::panic::catch_unwind(|| db_get_bool("flag".into(), &row(refused)));
+            let tripped = caught
+                .err()
+                .and_then(|payload| crate::core::runtime_trip(payload.as_ref()));
+            assert_eq!(tripped, Some(RuntimeTrip::UnreadableBoolField), "{refused}");
+        }
+        assert!(!db_get_bool("flag".into(), &row("")));
+        assert!(!db_get_bool("flag".into(), &row("False")));
+        assert!(db_get_bool("flag".into(), &row("True")));
     }
 
     #[test]
