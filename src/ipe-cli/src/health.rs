@@ -914,9 +914,11 @@ fn runtime_check(resolved: Result<runtime_embed::RuntimeSource, CliError>) -> Ch
 /// The check order:
 /// 0. The host's link driver is MSVC → not applicable, nothing to do.
 /// 1. Already configured in `~/.cargo/config.toml` → `Ok`, nothing to do.
-/// 2. A linker is on PATH AND passes a link probe → offer the `rustflags` fix.
-/// 3. A linker is on PATH but fails the probe → report found-but-rejected
-///    (neutral; never offer a fix that would break the user's builds).
+/// 2. The fastest linker on PATH that passes a link probe → offer the
+///    `rustflags` fix.
+/// 3. Linkers are on PATH but every one fails the probe → report
+///    found-but-rejected (neutral; never offer a fix that would break the
+///    user's builds).
 /// 4. Nothing found → suggest installation.
 fn check_linker() -> Check {
     // 0. MSVC links through `link.exe`, which has no `-fuse-ld=` concept.
@@ -948,72 +950,129 @@ fn check_linker() -> Check {
         };
     }
 
-    // 2 & 3. Probe candidates in fastest-first order.
-    let candidates: &[&str] = &["mold", "ld.lld", "lld", "ld.gold"];
-    for name in candidates {
-        let id: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => "linker",
-        };
-        let flag_name: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => name,
-        };
-        let Some(path) = which_on_path(name) else {
+    // 2, 3 & 4.
+    linker_check(select_linker(which_on_path, probe_linker))
+}
+
+/// The fast linkers, fastest first: the program looked up on `PATH` and the
+/// `-fuse-ld=` name that selects it.
+const LINKER_CANDIDATES: &[(&str, &str)] = &[
+    ("mold", "mold"),
+    ("ld.lld", "lld"),
+    ("lld", "lld"),
+    ("ld.gold", "gold"),
+];
+
+/// A candidate found on `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundLinker {
+    program: &'static str,
+    flag: &'static str,
+    path: PathBuf,
+}
+
+/// What probing the fast linkers on `PATH` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkerSelection {
+    /// The toolchain links with this one.
+    Usable(FoundLinker),
+    /// Each one found was rejected, `first` being the fastest.
+    Rejected {
+        first: FoundLinker,
+        rest: Vec<FoundLinker>,
+    },
+    /// None is on `PATH`.
+    Absent,
+}
+
+/// The first of [`LINKER_CANDIDATES`] that `find` locates and `probe` accepts.
+/// A rejected candidate never ends the search, and no `-fuse-ld=` name is
+/// probed twice.
+fn select_linker(
+    find: impl Fn(&str) -> Option<PathBuf>,
+    mut probe: impl FnMut(&str) -> LinkerProbeResult,
+) -> LinkerSelection {
+    let mut rejected: Vec<FoundLinker> = Vec::new();
+    for &(program, flag) in LINKER_CANDIDATES {
+        if rejected.iter().any(|linker| linker.flag == flag) {
+            continue;
+        }
+        let Some(path) = find(program) else {
             continue;
         };
-        match probe_linker(flag_name) {
-            LinkerProbeResult::Accepted => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Ok,
-                    detail: format!(
-                        "{name} found at {} — not yet configured for native builds",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
-                    ),
-                    fix: Some(Fix::ConfigEdit(linker_edit(flag_name))),
-                };
-            }
-            LinkerProbeResult::Rejected => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Warn,
-                    detail: format!(
-                        "{name} found at {} but the toolchain rejected -fuse-ld={flag_name} — \
-                         the current compiler cannot use it",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "upgrade your compiler toolchain or install a newer version of the linker"
-                            .to_owned(),
-                    ),
-                    fix: None,
-                };
-            }
+        let linker = FoundLinker {
+            program,
+            flag,
+            path,
+        };
+        match probe(flag) {
+            LinkerProbeResult::Accepted => return LinkerSelection::Usable(linker),
+            LinkerProbeResult::Rejected => rejected.push(linker),
         }
     }
+    let mut rejected = rejected.into_iter();
+    rejected
+        .next()
+        .map_or(LinkerSelection::Absent, |first| LinkerSelection::Rejected {
+            first,
+            rest: rejected.collect(),
+        })
+}
 
-    // 4. Nothing found.
-    Check {
-        group: Group::Linker,
-        id: "linker",
-        status: Status::Warn,
-        detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
-            .to_owned(),
-        suggestion: Some(installer_hint(
-            "mold",
-            "a fast linker that cuts native link time",
-        )),
-        fix: None,
+/// The fast-linker row for what [`select_linker`] found.
+fn linker_check(selection: LinkerSelection) -> Check {
+    match selection {
+        LinkerSelection::Usable(linker) => Check {
+            group: Group::Linker,
+            id: linker.flag,
+            status: Status::Ok,
+            detail: format!(
+                "{} found at {} — not yet configured for native builds",
+                linker.program,
+                linker.path.display()
+            ),
+            suggestion: Some(
+                "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
+            ),
+            fix: Some(Fix::ConfigEdit(linker_edit(linker.flag))),
+        },
+        LinkerSelection::Rejected { first, rest } => {
+            let detail = std::iter::once(&first)
+                .chain(&rest)
+                .map(|linker| {
+                    format!(
+                        "{} found at {} but the toolchain rejected -fuse-ld={}",
+                        linker.program,
+                        linker.path.display(),
+                        linker.flag
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Check {
+                group: Group::Linker,
+                id: first.flag,
+                status: Status::Warn,
+                detail: format!("{detail} — the current compiler cannot use it"),
+                suggestion: Some(
+                    "upgrade your compiler toolchain or install a newer version of the linker"
+                        .to_owned(),
+                ),
+                fix: None,
+            }
+        }
+        LinkerSelection::Absent => Check {
+            group: Group::Linker,
+            id: "linker",
+            status: Status::Warn,
+            detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
+                .to_owned(),
+            suggestion: Some(installer_hint(
+                "mold",
+                "a fast linker that cuts native link time",
+            )),
+            fix: None,
+        },
     }
 }
 
@@ -3082,6 +3141,47 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    /// A linker the toolchain rejects never hides a later usable one.
+    #[test]
+    fn a_rejected_linker_does_not_end_the_search() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let selected = select_linker(on_path, |flag| match flag {
+            "lld" => LinkerProbeResult::Accepted,
+            _ => LinkerProbeResult::Rejected,
+        });
+        assert_eq!(
+            selected,
+            LinkerSelection::Usable(FoundLinker {
+                program: "ld.lld",
+                flag: "lld",
+                path: PathBuf::from("/opt/tools/ld.lld"),
+            })
+        );
+    }
+
+    /// With every linker rejected no fix is offered, and each name is probed
+    /// once.
+    #[test]
+    fn all_linkers_rejected_offers_no_fix() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let mut probed = Vec::new();
+        let selected = select_linker(on_path, |flag| {
+            probed.push(flag.to_owned());
+            LinkerProbeResult::Rejected
+        });
+        assert_eq!(probed, ["mold", "lld", "gold"]);
+        let check = linker_check(selected);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        for name in ["mold", "ld.lld", "ld.gold"] {
+            assert!(check.detail.contains(name), "{}", check.detail);
+        }
+        assert_eq!(
+            select_linker(|_| None, |_| LinkerProbeResult::Accepted),
+            LinkerSelection::Absent
+        );
     }
 
     #[test]
