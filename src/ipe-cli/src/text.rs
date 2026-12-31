@@ -1344,6 +1344,8 @@ messages! {
     site_filter_modules_label = "site-filter-modules-label";
     /// The project modules group.
     site_project_modules = "site-project-modules";
+    /// One dependency package's modules group, naming the package.
+    site_dependency_modules(package) = "site-dependency-modules";
     /// The standard library group.
     site_standard_library = "site-standard-library";
     /// The port-layer modules group, listed apart from the public API.

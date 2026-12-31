@@ -18,6 +18,7 @@
 module Ipe.Package exposing
     ( Package
     , Capabilities
+    , ControlModel(..)
     , Program
     , Dependency
     , RustDependency
@@ -304,13 +305,20 @@ type alias BrowserConfig =
 -- published package's set must equal the inferred one. `accepts` grants, ahead
 -- of `ipe release`, each `Unsafe` import and each `JsPort` axis the program and
 -- its dependencies use; native code is granted by `NativeFfi` in `declares`. A
--- dependency's own grants never count. The record also reads `acceptsControl`, a
--- list of `Tea` / `Direct` that limits the control model a program may run
--- under; left out, it limits nothing.
+-- dependency's own grants never count. `acceptsControl` limits the control model
+-- a program may run under; empty or left out, it limits nothing.
 type alias Capabilities =
     { declares : List Capability
     , accepts : List Capability
+    , acceptsControl : List ControlModel
     }
+
+
+-- | How a program drives itself: `Tea` is the managed model/update loop,
+-- `Direct` a plain `main : Task Error ()` that runs to completion.
+type ControlModel
+    = Tea
+    | Direct
 
 
 -- | One named build target: an entry module file (relative to the source root)

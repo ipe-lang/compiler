@@ -294,12 +294,42 @@ const DELIVERY_FIELDS: [(&str, DeliveryField); 6] = [
     ("frameOrigins", DeliveryField::FrameOrigins),
 ];
 
+/// One field of the `capabilities` record.
+#[derive(Clone, Copy)]
+enum CapabilitiesField {
+    /// `declares`: the capabilities the package says it uses.
+    Declares,
+    /// `accepts`: the grants made ahead of `ipe release`.
+    Accepts,
+    /// `acceptsControl`: the control models a program may run under.
+    AcceptsControl,
+}
+
+/// The `capabilities` fields [`Reader::read_capabilities_record`] accepts, by name.
+///
+/// The reader dispatches only through this table, so its accepted names are
+/// exactly these; a unit test pins them to the `Capabilities` schema.
+const CAPABILITIES_FIELDS: [(&str, CapabilitiesField); 3] = [
+    ("declares", CapabilitiesField::Declares),
+    ("accepts", CapabilitiesField::Accepts),
+    ("acceptsControl", CapabilitiesField::AcceptsControl),
+];
+
+/// The control-model constructors `acceptsControl` accepts, by name; a unit test
+/// pins them to the `ControlModel` schema.
+const CONTROL_MODEL_CTORS: [(&str, crate::delivery::ControlModel); 2] = [
+    ("Tea", crate::delivery::ControlModel::Tea),
+    ("Direct", crate::delivery::ControlModel::Direct),
+];
+
 /// The accepted `delivery` field names, quoted, as one English list.
 fn delivery_field_names() -> String {
-    let quoted: Vec<String> = DELIVERY_FIELDS
-        .iter()
-        .map(|(known, _)| format!("`{known}`"))
-        .collect();
+    quoted_list(DELIVERY_FIELDS.iter().map(|(known, _)| *known))
+}
+
+/// `names`, each quoted, as one English list.
+fn quoted_list(names: impl Iterator<Item = &'static str>) -> String {
+    let quoted: Vec<String> = names.map(|known| format!("`{known}`")).collect();
     match quoted.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{}, or {last}", rest.join(", ")),
@@ -726,20 +756,24 @@ impl Reader<'_> {
         fields: &mut ManifestFields,
     ) -> Result<(), CliError> {
         for (fname, value) in self.expect_record(expr)? {
-            match self.text(fname.value) {
-                "declares" => fields.capabilities = self.read_capability_set(value)?,
-                "accepts" => fields.capabilities_accept = self.read_capability_set(value)?,
-                "acceptsControl" => {
-                    fields.control_models_accept = self.read_control_model_set(value)?;
+            let name = self.text(fname.value);
+            let Some((_, field)) = CAPABILITIES_FIELDS.iter().find(|(known, _)| *known == name)
+            else {
+                let expected = quoted_list(CAPABILITIES_FIELDS.iter().map(|(known, _)| *known));
+                return Err(self.reject(
+                    fname.span,
+                    &format!("`{name}` is not a capabilities field — expected {expected}"),
+                ));
+            };
+            match field {
+                CapabilitiesField::Declares => {
+                    fields.capabilities = self.read_capability_set(value)?;
                 }
-                other => {
-                    return Err(self.reject(
-                        fname.span,
-                        &format!(
-                            "`{other}` is not a capabilities field — expected `declares`, \
-                             `accepts`, or `acceptsControl`"
-                        ),
-                    ));
+                CapabilitiesField::Accepts => {
+                    fields.capabilities_accept = self.read_capability_set(value)?;
+                }
+                CapabilitiesField::AcceptsControl => {
+                    fields.control_models_accept = self.read_control_model_set(value)?;
                 }
             }
         }
@@ -1875,21 +1909,18 @@ impl Reader<'_> {
         &self,
         expr: &Expr,
     ) -> Result<BTreeSet<crate::delivery::ControlModel>, CliError> {
-        use crate::delivery::ControlModel;
         let mut set = BTreeSet::new();
         for item in self.expect_list(expr)? {
             let ctor = self.expect_ctor(item, "a control model")?;
-            let model = match ctor {
-                "Tea" => ControlModel::Tea,
-                "Direct" => ControlModel::Direct,
-                other => {
-                    return Err(self.reject(
-                        item.span,
-                        &format!("`{other}` is not a control model — use one of Tea or Direct"),
-                    ));
-                }
+            let Some((_, model)) = CONTROL_MODEL_CTORS.iter().find(|(known, _)| *known == ctor)
+            else {
+                let expected = CONTROL_MODEL_CTORS.map(|(known, _)| known).join(" or ");
+                return Err(self.reject(
+                    item.span,
+                    &format!("`{ctor}` is not a control model — use one of {expected}"),
+                ));
             };
-            set.insert(model);
+            set.insert(*model);
         }
         Ok(set)
     }
@@ -2243,7 +2274,7 @@ fn render_capabilities(
 
 /// The `Ipe.Package` control-model constructor spelling — the inverse of
 /// [`ManifestReader::read_control_model_set`].
-const fn control_model_ctor_name(model: crate::delivery::ControlModel) -> &'static str {
+pub(crate) const fn control_model_ctor_name(model: crate::delivery::ControlModel) -> &'static str {
     use crate::delivery::ControlModel;
     match model {
         ControlModel::Tea => "Tea",
@@ -3474,6 +3505,56 @@ mod tests {
             .collect();
         let reader_fields: Vec<&str> = DELIVERY_FIELDS.iter().map(|(name, _)| *name).collect();
         assert_eq!(schema_fields, reader_fields);
+    }
+
+    /// The `Capabilities` alias of the `Ipe.Package` schema declares exactly the
+    /// fields the reader accepts, and `ControlModel` exactly its constructors.
+    #[test]
+    fn capabilities_fields_match_the_package_schema() {
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stdlib/Ipe/Package.ipe");
+        let schema = std::fs::read_to_string(&schema_path).expect("read Ipe.Package schema");
+        let (_, alias) = schema
+            .split_once("type alias Capabilities =")
+            .expect("Capabilities alias in the schema");
+        let (record, _) = alias.split_once('}').expect("Capabilities record closes");
+        let schema_fields: Vec<&str> = record
+            .split(['{', ','])
+            .filter_map(|field| field.split_once(':'))
+            .map(|(name, _)| name.trim())
+            .collect();
+        let reader_fields: Vec<&str> = CAPABILITIES_FIELDS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(schema_fields, reader_fields);
+
+        let (_, union) = schema
+            .split_once("type ControlModel\n")
+            .expect("ControlModel union in the schema");
+        let (union, _) = union.split_once("\n\n").expect("ControlModel union ends");
+        let schema_ctors: Vec<&str> = union
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(['=', '|']))
+            .map(str::trim)
+            .collect();
+        let reader_ctors: Vec<&str> = CONTROL_MODEL_CTORS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(schema_ctors, reader_ctors);
+        for (name, model) in CONTROL_MODEL_CTORS {
+            assert_eq!(control_model_ctor_name(model), name);
+        }
+    }
+
+    /// An unknown `capabilities` field is refused naming every accepted field.
+    #[test]
+    fn an_unknown_capabilities_field_names_every_field() {
+        let source = format!(
+            "{HEADER}package =\n    {{ name = \"x\", capabilities = {{ refuses = [] }} }}\n"
+        );
+        let result = read("unknown_capabilities_field", &source);
+        assert!(
+            matches!(&result, Err(CliError::ProjectRefused(msg))
+                if msg.contains("`refuses` is not a capabilities field")
+                    && msg.contains("`declares`, `accepts`, or `acceptsControl`")),
+            "{:?}",
+            result.map(|m| m.name)
+        );
     }
 
     /// Read a manifest whose `delivery.browser.basePath` is the string `raw`.

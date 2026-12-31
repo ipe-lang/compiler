@@ -2182,3 +2182,132 @@ fn annotation_type_names(
         TypeAnnotation::TVar(_) | TypeAnnotation::TUnit => {}
     }
 }
+
+/// Write `text` at `base/file`, creating its directory.
+fn write_under(base: &Path, file: &str, text: &str) -> io::Result<()> {
+    let path = base.join(file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+/// A project importing `SLib`, its manifest declaring `dependency`; returns its directory.
+fn importing_project(base: &Path, dependency: &str) -> io::Result<PathBuf> {
+    write_under(
+        base,
+        "project/package.ipe",
+        &format!(
+            "module Package exposing (package)\n\n\npackage =\n    {{ name = \"app\", dependencies = [ {dependency} ] }}\n"
+        ),
+    )?;
+    write_under(
+        base,
+        "project/src/Main.ipe",
+        "module Main exposing (answer)\n\nimport SLib\n\n\nanswer : Int\nanswer =\n    SLib.value\n",
+    )?;
+    Ok(base.join("project"))
+}
+
+/// The `depPath` library `s-lib` under `base`: `SLib` exposed, `SLib.Inner` internal.
+fn path_library(base: &Path, value_comment: &str) -> io::Result<()> {
+    write_under(
+        base,
+        "s-lib/package.ipe",
+        "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+    )?;
+    write_under(
+        base,
+        "s-lib/src/SLib.ipe",
+        &format!(
+            "module SLib exposing (value)\n\nimport SLib.Inner\n\n\n-- | {value_comment}\nvalue : Int\nvalue =\n    SLib.Inner.one\n"
+        ),
+    )?;
+    write_under(
+        base,
+        "s-lib/src/SLib/Inner.ipe",
+        "module SLib.Inner exposing (one)\n\n\none : Int\none =\n    1\n",
+    )
+}
+
+/// `ipe doc` in a project with a dependency lists the module the project may
+/// import under its package and answers for it; the library's internal module
+/// is neither listed nor answered.
+#[test]
+fn a_dependency_module_is_listed_and_queryable() -> io::Result<()> {
+    let base = fresh_dir("dependency_query")?;
+    path_library(&base, "The library's number.")?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+
+    let (ok, human, stderr) = run_in(&dir, &["doc", "list"]);
+    assert!(ok, "{human}\n{stderr}");
+    assert!(
+        human.contains("Dependency modules from s-lib") && human.contains("SLib"),
+        "{human}"
+    );
+    assert!(!human.contains("Inner"), "{human}");
+
+    let (ok, json, stderr) = run_in(&dir, &["doc", "list", "--json"]);
+    assert!(ok, "{json}\n{stderr}");
+    assert!(
+        json.contains("\"dependencyModules\":[{\"module\":\"SLib\",\"package\":\"s-lib\"}]"),
+        "{json}"
+    );
+
+    let (ok, module, stderr) = run_in(&dir, &["doc", "SLib", "--plain"]);
+    assert!(ok, "{module}\n{stderr}");
+    assert!(module.contains("value : Int"), "{module}");
+
+    let (ok, member, stderr) = run_in(&dir, &["doc", "SLib.value"]);
+    assert!(ok, "{member}\n{stderr}");
+    assert!(member.contains("The library's number."), "{member}");
+
+    let (ok, internal, _) = run_in(&dir, &["doc", "SLib.Inner"]);
+    assert!(!ok, "an internal module is not documented:\n{internal}");
+    Ok(())
+}
+
+/// A terminal control in a dependency's doc comment is refused with the source,
+/// and reaches neither stream.
+#[test]
+fn a_terminal_control_in_a_dependency_comment_never_reaches_the_terminal() -> io::Result<()> {
+    let base = fresh_dir("dependency_escape")?;
+    path_library(&base, "clear\u{1b}[2Jscreen")?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "SLib.value"]);
+    assert!(!ok, "{stdout}\n{stderr}");
+    assert!(
+        !stdout.contains('\u{1b}') && !stderr.contains('\u{1b}'),
+        "{stdout:?}\n{stderr:?}"
+    );
+    Ok(())
+}
+
+/// `ipe doc` fetches nothing: a locked package absent from the cache is refused
+/// naming the command that fetches it.
+#[test]
+fn doc_refuses_an_absent_locked_package_and_fetches_nothing() -> io::Result<()> {
+    let base = fresh_dir("dependency_absent")?;
+    let dir = importing_project(&base, "dep \"s-lib\" \"^1.0\"")?;
+    write_under(
+        &dir,
+        "ipe.lock",
+        &format!(
+            "# ipe.lock\n\n[[package]]\nname = \"s-lib\"\nversion = \"1.0.0\"\nsource = \"https://example.com/s-lib.git\"\nrev = \"0123456789abcdef0123456789abcdef01234567\"\nsha256 = \"{}\"\nkind = \"index\"\n",
+            "0".repeat(64)
+        ),
+    )?;
+
+    for args in [&["doc", "list"][..], &["doc", "SLib"][..]] {
+        let (ok, stdout, stderr) = run_in(&dir, args);
+        assert!(!ok, "{args:?}: {stdout}");
+        assert!(
+            stderr.contains("`s-lib` 1.0.0 is locked but not in `.ipe/packages`")
+                && stderr.contains("`ipe dev build`"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!dir.join(".ipe").exists(), "doc must never fetch");
+    Ok(())
+}

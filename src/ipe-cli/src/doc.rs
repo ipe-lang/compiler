@@ -41,9 +41,10 @@
 //!   renderings under `<out>/{json,markdown,html}/`. Works without a project.
 //!   Includes all stdlib modules (both compiled-source and kernel-backed) alongside
 //!   any project modules found at `PATH`.
-//! * `ipe doc list [--plain|--json]` — list all stdlib modules (and project modules),
+//! * `ipe doc list [--plain|--json]` — list all stdlib modules (and project and dependency modules),
 //!   one per line. Default: guttered human output; `--plain`: bare names; `--json`:
-//!   one `ipe.cli.doc-list/1` envelope with payload `{"modules":[…]}`. The former
+//!   one `ipe.cli.doc-list/1` envelope with payload `{"modules":[…]}`, plus
+//!   `"dependencyModules":[{"module":…,"package":…}]` when the project has any. The former
 //!   `--list` flag is a deprecated alias that still works and prints a notice
 //!   pointing at `list`.
 //! * `ipe doc <MODULE> [--plain|--json]` — dump one module's exposed types, values, and
@@ -123,7 +124,7 @@ use ipe_types::{Ty, VarNamer, ty_to_doc};
 
 use crate::CliError;
 use crate::api_surface::{
-    DiffError, ModuleApi, ModulePath, PublicApi, UnionApi, WalkedTree, extract_walked, read_tree,
+    DiffError, DocTree, ModuleApi, ModulePath, PublicApi, UnionApi, WalkedTree,
 };
 use crate::cli_args::OutputFormat;
 use crate::doc_bundle::{
@@ -2310,19 +2311,24 @@ pub struct PackageDisclosure {
 /// Which group a documented module belongs to.
 ///
 /// The doc listing presents `Local` modules first, under their own labelled
-/// section, so a reader sees their own API before the standard library.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// section, so a reader sees their own API before its dependencies and the
+/// standard library.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleKind {
     /// A module from the package being documented.
     Local,
+    /// A module of a locked dependency the project may import, with the owning
+    /// package's name.
+    Dependency(String),
     /// A bundled standard-library module.
     Stdlib,
 }
 
 /// The stable machine tag a `docs.json` consumer reads to group a module.
-const fn module_kind_tag(kind: ModuleKind) -> &'static str {
+const fn module_kind_tag(kind: &ModuleKind) -> &'static str {
     match kind {
         ModuleKind::Local => "local",
+        ModuleKind::Dependency(_) => "dependency",
         ModuleKind::Stdlib => "stdlib",
     }
 }
@@ -2333,7 +2339,7 @@ const fn module_kind_tag(kind: ModuleKind) -> &'static str {
 pub struct ModuleDoc {
     /// The dotted module name (`Ipe.String`).
     pub name: String,
-    /// Whether this is a project module or a bundled stdlib module.
+    /// Whether this is a project, dependency, or bundled stdlib module.
     pub kind: ModuleKind,
     /// The module's own header doc-comment, empty when it has none.
     pub comment: String,
@@ -2493,17 +2499,17 @@ struct Undocumented {
 /// Build the in-memory [`DocsJson`] for the package at `path`, including both
 /// project modules and all stdlib modules (compiled-source + kernel-backed).
 ///
-/// Project modules go through one `read_tree` walk + `extract_walked`.
+/// Project and dependency modules go through one [`DocTree`] read.
 /// Compiled-source stdlib modules go through the same type-checker path.
 /// Kernel-qualifier stdlib modules use [`ipe_types::KernelSchemeTable`]
 /// for signatures.
 ///
-/// Modules are listed in name order: stdlib first (alphabetically), then project.
-/// The API and the doc comments come from ONE walk, whose root is returned as
+/// Modules are listed in name order: project and dependency modules, then stdlib.
+/// The API and the doc comments come from ONE read, whose root is returned as
 /// the [`DocInputs::Tree`] the build read.
 fn build_docs(path: &Path) -> Result<(DocsJson, DocInputs), CliError> {
-    let walked = read_tree(path).map_err(CliError::from)?;
-    let project_modules = project_module_docs(&walked)?;
+    let tree = DocTree::read(path).map_err(CliError::from)?;
+    let project_modules = project_module_docs(&tree)?;
     let modules = project_then_stdlib(project_modules, build_stdlib_docs()?);
 
     let docs = DocsJson {
@@ -2511,22 +2517,29 @@ fn build_docs(path: &Path) -> Result<(DocsJson, DocInputs), CliError> {
         modules,
         disclosure: package_disclosure(path)?,
     };
-    Ok((docs, DocInputs::Tree(walked.root)))
+    Ok((docs, DocInputs::Tree(tree.documented.root)))
 }
 
-/// The documented modules of a walked project tree, type-checked once.
+/// The documented project and dependency modules of a read tree, type-checked once.
 ///
 /// # Errors
 /// The [`DiffError`] of a tree that does not type-check.
-fn project_module_docs(walked: &WalkedTree) -> Result<Vec<ModuleDoc>, CliError> {
-    let api: PublicApi = extract_walked(walked).map_err(CliError::from)?;
-    let sources = &walked.modules;
+fn project_module_docs(tree: &DocTree) -> Result<Vec<ModuleDoc>, CliError> {
+    let api: PublicApi = tree.extract().map_err(CliError::from)?;
+    let sources = &tree.documented.modules;
     api.modules
         .iter()
         .map(|(module_path, module_api)| -> Result<ModuleDoc, CliError> {
             let source = sources.get(module_path).map(|(_, src)| src.as_str());
             let comments = source.map(scan_doc_comments).unwrap_or_default();
-            let mut doc = module_doc(module_path, module_api, &comments, ModuleKind::Local);
+            let (kind, comments) = match tree.owners.get(module_path) {
+                Some(package) => (
+                    ModuleKind::Dependency(package.clone()),
+                    comments.without_hazards(),
+                ),
+                None => (ModuleKind::Local, comments),
+            };
+            let mut doc = module_doc(module_path, module_api, &comments, kind);
             if let Some(source) = source {
                 annotate_signatures(&mut doc, source)
                     .and_then(|()| {
@@ -2702,8 +2715,10 @@ fn package_disclosure(path: &Path) -> Result<Option<PackageDisclosure>, CliError
 ///
 /// Used by `check` — stdlib modules are exempt from the coverage gate.
 fn build_project_docs(path: &Path) -> Result<DocsJson, CliError> {
-    let walked = read_tree(path).map_err(CliError::from)?;
-    let modules = project_module_docs(&walked)?;
+    let tree = DocTree::read(path).map_err(CliError::from)?;
+    let mut modules = project_module_docs(&tree)?;
+    // A dependency's coverage is its own package's gate.
+    modules.retain(|m| m.kind == ModuleKind::Local);
     // The coverage gate (`ipe doc --check`) reasons over documentation coverage
     // only; the package disclosure is a `generate`/`query` surface, not part of
     // the coverage contract.
@@ -3476,7 +3491,8 @@ fn kernel_veneer(dotted: &str) -> Option<&'static str> {
 /// * Human (default): guttered module names with a header.
 /// * `--plain`: one bare module name per line, no framing.
 /// * `--json`: one `ipe.cli.doc-list/1` envelope with payload
-///   `{"modules":["Ipe.List","Ipe.String",…]}`.
+///   `{"modules":["Ipe.List","Ipe.String",…]}`, plus `dependencyModules` naming
+///   each dependency module's owning package.
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
@@ -3488,7 +3504,10 @@ fn list_modules(
     use crate::screen::{Screen, Stream, emit_machine};
     use crate::style::GUTTER;
 
-    let project_names = list_project_names(target, scope)?;
+    let ProjectNames {
+        names: project_names,
+        owners,
+    } = list_project_names(target, scope)?;
 
     // Collect stdlib names.
     let stdlib: Vec<String> = stdlib_module_names();
@@ -3500,8 +3519,17 @@ fn list_modules(
         .filter(|n| !project_set.contains(n.as_str()))
         .collect();
 
-    // Present the user's own modules first, then the standard library.
-    let ordered: Vec<&String> = project_names.iter().chain(stdlib_names.iter()).collect();
+    // Present the user's own modules first, then its dependencies', then the
+    // standard library.
+    let (own_names, dependency_names): (Vec<&String>, Vec<&String>) = project_names
+        .iter()
+        .partition(|name| !owners.contains_key(name.as_str()));
+    let ordered: Vec<&String> = own_names
+        .iter()
+        .chain(&dependency_names)
+        .copied()
+        .chain(stdlib_names.iter())
+        .collect();
 
     match format {
         OutputFormat::Plain => {
@@ -3514,23 +3542,22 @@ fn list_modules(
         }
         OutputFormat::Json => {
             let names: Vec<&str> = ordered.iter().map(|n| n.as_str()).collect();
-            let out = crate::cli_args::json::object(&[(
-                "modules",
-                crate::cli_args::json::string_array(&names),
-            )]);
+            let mut fields = vec![("modules", crate::cli_args::json::string_array(&names))];
+            if !owners.is_empty() {
+                fields.push(("dependencyModules", dependency_modules_json(&owners)));
+            }
+            let out = crate::cli_args::json::object(&fields);
             emit_doc_record("ipe.cli.doc-list/1", &out);
         }
         OutputFormat::Human => {
             // A project module name comes from a file name: each is shown as one inert line
             // before the tree splits it, so none plants an escape or a line of its own.
-            let project_names: Vec<String> = project_names
-                .iter()
-                .map(|name| {
-                    crate::style::TerminalLine::sanitize(name)
-                        .as_str()
-                        .to_owned()
-                })
-                .collect();
+            let inert = |name: &String| {
+                crate::style::TerminalLine::sanitize(name)
+                    .as_str()
+                    .to_owned()
+            };
+            let project_names: Vec<String> = own_names.iter().map(|name| inert(name)).collect();
             let mut body = String::new();
             let _ = writeln!(
                 body,
@@ -3543,6 +3570,30 @@ fn list_modules(
             } else {
                 let proj_refs: Vec<&str> = project_names.iter().map(String::as_str).collect();
                 let tree = build_namespace_tree(&proj_refs);
+                let mut tree_out = String::new();
+                render_plain_tree(&tree, 0, &mut tree_out);
+                for line in tree_out.lines() {
+                    let _ = writeln!(body, "{GUTTER}  {line}");
+                }
+                body.push('\n');
+            }
+            for (package, modules) in modules_by_package(&owners) {
+                let _ = writeln!(
+                    body,
+                    "{GUTTER}{} ({}):\n",
+                    text::site_dependency_modules(&crate::style::TerminalLine::sanitize(package)),
+                    modules.len()
+                );
+                let modules: Vec<String> = modules
+                    .iter()
+                    .map(|name| {
+                        crate::style::TerminalLine::sanitize(name)
+                            .as_str()
+                            .to_owned()
+                    })
+                    .collect();
+                let refs: Vec<&str> = modules.iter().map(String::as_str).collect();
+                let tree = build_namespace_tree(&refs);
                 let mut tree_out = String::new();
                 render_plain_tree(&tree, 0, &mut tree_out);
                 for line in tree_out.lines() {
@@ -3608,15 +3659,67 @@ fn module_list_plain(names: &[&String]) -> String {
     out
 }
 
-/// The sorted project module names `list` shows for `target`.
+/// The module names `list` shows ahead of the standard library.
+struct ProjectNames {
+    /// Every project and dependency module name, sorted.
+    names: Vec<String>,
+    /// The owning package of each dependency module name.
+    owners: BTreeMap<String, String>,
+}
+
+/// The project and dependency module names `list` shows for `target`.
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
-fn list_project_names(target: &ListTarget, scope: &ProjectScope) -> Result<Vec<String>, CliError> {
-    match target {
-        ListTarget::Cwd => scope.names(),
-        ListTarget::Named(path) => Ok(module_names(&read_tree(path)?)),
+fn list_project_names(target: &ListTarget, scope: &ProjectScope) -> Result<ProjectNames, CliError> {
+    Ok(match target {
+        ListTarget::Cwd => ProjectNames {
+            names: scope.names()?,
+            owners: scope.owners()?,
+        },
+        ListTarget::Named(path) => {
+            let tree = DocTree::read(path)?;
+            ProjectNames {
+                names: module_names(&tree.documented),
+                owners: dotted_owners(&tree),
+            }
+        }
+    })
+}
+
+/// The dependency owners of `tree`, keyed by dotted module name.
+fn dotted_owners(tree: &DocTree) -> BTreeMap<String, String> {
+    tree.owners
+        .iter()
+        .map(|(module, package)| (module.join("."), package.clone()))
+        .collect()
+}
+
+/// The dependency module names of `owners`, grouped by owning package.
+fn modules_by_package(owners: &BTreeMap<String, String>) -> BTreeMap<&str, Vec<&str>> {
+    let mut packages: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (module, package) in owners {
+        packages
+            .entry(package.as_str())
+            .or_default()
+            .push(module.as_str());
     }
+    packages
+}
+
+/// The `dependencyModules` array of the machine listing: each module with its
+/// owning package.
+fn dependency_modules_json(owners: &BTreeMap<String, String>) -> String {
+    let entries: Vec<String> = owners
+        .iter()
+        .map(|(module, package)| {
+            crate::cli_args::json::object(&[
+                ("module", crate::cli_args::json::string(module)),
+                ("package", crate::cli_args::json::string(package)),
+            ])
+        })
+        .collect();
+    crate::cli_args::json::array(&entries)
 }
 
 /// The dotted names of every module a walk discovered, sorted.
@@ -3651,10 +3754,10 @@ pub(crate) struct ProjectScope {
 enum Resolved {
     /// The directory holds no `package.ipe`: no project module exists, nothing was walked.
     NoPackage,
-    /// A package: its discovered `src/` tree and its documentation, typed lazily.
+    /// A package: its source snapshot's documented modules and their documentation, typed lazily.
     Package {
-        /// The package's `src/` modules as discovered.
-        walked: WalkedTree,
+        /// The package's `src/` and dependency modules as read.
+        tree: DocTree,
         /// The documented modules, set by the first type-check that succeeds.
         typed: OnceCell<Vec<ModuleDoc>>,
     },
@@ -3699,13 +3802,18 @@ impl ProjectScope {
         if in_reserved_namespace(name) {
             return Ok(None);
         }
-        let Resolved::Package { walked, typed } = self.resolved()? else {
+        let Resolved::Package { tree, typed } = self.resolved()? else {
             return Ok(None);
         };
-        if !walked.modules.keys().any(|path| path.join(".") == name) {
+        if !tree
+            .documented
+            .modules
+            .keys()
+            .any(|path| path.join(".") == name)
+        {
             return Ok(None);
         }
-        Ok(self.typed(walked, typed)?.iter().find(|m| m.name == name))
+        Ok(self.typed(tree, typed)?.iter().find(|m| m.name == name))
     }
 
     /// Every documented project module; none outside a package.
@@ -3715,7 +3823,7 @@ impl ProjectScope {
     pub(crate) fn all(&self) -> Result<&[ModuleDoc], CliError> {
         match self.resolved()? {
             Resolved::NoPackage => Ok(&[]),
-            Resolved::Package { walked, typed } => self.typed(walked, typed),
+            Resolved::Package { tree, typed } => self.typed(tree, typed),
         }
     }
 
@@ -3726,7 +3834,18 @@ impl ProjectScope {
     pub(crate) fn names(&self) -> Result<Vec<String>, CliError> {
         Ok(match self.resolved()? {
             Resolved::NoPackage => Vec::new(),
-            Resolved::Package { walked, .. } => module_names(walked),
+            Resolved::Package { tree, .. } => module_names(&tree.documented),
+        })
+    }
+
+    /// The owning package of each discovered dependency module name.
+    ///
+    /// # Errors
+    /// A package that cannot be resolved or read.
+    pub(crate) fn owners(&self) -> Result<BTreeMap<String, String>, CliError> {
+        Ok(match self.resolved()? {
+            Resolved::NoPackage => BTreeMap::new(),
+            Resolved::Package { tree, .. } => dotted_owners(tree),
         })
     }
 
@@ -3739,7 +3858,7 @@ impl ProjectScope {
         Ok(self.resolved.get_or_init(|| resolved))
     }
 
-    /// Resolve the directory by the project SSOT and walk a package's `src/`.
+    /// Resolve the directory by the project SSOT and read a package's sources.
     ///
     /// Only [`CliError::NoManifest`] means "not a package"; any other refusal
     /// is a package the user meant, reported.
@@ -3751,20 +3870,20 @@ impl ProjectScope {
         };
         #[cfg(test)]
         bump(&self.calls.discovers);
-        let walked =
+        let tree =
             crate::progress::while_pending(self.indicator, text::doc_lookup_pending(), || {
-                read_tree(root.path())
+                DocTree::of_project(&root)
             })?;
         Ok(Resolved::Package {
-            walked,
+            tree,
             typed: OnceCell::new(),
         })
     }
 
-    /// The package's documented modules, type-checking `walked` on first use.
+    /// The package's documented modules, type-checking `tree` on first use.
     fn typed<'a>(
         &self,
-        walked: &WalkedTree,
+        tree: &DocTree,
         typed: &'a OnceCell<Vec<ModuleDoc>>,
     ) -> Result<&'a [ModuleDoc], CliError> {
         if let Some(docs) = typed.get() {
@@ -3774,7 +3893,7 @@ impl ProjectScope {
         bump(&self.calls.type_checks);
         let docs =
             crate::progress::while_pending(self.indicator, text::doc_lookup_pending(), || {
-                project_module_docs(walked)
+                project_module_docs(tree)
             })?;
         Ok(typed.get_or_init(|| docs))
     }
@@ -4084,6 +4203,24 @@ impl DocComments {
     /// The doc-comment for `name`, or an empty string when it has none.
     fn get(&self, name: &str) -> Option<String> {
         self.bindings.get(name).cloned()
+    }
+
+    /// These comments with every terminal hazard removed: the form untrusted
+    /// (dependency) prose takes before any renderer reads it.
+    fn without_hazards(self) -> Self {
+        let inert = |text: String| {
+            crate::style::TerminalSafe::sanitize(&text)
+                .as_str()
+                .to_owned()
+        };
+        Self {
+            module: inert(self.module),
+            bindings: self
+                .bindings
+                .into_iter()
+                .map(|(name, text)| (name, inert(text)))
+                .collect(),
+        }
     }
 }
 
@@ -4898,7 +5035,7 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
     use crate::doc_bundle::DocKind;
     use std::collections::HashSet;
     let mut entries: Vec<SearchEntry> = Vec::new();
-    for module in docs.modules.iter().filter(|m| m.kind == ModuleKind::Local) {
+    for module in docs.modules.iter().filter(|m| m.kind != ModuleKind::Stdlib) {
         entries.push(SearchEntry {
             kind: DocKind::Module.prefix(),
             key: module.name.clone(),
@@ -4929,7 +5066,7 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
     let module_stems: HashSet<String> = docs
         .modules
         .iter()
-        .filter(|m| m.kind != ModuleKind::Local)
+        .filter(|m| m.kind == ModuleKind::Stdlib)
         .map(|m| module_stem(&m.name))
         .collect();
     for e in bundle.all_entries() {
@@ -6293,8 +6430,11 @@ fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex)
     let _ = writeln!(
         out,
         "      \"kind\": {},",
-        json_string(module_kind_tag(module.kind))
+        json_string(module_kind_tag(&module.kind))
     );
+    if let ModuleKind::Dependency(package) = &module.kind {
+        let _ = writeln!(out, "      \"package\": {},", json_string(package));
+    }
     let _ = writeln!(out, "      \"comment\": {},", json_string(&module.comment));
 
     out.push_str("      \"unions\": [");
@@ -6428,13 +6568,29 @@ fn markdown_signature(pieces: &[SigPiece]) -> String {
     out
 }
 
+/// A doc comment as the Markdown page of a module of `kind` carries it.
+///
+/// A dependency's comment is untrusted: it is shown as fenced text, so no
+/// Markdown viewer reads HTML or a link out of it.
+fn markdown_comment(kind: &ModuleKind, comment: &str) -> String {
+    match kind {
+        ModuleKind::Local | ModuleKind::Stdlib => comment.to_owned(),
+        ModuleKind::Dependency(_) => {
+            // The fence outlasts every backtick run, so no line of the comment closes it.
+            let longest = comment.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.saturating_add(1).max(3));
+            format!("{fence}text\n{comment}\n{fence}")
+        }
+    }
+}
+
 /// Render one module's documentation as Markdown — a pure view over its
 /// [`ModuleDoc`], with in-package type references linked via `index`.
 fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# {}\n", module.name);
     if !module.comment.is_empty() {
-        let _ = writeln!(out, "{}\n", module.comment);
+        let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &module.comment));
     }
 
     if !module.unions.is_empty() {
@@ -6445,7 +6601,7 @@ fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
                 let _ = writeln!(out, "`{declaration}`\n");
             }
             if !union.comment.is_empty() {
-                let _ = writeln!(out, "{}\n", union.comment);
+                let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &union.comment));
             }
             for ctor in union.ctors() {
                 if ctor.args.is_empty() {
@@ -6470,7 +6626,7 @@ fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
             let _ = writeln!(out, "### `{}`\n", value.name);
             let _ = writeln!(out, "`{} :` {}\n", value.name, sig);
             if !value.comment.is_empty() {
-                let _ = writeln!(out, "{}\n", value.comment);
+                let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &value.comment));
             }
         }
     }
@@ -6558,6 +6714,17 @@ fn render_markdown_tree(nodes: &[NamespaceNode], depth: usize, out: &mut String)
     }
 }
 
+/// Each dependency package the docs hold, in name order.
+fn dependency_packages(docs: &DocsJson) -> BTreeSet<&str> {
+    docs.modules
+        .iter()
+        .filter_map(|m| match &m.kind {
+            ModuleKind::Dependency(package) => Some(package.as_str()),
+            ModuleKind::Local | ModuleKind::Stdlib => None,
+        })
+        .collect()
+}
+
 /// Render the Markdown index page for the whole doc set.
 ///
 /// Presents project modules under their section first, then the stdlib, each
@@ -6583,6 +6750,19 @@ fn render_markdown_index(docs: &DocsJson) -> String {
     if !project_names.is_empty() {
         let _ = writeln!(out, "## {}\n", crate::text::site_project_modules());
         let tree = build_namespace_tree(&project_names);
+        render_markdown_tree(&tree, 0, &mut out);
+        out.push('\n');
+    }
+
+    for package in dependency_packages(docs) {
+        let names: Vec<&str> = docs
+            .modules
+            .iter()
+            .filter(|m| matches!(&m.kind, ModuleKind::Dependency(owner) if owner == package))
+            .map(|m| m.name.as_str())
+            .collect();
+        let _ = writeln!(out, "## {}\n", text::site_dependency_modules(&package));
+        let tree = build_namespace_tree(&names);
         render_markdown_tree(&tree, 0, &mut out);
         out.push('\n');
     }
@@ -7471,13 +7651,21 @@ fn render_reference_index(docs: &DocsJson, chrome: &PageChrome) -> String {
     render_html_module_section_relative(
         &mut body,
         docs,
-        ModuleKind::Local,
+        &ModuleKind::Local,
         crate::text::site_project_modules(),
     );
+    for package in dependency_packages(docs) {
+        render_html_module_section_relative(
+            &mut body,
+            docs,
+            &ModuleKind::Dependency(package.to_owned()),
+            &text::site_dependency_modules(&package).to_string(),
+        );
+    }
     render_html_module_section_relative(
         &mut body,
         docs,
-        ModuleKind::Stdlib,
+        &ModuleKind::Stdlib,
         crate::text::site_standard_library(),
     );
 
@@ -7492,13 +7680,13 @@ fn render_reference_index(docs: &DocsJson, chrome: &PageChrome) -> String {
 fn render_html_module_section_relative(
     body: &mut String,
     docs: &DocsJson,
-    kind: ModuleKind,
+    kind: &ModuleKind,
     label: &str,
 ) {
     let names: Vec<&str> = docs
         .modules
         .iter()
-        .filter(|m| m.kind == kind)
+        .filter(|m| m.kind == *kind)
         .map(|m| m.name.as_str())
         .collect();
     if names.is_empty() {
@@ -7507,7 +7695,7 @@ fn render_html_module_section_relative(
     let _ = writeln!(
         body,
         "<section class=\"group\"{}><h2>{}</h2>",
-        if kind == ModuleKind::Local {
+        if *kind == ModuleKind::Local {
             " id=\"project\""
         } else {
             ""
@@ -11687,7 +11875,11 @@ serve app
 
     /// The inputs a successful project documentation build reports for `path`.
     fn tree(path: &Path) -> DocInputs {
-        DocInputs::Tree(read_tree(path).expect("read module tree").root)
+        DocInputs::Tree(
+            crate::api_surface::read_tree(path)
+                .expect("read module tree")
+                .root,
+        )
     }
 
     /// A site inside the module tree a documentation build read is refused.
@@ -13535,6 +13727,94 @@ total =
             ),
             "`agents` opens the guide, got {only:?}"
         );
+    }
+
+    /// A project under a fresh directory depending on the `depPath` library
+    /// `s-lib`, whose exposed module `SLib` is `slib`.
+    fn project_over_library(tag: &str, slib: &str) -> std::path::PathBuf {
+        let base = ipe_test_temp::temp_root()
+            .join(format!("ipe-doc-dependency-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |file: &str, text: &str| {
+            let path = base.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the parent");
+            std::fs::write(path, text).expect("write the fixture");
+        };
+        write(
+            "project/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"app\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+        );
+        write(
+            "project/src/Main.ipe",
+            "module Main exposing (answer)\n\nimport SLib\n\n\nanswer : Int\nanswer =\n    SLib.value\n",
+        );
+        write(
+            "s-lib/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+        );
+        write("s-lib/src/SLib.ipe", slib);
+        base
+    }
+
+    /// A dependency's doc text is untrusted: no renderer receives its hidden
+    /// characters, and neither page format reads markup or a link out of it.
+    #[test]
+    fn a_dependency_doc_comment_is_inert_in_every_rendering() {
+        let base = project_over_library(
+            "inert",
+            "module SLib exposing (value)\n\n\n-- | <script>alert(1)</script> ``` [go](javascript:alert(2)) a\u{200B}b\u{E0041}c\nvalue : Int\nvalue =\n    1\n",
+        );
+        let tree = DocTree::read(&base.join("project")).expect("read the project");
+        let modules = project_module_docs(&tree).expect("document the project");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let docs = DocsJson {
+            version: DOCS_JSON_VERSION,
+            modules,
+            disclosure: None,
+        };
+        let module = docs
+            .modules
+            .iter()
+            .find(|m| m.name == "SLib")
+            .expect("the dependency module is documented");
+        assert_eq!(module.kind, ModuleKind::Dependency("s-lib".to_owned()));
+        let comment = &module.values.first().expect("one value").comment;
+        assert!(comment.contains("abc"), "{comment:?}");
+
+        let index = AnchorIndex::build(&docs);
+        let html = render_html_module(module, &index, &page_chrome(&docs, ""));
+        assert!(!html.contains("<script>alert(1)"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(!html.contains("href=\"javascript:"), "{html}");
+
+        let markdown = render_markdown(module, &index);
+        assert!(
+            markdown.contains("````text\n<script>"),
+            "the comment stands inside a fence it cannot close:\n{markdown}"
+        );
+
+        let mut json = String::new();
+        render_module_json(&mut json, module, &index);
+        assert!(json.contains("\"package\": \"s-lib\""), "{json}");
+
+        for rendered in [html, markdown, json] {
+            assert!(!rendered.contains(['\u{200B}', '\u{E0041}']), "{rendered}");
+        }
+    }
+
+    /// The coverage gate reasons over the project's own modules only.
+    #[test]
+    fn a_dependency_module_is_outside_the_coverage_gate() {
+        let base = project_over_library(
+            "coverage",
+            "module SLib exposing (value)\n\n\nvalue : Int\nvalue =\n    1\n",
+        );
+        let docs = build_project_docs(&base.join("project"));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = docs.expect("document the project");
+        assert!(docs.modules.iter().all(|m| m.name != "SLib"));
+        assert!(docs.modules.iter().any(|m| m.name == "Main"));
     }
 }
 

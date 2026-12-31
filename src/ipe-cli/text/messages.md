@@ -1400,6 +1400,10 @@ Filter modules
 
 Project modules
 
+## site-dependency-modules
+
+Dependency modules from {package}
+
 ## site-standard-library
 
 Standard library
