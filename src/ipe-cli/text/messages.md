@@ -3559,7 +3559,7 @@ a native crossing the build could not attribute to a crate
 
 ## permission-consent-header
 
-error[IPE-P0001]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
+error[IPE-E0019]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
 
 ## permission-consent-remedy
 

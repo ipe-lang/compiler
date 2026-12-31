@@ -222,12 +222,12 @@ impl std::fmt::Display for MobileRefusal {
         match self {
             Self::MissingOs => write!(
                 f,
-                "error[IPE-P0020]: a mobile bundle needs an OS — \
+                "error[IPE-E0016]: a mobile bundle needs an OS — \
                  name one: `ipe dev build web client <ios|android>`"
             ),
             Self::UnknownOs(got) => write!(
                 f,
-                "error[IPE-P0021]: unknown mobile OS {got:?} \
+                "error[IPE-E0017]: unknown mobile OS {got:?} \
                  (expected `ipe dev build web client <ios|android>`)"
             ),
             Self::NotWebShape => write!(
@@ -4356,6 +4356,7 @@ mod tests {
     fn a_bare_mobile_target_is_refused_needing_an_os() {
         let err = resolve_os(None).expect_err("a bare mobile target names no OS");
         assert_eq!(err, MobileRefusal::MissingOs);
+        assert!(err.to_string().contains("IPE-E0016"), "carries the code");
         assert!(err.to_string().contains("ios"));
     }
 

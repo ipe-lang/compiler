@@ -6,6 +6,9 @@
 //! production file under `src/` names that variant or tag outside a pattern,
 //! or prints the code as `[IPE-XXXX]` itself (as the message catalog does).
 //!
+//! A code belongs to one of those two forms. Hand-written text printing a code a
+//! variant carries borrows that variant's page for another refusal.
+//!
 //! An arm, a file, or a tree that cannot be read leaves no code provably
 //! produced.
 
@@ -61,7 +64,16 @@ impl fmt::Display for ProducerRefusal {
 
 impl std::error::Error for ProducerRefusal {}
 
-/// The wire strings of every code some production file raises.
+/// What the shipped sources say about the codes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Production {
+    /// Codes some production file raises.
+    pub raised: BTreeSet<String>,
+    /// Codes a code map gives a variant and hand-written text also prints.
+    pub borrowed: BTreeSet<String>,
+}
+
+/// The codes the shipped sources raise, and those hand-written text borrows.
 ///
 /// `src_root` is the tree of shipped sources, `map_file` the file declaring the
 /// code maps, and `catalog` the message catalog.
@@ -73,7 +85,7 @@ pub(super) fn produced_codes(
     src_root: &Path,
     map_file: &Path,
     catalog: &Path,
-) -> Result<BTreeSet<String>, ProducerRefusal> {
+) -> Result<Production, ProducerRefusal> {
     let map = read_code_map(map_file)?;
 
     let mut files: Vec<(PathBuf, Option<PathBuf>, FileFacts)> = Vec::new();
@@ -122,7 +134,8 @@ pub(super) fn produced_codes(
         }
     }
 
-    let mut produced = BTreeSet::new();
+    let mut raised = BTreeSet::new();
+    let mut printed = BTreeSet::new();
     let none = BTreeSet::new();
     for (path, dir, facts) in &files {
         if test_modules.iter().any(|module| path.starts_with(module)) {
@@ -132,13 +145,13 @@ pub(super) fn produced_codes(
             .as_deref()
             .and_then(|dir| declared.get(dir))
             .unwrap_or(&none);
-        facts.raised(&map, own, &mut produced);
+        facts.raised(&map, own, &mut raised);
         if !dir
             .as_deref()
             .is_some_and(|d| d.ends_with(SHARED_CRATE_DIR))
         {
             for text in &facts.strings {
-                bracketed_codes(text, &mut produced);
+                bracketed_codes(text, &mut printed);
             }
         }
     }
@@ -147,8 +160,14 @@ pub(super) fn produced_codes(
         file: catalog.to_path_buf(),
         error,
     })?;
-    bracketed_codes(&text, &mut produced);
-    Ok(produced)
+    bracketed_codes(&text, &mut printed);
+    let borrowed = printed
+        .iter()
+        .filter(|wire| map.values().any(|mapped| mapped == *wire))
+        .cloned()
+        .collect();
+    raised.append(&mut printed);
+    Ok(Production { raised, borrowed })
 }
 
 /// Every `[IPE-XXXX]` in `text`.
@@ -695,7 +714,7 @@ mod tests {
         map: &str,
         lib: &str,
         extra: &[(&str, &str)],
-    ) -> Result<BTreeSet<String>, ProducerRefusal> {
+    ) -> Result<Production, ProducerRefusal> {
         let root = ipe_test_temp::temp_root().join(format!(
             "ipe-diagnostic-producers-{label}-{}",
             std::process::id()
@@ -726,7 +745,7 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(found.is_empty(), "{found:?}");
+        assert!(found.raised.is_empty(), "{found:?}");
     }
 
     #[test]
@@ -744,7 +763,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(found.is_empty(), "{found:?}");
+        assert!(found.raised.is_empty(), "{found:?}");
     }
 
     #[test]
@@ -757,7 +776,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(found, BTreeSet::from(["IPE-L0002".to_owned()]));
+        assert_eq!(found.raised, BTreeSet::from(["IPE-L0002".to_owned()]));
     }
 
     #[test]
@@ -769,7 +788,21 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(found, BTreeSet::from(["IPE-L0004".to_owned()]));
+        assert_eq!(found.raised, BTreeSet::from(["IPE-L0004".to_owned()]));
+    }
+
+    #[test]
+    fn a_hand_printed_code_a_variant_carries_is_borrowed() {
+        let found = produced(
+            "borrowed",
+            MAP,
+            "fn f() -> &'static str { \"error[IPE-L0001]: other\" }\n\
+             fn g() -> &'static str { \"error[IPE-L0099]: its own\" }\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(found.borrowed, BTreeSet::from(["IPE-L0001".to_owned()]));
+        assert!(found.raised.contains("IPE-L0099"));
     }
 
     #[test]

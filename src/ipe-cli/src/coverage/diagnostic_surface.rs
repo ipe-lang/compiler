@@ -27,7 +27,9 @@
 //!
 //! - **`produced`** — some production file raises the code (see
 //!   [`diagnostic_producers`](crate::coverage::diagnostic_producers)). A code
-//!   nothing raises is a page and a claim about a refusal that cannot happen.
+//!   nothing raises is a page and a claim about a refusal that cannot happen; a
+//!   variant's code printed by hand-written text sends its reader to the wrong
+//!   page.
 //!
 //! A code with no match in either form of the test scan is a Hole — a rejection one edit can
 //! delete unnoticed. An [`ALLOWLIST`] in `diagnostic_coverage_matrix.rs` records
@@ -40,7 +42,7 @@ use std::sync::Arc;
 use ipe_diagnostics::{ALL_CODES, Code, explain_page, title};
 
 use crate::coverage::contract::{AspectCheck, Cell, Surface};
-use crate::coverage::diagnostic_producers::{ProducerRefusal, produced_codes};
+use crate::coverage::diagnostic_producers::{ProducerRefusal, Production, produced_codes};
 use crate::coverage::source_tree::{TreeRefusal, for_each_source};
 
 // ── surface ───────────────────────────────────────────────────────────────────
@@ -191,16 +193,16 @@ impl AspectCheck<Code> for RefusalTestedColumn {
     }
 }
 
-/// Column **`produced`**: some production file raises the code.
+/// Column **`produced`**: some production file raises the code, as one refusal.
 pub struct ProducedColumn {
-    produced: Result<BTreeSet<String>, ProducerRefusal>,
+    production: Result<Production, ProducerRefusal>,
 }
 
 impl ProducedColumn {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            produced: produced_codes(
+            production: produced_codes(
                 &workspace_path("src"),
                 &workspace_path("src/compiler/diagnostics/src/diagnostic.rs"),
                 &workspace_path("src/ipe-cli/text/messages.md"),
@@ -221,12 +223,18 @@ impl AspectCheck<Code> for ProducedColumn {
     }
 
     fn check(&self, code: &Code) -> Cell {
-        match &self.produced {
+        match &self.production {
             Err(refusal) => Cell::Hole(format!(
                 "{} cannot be checked for a producer: {refusal}",
                 code.as_str()
             )),
-            Ok(produced) if produced.contains(code.as_str()) => Cell::Ok,
+            Ok(production) if production.borrowed.contains(code.as_str()) => Cell::Hole(format!(
+                "{} ({}) is a variant's code that hand-written text also prints — \
+                     give that text its own code, or print the variant",
+                code.as_str(),
+                title(*code),
+            )),
+            Ok(production) if production.raised.contains(code.as_str()) => Cell::Ok,
             Ok(_) => Cell::Hole(format!(
                 "{} ({}) has no production producer — retire the code, its page and \
                  its variant",

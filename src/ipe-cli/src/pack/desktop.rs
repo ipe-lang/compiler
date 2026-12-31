@@ -238,19 +238,19 @@ impl std::fmt::Display for DesktopRefusal {
         match self {
             Self::NotWebView { shape } => write!(
                 f,
-                "error[IPE-P0010]: `web desktop` packages a `Web` app, \
+                "error[IPE-P0022]: `web desktop` packages a `Web` app, \
                  but this app's shape is `{shape}`\n  \
                  = a desktop bundle wraps the native webview window; a `{shape}` app has no such \
                  window. Make `main` a `Web.tea` app, or choose the matching host for a `{shape}` app."
             ),
             Self::UnknownOs(got) => write!(
                 f,
-                "error[IPE-P0011]: unknown desktop OS {got:?} \
+                "error[IPE-E0017]: unknown desktop OS {got:?} \
                  (expected linux|macos|windows)"
             ),
             Self::HostNotDesktop { host } => write!(
                 f,
-                "error[IPE-P0012]: this host ({host:?}) is not a desktop packaging target — \
+                "error[IPE-E0018]: this host ({host:?}) is not a desktop packaging target — \
                  use `ipe dev build web desktop` (the host OS's bundle)"
             ),
         }
@@ -740,6 +740,15 @@ mod tests {
         let err = resolve_os(Some("plan9")).expect_err("plan9 is not a desktop OS");
         assert_eq!(err, DesktopRefusal::UnknownOs("plan9".to_owned()));
         assert!(err.to_string().contains("plan9"));
+        assert!(err.to_string().contains("IPE-E0017"), "carries the code");
+    }
+
+    #[test]
+    fn a_host_with_no_desktop_bundle_is_refused_with_its_code() {
+        let err = DesktopRefusal::HostNotDesktop {
+            host: "freebsd".to_owned(),
+        };
+        assert!(err.to_string().contains("IPE-E0018"), "{err}");
     }
 
     #[test]

@@ -313,8 +313,9 @@ code! {
     IPE_P0020 = "IPE-P0020", "malformed module header", "IPE-P0020";
     /// malformed exposing list
     IPE_P0021 = "IPE-P0021", "malformed exposing list", "IPE-P0021";
-    /// a mobile bundle wraps a `Web` app, and this app's shape is not `Web`
-    IPE_P0022 = "IPE-P0022", "a mobile bundle needs a Web app", "IPE-P0022";
+    /// a mobile or desktop bundle wraps a `Web` app, and this app's shape is not
+    /// `Web`
+    IPE_P0022 = "IPE-P0022", "a native bundle needs a Web app", "IPE-P0022";
     /// missing `=` in definition
     IPE_P0030 = "IPE-P0030", "missing '=' in definition", "IPE-P0030";
     /// malformed type declaration
@@ -805,6 +806,15 @@ code! {
     IPE_E0014 = "IPE-E0014", "unsupported host Rust toolchain", "IPE-E0014";
     /// a `tests/` module has the module path of a `src/` module
     IPE_E0015 = "IPE-E0015", "a tests module shadowed by a src module", "IPE-E0015";
+    /// a mobile bundle was asked for without naming its OS
+    IPE_E0016 = "IPE-E0016", "a mobile bundle needs an OS", "IPE-E0016";
+    /// a bundle OS word outside the closed set
+    IPE_E0017 = "IPE-E0017", "unknown bundle OS", "IPE-E0017";
+    /// the host OS is not a desktop packaging target
+    IPE_E0018 = "IPE-E0018", "this host builds no desktop bundle", "IPE-E0018";
+    /// a native bundle's manifest declares an OS permission no accepted
+    /// capability derives
+    IPE_E0019 = "IPE-E0019", "an OS permission the app has not accepted", "IPE-E0019";
 
     // -----------------------------------------------------------------------
     // Internal (IPE-I####)

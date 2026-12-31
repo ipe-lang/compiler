@@ -1053,7 +1053,7 @@ fn android_entry_name(entry: AndroidEntry) -> String {
 /// derives, never *introduce* one.
 ///
 /// # Errors
-/// [`CliError::ProjectRefused`] carrying the `IPE-P0001` refusal when any override
+/// [`CliError::ProjectRefused`] carrying the `IPE-E0019` refusal when any override
 /// permission has no backing accepted axis.
 pub fn reconcile_override(
     accepts: &BTreeSet<Capability>,
@@ -1365,7 +1365,7 @@ mod tests {
             "an override is project state: {err:?}"
         );
         let msg = err.to_string();
-        assert!(msg.contains("IPE-P0001"), "carries the code: {msg}");
+        assert!(msg.contains("IPE-E0019"), "carries the code: {msg}");
         assert!(
             msg.contains("NSCameraUsageDescription"),
             "names the smuggled permission: {msg}"
