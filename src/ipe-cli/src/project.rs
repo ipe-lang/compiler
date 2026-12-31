@@ -1830,6 +1830,8 @@ pub struct PackageSnapshot {
     lock: crate::lockfile::Lockfile,
     modules: Vec<DiscoveredModule>,
     sources: ModuleSources,
+    /// The kept `tests/` files of the same walk, decoded only by [`Self::test_modules`].
+    test_files: BTreeMap<String, crate::cache::KeptFile>,
     tree: crate::cache::TreeDigest,
 }
 
@@ -1936,12 +1938,20 @@ impl PackageSnapshot {
 
         let prefix = src_root_prefix(root, &spelled_src_root, &manifest.src_root, &capture)?;
         let (tree, kept) = capture.into_parts();
+        let test_files = kept
+            .iter()
+            .filter(|(rel, _)| {
+                strip_src_prefix(rel, &[crate::project_root::TESTS_DIR.to_owned()]).is_some()
+            })
+            .map(|(rel, file)| (rel.clone(), file.clone()))
+            .collect();
         let (modules, sources) = snapshot_modules(&manifest.src_root, &prefix, kept)?;
         Ok(Self {
             manifest,
             lock,
             modules,
             sources,
+            test_files,
             tree,
         })
     }
@@ -1973,6 +1983,20 @@ impl PackageSnapshot {
     #[must_use]
     pub const fn sources(&self) -> &ModuleSources {
         &self.sources
+    }
+
+    /// The modules under `tests/`, sorted, with their source text, from the same walk.
+    ///
+    /// # Errors
+    /// The refusals [`PackageSnapshot::capture`] gives a source module, applied
+    /// to the `tests/` files.
+    pub fn test_modules(&self) -> Result<(Vec<DiscoveredModule>, ModuleSources), CliError> {
+        let dir = crate::project_root::TESTS_DIR;
+        snapshot_modules(
+            &self.manifest.root.join(dir),
+            &[dir.to_owned()],
+            self.test_files.clone(),
+        )
     }
 
     /// The digest of the walked tree: the one the kept bytes were hashed under.

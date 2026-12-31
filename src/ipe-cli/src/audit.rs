@@ -280,8 +280,12 @@ struct Prepared {
     /// injected: the set the build emitted and capability inference judges.
     sources: crate::driver::PackageSourceSet,
     /// The gate scratch the package was emitted into (the `cargo-deny` target
-    /// for the supply-chain check), removed on drop.
+    /// for the supply-chain check), removed on drop. A native-bearing library's
+    /// holds its test program.
     emitted: ScratchDir,
+    /// The test program of a package with a program whose exposed API reaches
+    /// native code, emitted beside it; `None` otherwise.
+    harness: Option<ScratchDir>,
 }
 
 impl Prepared {
@@ -290,9 +294,11 @@ impl Prepared {
         self.snapshot.manifest()
     }
 
-    /// The directory the package was emitted into.
-    fn emitted_dir(&self) -> &Path {
-        self.emitted.path()
+    /// Every directory the package was emitted into, the package's own first.
+    fn emitted_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(&self.emitted)
+            .chain(&self.harness)
+            .map(ScratchDir::path)
     }
 }
 
@@ -640,12 +646,16 @@ fn audit_gate(
 
     let disclosure = derive_disclosure(manifest, prepared.snapshot.sources(), inferred)?;
 
-    let tier2 = crate::audit_native::native_tier2(&crate::audit_native::NativeAudit {
+    let native_audit = |emitted_dir| crate::audit_native::NativeAudit {
         declared: &manifest.capabilities,
         has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
         root: &manifest.root,
-        emitted_dir: prepared.emitted_dir(),
-    })?;
+        emitted_dir,
+    };
+    let tier2 = crate::audit_native::native_tier2(&native_audit(prepared.emitted.path()))?;
+    if let Some(harness) = &prepared.harness {
+        crate::audit_native::native_tier2(&native_audit(harness.path()))?;
+    }
 
     // Control-model consent (defence-in-depth boundary, sibling of the build-time
     // gate): a package any of whose programs runs a control model its own
@@ -983,12 +993,13 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// The build emits exactly the source set assembled from `snapshot`, the set
 /// every later check judges; no package file is read again.
 ///
-/// A library (a manifest that builds no program, [`captured_programs`]) has no
-/// program to emit, so it is not built: capability inference still lowers and
+/// A pure library (a manifest that builds no program, [`captured_programs`]) has
+/// no program to emit, so it is not built: capability inference still lowers and
 /// type-checks every one of its modules, and with no emitted Cargo project the
-/// supply-chain check vets the locked Ipê dependencies alone. A native-bearing
-/// library is refused, because the Tier-2 probe judges an emitted program and a
-/// library has none to probe.
+/// supply-chain check vets the locked Ipê dependencies alone.
+///
+/// The Tier-2 probe judges an emitted program, so a native-bearing library is
+/// emitted from its own test program ([`certification_harness`]).
 ///
 /// The regeneration set is `package.ipe`'s parsed `rustDependencies` alone: an
 /// `ipe.toml` beside it that carries a `rust` table, or does not parse, is
@@ -997,8 +1008,8 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] when the
 /// manifest declares a `wrapper` field or a sibling `ipe.toml` is refused;
-/// [`CliError::PackageAudit`] with [`Check::NativeTier2`] for a native-bearing
-/// library; the build errors
+/// [`CliError::PackageAudit`] with [`Check::NativeTier2`] for the refusals of
+/// [`certification_harness`]; the build errors
 /// ([`CliError::Pipeline`] / [`CliError::Io`] / [`CliError::StaticRefusal`])
 /// otherwise.
 fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
@@ -1026,24 +1037,22 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
         ));
     }
 
-    // A library builds no program. Refused before any foreign code runs when it
-    // is native-bearing: the Tier-2 probe needs an emitted program to judge.
+    // A native-bearing library is judged through its test program; its absence
+    // is refused before any foreign code runs.
     let library = captured_programs(manifest, snapshot.sources())?.is_none();
+    let native = crate::audit_native::is_native_bearing(
+        &manifest.capabilities,
+        !manifest.rust_ffi.dependencies.is_empty(),
+    );
     if library
-        && crate::audit_native::is_native_bearing(
-            &manifest.capabilities,
-            !manifest.rust_ffi.dependencies.is_empty(),
-        )
+        && native
+        && !snapshot
+            .test_modules()?
+            .0
+            .iter()
+            .any(|m| crate::source_snapshot::is_test_entry_module(m.module_path()))
     {
-        return Err(reject(
-            Check::NativeTier2,
-            "this library declares native code (`rustDependencies`, `NativeFfi` or \
-             `FfiRaw`) but builds no program. The native audit runs an emitted \
-             program in a jail to judge what its native code does, and a library \
-             has no program to run, so the gate cannot vouch for it. Publish it as \
-             a pure Ipê library, or as a package with a program."
-                .to_owned(),
-        ));
+        return Err(missing_harness());
     }
 
     // A committed FFI cache is publisher-supplied bindings: remove it whether
@@ -1071,20 +1080,133 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // an `IPE_RUNTIME_DIR` override, an `IPE_RUNTIME_VENDORED` tree, or a runtime
     // crate found above the working directory — the judged package could ship
     // that one.
-    if !library {
+    let test_program = if native {
+        certification_harness(&snapshot, &sources, library)?
+    } else {
+        None
+    };
+    let mut harness = None;
+    if library {
+        if let Some(test_program) = test_program {
+            crate::driver::build_from_sources(
+                manifest,
+                &manifest_path,
+                test_program,
+                emitted.path(),
+            )?;
+        }
+    } else {
         crate::driver::build_from_sources(
             manifest,
             &manifest_path,
             sources.clone(),
             emitted.path(),
         )?;
+        if let Some(test_program) = test_program {
+            let scratch = crate::scratch::gate_scratch("ipe-audit-harness")?;
+            crate::driver::build_from_sources(
+                manifest,
+                &manifest_path,
+                test_program,
+                scratch.path(),
+            )?;
+            harness = Some(scratch);
+        }
     }
 
     Ok(Prepared {
         snapshot,
         sources,
         emitted,
+        harness,
     })
+}
+
+/// The test program the Tier-2 probe judges beside, or instead of, the package's own.
+///
+/// The probe links the native code an emitted program's entry closure reaches,
+/// so every exposed value that reaches native code must be in that closure. The
+/// package's `tests/Main.ipe` stands in for its consumers. A library always
+/// needs it. A package with a program needs it only when an exposed value
+/// reaches native code, which its program need not call.
+///
+/// # Errors
+/// [`CliError::PackageAudit`] with [`Check::NativeTier2`] when the needed
+/// `tests/Main.ipe` is absent or has no `main`, when an exposed module with
+/// native code is named `Main`, or when the test program leaves an exposed
+/// native value unreached; the refusals of
+/// [`crate::driver::PackageSourceSet::harness_from_snapshot`] otherwise.
+fn certification_harness(
+    snapshot: &PackageSnapshot,
+    sources: &crate::driver::PackageSourceSet,
+    library: bool,
+) -> Result<Option<crate::driver::PackageSourceSet>, CliError> {
+    let api = crate::driver::native_api(sources, &snapshot.manifest().exposed_modules)?;
+    if !library && api.is_empty() {
+        return Ok(None);
+    }
+    // The test entry takes the module path `Main`, so names under it would
+    // match the test program's values, not the exposed ones.
+    if api.iter().any(|value| value.module == "Main") {
+        return Err(reject(
+            Check::NativeTier2,
+            "`exposedModules` names `Main`, whose values reach native code, and \
+             `tests/Main.ipe` takes that module path in the test program, so the tests \
+             cannot reach them. Rename the exposed module."
+                .to_owned(),
+        ));
+    }
+    let Some(harness) = crate::driver::PackageSourceSet::harness_from_snapshot(snapshot)? else {
+        return Err(missing_harness());
+    };
+    require_coverage(&api, &harness)?;
+    Ok(Some(harness))
+}
+
+/// Refuse a test program that leaves any value of `api` outside its entry closure.
+///
+/// # Errors
+/// [`CliError::PackageAudit`] with [`Check::NativeTier2`] when `harness` has no
+/// `main` or does not reach every value, naming each one it misses; the
+/// refusals of [`crate::driver::unreached_api`] otherwise.
+pub(crate) fn require_coverage(
+    api: &BTreeSet<crate::driver::ApiValue>,
+    harness: &crate::driver::PackageSourceSet,
+) -> Result<(), CliError> {
+    let Some(unreached) = crate::driver::unreached_api(harness, api)? else {
+        return Err(reject(
+            Check::NativeTier2,
+            "`tests/Main.ipe` defines no `main`, so the native audit has no test program \
+             to judge. Add a `main` that uses every exposed value reaching native code."
+                .to_owned(),
+        ));
+    };
+    if unreached.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = unreached.iter().map(|value| format!("`{value}`")).collect();
+    Err(reject(
+        Check::NativeTier2,
+        format!(
+            "these exposed values reach native code, but `tests/Main.ipe` never reaches \
+             them, so the native audit cannot judge what they do: {}. Use each one from \
+             `tests/Main.ipe`, directly or through a test it runs.",
+            names.join(", ")
+        ),
+    ))
+}
+
+/// The refusal of a package whose native code has no test program to be judged through.
+fn missing_harness() -> CliError {
+    reject(
+        Check::NativeTier2,
+        "this package has native code (`rustDependencies`, `NativeFfi` or `FfiRaw`) that \
+         its consumers reach, but no `tests/Main.ipe`. The native audit judges native code \
+         by building an emitted program in a jail, and the package's test program is the \
+         one it builds for those consumers. Add `tests/Main.ipe` whose `main` uses every \
+         exposed value that reaches native code."
+            .to_owned(),
+    )
 }
 
 /// The gate's sandbox posture, in its own module so that its proof's field is
@@ -2121,7 +2243,9 @@ fn supply_chain(prepared: &Prepared) -> Result<(), CliError> {
         .keys()
         .map(|name| name.as_str().to_owned())
         .collect();
-    scan_emitted_graph(OsStr::new(CARGO_DENY), prepared.emitted_dir(), &declared)?;
+    for emitted_dir in prepared.emitted_dirs() {
+        scan_emitted_graph(OsStr::new(CARGO_DENY), emitted_dir, &declared)?;
+    }
     verify_locked_dependency_hashes(prepared)
 }
 
@@ -2147,7 +2271,7 @@ fn scan_emitted_graph(
 ) -> Result<(), CliError> {
     let manifest = emitted_dir.join("Cargo.toml");
     if !manifest.is_file() {
-        // A library emits no Cargo project, so there is no graph to vet; a
+        // A pure library emits no Cargo project, so there is no graph to vet; a
         // package that declares crates has one, and its absence is refused.
         if declared.is_empty() {
             return Ok(());
@@ -3147,7 +3271,7 @@ mod tests {
         let result = capture_package(&dir).and_then(prepare);
         let emitted = result
             .as_ref()
-            .map(|prepared| prepared.emitted_dir().join("Cargo.toml").exists());
+            .map(|prepared| prepared.emitted.path().join("Cargo.toml").exists());
         let verdict = result
             .as_ref()
             .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources).is_ok());
@@ -3184,14 +3308,65 @@ mod tests {
         );
     }
 
-    /// A native-bearing library has no program for the Tier-2 probe to run, so
-    /// it is a typed refusal, never a certified library.
+    /// The manifest fields that make a library native-bearing with no foreign code to run.
+    const NATIVE_DECLARATION: &str = "    , capabilities = { declares = [ NativeFfi ] }\n";
+
+    /// A library source and a test program that uses it.
+    const PURE_LIB: &str =
+        "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n";
+    const TEST_PROGRAM: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String\nimport Lib\n\n\nmain =\n    Io.println (String.fromInt (Lib.double 1))\n";
+
+    /// Write `dir/tests/<name>` holding `source`.
+    fn write_test_module(dir: &Path, name: &str, source: &str) {
+        let tests = dir.join("tests");
+        std::fs::create_dir_all(&tests).expect("create tests/");
+        std::fs::write(tests.join(name), source).expect("write a tests/ module");
+    }
+
+    /// A native-bearing library with no test program is a typed refusal naming
+    /// the file to add, never a certified library.
     #[test]
-    fn prepare_refuses_a_native_bearing_library() {
-        let dir = library_dir(
-            "native-library",
-            "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
-            "    , capabilities = { declares = [ NativeFfi ] }\n",
+    fn prepare_refuses_a_native_bearing_library_without_a_test_program() {
+        let dir = library_dir("native-library-untested", PURE_LIB, NATIVE_DECLARATION);
+        let result = capture_package(&dir).and_then(prepare);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::PackageAudit(r))
+                    if r.check == Check::NativeTier2 && r.message.contains("tests/Main.ipe")
+            ),
+            "a native-bearing library with no test program must be refused: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    /// A native-bearing library is emitted from its test program, the program
+    /// the Tier-2 probe and the supply-chain check then judge.
+    #[test]
+    fn prepare_emits_the_test_program_of_a_native_bearing_library() {
+        let dir = library_dir("native-library-tested", PURE_LIB, NATIVE_DECLARATION);
+        write_test_module(&dir, "Main.ipe", TEST_PROGRAM);
+        let result = capture_package(&dir).and_then(prepare);
+        let emitted = result
+            .as_ref()
+            .map(|prepared| prepared.emitted.path().join("Cargo.toml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(emitted, Ok(true)),
+            "the test program must be emitted: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    /// A test program with no `main` reaches nothing, so it is refused.
+    #[test]
+    fn prepare_refuses_a_test_program_without_main() {
+        let dir = library_dir("native-library-no-main", PURE_LIB, NATIVE_DECLARATION);
+        write_test_module(
+            &dir,
+            "Main.ipe",
+            "module Main exposing (other)\n\n\nother : Int\nother =\n    1\n",
         );
         let result = capture_package(&dir).and_then(prepare);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3199,9 +3374,24 @@ mod tests {
             matches!(
                 &result,
                 Err(CliError::PackageAudit(r))
-                    if r.check == Check::NativeTier2 && r.message.contains("builds no program")
+                    if r.check == Check::NativeTier2 && r.message.contains("defines no `main`")
             ),
-            "a native-bearing library must be a NativeTier2 reject: {:?}",
+            "a test program without `main` must be refused: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    /// A `tests/` helper cannot stand in for a `src/` module of the same path.
+    #[test]
+    fn prepare_refuses_a_test_module_shadowing_a_source_module() {
+        let dir = library_dir("native-library-shadow", PURE_LIB, NATIVE_DECLARATION);
+        write_test_module(&dir, "Main.ipe", TEST_PROGRAM);
+        write_test_module(&dir, "Lib.ipe", PURE_LIB);
+        let result = capture_package(&dir).and_then(prepare);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(&result, Err(CliError::TestsModuleShadowed { .. })),
+            "a shadowing tests/ module must be refused: {:?}",
             result.as_ref().err()
         );
     }

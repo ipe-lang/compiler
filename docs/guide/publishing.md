@@ -207,12 +207,32 @@ Its checks, in order:
 5. **Supply chain** — `cargo-deny` over the emitted project's dependency graph.
    A yanked crate is refused.
 
-A published library is pure Ipê. One that declares `rustDependencies`,
-`NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
-jail and a library has none. A package with a program that binds native Rust is
-built and exercised inside a jail scoped to its declared capabilities (on Linux,
-macOS, FreeBSD and Windows; any other host refuses rather than pass), and its
-control model must be one its `acceptsControl` allows.
+Native Rust (`rustDependencies`, `NativeFfi` or `FfiRaw`) is built inside a
+jail scoped to the declared capabilities (on Linux, macOS, FreeBSD and Windows;
+any other host refuses rather than pass), from a program the audit emits. A
+package with a program is judged through that program, and its control model
+must be one its `acceptsControl` allows.
+
+A library builds no program, so a native-bearing library is judged through its
+own test program. Every exposed value that reaches native code must be used by
+`tests/Main.ipe`, from `main` directly or through a test it runs:
+
+```ipe ipe:skip a library's test program, which imports the library's own module
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String
+import MyLib
+
+
+main =
+    Io.println (String.fromInt (MyLib.nativeCount 1))
+```
+
+The audit refuses a missing `tests/Main.ipe`, and names every exposed value the
+tests do not reach. A package with a program whose exposed values reach native
+code is judged through both. An exposed module with native code cannot be named
+`Main`, the module path the test program takes.
 
 For now `audit` and `publish` refuse a package that declares any dependency, so a
 library you publish carries all its code in its own `src/`.
