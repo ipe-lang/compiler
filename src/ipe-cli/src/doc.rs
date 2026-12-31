@@ -1090,7 +1090,8 @@ pub(crate) enum TermMiss {
 /// The entry `term` opens in the embedded docs, or why it opens none.
 ///
 /// A `kind:key` term resolves within that kind alone; a bare term tries the
-/// content index, then a unique exact key of any bundle kind. A project
+/// content index, then a unique exact key of any bundle kind, then a page
+/// alias. A project
 /// module member is not part of the embedded docs: the bare lookup tries it
 /// between the two steps, from the working directory.
 pub(crate) fn resolve_term<'a>(
@@ -1106,6 +1107,7 @@ pub(crate) fn resolve_term<'a>(
         LookupTerm::Bare(query) => index.resolve(query.text()).map_or_else(
             || {
                 crate::doc_search::unique_exact(bundle.all_entries(), query)
+                    .or_else(|| bundle.page_alias(query.text()))
                     .map(Hit::Bundled)
                     .ok_or(TermMiss::Bare)
             },
@@ -13874,6 +13876,26 @@ total =
             ),
             "`agents` opens the guide, got {only:?}"
         );
+    }
+
+    /// Every page alias opens its page, bare and as `kind:alias`.
+    #[test]
+    fn every_page_alias_opens_its_page() {
+        let index = build_index().expect("the content index builds");
+        let bundle =
+            build_doc_bundle_over(&index, &DocsOverlay::Embedded).expect("the doc bundle builds");
+        for (kind, alias, key) in crate::doc_bundle::PAGE_ALIASES {
+            for written in [alias.to_owned(), alias.to_uppercase()] {
+                let query = DocQuery::parse(&written).expect("a valid query");
+                let hit = resolve_term(&bundle, &index, &LookupTerm::Bare(query));
+                assert!(
+                    matches!(&hit, Ok(Hit::Bundled(entry)) if entry.kind == kind && entry.key == key),
+                    "`{written}` does not open {key}"
+                );
+            }
+            let qualified = bundle.resolve_qualified(&format!("{}:{alias}", kind.prefix()));
+            assert_eq!(qualified.map(|entry| entry.key.as_str()).ok(), Some(key));
+        }
     }
 
     /// A project under a fresh directory depending on the `depPath` library

@@ -386,6 +386,9 @@ impl DocBundle {
             ingest_embedded_dir(dir, *kind, &mut maps)?;
         }
         ingest_embedded_assets(&EMBEDDED_ASSETS, &mut maps)?;
+        for (kind, alias, key) in PAGE_ALIASES {
+            insert_alias(&maps, &mut aliases, kind, alias, key)?;
+        }
 
         if let DocsOverlay::Project(root) = overlay {
             ingest_overlay(
@@ -447,14 +450,29 @@ impl DocBundle {
             })
     }
 
-    /// The entry of `kind` that `key` opens: its own key, or an alias of it.
+    /// The entry of `kind` that `key` opens: its own key, else an alias of it.
     fn entry(&self, kind: DocKind, key: &str) -> Option<&DocEntry> {
-        let canonical = self
-            .aliases
-            .get(&kind)
-            .and_then(|m| m.get(key))
-            .map_or(key, String::as_str);
-        self.maps.get(&kind).and_then(|m| m.get(canonical))
+        let entries = self.maps.get(&kind)?;
+        entries.get(key).or_else(|| {
+            let canonical = self.aliases.get(&kind)?.get(key)?;
+            entries.get(canonical)
+        })
+    }
+
+    /// The curated page a bare `word` opens through [`PAGE_ALIASES`], unless
+    /// some entry's own key is that word.
+    #[must_use]
+    pub fn page_alias(&self, word: &str) -> Option<&DocEntry> {
+        let (kind, alias, _) = PAGE_ALIASES
+            .into_iter()
+            .find(|(_, alias, _)| alias.eq_ignore_ascii_case(word))?;
+        if self
+            .all_entries()
+            .any(|entry| entry.key.eq_ignore_ascii_case(word))
+        {
+            return None;
+        }
+        self.entry(kind, alias)
     }
 
     /// All entries across all kinds, in kind + key order.
@@ -959,6 +977,16 @@ pub const EMBEDDED_ASSETS: [(DocKind, &str, &str, &str); 1] = [(
     crate::agents_guide::ASSET,
 )];
 
+/// Other words a reader types for a curated page: `(kind, alias, key)`.
+///
+/// An alias opens its page as `<alias>` and `<kind>:<alias>`, and is never
+/// listed. A page whose own key is the alias keeps its name.
+pub const PAGE_ALIASES: [(DocKind, &str, &str); 3] = [
+    (DocKind::Guide, "getting started", "getting-started"),
+    (DocKind::Guide, "learn", "getting-started"),
+    (DocKind::Guide, "tutorial", "getting-started"),
+];
+
 /// Ingest each `assets` row as one entry.
 fn ingest_embedded_assets(
     assets: &[(DocKind, &str, &str, &str)],
@@ -1250,6 +1278,24 @@ mod tests {
             ),
             "{collided:?}"
         );
+    }
+
+    #[test]
+    fn a_project_page_keeps_a_name_a_page_alias_also_spells() {
+        let project = tempdir("overlay_guide_learn");
+        let guide = project.join("docs").join("guide");
+        fs::create_dir_all(&guide).unwrap();
+        fs::write(guide.join("learn.md"), "# Our own page\n").unwrap();
+        let bundle = project_bundle(&project).unwrap();
+        assert_eq!(
+            bundle
+                .resolve_qualified("guide:learn")
+                .map(|entry| entry.key.as_str())
+                .ok(),
+            Some("learn")
+        );
+        assert!(bundle.page_alias("learn").is_none());
+        assert!(bundle.page_alias("tutorial").is_some());
     }
 
     #[test]
