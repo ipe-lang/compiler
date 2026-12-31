@@ -26,6 +26,9 @@ A finding at or above the configured gate severity exits non-zero, so `ipe lint`
 drops straight into CI as a gate. `ipe lint --help` lists exactly the rules that
 ship — nothing it prints is unimplemented.
 
+The rules judge only modules that parse: one that does not fails the run with
+its parse diagnostic, and nothing is linted or rewritten.
+
 Each finding ends with the page that describes its rule, such as
 `ipe doc lint/prefer-pipeline` (or `lint:prefer-pipeline`).
 
