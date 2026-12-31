@@ -1146,7 +1146,8 @@ pub enum NameError {
         target: PackageSide,
     },
     /// `Ipe.Ui.Form.fields` is used other than as a call with one non-empty
-    /// record literal, from which the compiler reads the field names.
+    /// record, written at the call or bound to a name by a `let`, from which
+    /// the compiler reads the field names.
     /// [IPE-N0056]
     FormFieldsMalformed { cause: FormFieldsFault },
 }
@@ -1170,8 +1171,10 @@ pub enum PackageSide {
 /// Why a [`NameError::FormFieldsMalformed`] refuses a use of `Form.fields`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FormFieldsFault {
-    /// The argument is not a record literal.
+    /// The argument is neither a record literal nor a name.
     NotARecordLiteral,
+    /// The argument is a name that no `let` binds directly to a record literal.
+    NotALocalRecord,
     /// The name is used without being called where it is written.
     NotCalled,
     /// The call has more than the one record argument.

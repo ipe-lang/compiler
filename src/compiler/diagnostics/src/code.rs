@@ -487,7 +487,7 @@ code! {
     IPE_N0055 = "IPE-N0055", "a let binding is used before it is bound", "IPE-N0055";
     /// `Form.fields` given anything but a non-empty record literal in a
     /// call or pipe
-    IPE_N0056 = "IPE-N0056", "`Form.fields` needs a record written in the call", "IPE-N0056";
+    IPE_N0056 = "IPE-N0056", "`Form.fields` needs a record written in the call or in a `let`", "IPE-N0056";
     /// an import names a dependency module the dependency does not expose
     IPE_N0060 = "IPE-N0060", "a dependency module is internal to its package", "IPE-N0060";
     /// an import crosses a package boundary its importer may not cross

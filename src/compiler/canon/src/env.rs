@@ -1079,6 +1079,28 @@ impl UnionParams {
 /// Dotted module path to the `as` aliases it is imported under.
 pub type ImportAliases = Rc<BTreeMap<Box<str>, BTreeSet<Box<str>>>>;
 
+/// A lexical binder in scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Local {
+    /// The site that introduced the binder.
+    pub site: BinderSite,
+    /// What the binding says about the value.
+    pub shape: LocalShape,
+}
+
+/// What a local's binding says about its value.
+///
+/// It lives on the binder's own scope entry, so whatever shadows the binder
+/// shadows its shape with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalShape {
+    /// Nothing is read from the binding.
+    Opaque,
+    /// A `let` binds the plain name directly to a record literal with these
+    /// labels, each with its span, in source order.
+    RecordLiteral(Rc<[(Symbol, Span)]>),
+}
+
 /// The name-resolution environment.
 #[derive(Clone, Debug, Default)]
 pub struct Env {
@@ -1091,7 +1113,7 @@ pub struct Env {
     /// `env.clone()` copies only the current binders. Every other table below
     /// is set up once and sits behind an `Rc`, so the per-scope clone is a
     /// refcount bump. A lexical binder shadows every module-level name.
-    pub locals: BTreeMap<Symbol, BinderSite>,
+    pub locals: BTreeMap<Symbol, Local>,
     /// Every bare module-level name, in its two namespaces, each bound and read
     /// through the one ladder in [`crate::scope`].
     ///
@@ -2263,13 +2285,32 @@ impl Env {
 
     /// Bind a name as a local introduced at `site`.
     pub fn add_local(&mut self, name: Symbol, site: BinderSite) {
-        self.locals.insert(name, site);
+        let shape = LocalShape::Opaque;
+        self.locals.insert(name, Local { site, shape });
+    }
+
+    /// Note that the local `name` is bound directly to a record literal with
+    /// `labels`. A name with no local binder is left unknown.
+    pub fn mark_record_local(&mut self, name: Symbol, labels: Rc<[(Symbol, Span)]>) {
+        if let Some(local) = self.locals.get_mut(&name) {
+            local.shape = LocalShape::RecordLiteral(labels);
+        }
+    }
+
+    /// The labels of the record literal the local `name` is bound to, when its
+    /// nearest binder is such a `let`.
+    #[must_use]
+    pub fn record_local_labels(&self, name: Symbol) -> Option<&Rc<[(Symbol, Span)]>> {
+        match &self.locals.get(&name)?.shape {
+            LocalShape::RecordLiteral(labels) => Some(labels),
+            LocalShape::Opaque => None,
+        }
     }
 
     /// The site of the lexical binder `name` names, when one is in scope.
     #[must_use]
     pub fn lookup_local(&self, name: Symbol) -> Option<BinderSite> {
-        self.locals.get(&name).copied()
+        self.locals.get(&name).map(|local| local.site)
     }
 
     /// Look up a qualified variable (`Qualifier.name`).
