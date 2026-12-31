@@ -1050,6 +1050,50 @@ mod tests {
         }
     }
 
+    /// A page states the problem in prose before anything else, and shows the
+    /// way out, not only the code that is refused.
+    #[test]
+    fn every_explain_page_states_the_problem_and_the_fix() {
+        let wanting: Vec<&str> = ALL_CODES
+            .iter()
+            .filter(|&&c| {
+                !explain_page(c).is_some_and(|page| states_the_problem(page) && shows_a_fix(page))
+            })
+            .map(|c| c.as_str())
+            .collect();
+        assert!(wanting.is_empty(), "no problem or no fix: {wanting:?}");
+    }
+
+    /// The first text after the header is prose.
+    fn states_the_problem(page: &str) -> bool {
+        page.lines()
+            .skip(1)
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| !line.starts_with(['#', '`', '-', '|', '>']))
+    }
+
+    /// A `✔` mark, a heading that names the fix, or an `ipe` block that is not
+    /// a refused one.
+    fn shows_a_fix(page: &str) -> bool {
+        page.contains('✔')
+            || page.lines().any(|line| {
+                let line = line.trim();
+                let fix_heading = line.starts_with("##")
+                    && ["Fix", "fix", "What to do", "Right"]
+                        .iter()
+                        .any(|word| line.contains(word));
+                fix_heading || line == "```ipe" || line.starts_with("```ipe ipe:skip")
+            })
+    }
+
+    #[test]
+    fn a_page_of_only_refused_code_states_no_fix() {
+        let page = "# IPE-X0000: t\n\nWhat is wrong.\n\n```ipe ipe:error\nx\n```\n";
+        assert!(states_the_problem(page));
+        assert!(!shows_a_fix(page));
+        assert!(!states_the_problem("# IPE-X0000: t\n\n```ipe\nx\n```\n"));
+    }
+
     #[test]
     fn issue_tracker_url_is_a_github_issues_link() {
         assert_eq!(issue_tracker_url(), format!("{REPO_URL}/issues"));
