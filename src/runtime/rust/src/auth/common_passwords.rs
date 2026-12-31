@@ -30,7 +30,9 @@
 // SOFTWARE.
 
 // The list is filtered to the policy's length bounds.
+// IPE-RUST-AUDIT:ACCEPTED — compile-time `const` assertion (not a runtime panic); fails the BUILD if the policy bound differs from the filter's
 const _: () = assert!(super::password::PASSWORD_MIN_CHARS == 15);
+// IPE-RUST-AUDIT:ACCEPTED — compile-time `const` assertion (not a runtime panic); fails the BUILD if the policy bound differs from the filter's
 const _: () = assert!(super::password::PASSWORD_MAX_CHARS == 1024);
 
 #[rustfmt::skip]

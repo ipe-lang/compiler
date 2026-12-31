@@ -167,6 +167,10 @@ mod tests {
 
 def render(entries, license_text):
     """The complete generated Rust file."""
+    audit = (
+        "// IPE-RUST-AUDIT:ACCEPTED \u2014 compile-time `const` assertion (not a runtime"
+        " panic); fails the BUILD if the policy bound differs from the filter's"
+    )
     lines = [
         "//! Common passwords `Ipe.Auth` refuses, as lowercase NFC, sorted by bytes.",
         "",
@@ -182,7 +186,9 @@ def render(entries, license_text):
     lines += [
         "",
         "// The list is filtered to the policy's length bounds.",
+        audit,
         f"const _: () = assert!(super::password::PASSWORD_MIN_CHARS == {MIN_CHARS});",
+        audit,
         f"const _: () = assert!(super::password::PASSWORD_MAX_CHARS == {MAX_CHARS});",
         "",
         "#[rustfmt::skip]",

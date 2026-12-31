@@ -246,7 +246,7 @@ impl Field {
 macro_rules! required_field {
     ($($method:ident)*) => {
         $(fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, FormDecodeError> {
-            self.required()?.$method(visitor)
+            Deserializer::$method(self.required()?, visitor)
         })*
     };
 }
@@ -304,7 +304,7 @@ macro_rules! parse_text {
     ($($method:ident => $ty:ty, $visit:ident;)*) => {
         $(fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, FormDecodeError> {
             let parsed: $ty = self.0.parse().map_err(|_| FormDecodeError::Decode)?;
-            visitor.$visit(parsed)
+            Visitor::$visit(visitor, parsed)
         })*
     };
 }
