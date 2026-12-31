@@ -2169,8 +2169,8 @@ pub enum Feature {
     /// discriminating on their nested sub-patterns (`Som (Som x)` then `Som Non`
     /// then `Non`) ARE supported — each arm lowers one-to-one to a Rust arm in
     /// source order. This gate is reserved for the shapes that still lack their
-    /// carrier: a list pattern in a constructor whose elements or tail are not
-    /// plain binders, or that sits below a direct argument; a binding list
+    /// carrier: a list pattern in a constructor whose elements are not binders
+    /// or literals, or that sits below a direct argument; a binding list
     /// pattern over effect elements in a constructor; an aliased cons tail or a
     /// string literal over effect elements; a nested list arm with no final
     /// catch-all; and an or-pattern that cannot be split into arms. The

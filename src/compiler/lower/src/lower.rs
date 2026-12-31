@@ -9952,12 +9952,20 @@ enum NestedTail {
     Rest(NestedBinder),
 }
 
+/// One element of a nested list pattern.
+enum NestedElem {
+    /// A name or a wildcard.
+    Bind(NestedBinder),
+    /// A literal, tested by the arm guard against the element.
+    Literal(Expr),
+}
+
 /// The flattened shape of a SUPPORTABLE list / cons sub-pattern nested inside a
 /// constructor payload, for the Class 4 item C2 desugaring. `prefix`
-/// holds one binder per leading element; `tail` records whether the pattern is
+/// holds one entry per leading element; `tail` records whether the pattern is
 /// closed (exact length) or open (a rest binder).
 struct FlatNestedList {
-    prefix: Vec<NestedBinder>,
+    prefix: Vec<NestedElem>,
     tail: NestedTail,
 }
 
@@ -9969,12 +9977,14 @@ impl FlatNestedList {
         matches!(self.tail, NestedTail::Closed)
     }
 
-    /// Does any head element or the open tail bind a name?
-    fn binds_any(&self) -> bool {
-        self.prefix
-            .iter()
-            .any(|b| matches!(b, NestedBinder::Named(_)))
-            || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
+    /// Does any part copy out of the list: a name to bind or a literal to test?
+    fn reads_elements(&self) -> bool {
+        self.prefix.iter().any(|e| {
+            matches!(
+                e,
+                NestedElem::Bind(NestedBinder::Named(_)) | NestedElem::Literal(_)
+            )
+        }) || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
     }
 }
 
@@ -9982,7 +9992,7 @@ impl FlatNestedList {
 fn unresolved_nested_cons_elem() -> Diagnostic {
     bug(
         "ipe_lower::desugar_ctor_nested_special_args",
-        "a nested list binds a head element but its element type was not resolved",
+        "a nested list reads a head element but its element type was not resolved",
     )
 }
 
@@ -10066,14 +10076,38 @@ fn guard_can_cover(guard: &Expr) -> bool {
     }
 }
 
-/// Classify a single list-element / tail sub-pattern as a plain binder for the
-/// C2 desugaring: a `PVar` / `PAnything`. Any refutable sub-pattern is
-/// `None` (the whole nested list is then not desugarable).
+/// Classify a list tail sub-pattern as a plain binder for the C2 desugaring.
+/// Any refutable sub-pattern is `None`.
 const fn nested_simple_binder(p: &canon::Pattern) -> Option<NestedBinder> {
     match &p.value {
         canon::Pattern_::PVar(s) => Some(NestedBinder::Named(*s)),
-        canon::Pattern_::PAnything => Some(NestedBinder::Wildcard),
+        canon::Pattern_::PAnything | canon::Pattern_::PDebugAnything | canon::Pattern_::PUnit => {
+            Some(NestedBinder::Wildcard)
+        }
         _ => None,
+    }
+}
+
+/// Classify a list element sub-pattern for the C2 desugaring: a binder, or a
+/// literal the arm guard tests. Any other shape is `None` (the whole nested
+/// list is then not desugarable).
+fn nested_elem(p: &canon::Pattern) -> Option<NestedElem> {
+    match &p.value {
+        canon::Pattern_::PInt(n) => Some(NestedElem::Literal(Expr::Int(*n))),
+        canon::Pattern_::PBool(b) => Some(NestedElem::Literal(Expr::Bool(*b))),
+        canon::Pattern_::PChar(c) => Some(NestedElem::Literal(Expr::Char(c.clone()))),
+        canon::Pattern_::PStr(s) => Some(NestedElem::Literal(Expr::Str(s.clone()))),
+        canon::Pattern_::PVar(_)
+        | canon::Pattern_::PAnything
+        | canon::Pattern_::PDebugAnything
+        | canon::Pattern_::PUnit => nested_simple_binder(p).map(NestedElem::Bind),
+        canon::Pattern_::PTuple(_)
+        | canon::Pattern_::PRecord(_)
+        | canon::Pattern_::PCtor { .. }
+        | canon::Pattern_::PList(_)
+        | canon::Pattern_::PCons(_, _)
+        | canon::Pattern_::PAlias(_, _)
+        | canon::Pattern_::POr(_) => None,
     }
 }
 
@@ -33303,13 +33337,14 @@ impl<'a> Lowerer<'a> {
     /// precede the tail `List.drop`, which MOVES it — so ownership is sound;
     /// the string-literal shape contributes no `bindings`, only a guard).
     ///
-    /// SUPPORTED nested list shapes are exactly the two verified repros: a
-    /// `PCons` chain / `PList` whose every element sub-pattern AND open tail
-    /// is a plain `PVar` / `PAnything` binder. Any refutable element (a
-    /// literal / ctor / deeper list) makes that argument NOT desugarable here
-    /// — it falls back to `lower_payload_pat` and stays fail-closed (residual
-    /// scope, documented in the spec). The string-literal shape has no such
-    /// residual scope — every direct `PStr` ctor arg desugars.
+    /// SUPPORTED nested list shapes are a `PCons` chain / `PList` whose every
+    /// element is a binder or a literal ([`nested_elem`]) and whose open tail
+    /// is a binder. A literal element adds an equality test to the guard,
+    /// after the length check that bounds its index. Any other element (a
+    /// ctor / tuple / deeper list) makes that argument NOT desugarable here
+    /// — it falls back to `lower_payload_pat` and stays fail-closed. The
+    /// string-literal shape has no such residual scope — every direct `PStr`
+    /// ctor arg desugars.
     #[allow(clippy::type_complexity)]
     fn desugar_ctor_nested_special_args(
         &self,
@@ -33395,18 +33430,27 @@ impl<'a> Lowerer<'a> {
                     exact: flat.closed(),
                 });
                 // Head-element binders BORROW `fresh` (index + clone), so they
-                // precede the tail binder that MOVES it.
-                for (idx, binder) in flat.prefix.iter().enumerate() {
-                    if let NestedBinder::Named(sym) = binder {
-                        let elem = elem.clone().ok_or_else(unresolved_nested_cons_elem)?;
-                        bindings.push((
-                            *sym,
-                            Expr::ListIndexClone {
-                                list: Box::new(Expr::Var(fresh)),
-                                index: idx,
-                                elem,
-                            },
-                        ));
+                // precede the tail binder that MOVES it. A literal test follows
+                // the length check above, which keeps its index in bounds.
+                for (idx, part) in flat.prefix.into_iter().enumerate() {
+                    if let NestedElem::Bind(NestedBinder::Wildcard) = part {
+                        continue;
+                    }
+                    let element = Expr::ListIndexClone {
+                        list: Box::new(Expr::Var(fresh)),
+                        index: idx,
+                        elem: elem.clone().ok_or_else(unresolved_nested_cons_elem)?,
+                    };
+                    match part {
+                        NestedElem::Bind(NestedBinder::Named(sym)) => {
+                            bindings.push((sym, element));
+                        }
+                        NestedElem::Literal(literal) => guards.push(Expr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(element),
+                            rhs: Box::new(literal),
+                        }),
+                        NestedElem::Bind(NestedBinder::Wildcard) => {}
                     }
                 }
                 if let NestedTail::Rest(NestedBinder::Named(rest_sym)) = flat.tail {
@@ -33435,13 +33479,14 @@ impl<'a> Lowerer<'a> {
         Ok(Some((ir_pat, guard, bindings)))
     }
 
-    /// The element type of the nested list `flat` at `span`, when it binds a part.
+    /// The element type of the nested list `flat` at `span`, when it reads a part.
     ///
-    /// A binding shape copies each head out by `ListIndexClone` and takes the
-    /// tail by `List.drop`, so its element must be `Clone`; any other element
-    /// is refused (IPE-L0116). A shape that binds nothing reads no element.
+    /// A shape that binds or tests a part copies each head out by
+    /// `ListIndexClone` and takes the tail by `List.drop`, so its element must
+    /// be `Clone`; any other element is refused (IPE-L0116). A shape of
+    /// wildcards reads no element.
     fn nested_cons_elem(&self, flat: &FlatNestedList, span: Span) -> DResult<Option<IrType>> {
-        if !flat.binds_any() {
+        if !flat.reads_elements() {
             return Ok(None);
         }
         let elem = self.list_storage_elem_ir(span)?;
@@ -33450,13 +33495,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Classify a constructor-arg sub-pattern as a SUPPORTABLE nested list for
-    /// the C2 desugaring: a `PList` / `PCons` whose every element AND open
-    /// tail is a plain `PVar` / `PAnything`. Returns the flattened prefix (each
-    /// entry `Some(sym)` for a named binder, `None` for a wildcard), whether it
-    /// is `closed` (a `PList` literal / a cons chain ending in `[]`), and the
-    /// open `rest` tail binder (`Some(Some(sym))` named, `Some(None)` wildcard,
-    /// `None` when closed). Any refutable element makes it NOT desugarable →
-    /// `None` (the caller keeps it fail-closed).
+    /// the C2 desugaring: a `PList` / `PCons` whose every element is a binder
+    /// or a literal ([`nested_elem`]) and whose open tail is a binder. Returns
+    /// the flattened prefix and tail; any other element makes it NOT
+    /// desugarable → `None` (the caller keeps it fail-closed).
     fn simple_nested_list(a: &canon::Pattern) -> Option<FlatNestedList> {
         // Only a directly-nested list / cons is in this item's scope.
         if !matches!(
@@ -33465,14 +33507,14 @@ impl<'a> Lowerer<'a> {
         ) {
             return None;
         }
-        let mut prefix: Vec<NestedBinder> = Vec::new();
+        let mut prefix: Vec<NestedElem> = Vec::new();
         let mut cur = a;
         loop {
             match &cur.value {
                 canon::Pattern_::PList(elems) => {
-                    // A closed list literal: every element must be a simple binder.
+                    // A closed list literal: every element a binder or a literal.
                     for e in elems {
-                        prefix.push(nested_simple_binder(e)?);
+                        prefix.push(nested_elem(e)?);
                     }
                     return Some(FlatNestedList {
                         prefix,
@@ -33480,7 +33522,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 canon::Pattern_::PCons(head, tail) => {
-                    prefix.push(nested_simple_binder(head)?);
+                    prefix.push(nested_elem(head)?);
                     match &tail.value {
                         canon::Pattern_::PCons(_, _) | canon::Pattern_::PList(_) => cur = tail,
                         // A variable / wildcard tail is the open rest binder; a

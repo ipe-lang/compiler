@@ -1438,3 +1438,60 @@ fn every_html_on_submit_handler_shape_builds() -> Result<(), Box<dyn std::error:
     );
     Ok(())
 }
+
+/// Literal elements of a list pattern in a constructor payload match by value:
+/// a list of another length or another element falls through to the next arm.
+#[test]
+fn literal_elements_in_a_ctor_list_pattern_build_and_run() {
+    assert_accepted(
+        "ctor_list_literal_elements",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String
+
+
+name : Maybe (List String) -> String
+name m =
+    case m of
+        Just [ "a" ] ->
+            "one"
+
+        Just ("a" :: second :: _) ->
+            second
+
+        _ ->
+            "other"
+
+
+number : Maybe (List Int) -> String
+number m =
+    case m of
+        Just [ 1, x ] ->
+            String.fromInt x
+
+        Just (2 :: _) ->
+            "two"
+
+        _ ->
+            "other"
+
+
+main : Task Error ()
+main =
+    Io.println
+        (String.join ","
+            [ name (Just [ "a" ])
+            , name (Just [ "a", "b" ])
+            , name (Just [ "b" ])
+            , name (Just [])
+            , number (Just [ 1, 7 ])
+            , number (Just [ 2 ])
+            , number (Just [ 3 ])
+            , number Nothing
+            ]
+        )
+"#,
+        "one,b,other,other,7,two,other,other\n",
+    );
+}
