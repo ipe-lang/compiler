@@ -115,6 +115,7 @@ pub mod verb;
 pub mod version_check;
 pub mod wasi_run;
 pub mod web_consent;
+mod wrapper_manifest;
 pub mod wrapper_source;
 /// The embedded Ipê standard-library source now lives in the dependency-free
 /// [`ipe_stdlib`] leaf crate so the WebAssembly frontend can share one copy.

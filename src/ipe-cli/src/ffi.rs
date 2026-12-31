@@ -28,6 +28,7 @@ use crate::remote_ingest::{
     LocalSource, RunError, run_local,
 };
 use crate::text;
+use crate::wrapper_manifest::{DEFAULT_BUILD_SCRIPT, ManifestRefusal, WrapperManifest};
 use crate::{CliError, PathRole};
 
 /// The most entries one source-tree read lists, across every level, before it is refused.
@@ -141,6 +142,8 @@ pub struct TreeSelect {
     pub keep: fn(&OsStr) -> bool,
     /// Whether a directory of this name is walked.
     pub descend: fn(&OsStr) -> bool,
+    /// The name of a directory directly under the top that is not walked.
+    pub skip_at_top: Option<&'static str>,
 }
 
 /// How a [`read_source_tree`] treats an entry it cannot read as source.
@@ -193,6 +196,7 @@ pub fn read_source_tree(
     let mut listed: u32 = 0;
     let mut pending: Vec<(Level, PathBuf)> = vec![(Level::Top(top), top_path.to_path_buf())];
     while let Some((level, dir_path)) = pending.pop() {
+        let at_top = matches!(level, Level::Top(_));
         let opened = match level {
             Level::Top(dir) => Ok(dir),
             Level::Below(parent, name) => parent.child_dir(&name),
@@ -218,7 +222,11 @@ pub fn read_source_tree(
         };
         listed = listed.saturating_add(u32::try_from(entries.len()).unwrap_or(u32::MAX));
         for (name, kind) in entries {
-            let walked = (select.descend)(name.as_os_str());
+            let skipped = at_top
+                && select
+                    .skip_at_top
+                    .is_some_and(|skip| name.as_os_str() == OsStr::new(skip));
+            let walked = !skipped && (select.descend)(name.as_os_str());
             let kept = (select.keep)(name.as_os_str());
             let path = dir_path.join(name.as_os_str());
             match kind {
@@ -249,19 +257,12 @@ pub fn read_source_tree(
     Ok(files)
 }
 
-/// Whether `name` is a Rust source file name.
-fn is_rust_source(name: &OsStr) -> bool {
-    Path::new(name).extension() == Some(OsStr::new("rs"))
-}
-
-/// Whether `name` is not a Cargo build-output directory.
-///
-/// A built wrapper's `target/` holds its dependencies' source, not the
-/// author's Rust, and would swamp the scan (the manifest already refuses
-/// those dependencies). The author surface is `src/`, `build.rs`, and any
-/// sibling module files.
-fn is_not_build_output(name: &OsStr) -> bool {
-    name != OsStr::new("target")
+/// Whether `name` is a Rust source file name, in any case: a case-insensitive
+/// filesystem loads `x.RS` for `mod x;`.
+pub(crate) fn is_rust_source(name: &OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
 /// Whether `name` is an Ipê source file name.
@@ -279,22 +280,35 @@ const fn every_dir(_name: &OsStr) -> bool {
     true
 }
 
-/// The Rust a wrapper crate's author wrote: every `.rs`, `target/` not walked.
+/// The Rust a wrapper crate's author wrote: every `.rs` outside the top-level
+/// `target/`, whose build output is not reachable from a crate root below the
+/// wrapper directory once `#[path]` and `include!` are refused.
 const WRAPPER_SOURCES: TreeSelect = TreeSelect {
     keep: is_rust_source,
-    descend: is_not_build_output,
+    descend: every_dir,
+    skip_at_top: Some("target"),
+};
+
+/// Every `.rs` of a wrapper compiling a crate root in its own directory, where
+/// `mod target;` reaches into `target/`.
+const WRAPPER_SOURCES_WITH_TARGET: TreeSelect = TreeSelect {
+    keep: is_rust_source,
+    descend: every_dir,
+    skip_at_top: None,
 };
 
 /// Every `.ipe` source under a project's `src`.
 const IPE_SOURCES: TreeSelect = TreeSelect {
     keep: is_ipe_source,
     descend: every_dir,
+    skip_at_top: None,
 };
 
 /// Every `_bindings.rs` under an FFI cache.
 pub const BINDING_SOURCES: TreeSelect = TreeSelect {
     keep: is_binding_source,
     descend: every_dir,
+    skip_at_top: None,
 };
 
 /// Whether a build can link Rust FFI: an installed crate catalog makes its
@@ -2505,6 +2519,19 @@ impl std::fmt::Display for WrapperRefusal {
             let names: Vec<&str> = self.proposed.iter().map(|c| c.as_str()).collect();
             writeln!(f, "  inferred from its source: {}", names.join(", "))?;
         }
+        let only_unread_source = self.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                ipe_ffi::capability_scan::RefuseReason::Opaque { opacity }
+                    if opacity.hides_source()
+            )
+        });
+        if only_unread_source {
+            return f.write_str(
+                "  Keep all of the wrapper's Rust in `.rs` module files inside the wrapper, \
+                 so the scan reads every file cargo compiles.",
+            );
+        }
         f.write_str(
             "  Ipê has no runtime sandbox around the emitted app yet, so a wrapper that \
              touches the network, filesystem, environment, a subprocess, native FFI, or a \
@@ -2520,27 +2547,44 @@ fn enforce_wrapper_capabilities(
 ) -> Result<(), CliError> {
     // Read every `.rs` under the wrapper crate (incl. `build.rs`, `bin/`,
     // nested modules). A single unscanned file is a hole, so the walk is
-    // recursive and unfiltered. The crate is held once: its manifest and every
+    // recursive and unfiltered, and the manifest may name no source outside
+    // it. The crate is held once: its manifest and every
     // source are opened from that handle, no link followed, and a link where a
     // source or directory could be is refused, so nothing hides from the scan.
     let wrapper = open_project_dir(crate::PathRole::Project, wrapper_dir, &[])?
         .ok_or_else(|| refusal_error(crate::PathRole::Project, wrapper_dir, OpenRefusal::Absent))?;
 
-    // A wrapper with any non-`std` Cargo dependency is opaque: a dependency's
-    // capabilities live in source the scan never opens.
-    let non_std_deps = wrapper_non_std_dependencies(&wrapper, wrapper_dir)?;
+    let manifest = read_wrapper_manifest(&wrapper, wrapper_dir)?;
+    let has_build_script = held_entry_kind(
+        crate::PathRole::Project,
+        &wrapper,
+        wrapper_dir,
+        DEFAULT_BUILD_SCRIPT,
+    )?
+    .is_some();
+    let select = if manifest.compiles_from_top(has_build_script) {
+        WRAPPER_SOURCES_WITH_TARGET
+    } else {
+        WRAPPER_SOURCES
+    };
 
-    let sources: Vec<(String, String)> = read_source_tree(
+    let files = read_source_tree(
         crate::PathRole::Project,
         wrapper,
         wrapper_dir,
-        WRAPPER_SOURCES,
+        select,
         FFI_CACHE_CAP,
         Unreadable::Refuse,
-    )?
-    .into_iter()
-    .map(|(file, src)| (file.display().to_string(), src))
-    .collect();
+    )?;
+    let read: BTreeSet<PathBuf> = files
+        .iter()
+        .filter_map(|(file, _)| file.strip_prefix(wrapper_dir).ok().map(Path::to_path_buf))
+        .collect();
+    manifest.require_read(&read).map_err(manifest_refused)?;
+    let sources: Vec<(String, String)> = files
+        .into_iter()
+        .map(|(file, src)| (file.display().to_string(), src))
+        .collect();
     let scan = ipe_ffi::capability_scan::scan_sources(
         sources.iter().map(|(f, s)| (f.as_str(), s.as_str())),
     );
@@ -2574,7 +2618,10 @@ fn enforce_wrapper_capabilities(
         );
     }
 
-    match ipe_ffi::capability_scan::reconcile_for(declared, &scan, &non_std_deps, jail) {
+    // A wrapper with any non-`std` Cargo dependency is opaque: a dependency's
+    // capabilities live in source the scan never opens.
+    let deps = manifest.dependencies();
+    match ipe_ffi::capability_scan::reconcile_for(declared, &scan, deps, jail) {
         ipe_ffi::capability_scan::Verdict::Admit { declared } => {
             let contains_native_ffi =
                 declared.contains(&ipe_ffi::capability_scan::Capability::NativeFfi);
@@ -2609,97 +2656,30 @@ fn enforce_wrapper_capabilities(
     }
 }
 
-/// The wrapper crate's non-`std` Cargo dependency names, read from its
-/// `Cargo.toml`. A wrapper with any external dependency is opaque to the source
-/// scan (a dependency's capabilities live in source the scan never opens), so
-/// each name becomes a refuse trigger.
-///
-/// This is a deliberately conservative line-scan of EVERY Cargo dependency-table
-/// form — `[dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`,
-/// `[workspace.dependencies]`, and the `[….dependencies.<name>]` sub-table — via
-/// [`parse_cargo_dependency_names`]. It OVER-collects (the safe direction): an
-/// over-refused wrapper costs an author a narrowing, whereas a missed dep would
-/// admit an unconstrained capability. `dev-dependencies` are excluded (test/
-/// build-only, never shipped).
+/// The wrapper crate's parsed `Cargo.toml`.
 ///
 /// # Errors
-/// The [`refusal_error`] of a manifest that is a link, not a regular file,
-/// past its cap, or unreadable (refused, not silently treated as
-/// dependency-free).
-fn wrapper_non_std_dependencies(
+/// [`CliError::ProjectRefused`] for a missing manifest or one naming source the
+/// scan cannot prove it reads; the [`refusal_error`] of a manifest that is a
+/// link, not a regular file, past its cap, or unreadable.
+fn read_wrapper_manifest(
     wrapper: &HeldDir,
     wrapper_dir: &Path,
-) -> Result<Vec<String>, CliError> {
-    // No manifest means no crate to inspect; the inspector will fail loudly
-    // later. Treat as no declared deps here (the source scan still runs).
-    Ok(read_held_file(
+) -> Result<WrapperManifest, CliError> {
+    let text = read_held_file(
         crate::PathRole::Project,
         wrapper,
         wrapper_dir,
         "Cargo.toml",
         SMALL_FILE_CAP,
     )?
-    .as_deref()
-    .map_or_else(Vec::new, parse_cargo_dependency_names))
+    .ok_or_else(|| manifest_refused(ManifestRefusal::Missing))?;
+    WrapperManifest::parse(&text).map_err(manifest_refused)
 }
 
-/// Extract every dependency name from a `Cargo.toml`'s text — the pure,
-/// unit-testable core of [`wrapper_non_std_dependencies`].
-///
-/// Parse, don't validate: the manifest is parsed into a typed TOML document and
-/// EVERY dependency table is read structurally, so a trailing comment on a
-/// header, whitespace inside `[ dependencies ]`, an inline
-/// `dependencies = { … }` table, and the `[target.*]` / `[workspace]` forms all
-/// resolve identically — a hand-rolled line scan under-refuses on those and any
-/// missed dependency would admit an unconstrained capability. A manifest that
-/// does not parse yields the whole document's key set conservatively via the
-/// fallback, so a malformed `Cargo.toml` never silently reports "no deps"
-/// (the inspector's own build then fails it loudly).
-fn parse_cargo_dependency_names(text: &str) -> Vec<String> {
-    let Ok(doc) = text.parse::<toml::Value>() else {
-        // A `Cargo.toml` that does not parse is refused conservatively: if the
-        // word `dependencies` appears anywhere, treat it as having a dependency
-        // (a sentinel name), so a malformed manifest cannot fail OPEN. The real
-        // build later rejects the unparseable manifest loudly.
-        return if text.contains("dependencies") {
-            vec!["<unparseable-cargo-toml>".to_owned()]
-        } else {
-            Vec::new()
-        };
-    };
-    let mut deps: BTreeSet<String> = BTreeSet::new();
-    collect_dependency_tables(&doc, &mut deps);
-    deps.into_iter().collect()
-}
-
-/// Walk a parsed `Cargo.toml` value, inserting the name of every dependency
-/// declared in any `dependencies` or `build-dependencies` table — at the top
-/// level, under `[target.*]`, or under `[workspace]`. `dev-dependencies` are
-/// test/build-only and never shipped, so they are deliberately NOT collected.
-fn collect_dependency_tables(value: &toml::Value, out: &mut BTreeSet<String>) {
-    let Some(table) = value.as_table() else {
-        return;
-    };
-    for (key, sub) in table {
-        match key.as_str() {
-            // A shipped dependency table: every KEY is a dependency name.
-            "dependencies" | "build-dependencies" => {
-                if let Some(deps) = sub.as_table() {
-                    for name in deps.keys() {
-                        out.insert(name.clone());
-                    }
-                }
-            }
-            // Any other table may nest a dependency table one or more levels
-            // down: `[target.<cfg>].dependencies`, `[workspace].dependencies`,
-            // or a future/unknown Cargo form. Recurse into EVERY sub-table so no
-            // nesting escapes the scan (bounded by the parser's own nesting
-            // limit). Over-collection is the safe direction — a spurious name
-            // only over-refuses a wrapper, whereas a missed one would admit an
-            // unconstrained capability.
-            _ => collect_dependency_tables(sub, out),
-        }
-    }
+/// The refusal of a wrapper whose manifest cannot be admitted.
+fn manifest_refused(refusal: ManifestRefusal) -> CliError {
+    CliError::ProjectRefused(text::Message::relay(&refusal))
 }
 
 /// Map an FFI driver diagnostic to a [`CliError`] that does NOT trigger the
@@ -5317,109 +5297,6 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_cargo_dep_scan_catches_every_dependency_table_form() {
-        // The guardian's fail-open case: a target-cfg / triple / workspace dep
-        // table must be scanned, or a network dep (`reqwest`) hides there and a
-        // Network-capable wrapper installs unconstrained.
-        let text = "\
-[package]
-name = \"w\"
-
-[dependencies]
-serde = \"1\"
-
-[build-dependencies]
-cc = \"1\"
-
-[target.'cfg(unix)'.dependencies]
-reqwest = \"0.12\"
-
-[target.x86_64-unknown-linux-gnu.dependencies]
-libc_dep = \"0.2\"
-
-[workspace.dependencies]
-tokio = \"1\"
-
-[dependencies.hyper]
-version = \"1\"
-";
-        let deps = parse_cargo_dependency_names(text);
-        for expected in ["serde", "cc", "reqwest", "libc_dep", "tokio", "hyper"] {
-            assert!(
-                deps.iter().any(|d| d == expected),
-                "dep `{expected}` must be caught: {deps:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn wrapper_cargo_dep_scan_survives_unusual_but_valid_toml() {
-        // The forms a hand-rolled line scan under-refuses on — each a real Cargo
-        // dependency the structural parse resolves identically. A miss here would
-        // admit a Network-capable wrapper unconstrained.
-        // Trailing comment on the header.
-        let commented = "[dependencies] # a comment\nreqwest = \"0.12\"\n";
-        assert!(
-            parse_cargo_dependency_names(commented)
-                .iter()
-                .any(|d| d == "reqwest"),
-            "a header with a trailing comment must still be scanned"
-        );
-        // An inline dependency table under a target-cfg parent.
-        let inline = "[target.'cfg(unix)']\ndependencies = { reqwest = \"0.12\" }\n";
-        assert!(
-            parse_cargo_dependency_names(inline)
-                .iter()
-                .any(|d| d == "reqwest"),
-            "an inline dependencies table must be scanned"
-        );
-        // A workspace inline dependencies table.
-        let ws = "[workspace]\ndependencies = { tokio = \"1\" }\n";
-        assert!(
-            parse_cargo_dependency_names(ws)
-                .iter()
-                .any(|d| d == "tokio"),
-            "a workspace inline dependencies table must be scanned"
-        );
-    }
-
-    #[test]
-    fn wrapper_cargo_dep_scan_excludes_dev_dependencies() {
-        // `dev-dependencies` are test/build-only and never ship, so they are not
-        // a runtime capability surface and must NOT force a refuse.
-        let text = "[package]\nname = \"w\"\n\n[dev-dependencies]\nproptest = \"1\"\n";
-        let deps = parse_cargo_dependency_names(text);
-        assert!(
-            !deps.iter().any(|d| d == "proptest"),
-            "dev-dependencies must not be flagged: {deps:?}"
-        );
-        // Target-scoped dev-dependencies are likewise excluded.
-        let scoped = "[target.'cfg(unix)'.dev-dependencies]\nproptest = \"1\"\n";
-        assert!(
-            parse_cargo_dependency_names(scoped).is_empty(),
-            "target dev-dependencies must not be flagged"
-        );
-    }
-
-    #[test]
-    fn a_pure_wrapper_cargo_toml_has_no_deps() {
-        let text = "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        assert!(parse_cargo_dependency_names(text).is_empty());
-    }
-
-    #[test]
-    fn a_malformed_cargo_toml_mentioning_dependencies_fails_closed() {
-        // An unparseable manifest that names `dependencies` must NOT report an
-        // empty set (fail-open); it yields a sentinel so the wrapper is refused.
-        let text = "[dependencies\nreqwest = \"0.12\"  # missing closing bracket";
-        let deps = parse_cargo_dependency_names(text);
-        assert!(
-            !deps.is_empty(),
-            "a malformed manifest mentioning dependencies must fail closed: {deps:?}"
-        );
-    }
-
-    #[test]
     fn a_wrapper_path_escape_is_refused_by_the_typed_gate() {
         let root = package_ipe_project(
             "wrapper-escape",
@@ -7735,6 +7612,113 @@ version = \"1\"
             ),
             "a linked wrapper source directory is refused as a symlink, got: {refused:?}"
         );
+    }
+
+    /// Run the wrapper capability check over a wrapper holding `files`.
+    #[allow(clippy::expect_used)] // test fixture: a failed write IS the failure
+    fn check_wrapper(tag: &str, files: &[(&str, &str)]) -> Result<(), CliError> {
+        let root =
+            ipe_test_temp::temp_root().join(format!("ipe-wrapper-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wrapper = root.join("wrapper");
+        std::fs::create_dir_all(&wrapper).expect("wrapper dir");
+        for (name, text) in files {
+            let path = wrapper.join(name);
+            std::fs::create_dir_all(path.parent().expect("a file has a parent"))
+                .expect("wrapper subdir");
+            std::fs::write(path, text).expect("write wrapper file");
+        }
+        let checked = enforce_wrapper_capabilities(&wrapper, &BTreeSet::new());
+        let _ = std::fs::remove_dir_all(&root);
+        checked
+    }
+
+    const WRAPPER_PACKAGE: &str = "[package]\nname = \"w\"\nversion = \"0.1.0\"\n";
+
+    fn refused_saying(checked: &Result<(), CliError>, needle: &str) -> bool {
+        matches!(checked, Err(CliError::ProjectRefused(m)) if m.contains(needle))
+    }
+
+    #[test]
+    fn a_wrapper_without_cargo_toml_is_refused() {
+        let checked = check_wrapper("no-manifest", &[("src/lib.rs", "pub fn f() {}\n")]);
+        assert!(refused_saying(&checked, "no `Cargo.toml`"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_leaving_the_wrapper_is_refused() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"../outside.rs\"\n");
+        let checked = check_wrapper("lib-parent", &[("Cargo.toml", &manifest)]);
+        assert!(refused_saying(&checked, "lib.path"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_to_a_file_the_scan_did_not_read_is_refused() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"src/gone.rs\"\n");
+        let checked = check_wrapper("lib-unread", &[("Cargo.toml", &manifest)]);
+        assert!(refused_saying(&checked, "not a source file"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_inside_src_is_admitted() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"./src/core.rs\"\n");
+        let checked = check_wrapper(
+            "lib-inside",
+            &[
+                ("Cargo.toml", &manifest),
+                ("src/core.rs", "pub fn f() {}\n"),
+            ],
+        );
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    /// A `target/` below the top is an ordinary module directory, so it is scanned.
+    #[test]
+    fn a_wrapper_module_named_target_is_scanned() {
+        let checked = check_wrapper(
+            "nested-target",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "mod target;\n"),
+                ("src/target/mod.rs", "include!(\"../../../x.rs\");\n"),
+            ],
+        );
+        assert!(
+            matches!(&checked, Err(CliError::Usage(m)) if m.contains("include!")),
+            "{checked:?}"
+        );
+    }
+
+    /// A crate root in the wrapper directory reaches `target/`, so it is scanned.
+    #[test]
+    fn a_wrapper_root_beside_target_has_target_scanned() {
+        let checked = check_wrapper(
+            "top-target",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("build.rs", "mod target;\nfn main() {}\n"),
+                ("target/mod.rs", "include!(\"../../x.rs\");\n"),
+            ],
+        );
+        assert!(
+            matches!(&checked, Err(CliError::Usage(m)) if m.contains("include!")),
+            "{checked:?}"
+        );
+    }
+
+    /// The top-level build output of a wrapper with no root beside it is not scanned.
+    #[test]
+    fn a_wrapper_build_output_is_not_scanned() {
+        let checked = check_wrapper(
+            "build-output",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("target/debug/gen.rs", "include!(\"x.rs\");\n"),
+            ],
+        );
+        assert!(checked.is_ok(), "{checked:?}");
     }
 
     /// Parse `src` and lift its first `foreign` declaration through the record

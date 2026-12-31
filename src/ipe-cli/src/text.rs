@@ -126,6 +126,7 @@ relayable!(
     crate::pack::desktop::DesktopRefusal,
     crate::driver::ClientDesktopRefusal,
     crate::ffi::WrapperRefusal,
+    crate::wrapper_manifest::ManifestRefusal,
     crate::ffi::BuildScriptsBanner,
     ipe_watch::ScopeError,
     ipe_docs::argv::NonUtf8Argument,
