@@ -12,3 +12,6 @@ ipe verify
 
 Add more public modules under `src/` and list each in both the module's own
 `exposing (…)` clause and `package.ipe`'s `exposedModules`.
+
+To publish it to the package index, run `ipe doc guide:publishing`. A project
+beside this one can use it without publishing, with `depPath`.

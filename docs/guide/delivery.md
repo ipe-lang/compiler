@@ -274,7 +274,7 @@ iOS cannot be built or simulated on Linux or Windows.
 
 A packaged app may only touch an OS capability the app itself accepted. The
 packager *derives* every iOS `Info.plist` key and Android `<uses-permission>`
-line from the app's `[capabilities] accepts` set — it never hand-authors one, so
+line from the `capabilities.accepts` list in `package.ipe` — it never hand-authors one, so
 a bundle can neither under-declare nor smuggle a permission the app never took.
 
 See exactly what a consent set yields, without building, with a read-only

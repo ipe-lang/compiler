@@ -9,6 +9,12 @@
 -- The record type-checks against this module: a value of the wrong type (such
 -- as `database = "sqlite"` where a `Database` is wanted) is a type error, and a
 -- misspelt choice (`Postgress`) is a name error.
+--
+-- A library is a package without a program: it holds pure Ipê under `src/` and
+-- lists the modules it offers in `exposedModules`. Another project depends on it
+-- with `dep` (from the package index, added by `ipe add`) or `depPath` (a local
+-- directory). To create, publish and use one, see
+-- `ipe doc guide:getting-started-packages` and `ipe doc guide:publishing`.
 module Ipe.Package exposing
     ( Package
     , Capabilities
@@ -291,11 +297,13 @@ type alias BrowserConfig =
 
 -- | The security capabilities a package declares and pre-accepts.
 --
--- `declares` is the set of effects the author asserts the program exercises
--- (verified against the compiler's inferred set). `accepts` is a durable,
--- reviewable pre-acceptance of a disclosed risk — today only `Unsafe`, whose
--- presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly built
--- project never re-prompts.
+-- `declares` is the set of capabilities the author says the package uses; a
+-- published package's set must equal the inferred one. `accepts` grants, ahead
+-- of `ipe release`, each `Unsafe` import and each `JsPort` axis the program and
+-- its dependencies use; native code is granted by `NativeFfi` in `declares`. A
+-- dependency's own grants never count. The record also reads `acceptsControl`, a
+-- list of `Tea` / `Direct` that limits the control model a program may run
+-- under; left out, it limits nothing.
 type alias Capabilities =
     { declares : List Capability
     , accepts : List Capability
