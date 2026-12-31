@@ -83,6 +83,7 @@ carries `payload.diagnostic`. A `doc` miss adds `payload.results` and
 | `package audit` | `ipe.cli.package-audit/1` | `package`, `version`, `certified`, then the tier results or the failing `reason` |
 | `health` | `ipe.cli.health/1` | `checks`, `critical_failure` |
 | `upgrade` | `ipe.cli.upgrade/1` | `current`, `latest`, `upgradeAvailable`, `reachedFeed`, `action` |
+| `upgrade --dry-run` | `ipe.cli.upgrade-dry-run/1` | `wouldRun` |
 | `upgrade --agents` | `ipe.cli.upgrade-agents/1` | `outcome`, `file` |
 | `dev build` | `ipe.cli.build/1` | `entry`, `out` |
 | `dev build --emit-ir` | `ipe.cli.emit-ir/1` | `ir` |

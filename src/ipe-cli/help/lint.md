@@ -12,7 +12,7 @@ ipe lint [<path>]
 
 - `[--fix]` — apply every machine-applicable (semantics-preserving) fix instead of only reporting
 - `[--json]` — emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
-- `[--plain]` — print one finding per line flush-left (rule:file:line:col: message), no decoration
+- `[--plain]` — print one finding per line flush-left (severity:file:line:col: message, severity `warn` or `deny`), no decoration
 
 ## Notes
 
