@@ -555,6 +555,9 @@ pub(crate) fn verify_claims(secret: &str, token: &str) -> Result<VerifiedClaims,
 /// `Server` request to that request; while a `Web` app serves, a call neither
 /// owns is refused.
 ///
+/// Inside a `Server` request, armed or not, the token's lifetime also bounds
+/// every channel the request opens.
+///
 /// Every refusal is a payload-free [`IpeAuthError`].
 pub fn auth_verify_token(
     secret: String,
@@ -633,7 +636,7 @@ fn verify_token_under(
     verify_token_bound(gate, bind_target, secret, token)
 }
 
-/// [`verify_token_under`] with the channel owner read from `target`, only once armed.
+/// [`verify_token_under`] with the credential's owner read from `target`, only once armed.
 fn verify_token_bound(
     gate: Option<crate::revocation::ArmedGate>,
     target: impl FnOnce() -> BindTarget,
@@ -660,6 +663,11 @@ fn verify_token_bound(
             // Admitted; no channel exists to bind.
             BindTarget::Outside => drop(credential),
         }
+    }
+    #[cfg(feature = "server")]
+    if let Some(bindings) = crate::server::request_bindings() {
+        crate::revocation::bound_lifetime_shared(&bindings, &claims)
+            .map_err(crate::revocation::Denial::auth_error)?;
     }
     Ok(claims.into_map())
 }
