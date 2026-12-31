@@ -28,7 +28,7 @@ package =
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `name` | `String` | *(required)* | Project name |
-| `version` | `String` | — | Semver (`"1.2.0"`); validated when present |
+| `version` | `String` | — | Semver (`"1.2.0"`); validated when present, required to publish |
 | `sourceRoot` | `String` | `"src"` | Source directory |
 | `icon` | `String` | — | Icon path (project-relative; must exist); a square PNG of at least 192 px when `installable` |
 | `dependencies` | `List Dependency` | `[]` | Ipê package deps |
@@ -59,8 +59,11 @@ Each name appears once. A `depPath` is `../` steps (at most eight) and then
 drive, a `\`, or a `.` component is refused.
 
 `dep` and `depPath` libraries are compiled; a `depGit` line is refused, by
-name, until git dependencies are. A library is pure Ipê, lists the modules it
-offers in `exposedModules`, and declares no dependencies of its own.
+name, until git dependencies are. A library is pure Ipê (no Rust crates or
+wrapper), has no program and no `sourceRoot`, and lists the modules it offers in
+`exposedModules`. A `dep` library may declare `dep` lines of its own; a
+`depPath` library declares no dependencies. `ipe package publish` refuses a
+package that declares any.
 
 A `dep` compiles from the exact tree `ipe.lock` pins, kept under
 `.ipe/packages/<name>-<version>`. `ipe dev build`, `ipe dev run`,
@@ -71,9 +74,12 @@ editor never fetch: they refuse a missing tree and name the command that
 fetches it. A cached tree that no longer hashes to the lock is refused, never
 refetched; remove its directory and build again.
 
-`ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`;
-`depGit`/`depPath` lines are author-written and never rewritten. Rust crates
-for FFI:
+`ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`, and
+`ipe remove <pkg>` takes both out; `depGit`/`depPath` lines are author-written
+and never rewritten. To read a fetched library's API, point `ipe doc` at its
+tree: `ipe doc <Module> .ipe/packages/<name>-<version>`.
+
+Rust crates for FFI:
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 rustDependencies =
@@ -85,7 +91,11 @@ rustDependencies =
 ## Capabilities
 
 A program's capabilities are *inferred*; `capabilities` lets you pin the
-expected set (`declares`) and pre-accept an escape hatch (`accepts`):
+expected set (`declares`) and grant what `ipe release` asks you to accept
+(`accepts`: `Unsafe` and each `JsPort <axis>`). Native code is granted by
+`NativeFfi` in `declares`. A dependency's own grants never count for your app.
+`acceptsControl = [ Tea ]` also limits the control model a program may run
+under; left empty it limits nothing.
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 capabilities =
@@ -276,7 +286,7 @@ build =
 
 ## A fully-populated manifest
 
-```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source — and this declared dependency would itself be refused before the manifest's own fields matter
+```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 module Package exposing (package)
 
 import Ipe.Package exposing (..)
@@ -306,5 +316,5 @@ package =
 ## See also
 
 - [Delivering an app](delivery.md) — build, run, and simulate each host.
-- [Publishing a package](publishing.md) — the index, signing, `ipe publish`.
+- [Publishing a package](publishing.md) — the index, signing, `ipe package publish`.
 - `ipe doc Ipe.Package` — every field, type, and constructor from source.

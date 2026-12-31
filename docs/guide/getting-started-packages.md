@@ -3,8 +3,9 @@
 A package is a directory with a `package.ipe` manifest, so every Ipê project is
 already one. A **library** is a package written to be used by others: instead of
 a program to run, it names the modules it offers. You can write, check, test and
-publish a library today, and build a project against one declared with `dep` or
-`depPath`.
+publish a library, add a published one with `ipe add`, and build against a
+local one with `depPath`. A library that declares dependencies of its own cannot
+be published yet.
 
 ## The mental model
 
@@ -16,6 +17,9 @@ publish a library today, and build a project against one declared with `dep` or
 - **A dependency is compiled or refused, never skipped.** `ipe add` records a
   package and pins it, and the compiling commands build against the pinned tree.
   A `depGit` line is not compiled yet, so those commands stop and name it.
+- **The app grants what its libraries reach for.** `ipe release` refuses an
+  escape hatch, a browser port or native code until your own `package.ipe`
+  accepts it, whichever package uses it.
 
 ## A worked example: a greeting library
 
@@ -74,11 +78,35 @@ public index.
 
 ### Using someone else's library
 
-Run `ipe add`, followed by the package name, then import one of the library's
-exposed modules. For a library in a directory beside your project, declare it
-with `depPath`. Read its license first. `ipe remove`, followed by the package
-name, takes the dependency out again. [The package manifest](package.md) says
-which commands fetch a missing tree.
+The public index lists its packages under `packages/` in `ipe-lang/registry`.
+Read a package's license, then add it by name, optionally with a version
+requirement:
+
+```sh
+ipe add greeting@^1.0
+```
+
+`ipe add` writes a `dep` line into `package.ipe`, pins the exact revision and
+content hash in `ipe.lock`, and prints the capabilities it reaches. Read the
+library's API from the fetched tree, using the version `ipe add` printed, then
+`import` one of its exposed modules:
+
+```sh
+ipe doc list .ipe/packages/greeting-1.0.0         # its modules, after the stdlib
+ipe doc Greeting .ipe/packages/greeting-1.0.0     # one module's signatures
+```
+
+Run `ipe add` again to change the requirement, and `ipe remove greeting` to drop
+it. [Consume a package](publishing.md#consume-a-package) says what `ipe release`
+asks you to grant, and [The package manifest](package.md) which commands fetch a
+missing tree.
+
+A library in a directory beside your project needs no index. Declare it with
+`depPath`:
+
+```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
+dependencies = [ depPath "mypackage" "../mypackage" ]
+```
 
 ## The why
 
