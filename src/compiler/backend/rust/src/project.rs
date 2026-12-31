@@ -720,7 +720,11 @@ fn unclassified_wrapper(path: &str) -> Diagnostic {
 /// trip while building it is a trap under the installed panic hook.
 macro_rules! wasm_deferred_entry {
     () => {
-        "let entry: IpeTask<()> = Box::pin(async { ipe_main().await });"
+        concat!(
+            "let entry: IpeTask<()> = Box::pin(async { ",
+            crate::naming::entry_fn!(),
+            "().await });"
+        )
     };
 }
 const WASM_DEFERRED_ENTRY: &str = wasm_deferred_entry!();
@@ -1102,9 +1106,14 @@ const RUNTIME_MOD_RS_CSV_APPEND: &str = "pub mod csv;\npub use csv::*;\n";
 // statement.
 
 /// `fn main`'s entry line in the epilogue, matched as a whole trimmed line.
-const SHAPE_APP_BLOCK_ON_ANCHOR: &str = "match block_on_entry(ipe_main) {";
+const SHAPE_APP_BLOCK_ON_ANCHOR: &str =
+    concat!("match block_on_entry(", crate::naming::entry_fn!(), ") {");
 /// Replacement: the shape-app entry, which builds and drives the leaf.
-const SHAPE_APP_RUN_BLOCKING: &str = "match run_blocking_entry(ipe_main) {";
+const SHAPE_APP_RUN_BLOCKING: &str = concat!(
+    "match run_blocking_entry(",
+    crate::naming::entry_fn!(),
+    ") {"
+);
 
 // The template carries the entry line exactly once and never the shape-app
 // spelling, so the switch has exactly one line to swap and the switched output
@@ -1201,6 +1210,18 @@ fn switch_shape_app_entry(out: &str, where_: &'static str) -> Result<String, Dia
     Ok(switched)
 }
 
+/// The emitted signature of the entry function returning the shape leaf `$leaf`.
+macro_rules! shape_app_signature {
+    ($leaf:literal) => {
+        concat!(
+            "fn ",
+            crate::naming::entry_fn!(),
+            "() -> ipe_runtime::tea::",
+            $leaf
+        )
+    };
+}
+
 /// `ipe_main`'s rendered signature for each shape-app leaf.
 ///
 /// The entry switch is decided from the IR ([`ipe_ir::EntryRun`]); these
@@ -1208,11 +1229,11 @@ fn switch_shape_app_entry(out: &str, where_: &'static str) -> Result<String, Dia
 /// with it, so a drift between the IR's run form and the emitted signature is a
 /// `CompilerBug` at `ipe` time, never an entry line `cargo` refuses.
 const SHAPE_APP_RETURN_TYPES: &[&str] = &[
-    "fn ipe_main() -> ipe_runtime::tea::WebViewApp",
-    "fn ipe_main() -> ipe_runtime::tea::WebApp",
-    "fn ipe_main() -> ipe_runtime::tea::TuiApp",
-    "fn ipe_main() -> ipe_runtime::tea::CliApp",
-    "fn ipe_main() -> ipe_runtime::tea::WorkerApp",
+    shape_app_signature!("WebViewApp"),
+    shape_app_signature!("WebApp"),
+    shape_app_signature!("TuiApp"),
+    shape_app_signature!("CliApp"),
+    shape_app_signature!("WorkerApp"),
 ];
 
 // ── Ipe.Encoding / Ipe.Bytes — base64 / hex / percent codecs ─────────────────
@@ -2078,47 +2099,6 @@ fn open_main_with(fixed: &str, statement: &str) -> DResult<String> {
     Ok(format!("{head}{statement}{tail}"))
 }
 
-/// The program's one entry, the fact the epilogue's `fn main` is rendered from.
-///
-/// Two witnesses must agree: the IR's [`ipe_ir::ProgramEntry`] (from
-/// `Module.entry`) and the function rendered as [`naming::ENTRY_FN`], the
-/// name the epilogue calls. A program with neither has no `main`: the user
-/// is told so at `ipe` time by [`ipe_ir::EntryRefusal::diagnostic`]
-/// (`IPE-L0136`), the refusal `ipe type-check` gives a program root through
-/// [`ipe_ir::ProgramEntry::of_root`], never by `cargo` failing to find
-/// `ipe_main`.
-///
-/// # Errors
-/// `IPE-L0136` for a program with no entry and no function rendered as
-/// `ipe_main`; [`Diagnostic::CompilerBug`] when the two witnesses disagree or
-/// the IR entry is malformed.
-pub fn program_entry(ctx: &EmitCtx, program: &Program) -> DResult<ipe_ir::ProgramEntry> {
-    let rendered_entry = program
-        .modules
-        .iter()
-        .flat_map(|module| &module.funcs)
-        .find(|func| ctx.func_names.get(&func.id).map(String::as_str) == Some(naming::ENTRY_FN))
-        .map(|func| func.id);
-    let bug = |detail: String| Diagnostic::CompilerBug {
-        where_: "ipe_backend_rust::project::program_entry",
-        detail,
-    };
-    match (ipe_ir::ProgramEntry::of(program), rendered_entry) {
-        (Ok(entry), Some(rendered)) if rendered == entry.func() => Ok(entry),
-        (Ok(entry), rendered) => Err(bug(format!(
-            "the IR entry {:?} is not the function rendered as `{}` ({rendered:?})",
-            entry.func(),
-            naming::ENTRY_FN
-        ))),
-        (Err(refusal @ ipe_ir::EntryRefusal::Missing), None) => Err(refusal.diagnostic()),
-        (Err(refusal), rendered) => Err(bug(format!(
-            "the program entry is refused ({refusal:?}) while the function rendered as \
-             `{}` is {rendered:?}",
-            naming::ENTRY_FN
-        ))),
-    }
-}
-
 /// The fixed epilogue for the program's target: the native `fn main`, or the
 /// wasm-bindgen entry.
 ///
@@ -2153,7 +2133,7 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
     check_hydration_state_fields(ctx, program)?;
     // The one entry fact both layouts render `fn main` from; a program with
     // no `main` stops here, before any Rust is written.
-    let entry = program_entry(ctx, program)?;
+    let entry = ipe_ir::ProgramEntry::of_root(program)?;
 
     // Partition every user item by the Rust file it belongs in. The
     // number of DISTINCT `RustFileId::IpeModule` buckets — NEVER counting the
@@ -2335,7 +2315,8 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
                     where_: "ipe_backend_rust::project::emit_program::shape_app_entry_switch",
                     detail: format!(
                         "shape-app entry-switch: the IR entry run form says shape app = \
-                         {shape_app}, the emitted `ipe_main` signature says {renders_shape_app}"
+                         {shape_app}, the emitted `{}` signature says {renders_shape_app}",
+                        naming::ENTRY_FN
                     ),
                 });
             }
@@ -4183,7 +4164,7 @@ fn hydration_target_field_types<'p>(
 /// `epilogue` rendering, and the shape-app entry-switch assertion.
 pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
     check_hydration_state_fields(ctx, program)?;
-    let entry = program_entry(ctx, program)?;
+    let entry = ipe_ir::ProgramEntry::of_root(program)?;
 
     // The same one-joiner layout as the single-file path, minus the user
     // functions (they are `emit_module_file`'s).
@@ -4213,45 +4194,20 @@ pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
     file.push(&epilogue_for_target(ctx, entry)?);
     let mut out = file.render();
 
-    // Shape-app entry switch in the spine (Native and WASI): `ipe_main` lives
-    // in a module file, so the run form is read from the IR — the same
-    // `EntryRun` the single-file layout and the lowerer's admissibility read.
-    // A `Server.listen [ Server.mountApp (Web.embed { … }) … ]` program sets
-    // `uses_web` yet its `main` returns a task, so it runs as a task.
+    // Shape-app entry switch in the spine (Native and WASI): the entry
+    // function lives in a module file, so the run form is read from the IR, the
+    // same `EntryRun` the single-file layout and the lowerer's admissibility
+    // read. A `Server.listen [ Server.mountApp (Web.embed { … }) … ]` program
+    // sets `uses_web` yet its `main` returns a task, so it runs as a task.
     if matches!(
         ctx.target,
         ipe_ir::Target::Native | ipe_ir::Target::WasmWasi
-    ) {
-        let main_returns_shape_leaf = entry.run() == ipe_ir::EntryRun::ShapeApp;
-        // The independent second witness, as in the single-file layout: the
-        // run form of the function rendered as `ipe_main`, found by its
-        // emitted name rather than through `Module.entry`.
-        let renders_shape_app = program
-            .modules
-            .iter()
-            .flat_map(|module| &module.funcs)
-            .find(|func| {
-                ctx.func_names.get(&func.id).map(String::as_str) == Some(crate::naming::ENTRY_FN)
-            })
-            .is_some_and(|func| {
-                ipe_ir::EntryRun::of(&func.ret) == Some(ipe_ir::EntryRun::ShapeApp)
-            });
-        if main_returns_shape_leaf != renders_shape_app {
-            return Err(Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
-                detail: format!(
-                    "shape-app entry-switch: the IR entry run form says shape app = \
-                     {main_returns_shape_leaf}, the function rendered as `ipe_main` says \
-                     {renders_shape_app}"
-                ),
-            });
-        }
-        if main_returns_shape_leaf {
-            out = switch_shape_app_entry(
-                &out,
-                "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
-            )?;
-        }
+    ) && entry.run() == ipe_ir::EntryRun::ShapeApp
+    {
+        out = switch_shape_app_entry(
+            &out,
+            "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
+        )?;
     }
 
     Ok(out)
