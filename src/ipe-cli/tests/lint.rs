@@ -609,10 +609,9 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
     let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "../elsewhere/X.ipe"])?;
     let want = format!(
         "error[IPE-E0011]: {} names no module of this project: a file argument must lie under \
-         `src/` or `tests/` of the current directory, or be its package.ipe; cd into {} and run \
-         ipe there",
-        dir.join("../elsewhere/X.ipe").display(),
-        dir.join("../elsewhere").display()
+         `src/` or `tests/` of the current directory, or be its package.ipe; move the module \
+         under `src/`, or name one that is there",
+        dir.join("../elsewhere/X.ipe").display()
     );
     assert!(
         !ok && stderr.contains(&want),

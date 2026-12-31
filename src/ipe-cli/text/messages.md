@@ -1017,6 +1017,10 @@ error[IPE-E0010]: {path} is a symbolic link; ipe never follows a link inside a p
 
 error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; cd into {root} and run ipe there
 
+## project-file-names-no-module
+
+error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; move the module under `src/`, or name one that is there
+
 ## project-directory-expected
 
 error[IPE-E0012]: `{arg}` is a file; `ipe {verb}` takes a project directory. Pass the directory instead: `ipe {verb} {parent}`

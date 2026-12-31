@@ -1162,6 +1162,8 @@ messages! {
     project_symlink_in_source(path) = "project-symlink-in-source";
     /// A file argument lies outside the project's `src/` and `tests/`.
     project_file_outside_root(arg, root) = "project-file-outside-root";
+    /// A file argument names no module, and shows no other project to run from.
+    project_file_names_no_module(arg) = "project-file-names-no-module";
     /// A build command was given a file where it takes a project directory.
     project_directory_expected(arg, verb, parent) = "project-directory-expected";
     /// A `tests/` module has the module path of a `src/` module.

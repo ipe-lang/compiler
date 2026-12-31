@@ -2174,11 +2174,7 @@ fn a_test_run_naming_a_file_outside_src_and_tests_is_refused() {
         test_run_in(dir, Some("scripts/Y.ipe"))
             .err()
             .map(|e| e.to_string()),
-        Some(outside_root_text(
-            dir,
-            "scripts/Y.ipe",
-            &dir.join("scripts")
-        ))
+        Some(outside_root_text(dir, "scripts/Y.ipe"))
     );
     assert!(matches!(
         test_run_in(dir, Some("src/Main.ipe")),
@@ -4133,14 +4129,13 @@ fn blamed_on<T>(result: &Result<T, CliError>, rel: &str) -> bool {
     matches!(result, Err(CliError::Pipeline { file, .. }) if file.ends_with(rel))
 }
 
-/// The `FileOutsideRoot` refusal text for `arg` (joined to `cwd`), suggesting `root`.
-fn outside_root_text(cwd: &Path, arg: &str, root: &Path) -> String {
+/// The `FileOutsideRoot` refusal text for `arg` (joined to `cwd`) that shows no other project.
+fn outside_root_text(cwd: &Path, arg: &str) -> String {
     format!(
         "error[IPE-E0011]: {} names no module of this project: a file argument must lie under \
-         `src/` or `tests/` of the current directory, or be its package.ipe; cd into {} and run \
-         ipe there",
-        cwd.join(arg).display(),
-        root.display()
+         `src/` or `tests/` of the current directory, or be its package.ipe; move the module \
+         under `src/`, or name one that is there",
+        cwd.join(arg).display()
     )
 }
 
@@ -4191,7 +4186,7 @@ fn a_file_outside_src_and_tests_is_refused_by_every_analysis() {
     let dir = project.root().path();
     fs::create_dir_all(dir.join("scripts")).expect("scripts/");
     fs::write(dir.join("scripts").join("Y.ipe"), CLEAN_MAIN).expect("scripts/Y.ipe");
-    let want = outside_root_text(dir, "scripts/Y.ipe", &dir.join("scripts"));
+    let want = outside_root_text(dir, "scripts/Y.ipe");
     let checked = typecheck_in(dir, Some("scripts/Y.ipe"));
     let caps = capabilities_in(dir, Some("scripts/Y.ipe"));
     let ir = emit_ir_in(dir, Some("scripts/Y.ipe"));
