@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use ipe_kernels::{RuntimeModule, StdlibKernel};
+use ipe_kernels::StdlibKernel;
 
 #[path = "kernel_row/basics_veneer_ssot.rs"]
 mod basics_veneer_ssot;
@@ -20,6 +20,15 @@ mod runtime_bounds;
 #[path = "kernel_row/test_veneer_ssot.rs"]
 mod test_veneer_ssot;
 mod veneer_helpers;
+// The kernel table's agreement with the runtime source, shared with
+// `ipe_backend_rust`'s build script, which refuses to build on any drift.
+#[path = "../agreement/runtime_agreement.rs"]
+mod runtime_agreement;
+
+/// The vendored runtime source root, relative to this crate's manifest.
+fn runtime_src_root() -> PathBuf {
+    e2e_support::manifest_dir!().join("../../runtime/rust/src")
+}
 
 /// `def()` is a pure projection: every field must equal what the authoritative
 /// method it delegates to returns.
@@ -48,103 +57,33 @@ fn def_projects_the_authoritative_methods() {
     }
 }
 
-/// The vendored runtime source root, relative to this crate's manifest.
-fn runtime_src_root() -> PathBuf {
-    e2e_support::manifest_dir!().join("../../runtime/rust/src")
-}
-
-/// The set of source files that make up a conditionally-vendored
-/// [`RuntimeModule`]. A `runtime_fn` declared to live in that module must be a
-/// `pub` symbol defined in one of these files.
-///
-/// `Web` is the `web` feature-module (`web/*`, including `web::pubsub`).
-/// `Server` is the server feature-module set (`server` + `server_stream` +
-/// `http_stream`). `Cache` is the `cache` feature-module (`cache.rs`). `Random`
-/// is the `random` feature-module (`random.rs`).
-fn module_source_files(module: RuntimeModule) -> Vec<PathBuf> {
-    let root = runtime_src_root();
-    let rel: &[&str] = match module {
-        RuntimeModule::Web => &["web/pubsub.rs", "web/mod.rs"],
-        RuntimeModule::Server => &["server.rs", "server_stream.rs", "http_stream.rs"],
-        RuntimeModule::Cache => &["cache.rs"],
-        RuntimeModule::Random => &["random.rs"],
-    };
-    rel.iter().map(|r| root.join(r)).collect()
-}
-
-/// Whether `src` defines a bare-`pub` item named `symbol` (fn, struct, enum,
-/// const, static, type alias, or trait). A source-symbol scan, not a build.
-///
-/// Only `pub` without a visibility restriction qualifies — `pub(crate)`,
-/// `pub(super)`, and similar restricted forms are rejected so a symbol that is
-/// not truly public cannot satisfy a caller that expects a crate-external item.
-/// `pub async fn` and `pub unsafe fn` are accepted alongside plain `pub fn`.
-fn defines_pub_symbol(src: &str, symbol: &str) -> bool {
-    // Item-kind prefixes that may follow `pub` (with an optional `async`/`unsafe`
-    // modifier before `fn`).
-    const KINDS: &[&str] = &[
-        "fn ",
-        "async fn ",
-        "unsafe fn ",
-        "struct ",
-        "enum ",
-        "const ",
-        "static ",
-        "type ",
-        "trait ",
-    ];
-    src.lines().any(|line| {
-        let trimmed = line.trim_start();
-        let Some(after_pub) = trimmed.strip_prefix("pub") else {
-            return false;
-        };
-        // A restricted visibility (`pub(crate)`, `pub(super)`, …) starts with `(`.
-        // Reject it: only bare `pub` (followed by whitespace or an item kind) counts.
-        if after_pub.starts_with('(') {
-            return false;
-        }
-        let rest = after_pub.trim_start();
-        KINDS.iter().any(|kind| {
-            rest.strip_prefix(kind).is_some_and(|after| {
-                // The item name is the leading identifier; it must be exactly
-                // `symbol` (terminated by a non-identifier character).
-                after.strip_prefix(symbol).is_some_and(|tail| {
-                    tail.chars()
-                        .next()
-                        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-                })
-            })
-        })
-    })
-}
-
 /// Every kernel that declares a `runtime_module` must emit a symbol that the
 /// vendored runtime source actually defines in that module. A `runtime_fn` with
 /// no defining `pub` symbol fails here, before the emitted crate would fail
 /// `cargo build` — the fast tripwire for the module-set SEAL breach class.
 #[test]
 fn every_declared_runtime_symbol_is_defined_in_its_module() {
-    let mut undefined: Vec<String> = Vec::new();
-    for &k in StdlibKernel::ALL {
-        let def = k.def();
-        let Some(module) = def.runtime_module else {
-            continue;
-        };
-        let files = module_source_files(module);
-        let found = files.iter().any(|path| {
-            std::fs::read_to_string(path).is_ok_and(|src| defines_pub_symbol(&src, def.runtime_fn))
-        });
-        if !found {
-            undefined.push(format!(
-                "{k:?}: runtime_fn `{}` declared in {module:?} but no `pub` symbol defines it",
-                def.runtime_fn
-            ));
-        }
-    }
+    let undefined = runtime_agreement::undefined_symbols(&runtime_src_root());
     assert!(
         undefined.is_empty(),
         "kernels with an undefined runtime symbol in their declared module:\n{}",
         undefined.join("\n")
+    );
+}
+
+/// The build gate fails closed: a runtime tree missing the kernels' symbols is
+/// reported, and a tree that cannot be read proves nothing.
+#[test]
+fn the_build_gate_refuses_a_drifted_or_unreadable_runtime() {
+    let drifted = runtime_agreement::disagreements(&runtime_src_root().join("wasm"));
+    assert!(
+        drifted.as_ref().is_ok_and(|found| !found.is_empty()),
+        "a runtime tree without the kernel symbols must be refused: {drifted:?}"
+    );
+    let unreadable = runtime_agreement::disagreements(&runtime_src_root().join("no-such-dir"));
+    assert!(
+        unreadable.is_err(),
+        "an unreadable runtime tree must be refused: {unreadable:?}"
     );
 }
 
