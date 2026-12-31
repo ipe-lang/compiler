@@ -1267,12 +1267,18 @@ fn run_doc_lookup_with_fuzzy(
 /// The error for a query that named no entry: [`CliError::DocNotFound`] with the entries of any
 /// kind that rank closest to it.
 ///
+/// A query that is the exact key of several entries is ambiguity
+/// ([`shared_miss`]), never a name no entry has.
+///
 /// A shipped lint rule's spelling ([`TermShape::LintRule`]) ranks like any
 /// other query; its headline, not a listed entry, names the pages that
 /// describe the rule ([`crate::doc_search::MissShape::LintRule`]).
 ///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliError {
+    if let Some(owners) = crate::doc_search::shared_exact(bundle.all_entries(), query) {
+        return shared_miss(query.text(), owners, format);
+    }
     miss_error(
         query.text(),
         &crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), query),
@@ -1445,21 +1451,27 @@ fn shared_key_error(
                 .ok()
         })
         .collect();
-    let closeness = if entries.is_empty() {
+    Ok(shared_miss(key, entries, format))
+}
+
+/// The miss for `shown` as a key its `owners` share: nothing is missing, and
+/// exactly the owners are listed, uncapped.
+fn shared_miss(shown: &str, owners: Vec<&DocEntry>, format: OutputFormat) -> CliError {
+    let closeness = if owners.is_empty() {
         Closeness::Nothing
     } else {
         Closeness::Match
     };
     let ranked = Ranked {
-        entries,
+        entries: owners,
         closeness,
         truncated: false,
     };
-    let mut miss = new_miss(key, &ranked);
+    let mut miss = new_miss(shown, &ranked);
     if !miss.hits.is_empty() {
         miss.shape = crate::doc_search::MissShape::Shared;
     }
-    Ok(report_miss(miss, format))
+    report_miss(miss, format)
 }
 
 /// Render the one row a key named: a module member through its module's doc,
@@ -9810,6 +9822,30 @@ mod tests {
             miss_error("pipelin", &ranked, OutputFormat::Plain),
             CliError::DiagnosticJsonEmitted
         ));
+    }
+
+    /// A key two entries of different kinds share is ambiguity listing both,
+    /// never a name no entry has.
+    #[test]
+    fn a_key_shared_across_kinds_is_ambiguous_not_missing() {
+        use crate::doc_bundle::{DocBundle, DocKind};
+        let mut bundle = DocBundle::empty();
+        for kind in [DocKind::Guide, DocKind::Topic] {
+            bundle
+                .insert(kind, "twin".to_owned(), "Twin".to_owned(), "")
+                .expect("distinct kinds");
+        }
+        let query = DocQuery::parse("twin").expect("a valid query");
+        let err = doc_miss(&query, &bundle, OutputFormat::Human);
+        assert!(
+            matches!(err, CliError::DocNotFound { .. }),
+            "the typed doc miss: {err:?}"
+        );
+        let CliError::DocNotFound { miss } = err else {
+            return;
+        };
+        assert_eq!(miss.shape, crate::doc_search::MissShape::Shared);
+        assert_eq!(miss.hits.len(), 2);
     }
 
     /// A shipped lint rule's spelling misses with exactly the ranking's own

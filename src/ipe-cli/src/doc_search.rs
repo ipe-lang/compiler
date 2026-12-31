@@ -366,12 +366,31 @@ pub fn unique_exact<'a, I>(entries: I, query: &DocQuery) -> Option<&'a DocEntry>
 where
     I: IntoIterator<Item = &'a DocEntry>,
 {
-    let mut hits = entries
-        .into_iter()
-        .take(MAX_CANDIDATES)
-        .filter(|entry| fold(field(&entry.key)) == query.folded());
+    let mut hits = exact_key_hits(entries, query);
     let first = hits.next()?;
     hits.next().is_none().then_some(first)
+}
+
+/// Every entry whose key equals `query`, when two or more do: the key is
+/// ambiguous, not missing. Bounded as [`unique_exact`] is.
+#[must_use]
+pub fn shared_exact<'a, I>(entries: I, query: &DocQuery) -> Option<Vec<&'a DocEntry>>
+where
+    I: IntoIterator<Item = &'a DocEntry>,
+{
+    let owners: Vec<&DocEntry> = exact_key_hits(entries, query).collect();
+    (owners.len() > 1).then_some(owners)
+}
+
+/// The entries whose key equals `query` case-insensitively.
+fn exact_key_hits<'a, I>(entries: I, query: &DocQuery) -> impl Iterator<Item = &'a DocEntry>
+where
+    I: IntoIterator<Item = &'a DocEntry>,
+{
+    entries
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .filter(move |entry| fold(field(&entry.key)) == query.folded())
 }
 
 /// The best tier `entry` matches `query` in, with its secondary order.
