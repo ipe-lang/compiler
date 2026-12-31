@@ -4050,10 +4050,15 @@ mod text_role_tests {
         let Html::HElement(tag, attrs, kids) = h else {
             return true;
         };
-        matches!(
-            admit_rendered_in(ParseContext::Data, tag, attrs, kids),
-            Ok(RenderedElement::Element(ElementBody::Markup))
-        ) && kids.iter().all(all_admitted)
+        let admitted = match admit_rendered_in(ParseContext::Data, tag, attrs, kids) {
+            Ok(RenderedElement::Element(ElementBody::Markup)) => true,
+            // The one raw-text element a layout may hold is the shell's own sheet.
+            Ok(RenderedElement::Element(ElementBody::Style)) => {
+                matches!(kids.as_slice(), [Html::HRaw(css)] if css == UI_CSS)
+            }
+            _ => false,
+        };
+        admitted && kids.iter().all(all_admitted)
     }
 
     /// Every tag the safe surface renders a node with is admitted as markup by
