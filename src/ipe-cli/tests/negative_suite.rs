@@ -6838,3 +6838,43 @@ fn codomain_parameter_bound_to_a_function() {
     let accepted = program("String", "(\\s -> s)", "f \"a\"");
     assert_compiles("codomain_param_value", &accepted);
 }
+
+/// The same union built with no annotation naming the instantiation is refused:
+/// a `let`-bound lambda is monomorphic, so the constructor inside it carries the
+/// function type, and a generic wrapper is refused at the reference that binds
+/// its variable to a function.
+#[test]
+fn codomain_parameter_bound_to_a_function_through_a_wrapper() {
+    // The value is matched inside `main`, so no signature names the union's
+    // instantiation.
+    let program = |wrapper: &str, bind: &str, make: &str, apply: &str| {
+        format!(
+            "module Main exposing (main)\n\
+             \n\
+             import Ipe.Io as Io\n\
+             \n\
+             type Parser a\n\
+             \x20   = Parser (String -> a)\n\
+             \n\
+             {wrapper}\
+             main =\n\
+             {bind}\
+             \x20   case wrap {make} of\n\
+             \x20       Parser f ->\n\
+             \x20           Io.println ({apply})\n"
+        )
+    };
+    let local = "    let\n        wrap =\n            \\f -> Parser f\n    in\n";
+    let annotated = "wrap : (String -> a) -> Parser a\nwrap f =\n    Parser f\n\n\n";
+    let inferred = "wrap f =\n    Parser f\n\n\n";
+    for (name, wrapper, bind) in [
+        ("codomain_fn_local_lambda", "", local),
+        ("codomain_fn_annotated_wrapper", annotated, ""),
+        ("codomain_fn_inferred_wrapper", inferred, ""),
+    ] {
+        let refused = program(wrapper, bind, "(\\s -> \\t -> s ++ t)", "f \"a\" \"b\"");
+        assert_rejected(name, &refused, "IPE-L0107");
+    }
+    let accepted = program(annotated, "", "(\\s -> s)", "f \"a\"");
+    assert_compiles("codomain_value_wrapper", &accepted);
+}
