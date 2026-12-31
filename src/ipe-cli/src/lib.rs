@@ -169,6 +169,19 @@ const _: () = assert!(
     "the compiler's show leaves and escapes must match the runtime's"
 );
 
+// The compiler admits a leaf into a serialised Model exactly when the runtime
+// lists its type as serde, and the runtime pins each listed type to both traits:
+// a drift breaks this crate's build instead of reaching an emitted `cargo` E0277.
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the serde leaf list drifts from the runtime's, the serde SEAL [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    names_eq(
+        &ipe_ir::SERDE_LEAF_NAMES,
+        &ipe_runtime_rust::stringify::SERDE_RUNTIME_TYPES,
+    ),
+    "the compiler's serde leaves must match the runtime's serde types"
+);
+
 /// Ordered element-wise equality of the two literal escape tables.
 const fn escapes_eq(syntax: &[(char, char)], runtime: &[(char, char)]) -> bool {
     let (mut left, mut right) = (syntax, runtime);

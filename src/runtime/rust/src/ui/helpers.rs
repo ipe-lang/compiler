@@ -1461,7 +1461,7 @@ pub fn ui_paragraph_<M: Clone>(attrs: Vec<Attribute<M>>, children: Vec<Element<M
 #[cfg(any(feature = "web", feature = "wasm-client"))]
 pub fn ui_on_submit_<M, T, F>(f: F) -> Attribute<M>
 where
-    T: serde::de::DeserializeOwned,
+    T: crate::basics::FormTarget,
     F: Fn(T) -> M + Send + Sync + 'static,
 {
     Attribute::AttrEvent(HtmlAttribute::EventAttr(Event::OnForm(

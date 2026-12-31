@@ -961,6 +961,22 @@ pub(super) fn is_process_run_in_pty_cfg_canon_shape(
 
 // ── The folds read backwards ────────────────────────────────────────────────
 
+/// Every runtime struct [`nominal_record_fields`] reads back.
+pub(super) const FOLDED_STRUCTS: [IrType; 12] = [
+    IrType::HttpRequest,
+    IrType::ServerResponse,
+    IrType::ProcessRunWithCfg,
+    IrType::ProcessRunInPtyCfg,
+    IrType::CacheCfg,
+    IrType::CacheStats,
+    IrType::CsvDoc,
+    IrType::WebSocketClientCfg,
+    IrType::EmailMessage,
+    IrType::EmailAttachment,
+    IrType::EmailSesConfig,
+    IrType::EmailSmtpConfig,
+];
+
 /// The fields of the runtime struct `ty` names, for a record shape lowering folds to one.
 ///
 /// Each fold above replaces a record with its nominal [`IrType`]; a walk that
@@ -1105,6 +1121,18 @@ mod nominal_record_fields_tests {
                 .collect();
             names.sort_unstable();
             assert_eq!(names, want, "{ty:?}");
+        }
+    }
+
+    /// The struct list the template refusal walks holds every folded struct, each readable.
+    #[test]
+    fn folded_struct_list_reads_back() {
+        let mut interner = Interner::new();
+        interner
+            .intern("RedirectPolicy")
+            .expect("intern RedirectPolicy");
+        for ty in super::FOLDED_STRUCTS {
+            assert!(nominal_record_fields(&ty, &interner).is_some(), "{ty:?}");
         }
     }
 

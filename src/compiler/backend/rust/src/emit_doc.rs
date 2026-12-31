@@ -1417,7 +1417,7 @@ fn build_record(
     child: u16,
     generics: GenericScope,
 ) -> DResult<Doc> {
-    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty)?;
+    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty, generics)?;
     let mut field_docs = Vec::with_capacity(fields.len() + usize::from(is_server_response));
     for (sym, value) in fields {
         let field_ident = ctx.emit_member_ident(*sym)?;

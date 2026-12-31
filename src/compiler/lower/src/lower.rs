@@ -686,6 +686,18 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
         .collect()
 }
 
+/// What a reference's solved type instantiates one callee generic with.
+#[derive(Default)]
+struct GenericSites {
+    /// Every type the generic takes.
+    types: Vec<IrType>,
+    /// The first runtime struct met by a generic record template or row variable of the callee.
+    ///
+    /// The emitted generic takes a synthesised struct (or its field witnesses),
+    /// never a runtime struct, so such a reference cannot build.
+    folded: Option<IrType>,
+}
+
 /// Collect into `out` every type the generic `target` of `sig` is instantiated with at `site`.
 ///
 /// Walks `sig` alongside `site` through the shapes they share. A function pairs
@@ -702,13 +714,16 @@ fn generic_instances(
     sig: &IrType,
     target: Symbol,
     site: &IrType,
-    out: &mut Vec<IrType>,
+    out: &mut GenericSites,
 ) -> bool {
     if !ir_type_mentions_generic(sig, target) {
         return true;
     }
     if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
-        out.push(site.clone());
+        if matches!(sig, IrType::RowGeneric(_)) && nominal_record_fields(site, interner).is_some() {
+            out.folded.get_or_insert_with(|| site.clone());
+        }
+        out.types.push(site.clone());
         return true;
     }
     match (sig, site) {
@@ -717,6 +732,7 @@ fn generic_instances(
                 .is_some_and(|cb| generic_instances(interner, ca, target, cb, out))
         }),
         (IrType::Record(a), _) => nominal_record_fields(site, interner).is_some_and(|fields| {
+            out.folded.get_or_insert_with(|| site.clone());
             a.len() == fields.len()
                 && a.iter().all(|(field, ca)| {
                     let name = interner.resolve(*field);
@@ -746,6 +762,99 @@ fn generic_instances(
             pairs.all(|(ca, cb)| generic_instances(interner, ca, target, cb, out))
         }),
     }
+}
+
+/// A union's generic record field whose names and concrete field types a runtime struct has.
+struct FoldedCtorTemplate<'a> {
+    union: &'a EnumDef,
+    /// The record field type, naming the union's type parameters.
+    record: &'a IrType,
+    /// The runtime struct the record becomes at some instance.
+    folded: IrType,
+}
+
+/// Every node of `ty`: itself, its record fields and its positional children.
+fn ir_type_nodes(ty: &IrType) -> Vec<&IrType> {
+    let mut pending = vec![ty];
+    let mut nodes = Vec::new();
+    while let Some(node) = pending.pop() {
+        nodes.push(node);
+        if let IrType::Record(fields) = node {
+            pending.extend(fields.values());
+        } else if let Some(pairs) = ipe_ir::paired_children(node, node) {
+            pending.extend(pairs.map(|(child, _)| child));
+        }
+    }
+    nodes
+}
+
+/// The generic record fields of `types_ir` that a runtime struct can instantiate.
+fn folded_ctor_templates<'a>(
+    interner: &Interner,
+    types_ir: &'a [TypeDef],
+) -> Vec<FoldedCtorTemplate<'a>> {
+    let mut templates = Vec::new();
+    for TypeDef::Enum(union) in types_ir {
+        let generic = |ty: &IrType| {
+            union
+                .type_params
+                .iter()
+                .any(|param| ir_type_mentions_generic(ty, *param))
+        };
+        for field in union.variants.iter().flat_map(|variant| &variant.fields) {
+            for record in ir_type_nodes(field) {
+                let IrType::Record(fields) = record else {
+                    continue;
+                };
+                if !generic(record) {
+                    continue;
+                }
+                for folded in record_shapes::FOLDED_STRUCTS {
+                    let matches = nominal_record_fields(&folded, interner).is_some_and(|nominal| {
+                        nominal.len() == fields.len()
+                            && fields.iter().all(|(name, ty)| {
+                                let name = interner.resolve(*name);
+                                nominal.iter().any(|(n, nominal_ty)| {
+                                    Some(*n) == name && (generic(ty) || ty == nominal_ty)
+                                })
+                            })
+                    });
+                    if matches {
+                        templates.push(FoldedCtorTemplate {
+                            union,
+                            record,
+                            folded,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    templates
+}
+
+/// The union and runtime struct of the first template that some union instance in `ty` folds.
+fn folded_ctor_instance<'a>(
+    interner: &Interner,
+    templates: &'a [FoldedCtorTemplate<'_>],
+    ty: &IrType,
+) -> Option<(Symbol, &'a IrType)> {
+    ir_type_nodes(ty).into_iter().find_map(|node| {
+        let IrType::Enum { home, name, args } = node else {
+            return None;
+        };
+        templates
+            .iter()
+            .filter(|t| t.union.home == *home && t.union.name == *name)
+            .find(|t| {
+                t.union.type_params.iter().zip(args).all(|(param, arg)| {
+                    let mut sites = GenericSites::default();
+                    generic_instances(interner, t.record, *param, &t.folded, &mut sites)
+                        && sites.types.iter().all(|taken| taken == arg)
+                })
+            })
+            .map(|t| (*name, &t.folded))
+    })
 }
 
 /// The arguments and result of `ty`, if it is a function of at least one argument on any carrier.
@@ -919,7 +1028,7 @@ fn reject_user_decoder_function_release(
                 )))
                 .collect();
             for target in released {
-                let mut found: Vec<IrType> = Vec::new();
+                let mut found = GenericSites::default();
                 for (sig, site) in &slots {
                     if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site
                         && !generic_instances(interner, sig, target, site, &mut found)
@@ -933,13 +1042,13 @@ fn reject_user_decoder_function_release(
                         ));
                     }
                 }
-                let releases_fn = found.iter().any(|ty| {
+                let releases_fn = found.types.iter().any(|ty| {
                     matches!(
                         ty,
                         IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
                     )
                 });
-                if found.is_empty() || releases_fn {
+                if found.types.is_empty() || releases_fn {
                     return Err((
                         caller.id,
                         unsupported(instance.span, Feature::DecoderFunctionPayload),
@@ -5741,6 +5850,10 @@ fn propagate_call_site_bounds(
                         if !(gbound.has_sync() || gbound.has_send() || gbound.has_static()) {
                             continue;
                         }
+                        // This walk over-approximates which caller generic
+                        // reaches the callee's, so it forwards only the bounds
+                        // every emitted type holds.
+                        let obligation = gbound.auto_traits();
                         // A callee generic riding this position only behind a
                         // function arrow or an opaque carrier (`Bool -> msg`)
                         // is instantiated by the mirrored slot of the argument's
@@ -5758,9 +5871,9 @@ fn propagate_call_site_bounds(
                                 })
                                 .unwrap_or_else(|| caller_tvars.clone());
                             for tv in obliged {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                             continue;
@@ -5774,9 +5887,9 @@ fn propagate_call_site_bounds(
                                 continue;
                             };
                             for tv in tvs {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(*tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                         }
@@ -5813,7 +5926,7 @@ fn propagate_call_site_bounds(
                     for tv in
                         instance_tvars(callee_param_tys, callee_ret, *g, instance, &caller_tvars)
                     {
-                        oblige_auto_traits(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
+                        oblige_propagated(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
                     }
                 }
             }
@@ -5847,9 +5960,9 @@ fn propagate_call_site_bounds(
                         continue;
                     }
                     for caller_tv in aligned_caller_tvars(sig_ret, *g, &caller_ret) {
-                        oblige_auto_traits(
+                        oblige_propagated(
                             add.entry(caller_tv).or_insert(BoundSet::UNBOUNDED),
-                            *gbound,
+                            gbound.auto_traits(),
                         );
                     }
                 }
@@ -5871,7 +5984,7 @@ fn propagate_call_site_bounds(
             for (tv, bounds) in slots {
                 if let Some(extra) = add.get(&tv) {
                     let before = *bounds;
-                    oblige_auto_traits(bounds, *extra);
+                    oblige_propagated(bounds, *extra);
                     if *bounds != before {
                         changed = true;
                     }
@@ -6113,17 +6226,23 @@ fn instance_tvars(
     out
 }
 
-/// Fold `from`'s auto-trait and lifetime bits (`Sync`/`Send`/`'static`) into `slot`.
-const fn oblige_auto_traits(slot: &mut BoundSet, from: BoundSet) {
-    if from.has_sync() {
-        *slot = slot.with_sync();
-    }
-    if from.has_send() {
-        *slot = slot.with_send();
-    }
-    if from.has_static() {
-        *slot = slot.with_static();
-    }
+/// The runtime-bridged enum `(module, name)` names, if any.
+fn runtime_bridged_enum(
+    interner: &Interner,
+    module: &[Symbol],
+    name: Symbol,
+) -> Option<ipe_ir::RuntimeBridgedEnum> {
+    let name = interner.resolve(name)?;
+    let home = module
+        .iter()
+        .map(|s| interner.resolve(*s))
+        .collect::<Option<Vec<&str>>>()?;
+    ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+}
+
+/// Fold the bounds of `from` a caller inherits ([`BoundSet::propagated`]) into `slot`.
+const fn oblige_propagated(slot: &mut BoundSet, from: BoundSet) {
+    *slot = slot.with_all_of(from.propagated());
 }
 
 /// The lowered type of a call argument, when the argument or the binder it names records one.
@@ -18325,6 +18444,7 @@ impl<'a> Lowerer<'a> {
             funcs.push(func);
         }
         self.reject_fn_in_generic_ctor_field()?;
+        self.reject_folded_ctor_template(&types_ir)?;
         // Externally-invoked roots besides `main` that dead-function elimination
         // must keep (see [`backend_invoked_roots`]).
         let export_roots = backend_invoked_roots(&funcs.iter(), self.interner);
@@ -19227,12 +19347,7 @@ impl<'a> Lowerer<'a> {
         module: &[Symbol],
         name: Symbol,
     ) -> Option<ipe_ir::RuntimeBridgedEnum> {
-        let name = self.interner.resolve(name)?;
-        let home = module
-            .iter()
-            .map(|s| self.interner.resolve(*s))
-            .collect::<Option<Vec<&str>>>()?;
-        ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+        runtime_bridged_enum(self.interner, module, name)
     }
 
     /// Is `u` a foreign opaque type declared by a driver-generated FFI
@@ -19274,18 +19389,11 @@ impl<'a> Lowerer<'a> {
                 .ir_type_from_ty_json(ty, lhs.span)
                 .map_err(|_| strict)?,
         };
-        match instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered) {
-            instance_bounds::Supply::Unmet { demand, leaf } => {
-                let operator = if matches!(op, BinOp::Neq) { "/=" } else { "==" };
-                Err(instance_bounds::callee_bound_unmet(
-                    span,
-                    operator.into(),
-                    demand,
-                    leaf,
-                ))
-            }
-            instance_bounds::Supply::Met | instance_bounds::Supply::Forwarded => Ok(()),
-        }
+        let operator =
+            || -> Box<str> { Box::from(if matches!(op, BinOp::Neq) { "/=" } else { "==" }) };
+        instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered)
+            .refusal(span, operator)
+            .map_or(Ok(()), Err)
     }
 
     /// The clone-classification context for this module.
@@ -24657,6 +24765,36 @@ impl<'a> Lowerer<'a> {
             })
     }
 
+    /// Refuse any solved type that instantiates a union's generic record field as a runtime struct.
+    ///
+    /// The field is emitted as a synthesised generic struct, while the same
+    /// field names and types lower to the runtime struct everywhere else, so the
+    /// two never unify in Rust.
+    fn reject_folded_ctor_template(
+        &self,
+        types_ir: &[TypeDef],
+    ) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+        let templates = folded_ctor_templates(self.interner, types_ir);
+        if templates.is_empty() {
+            return Ok(());
+        }
+        for ((home, span), ty) in &self.types.regions {
+            // A type that does not lower is no instance of a lowered union.
+            let Ok(lowered) = self.ir_type_from_ty(ty, *span) else {
+                continue;
+            };
+            if let Some((name, folded)) = folded_ctor_instance(self.interner, &templates, &lowered)
+            {
+                let union = self.interner.resolve(name).unwrap_or("type").into();
+                return Err((
+                    instance_bounds::generic_record_unmet(*span, union, self.interner, folded),
+                    home.clone(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The top-level `module.name`'s declared type as a generic-slot template:
     /// every free parameter `any` a variable of its own
     /// ([`free_wildcards_as_vars`]). `None` when no type is declared.
@@ -25276,8 +25414,9 @@ impl<'a> Lowerer<'a> {
                 // Thread the literal's solved record shape (field names AND
                 // types) so the backend disambiguates a field-name collision —
                 // two records with the same names but different field types
-                // resolve to their two distinct synthesised structs. Kept only
-                // when it solves to a concrete `IrType::Record`; a still-generic
+                // resolve to their two distinct synthesised structs, and a shape
+                // lowering folds to a runtime struct constructs that struct. A
+                // still-generic
                 // shape inside a polymorphic body is `None`, and the backend
                 // falls back to field-name resolution (which is unambiguous
                 // there, since a generic body shares one struct with every
@@ -25286,7 +25425,10 @@ impl<'a> Lowerer<'a> {
                 let ty = self
                     .region_ty(e.span)
                     .and_then(|ty| self.ir_type_from_ty(ty, e.span).ok())
-                    .filter(|ty| matches!(ty, IrType::Record(_)));
+                    .filter(|ty| {
+                        matches!(ty, IrType::Record(_))
+                            || nominal_record_fields(ty, self.interner).is_some()
+                    });
                 Ok(Expr::Record {
                     fields: lowered,
                     ty,
@@ -27895,32 +28037,27 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Refuse an `onSubmit` handler whose argument the runtime's form decoder
-    /// cannot build, so the program fails here rather than at `cargo build`
-    /// (the emitted `T: DeserializeOwned` bound) or at submit time.
+    /// cannot build ([`instance_bounds::form_payload`]), so the program fails
+    /// here rather than at `cargo build` (the emitted `T: FormTarget` bound)
+    /// or at submit time.
     ///
-    /// A form posts named text values, so the decodable arguments are `()`,
-    /// an open argument the handler ignores, a `Dict String String` of every
-    /// submitted name and value, and a record whose every field is
-    /// a text-parsed scalar (`String`, `Int`, `Float`, `Bool`, `Char`, a custom
-    /// type of payload-free constructors) or a `Maybe` of one. A function's own
-    /// type parameter (a polymorphic pass-through) is left to its
+    /// A function's own type parameter is obliged instead: its emitted generic
+    /// carries the bound, and every reference to the function is judged at its
     /// instantiation. [IPE-L0167]
     fn check_form_decodable(&self, callee: &Callee, param: &Ty, span: Span) -> DResult<()> {
-        let refused = match self.ir_type_from_ty_json(param, span)? {
-            IrType::Unit | IrType::Json | IrType::Generic(_) => return Ok(()),
-            IrType::Dict(key, value)
-                if matches!((key.as_ref(), value.as_ref()), (IrType::Str, IrType::Str)) =>
-            {
-                return Ok(());
-            }
-            IrType::Record(fields) => {
-                match fields.iter().find(|(_, ty)| !self.is_form_field_type(ty)) {
-                    None => return Ok(()),
-                    Some((name, _)) => Some(Box::<str>::from(self.resolve(*name)?)),
-                }
-            }
-            _ => None,
+        let lowered = self.ir_type_from_ty_json(param, span)?;
+        if let IrType::Generic(tv) = lowered {
+            let mut recorded = self.recorded_bounds.borrow_mut();
+            let slot = recorded.entry(tv).or_insert(BoundSet::UNBOUNDED);
+            *slot = slot.with_form_target();
+            return Ok(());
+        }
+        let Err(field) = instance_bounds::form_payload(self.clone_env(), &lowered) else {
+            return Ok(());
         };
+        let field = field
+            .map(|name| self.resolve(name).map(Box::<str>::from))
+            .transpose()?;
         let call = match callee {
             Callee::Kernel(k) => {
                 let d = k.decl();
@@ -27928,48 +28065,7 @@ impl<'a> Lowerer<'a> {
             }
             _ => Box::from("onSubmit"),
         };
-        Err(Diagnostic::Lower {
-            span,
-            msg: LowerError::UndecodableFormHandler {
-                call,
-                field: refused,
-            },
-        })
-    }
-
-    /// Whether a record field of type `ty` decodes from one submitted form
-    /// value: a text-parsed scalar, or a `Maybe` of one (absent or empty is
-    /// `Nothing`).
-    fn is_form_field_type(&self, ty: &IrType) -> bool {
-        match ty {
-            IrType::Maybe(inner) => self.is_form_scalar(inner),
-            other => self.is_form_scalar(other),
-        }
-    }
-
-    /// A scalar the form decoder parses from one text value. A custom type
-    /// qualifies when it is an app enum whose every constructor is
-    /// payload-free (a `<select>`): the text names the constructor. A
-    /// runtime-defined type, an opaque `Rust.*` handle, a parameterised type,
-    /// or a constructor with a payload has no one-text-value spelling.
-    fn is_form_scalar(&self, ty: &IrType) -> bool {
-        match ty {
-            IrType::Str | IrType::Int | IrType::Float | IrType::Bool | IrType::Char => true,
-            IrType::Enum { home, name, args } => {
-                let key = (home.clone(), *name);
-                args.is_empty()
-                    && self.runtime_bridged_enum(&home.0, *name).is_none()
-                    && (!self.is_foreign_interface_home(&home.0)
-                        || self.transparent_ffi_unions.contains(&key))
-                    && self.enum_variants.get(&key).is_some_and(|ctors| {
-                        !ctors.is_empty()
-                            && ctors
-                                .iter()
-                                .all(|ctor| self.ctor_arity.get(&(home.clone(), *ctor)) == Some(&0))
-                    })
-            }
-            _ => false,
-        }
+        Err(instance_bounds::undecodable_form(span, call, field))
     }
 
     /// Re-carrier a function value being STORED under a data constructor — a
@@ -30367,10 +30463,10 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             for bound in instance_bounds::Bound::of_runtime(demanded) {
-                if let instance_bounds::Supply::Unmet { demand, leaf } =
-                    instance_bounds::bound_met_by(env, bound, &lowered)
+                if let Some(refusal) = instance_bounds::bound_met_by(env, bound, &lowered)
+                    .refusal(span, || app_entry_name(kernel))
                 {
-                    return Err(refuse(demand, leaf));
+                    return Err(refusal);
                 }
             }
         }
@@ -30812,12 +30908,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Fold the def's recorded auto-trait obligations into its generic bounds.
+    /// Fold the def's recorded obligations into its generic bounds.
     fn apply_recorded_bounds(&self, type_params: &mut [(Symbol, BoundSet)]) {
         let recorded = self.recorded_bounds.take();
         for (tv, bounds) in type_params.iter_mut() {
             if let Some(obliged) = recorded.get(tv) {
-                oblige_auto_traits(bounds, *obliged);
+                oblige_propagated(bounds, *obliged);
             }
         }
     }
