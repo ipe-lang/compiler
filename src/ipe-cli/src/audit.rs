@@ -65,7 +65,9 @@ use crate::index::Sha256Hex;
 use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::HeldDir;
 use crate::project::{ModuleSources, PackageSnapshot, ProjectManifest};
-use crate::project_root::{EntrySet, Located, NonEmpty, entry_set};
+use crate::project_root::{
+    EntrySet, Located, NonEmpty, ProjectRoot, RootArg, SourceDir, entry_set,
+};
 use crate::published_version::PublishedVersion;
 use crate::publisher::{BlessedPublisher, BlessingRefusal, SelfDeclaredPublisher};
 use crate::remote_ingest::{
@@ -73,6 +75,7 @@ use crate::remote_ingest::{
     TOOL_QUERY_LIMITS, run_local,
 };
 use crate::scratch::ScratchDir;
+use crate::source_snapshot::{Limits, SourceOrigin, SourceSnapshot};
 use crate::text;
 use posture::GatePosture;
 use waivers::PackageReach;
@@ -1690,30 +1693,45 @@ fn consent_every_program(
 /// [`crate::infer_package_capabilities`] rather than a second derivation that
 /// could disagree with the audit's answer.
 ///
+/// The package is read through [`SourceSnapshot`], the reader every build
+/// compiles from, so a package with dependencies discloses the capabilities of
+/// what its build compiles.
+///
 /// Fail-closed identically to the audit: a program whose entry cannot be read
 /// or parsed is a hard rejection ([`Check::Capability`]), never a permissive
 /// default; a library that builds no program discloses an honest
 /// [`ControlModelDisclosure::NotApplicable`] ("library").
 ///
 /// This does NOT build the package (no emit): the disclosure needs only the
-/// manifest (for the capability union) and each program's entry source (for
-/// the control models), so `ipe doc` stays a read-only documentation surface.
+/// manifest, the modules' text and each program's entry source, so `ipe doc`
+/// stays a read-only documentation surface.
 ///
 /// # Errors
-/// [`CliError`] when the manifest cannot be located or parsed, the capability
-/// inference fails, the entry source cannot be read or parsed (fail-closed), or
-/// the package builds nothing ([`CliError::NoDefaultEntry`]).
+/// Every refusal of [`ProjectRoot::resolve`] and [`SourceSnapshot::read`];
+/// [`CliError`] when the capability inference fails, the entry source cannot be
+/// parsed (fail-closed), or the package builds nothing
+/// ([`CliError::NoDefaultEntry`]).
 pub(crate) fn disclose_package(path: &Path) -> Result<Disclosure, CliError> {
-    // A working-tree reader, not a capture: `ipe doc` certifies nothing, and a
-    // capture would walk the build output under the project root. The modules
-    // are read once and both derivations judge that one read.
-    let manifest_path = locate_manifest(path)?;
-    let manifest = crate::project::parse_manifest(&manifest_path)?;
-    let (sources, entries, deps) = crate::driver::read_package_modules(&manifest)?;
-    let source_set =
-        crate::driver::PackageSourceSet::assemble(sources.clone(), entries, Some(&manifest), deps)?;
-    let inferred = crate::driver::infer_package_capabilities_of(&source_set)?;
-    derive_disclosure(&manifest, &sources, inferred)
+    // Not a capture: `ipe doc` certifies nothing, and a capture would walk the
+    // build output under the project root. Both derivations judge one read.
+    let root = ProjectRoot::resolve(RootArg::at(path))?;
+    let snapshot = SourceSnapshot::read(&root, Limits::DEFAULT)?;
+    let inferred = crate::driver::infer_package_capabilities_of(
+        &crate::driver::PackageSourceSet::from_build_snapshot(&snapshot),
+    )?;
+    // Only a `src/` module of the project itself can be a program's entry.
+    let own: ModuleSources = snapshot
+        .modules()
+        .iter()
+        .filter(|(_, held)| matches!(held.origin(), SourceOrigin::Own(SourceDir::Src)))
+        .map(|(module, held)| {
+            (
+                module.clone(),
+                (held.path().to_path_buf(), held.text().to_owned()),
+            )
+        })
+        .collect();
+    derive_disclosure(root.manifest(), &own, inferred)
 }
 
 /// Render the disclosure as a human-readable frame — the control model and the
