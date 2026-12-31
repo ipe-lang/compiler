@@ -1,7 +1,11 @@
 //! Stdlib doc examples are valid Ipê: a negative literal passed as an argument
-//! is parenthesised, since `f -1` parses as `f - 1`.
+//! is parenthesised, since `f -1` parses as `f - 1`, and a `-->` result claim
+//! states a value, never a type.
+
+use std::collections::BTreeSet;
 
 use ipe_docs::stdlib_docs::served_doc_texts;
+use ipe_kernels::BUILTIN_TYPES;
 use ipe_stdlib::{COMPILED_STD_MODULES, DOC_ONLY_MODULES, KERNEL_DOC_SOURCES, MODULES};
 
 /// Words after which a `-1` opens an expression.
@@ -52,6 +56,111 @@ fn glued_negative_argument(line: &str) -> bool {
     })
 }
 
+/// Every stdlib source that serves a doc page, by name.
+fn stdlib_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    MODULES
+        .iter()
+        .map(|m| (m.name, m.source))
+        .chain(COMPILED_STD_MODULES.iter().map(|m| (m.dotted, m.source)))
+        .chain(DOC_ONLY_MODULES.iter().map(|m| (m.dotted, m.source)))
+        .chain(KERNEL_DOC_SOURCES.iter().map(|k| (k.qualifier, k.source)))
+}
+
+/// The type names a claim is judged against.
+struct TypeNames {
+    /// Heads that take arguments, so no value is spelled with them.
+    applied: BTreeSet<&'static str>,
+    /// Heads that stand alone.
+    nullary: BTreeSet<&'static str>,
+}
+
+impl TypeNames {
+    /// The builtin heads and the parameterised stdlib type aliases.
+    fn of_stdlib() -> Self {
+        let mut names = Self {
+            applied: BTreeSet::new(),
+            nullary: BTreeSet::new(),
+        };
+        for row in BUILTIN_TYPES {
+            if row.fixed_arity() == Some(0) {
+                names.nullary.insert(row.name());
+            } else {
+                names.applied.insert(row.name());
+            }
+        }
+        for (_, source) in stdlib_sources() {
+            for line in source.lines() {
+                let mut words = line.split_whitespace();
+                if words.next() == Some("type")
+                    && words.next() == Some("alias")
+                    && let Some(name) = words.next()
+                    && words.next().is_some_and(|word| word != "=")
+                {
+                    names.applied.insert(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Whether the text after a `-->` on `line` is a type: a function arrow
+    /// outside a lambda, an applied type head, or a bare type name.
+    fn claims_a_type(&self, line: &str) -> bool {
+        let code = without_strings(line);
+        let Some((_, result)) = code.split_once("-->") else {
+            return false;
+        };
+        let result = result.trim();
+        let head: String = result
+            .trim_start_matches(['(', ' '])
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        (result.contains(" -> ") && !result.contains('\\'))
+            || self.applied.contains(head.as_str())
+            || self.nullary.contains(result)
+    }
+}
+
+#[test]
+fn type_claims_are_recognised() {
+    let types = TypeNames::of_stdlib();
+    for bad in [
+        "succeed 1 --> Task Error Int",
+        "attempt f t --> Cmd (Result Error Int)",
+        r"(\e -> fail e) --> Error -> Task Error a",
+        "linearBackoff 3 d --> RetryPolicy Error",
+        "length [] --> Int",
+    ] {
+        assert!(types.claims_a_type(bad), "{bad}");
+    }
+    for good in [
+        "succeed 1 --> Ok 1",
+        "batch [] --> Cmd.none",
+        r"f --> \a -> a",
+        r#"show g --> "Int -> Int""#,
+        "head [] --> Nothing",
+    ] {
+        assert!(!types.claims_a_type(good), "{good}");
+    }
+}
+
+#[test]
+fn no_stdlib_example_claims_a_type() {
+    let types = TypeNames::of_stdlib();
+    let mut failures = Vec::new();
+    for (name, source) in stdlib_sources() {
+        for (_, doc) in served_doc_texts(source) {
+            for (at, line) in doc.body.lines().enumerate() {
+                if types.claims_a_type(line) {
+                    failures.push(format!("{name}:{}: {}", doc.line + at, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn glued_negative_arguments_are_recognised() {
     for bad in [
@@ -75,15 +184,9 @@ fn glued_negative_arguments_are_recognised() {
 
 #[test]
 fn no_stdlib_example_passes_a_bare_negative_literal() {
-    let sources = MODULES
-        .iter()
-        .map(|m| (m.name, m.source))
-        .chain(COMPILED_STD_MODULES.iter().map(|m| (m.dotted, m.source)))
-        .chain(DOC_ONLY_MODULES.iter().map(|m| (m.dotted, m.source)))
-        .chain(KERNEL_DOC_SOURCES.iter().map(|k| (k.qualifier, k.source)));
     let mut claims = 0usize;
     let mut failures = Vec::new();
-    for (name, source) in sources {
+    for (name, source) in stdlib_sources() {
         for (_, doc) in served_doc_texts(source) {
             let mut fenced = false;
             for (at, line) in doc.body.lines().enumerate() {
