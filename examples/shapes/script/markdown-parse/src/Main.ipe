@@ -12,7 +12,7 @@ import Ipe.Task as Task
 --   • `parseBlocks` returns a typed `List Block` — headers, paragraphs, lists, and
 --     code are DISTINCT variants, so a consumer matches on structure, not on
 --     re-scanning the raw text.
---   • The full `render` produces an `Ipe.Ui` element tree (for a Web/WebView app);
+--   • The full `render` produces an `Ipe.Ui` element tree (for a Web app);
 --     the parser is public so a script can walk the structure directly.
 --   • The parser never emits raw HTML — link/image URLs are sanitised at the sink,
 --     so untrusted markdown is safe to render without an extra pass.

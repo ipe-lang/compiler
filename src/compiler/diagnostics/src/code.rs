@@ -580,8 +580,8 @@ code! {
     IPE_L0117 = "IPE-L0117", "Float is not a valid Set element or Dict key on the Rust backend", "IPE-L0117";
     /// an app-entry cfg must be an inline record literal, not a let-bound variable
     IPE_L0119 = "IPE-L0119", "app entry cfg must be an inline record literal", "IPE-L0119";
-    /// a Web/Terminal/WebView app Model is not admissible for that app shape's
-    /// runtime bound (Web needs serde+Clone+PartialEq; Terminal/WebView need Clone)
+    /// a Web/Tui/Cli app Model is not admissible for that app shape's
+    /// runtime bound (Web needs serde+Clone+PartialEq; Tui/Cli/`web desktop` need Clone)
     IPE_L0120 = "IPE-L0120", "app Model is not admissible for this app shape", "IPE-L0120";
     /// a `Json.Decode` / `Config` / `Db.Decode` `succeed` constructor takes more
     /// fields than a decoder pipeline does
@@ -599,7 +599,7 @@ code! {
     /// Model. Emitted as a **warning** (`applyRoute` silently no-ops the same
     /// shape, so this compiles) to flag the likely mis-named routed-page field.
     IPE_L0124 = "IPE-L0124", "`Web.tea` routes list is non-empty but Model has no `page` field", "IPE-L0124";
-    /// inadmissible Msg type in a Web/Terminal/WebView app.
+    /// inadmissible Msg type in a Web/Tui/Cli app.
     ///
     /// The Msg type's Rust rendering would not satisfy the runtime's
     /// `Clone + Send + Sync + Debug + 'static` bound — converts a
@@ -619,8 +619,8 @@ code! {
     IPE_L0130 = "IPE-L0130", "a foreign opaque FFI handle is used more than once", "IPE-L0130";
     /// a row-polymorphic record annotation `{ r | f : T }` reached the backend
     IPE_L0131 = "IPE-L0131", "a row-polymorphic record annotation is not yet emittable", "IPE-L0131";
-    /// `Ui.cells` (a terminal-only raw cell grid) is used in the Web/WebView shape
-    IPE_L0132 = "IPE-L0132", "Ui.cells is terminal-only and not available in the Web/WebView shape", "IPE-L0132";
+    /// `Ui.cells` (a terminal-only raw cell grid) is used in the Web shape
+    IPE_L0132 = "IPE-L0132", "Ui.cells is terminal-only and not available in the Web shape", "IPE-L0132";
     /// an equality/ordering collection op over a function-carrying element.
     ///
     /// `List.member`/`sort`/`unique`/… need `==`/`Ord` on the element; a stored
@@ -673,9 +673,9 @@ code! {
     /// directly with their accessor and value
     IPE_L0146 = "IPE-L0146", "a Store accessor query/spec builder was applied point-free", "IPE-L0146";
     /// `CustomElement.node` (a server-driven custom element) is used outside a
-    /// Web/WebView shape — its up-event handler rides the seal codec, present
+    /// Web shape — its up-event handler rides the seal codec, present
     /// only in a browser build, so it has no transport under `Terminal` / `Program`
-    IPE_L0147 = "IPE-L0147", "`CustomElement.node` is browser-only and cannot be used outside a Web/WebView shape", "IPE-L0147";
+    IPE_L0147 = "IPE-L0147", "`CustomElement.node` is browser-only and cannot be used outside a Web shape", "IPE-L0147";
     /// a `Js.send`/`Js.subscribe` port value crossed the Ipê↔JS seam with a
     /// non-seal-legal type (a `Secret`/reserved-sink, an untyped `Value`, a
     /// function, or another non-plain value)
@@ -790,8 +790,6 @@ code! {
     IPE_S0002 = "IPE-S0002", "a web capability is reached without the app's grant", "IPE-S0002";
     /// a program crosses into native `Rust.` code the app has not granted
     IPE_S0003 = "IPE-S0003", "native Rust code is crossed without the app's grant", "IPE-S0003";
-    /// the program's control model is not covered by the declared `acceptsControl` set
-    IPE_S0004 = "IPE-S0004", "the control model is not covered by acceptsControl", "IPE-S0004";
 
     // -----------------------------------------------------------------------
     // Environment (IPE-E####)
@@ -863,7 +861,13 @@ code! {
 /// No live code may take one again: a log, issue or page that cites a retired
 /// code keeps its one meaning, and `ipe doc` reports it as no code rather than
 /// a page about something else.
-pub const RETIRED_CODES: &[&str] = &["IPE-L0118", "IPE-L0133", "IPE-N0037", "IPE-P0023"];
+pub const RETIRED_CODES: &[&str] = &[
+    "IPE-L0118",
+    "IPE-L0133",
+    "IPE-N0037",
+    "IPE-P0023",
+    "IPE-S0004",
+];
 
 /// Whether two wire strings are byte-equal, usable in a `const` context.
 const fn wire_eq(a: &str, b: &str) -> bool {

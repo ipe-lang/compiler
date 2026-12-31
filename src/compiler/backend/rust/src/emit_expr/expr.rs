@@ -345,7 +345,7 @@ pub fn emit_expr_at(
                         {
                             return Ok(result);
                         }
-                        // Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.WebView kernels.
+                        // Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / webview kernels.
                         if let Some(result) =
                             emit_ui_call(ctx, callee, args, *on_form, indent, child, generics)?
                         {

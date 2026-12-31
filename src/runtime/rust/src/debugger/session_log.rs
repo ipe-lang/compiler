@@ -899,6 +899,17 @@ mod tests {
         assert!(matches!(decoded, Err(ReplayError::MsgTypeChanged)));
     }
 
+    // A log that starts from `init` carries no model, so only its `Msg` type
+    // is checked: a changed `Model` type replays.
+    #[test]
+    fn changed_model_type_without_base_replays() {
+        let (buf, _) = record(&[Msg::Add(1)], 16);
+        let bytes = encode_full(&buf);
+        let other = Full::new(MSG_TAG, [9; 32]);
+        let decoded = SessionCodec::<Msg, Model>::decode(&other, &bytes);
+        assert!(matches!(decoded, Ok(Plan { base: None, .. })));
+    }
+
     // A recorded base of a different Model type is refused by name.
     #[test]
     fn changed_model_type_of_base_is_refused() {

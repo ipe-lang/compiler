@@ -423,7 +423,7 @@ the talc allocator is not wired yet: a hosted talc #[global_allocator] needs a s
 
 ## webview-static
 
-an Ipe.WebView app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
+a `web desktop` app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
 
 ## target-not-installed
 
@@ -3549,16 +3549,6 @@ a native crossing the build could not attribute to a crate
     consent. Grant it after review by adding `NativeFfi` to `declares = [ … ]` in
     the `capabilities` record of package.ipe, or drop the dependency.
 
-## control-model-consent-refusal
-
-`{entry_module}` runs the `{model}` control model, which the declared `acceptsControl` set does not cover
-  = the package opted into control-model consent by declaring `acceptsControl`,
-    so that set must cover the program's actual control model; it does not
-    list `{model}`, so the declared acceptance is stale.
-  = cover it after review by adding `{ctor}` to `acceptsControl = [ … ]` in
-    the `capabilities` record of package.ipe, or switch the entry to a listed
-    control model.
-
 ## permission-consent-header
 
 error[IPE-P0001]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
@@ -4025,21 +4015,9 @@ a package.ipe declares only the `package` value — an extra top-level binding i
 
 `version` {raw} is not valid semver: {error}
 
-## manifest-read-unknown-package-field
-
-`{got}` is not a package field — expected one of name, version, sourceRoot, icon, dependencies, rustDependencies, capabilities, exposedModules, programs, wasm, wrapper, build, delivery
-
 ## manifest-read-push-unaccepted
 
 `delivery.mobile.push` is set, but `capabilities.accepts` lists no `JsPort Push` — push identifiers configure a capability the project accepts. Add `JsPort Push` to `accepts`, or remove `delivery.mobile.push`.
-
-## manifest-read-unknown-capabilities-field
-
-`{got}` is not a capabilities field — expected `declares`, `accepts`, or `acceptsControl`
-
-## manifest-read-unknown-build-field
-
-`{got}` is not a build field — expected one of database, static, target, allocator, cFree
 
 ## manifest-read-field-twice
 
@@ -4109,17 +4087,9 @@ wrapper rejected: {refusal}
 
 `{got}` is not a wrapper spec — use `NoWrapper` or `Wrapper { … }`
 
-## manifest-read-unknown-wrapper-field
-
-`{got}` is not a wrapper field — expected `path`, `expose`, or `capabilities`
-
 ## manifest-read-wrapper-path-required
 
 a wrapper must set `path = "<local path>"`
-
-## manifest-read-unknown-delivery-field
-
-`{got}` is not a delivery field — expected {expected}
 
 ## manifest-read-frame-origins-in-shell
 
@@ -4165,18 +4135,6 @@ duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
 
 `delivery.frameOrigins` is refused: {refusal}
 
-## manifest-read-unknown-desktop-field
-
-`{got}` is not a desktop field — expected `title`, `width`, or `height`
-
-## manifest-read-unknown-mobile-field
-
-`{got}` is not a mobile field — expected `bundleId`, `orientation`, or `push`
-
-## manifest-read-unknown-push-field
-
-`{got}` is not a push field — expected `apns` or `fcm`
-
 ## manifest-read-push-needs-apns
 
 `delivery.mobile.push` needs `apns = Development` or `apns = Production`
@@ -4188,10 +4146,6 @@ duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
 ## manifest-read-unknown-apns
 
 `{got}` is not an APNs environment — use `Development` or `Production`
-
-## manifest-read-unknown-fcm-field
-
-`{got}` is not an fcm field — expected `projectId`, `applicationId`, `apiKey`, or `senderId`
 
 ## manifest-read-fcm-incomplete
 
@@ -4205,10 +4159,6 @@ duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
 
 `{got}` is not an orientation — use `Portrait`, `Landscape`, or `Any`
 
-## manifest-read-unknown-browser-field
-
-`{got}` is not a browser field — expected `{first}` or `{second}`
-
 ## manifest-read-int-range
 
 `{field}` must be a non-negative integer in 0..=4294967295, got {got}
@@ -4220,10 +4170,6 @@ duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
 ## manifest-read-unknown-wasm-setting
 
 `{got}` is not a wasm setting — use `Off` or `On { … }`
-
-## manifest-read-unknown-wasm-field
-
-`{got}` is not a wasm field — expected mode, entry, mount, publicEnv, or optLevel
 
 ## manifest-read-wasm-mode-required
 
@@ -4241,17 +4187,9 @@ an `On { … }` wasm bundle must set `mode = Render` or `mode = Hydrate`
 
 duplicate program name {name} — each program's `name` must be unique
 
-## manifest-read-unknown-program-field
-
-`{got}` is not a program field — expected `name`, `entry`, or `shape`
-
 ## manifest-read-program-name-required
 
 a program must set `name = "<name>"`
-
-## manifest-read-unknown-shape
-
-`{got}` is not a shape — use `Web`, `WebView`, `Terminal`, or `Program`
 
 ## manifest-read-invalid-module
 
@@ -4260,10 +4198,6 @@ a program must set `name = "<name>"`
 ## manifest-read-unknown-capability-name
 
 unknown capability: {error}
-
-## manifest-read-unknown-control-model
-
-`{got}` is not a control model — use one of Tea or Direct
 
 ## manifest-read-nullary-capability
 
@@ -4284,6 +4218,22 @@ unknown capability: {error}
 ## manifest-read-list-or-last
 
 {rest}, or {last}
+
+## manifest-read-list-either
+
+{first} or {second}
+
+## manifest-read-unknown-field
+
+`{got}` is not {what} — expected {expected}
+
+## manifest-read-program-shape-removed
+
+`shape` is not a program field — a program's shape is the type of its `main`; remove this field
+
+## manifest-read-accepts-control-removed
+
+`acceptsControl` is not a capabilities field — a program's control model is the type of its `main`; remove this field
 
 ## manifest-server-entry-refused-unshown
 

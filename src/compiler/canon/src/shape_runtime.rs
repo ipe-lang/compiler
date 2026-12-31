@@ -560,7 +560,6 @@ mod tests {
             "Ipe.Tea.Cli",
             "Ipe.Ui.Cli",
             "Ipe.Tea.Terminal.Cmd",
-            "Ipe.Tea.WebView",
             "Ipe.Ui",
             "Ipe.Ui.Cells",
             "Ipe.Html",

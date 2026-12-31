@@ -40,6 +40,6 @@ Reach for TEA when the program must react to input *over time*.
 
 - [The Elm Architecture](../guide/the-elm-architecture.md) — the full guide, with
   the counter example and the `Cmd` / `subscriptions` story per shape.
-- `ipe doc Web`, `ipe doc Terminal`, `ipe doc WebView` — the runnable form of each
-  interactive shape.
+- `ipe doc Ipe.Tea.Web`, `ipe doc Ipe.Tea.Tui`, `ipe doc Ipe.Tea.Cli` — the
+  runnable form of each interactive shape.
 - [Pure functions](../guide/pure-functions.md) — why `update` and effects are pure.

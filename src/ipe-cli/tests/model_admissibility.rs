@@ -1,4 +1,4 @@
-//! The `Ipe.Web` / `Ipe.Tui` / `Ipe.WebView` app-entry
+//! The `Ipe.Tea.Web` / `Ipe.Tea.Tui` / `web desktop` app-entry
 //! Model-admissibility gate.
 //!
 //! `web_app` bounds its Model `serde::Serialize + serde::de::DeserializeOwned +

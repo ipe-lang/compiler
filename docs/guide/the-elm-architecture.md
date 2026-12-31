@@ -128,7 +128,7 @@ argument is context the runtime hands *in* at startup, and it is fixed by shape:
 - **Web** — `init : WebReq -> ( Model, Cmd Msg )`. `WebReq` is the per-session
   request (URL, route, headers): different for every visitor, reachable no other
   way, so the runtime passes it in.
-- **WebView, Terminal** — `init : () -> ( Model, Cmd Msg )`. There is no
+- **Tui, Cli** — `init : () -> ( Model, Cmd Msg )`. There is no
   per-session context to hand in; anything ambient (window size, args, the
   environment) is read directly through [`Ipe.System`](https://github.com/ipe-lang/compiler/blob/main/docs/reference/stdlib/System.md).
 
@@ -139,7 +139,7 @@ flows** tells you where each thing belongs:
 | flows | is | e.g. |
 |---|---|---|
 | runtime → program (in, at start) | `init`'s argument | `WebReq` |
-| program → runtime (set once) | a config field | a WebView's `window`, `title` |
+| program → runtime (set once) | the manifest | a `web desktop` window's title and size (`delivery.desktop` in `package.ipe`) |
 | program → runtime (during the loop) | a `Cmd` | change the title, resize, fetch |
 
 An *output* — which window to open — never goes in `init`'s *input* slot; it is
@@ -152,9 +152,9 @@ what `view` produces. The `init` argument and `view` differ by shape:
 
 | shape | `init` | `view` |
 |---|---|---|
-| **Web** (`ipe doc Web`) — server-driven web | `WebReq -> …` | `Model -> Element Msg` |
-| **WebView** (`ipe doc WebView`) — native window | `() -> …` | `Model -> Element Msg` (+ `window`, `title`) |
-| **Terminal** (`ipe doc Terminal`) — full-screen / lines | `() -> …` | `Model -> Element Msg` or `Model -> String` |
+| **Web** (`ipe doc Ipe.Tea.Web`) — web, or a `web desktop` window | `WebReq -> …` | `Model -> Element Msg` |
+| **Tui** (`ipe doc Ipe.Tea.Tui`) — full-screen terminal | `() -> …` | `Model -> Screen Msg` |
+| **Cli** (`ipe doc Ipe.Tea.Cli`) — line-oriented terminal | `() -> …` | `Model -> String` |
 
 `update` is always `Msg -> Model -> ( Model, Cmd Msg )` and `subscriptions`
 `Model -> Sub Msg`. A script or one-shot tool with no state loop is not TEA —

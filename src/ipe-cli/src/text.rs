@@ -1438,8 +1438,6 @@ messages! {
     native_ffi_crossing_unattributed = "native-ffi-crossing-unattributed";
     /// The remedy closing the ungranted native-crossing refusal.
     native_ffi_consent_remedy = "native-ffi-consent-remedy";
-    /// A derived control model the declared `acceptsControl` set does not cover.
-    control_model_consent_refusal(entry_module, model, ctor) = "control-model-consent-refusal";
     /// The headline of the unbacked OS-permission refusal.
     permission_consent_header(platform) = "permission-consent-header";
     /// The remedy closing the unbacked OS-permission refusal.
@@ -1834,14 +1832,8 @@ messages! {
     manifest_read_package_is_function = "manifest-read-package-is-function";
     /// A `package.ipe` refusal: read version invalid.
     manifest_read_version_invalid(raw, error) = "manifest-read-version-invalid";
-    /// A `package.ipe` refusal: read unknown package field.
-    manifest_read_unknown_package_field(got) = "manifest-read-unknown-package-field";
     /// A `package.ipe` refusal: read push unaccepted.
     manifest_read_push_unaccepted = "manifest-read-push-unaccepted";
-    /// A `package.ipe` refusal: read unknown capabilities field.
-    manifest_read_unknown_capabilities_field(got) = "manifest-read-unknown-capabilities-field";
-    /// A `package.ipe` refusal: read unknown build field.
-    manifest_read_unknown_build_field(got) = "manifest-read-unknown-build-field";
     /// A `package.ipe` refusal: read field twice.
     manifest_read_field_twice(field) = "manifest-read-field-twice";
     /// A `package.ipe` refusal: read expected record.
@@ -1876,12 +1868,8 @@ messages! {
     manifest_read_wrapper_rejected(refusal) = "manifest-read-wrapper-rejected";
     /// A `package.ipe` refusal: read unknown wrapper spec.
     manifest_read_unknown_wrapper_spec(got) = "manifest-read-unknown-wrapper-spec";
-    /// A `package.ipe` refusal: read unknown wrapper field.
-    manifest_read_unknown_wrapper_field(got) = "manifest-read-unknown-wrapper-field";
     /// A `package.ipe` refusal: read wrapper path required.
     manifest_read_wrapper_path_required = "manifest-read-wrapper-path-required";
-    /// A `package.ipe` refusal: read unknown delivery field.
-    manifest_read_unknown_delivery_field(got, expected) = "manifest-read-unknown-delivery-field";
     /// A `package.ipe` refusal: read frame origins in shell.
     manifest_read_frame_origins_in_shell(shell) = "manifest-read-frame-origins-in-shell";
     /// A `package.ipe` refusal: read ships empty.
@@ -1904,36 +1892,24 @@ messages! {
     manifest_read_frame_origin_twice(raw) = "manifest-read-frame-origin-twice";
     /// A `package.ipe` refusal: read frame origins refused.
     manifest_read_frame_origins_refused(refusal) = "manifest-read-frame-origins-refused";
-    /// A `package.ipe` refusal: read unknown desktop field.
-    manifest_read_unknown_desktop_field(got) = "manifest-read-unknown-desktop-field";
-    /// A `package.ipe` refusal: read unknown mobile field.
-    manifest_read_unknown_mobile_field(got) = "manifest-read-unknown-mobile-field";
-    /// A `package.ipe` refusal: read unknown push field.
-    manifest_read_unknown_push_field(got) = "manifest-read-unknown-push-field";
     /// A `package.ipe` refusal: read push needs apns.
     manifest_read_push_needs_apns = "manifest-read-push-needs-apns";
     /// A `package.ipe` refusal: read push needs fcm.
     manifest_read_push_needs_fcm = "manifest-read-push-needs-fcm";
     /// A `package.ipe` refusal: read unknown apns.
     manifest_read_unknown_apns(got) = "manifest-read-unknown-apns";
-    /// A `package.ipe` refusal: read unknown fcm field.
-    manifest_read_unknown_fcm_field(got) = "manifest-read-unknown-fcm-field";
     /// A `package.ipe` refusal: read fcm incomplete.
     manifest_read_fcm_incomplete = "manifest-read-fcm-incomplete";
     /// A `package.ipe` refusal: read fcm refused.
     manifest_read_fcm_refused(field, refusal) = "manifest-read-fcm-refused";
     /// A `package.ipe` refusal: read unknown orientation.
     manifest_read_unknown_orientation(got) = "manifest-read-unknown-orientation";
-    /// A `package.ipe` refusal: read unknown browser field.
-    manifest_read_unknown_browser_field(got, first, second) = "manifest-read-unknown-browser-field";
     /// A `package.ipe` refusal: read int range.
     manifest_read_int_range(field, got) = "manifest-read-int-range";
     /// A `package.ipe` refusal: read int literal.
     manifest_read_int_literal(field) = "manifest-read-int-literal";
     /// A `package.ipe` refusal: read unknown wasm setting.
     manifest_read_unknown_wasm_setting(got) = "manifest-read-unknown-wasm-setting";
-    /// A `package.ipe` refusal: read unknown wasm field.
-    manifest_read_unknown_wasm_field(got) = "manifest-read-unknown-wasm-field";
     /// A `package.ipe` refusal: read wasm mode required.
     manifest_read_wasm_mode_required = "manifest-read-wasm-mode-required";
     /// A `package.ipe` refusal: read wasm mode renamed.
@@ -1942,18 +1918,12 @@ messages! {
     manifest_read_unknown_wasm_mode(got) = "manifest-read-unknown-wasm-mode";
     /// A `package.ipe` refusal: read program name twice.
     manifest_read_program_name_twice(name) = "manifest-read-program-name-twice";
-    /// A `package.ipe` refusal: read unknown program field.
-    manifest_read_unknown_program_field(got) = "manifest-read-unknown-program-field";
     /// A `package.ipe` refusal: read program name required.
     manifest_read_program_name_required = "manifest-read-program-name-required";
-    /// A `package.ipe` refusal: read unknown shape.
-    manifest_read_unknown_shape(got) = "manifest-read-unknown-shape";
     /// A `package.ipe` refusal: read invalid module.
     manifest_read_invalid_module(name) = "manifest-read-invalid-module";
     /// A `package.ipe` refusal: read unknown capability name.
     manifest_read_unknown_capability_name(error) = "manifest-read-unknown-capability-name";
-    /// A `package.ipe` refusal: read unknown control model.
-    manifest_read_unknown_control_model(got) = "manifest-read-unknown-control-model";
     /// A `package.ipe` refusal: read nullary capability.
     manifest_read_nullary_capability(ctor) = "manifest-read-nullary-capability";
     /// A `package.ipe` refusal: read not a capability.
@@ -1964,6 +1934,14 @@ messages! {
     manifest_read_unknown_web_capability(got, valid) = "manifest-read-unknown-web-capability";
     /// A `package.ipe` refusal: read list or last.
     manifest_read_list_or_last(rest, last) = "manifest-read-list-or-last";
+    /// A two-name list of accepted record fields.
+    manifest_read_list_either(first, second) = "manifest-read-list-either";
+    /// A `package.ipe` refusal: a name no record field answers to.
+    manifest_read_unknown_field(got, what, expected) = "manifest-read-unknown-field";
+    /// A `package.ipe` refusal: a program record still writes `shape`.
+    manifest_read_program_shape_removed = "manifest-read-program-shape-removed";
+    /// A `package.ipe` refusal: `capabilities` still writes `acceptsControl`.
+    manifest_read_accepts_control_removed = "manifest-read-accepts-control-removed";
     /// A `package.ipe` refusal: server entry refused unshown.
     manifest_server_entry_refused_unshown(refusal) = "manifest-server-entry-refused-unshown";
     /// A `package.ipe` refusal: server entry refused.
