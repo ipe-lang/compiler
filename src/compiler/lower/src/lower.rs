@@ -969,6 +969,102 @@ fn decoder_held_enum_params<'d>(
     held
 }
 
+/// The `(home, enum, position)` of every enum type parameter that is the result
+/// of a function a payload holds, directly or through another enum's such
+/// parameter.
+///
+/// A function type is flat: `a -> b -> c` is one closure of two arguments.
+/// Binding such a parameter to a function type merges the two arrows in every
+/// value, while the generic Rust declaration keeps them apart, so no emitted
+/// value can fill the payload.
+///
+/// A fixpoint over the declarations: each round marks at least one new
+/// parameter or stops, so it runs at most once per declared parameter.
+fn codomain_enum_params<'d>(
+    defs: impl IntoIterator<Item = &'d EnumDef>,
+) -> BTreeSet<(ModPath, Symbol, usize)> {
+    fn walk(
+        ty: &IrType,
+        result: bool,
+        def: &EnumDef,
+        held: &BTreeSet<(ModPath, Symbol, usize)>,
+        out: &mut BTreeSet<(ModPath, Symbol, usize)>,
+    ) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                if result && let Some(position) = def.type_params.iter().position(|p| p == g) {
+                    out.insert((def.home.clone(), def.name, position));
+                }
+            }
+            IrType::Fun(params, ret)
+            | IrType::SharedFun(params, ret)
+            | IrType::FnOnceChain(params, ret) => {
+                for param in params {
+                    walk(param, false, def, held, out);
+                }
+                walk(ret, true, def, held, out);
+            }
+            IrType::Enum { home, name, args } => {
+                for (position, arg) in args.iter().enumerate() {
+                    let arg_result = held.contains(&(home.clone(), *name, position));
+                    walk(arg, arg_result, def, held, out);
+                }
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, false, def, held, out);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, false, def, held, out);
+                    }
+                }
+            }
+        }
+    }
+    let defs: Vec<&EnumDef> = defs.into_iter().collect();
+    let rounds = defs.iter().map(|d| d.type_params.len()).sum::<usize>();
+    let mut held = BTreeSet::new();
+    for _ in 0..=rounds {
+        let mut next = held.clone();
+        for def in &defs {
+            for field in def.variants.iter().flat_map(|v| v.fields.iter()) {
+                walk(field, false, def, &held, &mut next);
+            }
+        }
+        if next.len() == held.len() {
+            break;
+        }
+        held = next;
+    }
+    held
+}
+
+/// Whether `ty` applies an enum to a function type at a position `held` names
+/// ([`codomain_enum_params`]).
+fn applies_codomain_param_to_function(
+    ty: &IrType,
+    held: &BTreeSet<(ModPath, Symbol, usize)>,
+) -> bool {
+    match ty {
+        IrType::Enum { home, name, args } => args.iter().enumerate().any(|(position, arg)| {
+            (matches!(
+                arg,
+                IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+            ) && held.contains(&(home.clone(), *name, position)))
+                || applies_codomain_param_to_function(arg, held)
+        }),
+        IrType::Record(fields) => fields
+            .values()
+            .any(|field| applies_codomain_param_to_function(field, held)),
+        other => ipe_ir::paired_children(other, other).is_some_and(|mut children| {
+            children.any(|(child, _)| applies_codomain_param_to_function(child, held))
+        }),
+    }
+}
+
 /// Whether a value of `ty` holds a function on any carrier.
 fn ir_type_holds_function(ty: &IrType) -> bool {
     match ty {
@@ -13358,6 +13454,9 @@ pub struct Lowerer<'a> {
     /// ([`decoder_held_enum_params`]), filled with [`Self::enum_param_use`]:
     /// an application of one to a function is refused (IPE-L0114).
     decoder_held_params: BTreeSet<(ModPath, Symbol, usize)>,
+    /// The union parameters a payload holds as a function result
+    /// ([`codomain_enum_params`]).
+    codomain_params: BTreeSet<(ModPath, Symbol, usize)>,
     /// The constructors of those transparent unions, keyed `(home, ctor)` —
     /// the one `Rust.*` constructor set a user program may legitimately
     /// construct and match.
@@ -15874,6 +15973,7 @@ impl<'a> Lowerer<'a> {
             enum_derivable: BTreeMap::new(),
             enum_param_use: ipe_ir::EnumParamUse::default(),
             decoder_held_params: BTreeSet::new(),
+            codomain_params: BTreeSet::new(),
             transparent_ffi_ctors,
             eta_params,
             eta_base: Cell::new(0),
@@ -18343,6 +18443,36 @@ impl<'a> Lowerer<'a> {
                 })
                 .chain(prelude_enums.iter()),
         );
+        self.codomain_params = codomain_enum_params(
+            types_ir
+                .iter()
+                .map(|td| {
+                    let TypeDef::Enum(def) = td;
+                    def
+                })
+                .chain(prelude_enums.iter()),
+        );
+        // A declaration is lowered before the set above exists, so its payloads
+        // are checked here.
+        for TypeDef::Enum(def) in &types_ir {
+            if def
+                .variants
+                .iter()
+                .flat_map(|v| v.fields.iter())
+                .any(|field| applies_codomain_param_to_function(field, &self.codomain_params))
+            {
+                let at = self
+                    .m
+                    .unions
+                    .iter()
+                    .find(|u| u.name == def.name && u.home == def.home.0)
+                    .map_or(Span::DUMMY, |u| u.name_span);
+                return Err((
+                    unsupported(at, Feature::FnCarrierConflict),
+                    def.home.0.clone(),
+                ));
+            }
+        }
         // A parameter no field uses, directly or through a used parameter of
         // another enum, carries nothing: erase it from every declaration here
         // and, through `enum_param_use`, from every application lowered after.
@@ -21142,6 +21272,54 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Refuse a function type filling a type argument the union's payload
+    /// holds as a function result ([`codomain_enum_params`]).
+    fn refuse_codomain_function(
+        &self,
+        home: &[Symbol],
+        name: Symbol,
+        position: usize,
+        arg: &IrType,
+        at: Span,
+    ) -> DResult<()> {
+        if matches!(
+            arg,
+            IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+        ) && self
+            .codomain_params
+            .contains(&(ModPath(home.to_vec()), name, position))
+        {
+            return Err(unsupported(at, Feature::FnCarrierConflict));
+        }
+        Ok(())
+    }
+
+    /// [`Self::refuse_codomain_function`] for a constructor reference or
+    /// application: the union it builds is read off the solved type at `at`,
+    /// past the constructor's remaining arrows. A value built and matched in
+    /// one body names its union type nowhere else.
+    fn refuse_codomain_function_built(&self, at: Span) -> DResult<()> {
+        let Some(mut ty) = self.region_ty(at) else {
+            return Ok(());
+        };
+        while let Ty::Fun(_, rest) = ty {
+            ty = rest;
+        }
+        let Ty::Con { module, name, args } = ty else {
+            return Ok(());
+        };
+        for (position, arg) in args.iter().enumerate() {
+            if matches!(arg, Ty::Fun(..))
+                && self
+                    .codomain_params
+                    .contains(&(ModPath(module.to_vec()), *name, position))
+            {
+                return Err(unsupported(at, Feature::FnCarrierConflict));
+            }
+        }
+        Ok(())
+    }
+
     /// Lower an annotated program-union application to its `IrType::Enum`.
     fn program_enum_from_canon(
         &self,
@@ -21166,6 +21344,7 @@ impl<'a> Lowerer<'a> {
             // flip is a no-op for every non-function argument.
             let arg = self.ir_type_from_canon(a, generics, at)?;
             self.refuse_decoder_held_function(home, name, position, &arg, at)?;
+            self.refuse_codomain_function(home, name, position, &arg, at)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         let home = ModPath(home.to_vec());
@@ -21357,6 +21536,7 @@ impl<'a> Lowerer<'a> {
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
             let arg = self.ir_type_from_ty(a, span)?;
             self.refuse_decoder_held_function(module, name, position, &arg, span)?;
+            self.refuse_codomain_function(module, name, position, &arg, span)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         Ok(IrType::Enum {
@@ -25172,6 +25352,7 @@ impl<'a> Lowerer<'a> {
                     "False" => return Ok(Expr::Bool(false)),
                     _ => {}
                 }
+                self.refuse_codomain_function_built(e.span)?;
                 // A bare constructor reference. A nullary constructor is its own
                 // zero-payload value (`Nothing`, `Leaf`); a payload constructor
                 // referenced without arguments is a constructor-as-function value,
@@ -27720,6 +27901,7 @@ impl<'a> Lowerer<'a> {
                 // count here is always partial.
                 let ctor_home = ModPath(home.clone());
                 let arity = self.ctor_arity_of(&ctor_home, *name)?;
+                self.refuse_codomain_function_built(call_span)?;
                 if args.len() == arity {
                     // `Ok x` whose `Result e a` error type `e` is still
                     // unconstrained after solving would emit an ambiguous

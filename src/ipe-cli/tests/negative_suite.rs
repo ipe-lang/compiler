@@ -6800,3 +6800,41 @@ fn dict_form_handler_compiles() {
         assert_compiles(name, &dict_form_fixture(defs, on_submit));
     }
 }
+
+/// A union parameter its payload holds as a function result, bound to a
+/// function type, is refused by `ipe`: the flat closure of the value cannot
+/// fill the generic payload. The same union at a non-function type builds.
+#[test]
+fn codomain_parameter_bound_to_a_function() {
+    let program = |arg: &str, make: &str, apply: &str| {
+        format!(
+            "module Main exposing (main)\n\
+             \n\
+             import Ipe.Io as Io\n\
+             \n\
+             type Parser a\n\
+             \x20   = Parser (String -> a)\n\
+             \n\
+             make : Parser {arg}\n\
+             make =\n\
+             \x20   Parser {make}\n\
+             \n\
+             run : Parser {arg} -> String\n\
+             run p =\n\
+             \x20   case p of\n\
+             \x20       Parser f ->\n\
+             \x20           {apply}\n\
+             \n\
+             main =\n\
+             \x20   Io.println (run make)\n"
+        )
+    };
+    let refused = program(
+        "(String -> String)",
+        "(\\s -> \\t -> s ++ t)",
+        "f \"a\" \"b\"",
+    );
+    assert_rejected("codomain_param_fn", &refused, "IPE-L0107");
+    let accepted = program("String", "(\\s -> s)", "f \"a\"");
+    assert_compiles("codomain_param_value", &accepted);
+}
