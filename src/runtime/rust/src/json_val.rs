@@ -1063,7 +1063,9 @@ impl TreeRefusal {
 }
 
 /// A parse into a [`JsonVal`] failed.
-#[derive(Debug)]
+///
+/// Its `Debug` names the category only: a format's error quotes the input it
+/// refused, so it is never formatted.
 pub enum TreeParseError<E> {
     /// The tree reader refused.
     Tree {
@@ -1075,6 +1077,19 @@ pub enum TreeParseError<E> {
     },
     /// The format refused the input itself.
     Format(E),
+}
+
+// No `E: Debug` bound, so the format error cannot reach this output.
+impl<E> std::fmt::Debug for TreeParseError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tree { refusal, cause: _ } => f
+                .debug_struct("Tree")
+                .field("refusal", refusal)
+                .finish_non_exhaustive(),
+            Self::Format(_) => f.debug_tuple("Format").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// One parse into a [`JsonVal`] that keeps, typed, what the tree reader refused.
@@ -1318,6 +1333,24 @@ pub(crate) use json_val;
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
+
+    /// `Debug` of a failed tree parse never formats the format's error, which
+    /// quotes the input it refused.
+    #[test]
+    fn a_tree_parse_error_debug_never_formats_the_format_error() {
+        let secret = "s3cr3t-input";
+        let failures = [
+            TreeParseError::Format(secret),
+            TreeParseError::Tree {
+                refusal: TreeRefusal::DuplicateKey,
+                cause: Some(secret),
+            },
+        ];
+        let shown = format!("{failures:?}");
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(shown.contains("Format"), "{shown}");
+        assert!(shown.contains("DuplicateKey"), "{shown}");
+    }
 
     fn hash_of(v: &JsonVal) -> u64 {
         let mut h = DefaultHasher::new();
