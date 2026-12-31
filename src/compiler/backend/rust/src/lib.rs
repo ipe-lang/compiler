@@ -2519,8 +2519,15 @@ impl<'a> EmitCtx<'a> {
         let uses_server = uses_server || has(ipe_ir::RuntimeFeatureId::Server);
         let uses_http = uses_http || has(ipe_ir::RuntimeFeatureId::HttpClient);
         let uses_web = uses_web || has(ipe_ir::RuntimeFeatureId::Web);
+        let uses_tea = uses_tea || has(ipe_ir::RuntimeFeatureId::Async);
+        // A terminal view type reaches the `tui` module. A program that runs no
+        // `Tui.tea` app takes it through the line-oriented flag, which links the
+        // module without a full-screen surface.
+        let types_reach_tui = has(ipe_ir::RuntimeFeatureId::Tui);
+        let uses_ui = uses_ui || types_reach_tui;
+        let uses_console = uses_console || (types_reach_tui && !uses_tui);
         // A type-only reach that flips a reactor surface (`web` / `server` /
-        // `db` / `http` / `websocket` / `email`) must also force the reactor
+        // `db` / `http` / `websocket` / `email` / `tea` / `tui`) must also force the reactor
         // spine — the same surfaces the kernel-side union force above — or the
         // emitted crate links a runtime module that parks on tokio without the
         // reactor. Fold the newly-forced surfaces back in, fail-closed.
@@ -2530,7 +2537,9 @@ impl<'a> EmitCtx<'a> {
             || uses_web
             || uses_websocket
             || uses_http
-            || uses_email;
+            || uses_email
+            || uses_tea
+            || types_reach_tui;
 
         // Collect qualifying `Ipe.Ui` structural wrapper bodies: pure, single-kernel
         // layout builders whose bodies reduce to a `UiNode` / `UiTaggedNode` /
@@ -5164,6 +5173,85 @@ mod record_struct_namespace_tests {
             ),
             "expected a fail-closed DuplicateValue collision, got {result:?}"
         );
+        Ok(())
+    }
+
+    /// A gated type with no kernel call behind it still selects the flag that
+    /// links its runtime module.
+    #[test]
+    fn a_type_only_reach_selects_the_module_its_type_names() -> DResult<()> {
+        let mut interner = Interner::new();
+        let main_mod = interner.intern("Main")?;
+        let cmd_field = interner.intern("cmd")?;
+        let db_field = interner.intern("db")?;
+        let view_field = interner.intern("view")?;
+
+        let program = Program {
+            imports_unsafe_submodule: false,
+            imported_web_capabilities: std::collections::BTreeSet::new(),
+            modules: vec![Module {
+                name: ModPath(vec![main_mod]),
+                types: vec![],
+                funcs: vec![],
+                entry: None,
+                records: vec![IrType::Record(BTreeMap::from([
+                    (cmd_field, IrType::Cmd(Box::new(IrType::Unit))),
+                    (db_field, IrType::Db),
+                    (
+                        view_field,
+                        IrType::Ui {
+                            ctor: ipe_ir::UiCtor::Cells,
+                            msg: Box::new(IrType::Unit),
+                        },
+                    ),
+                ]))],
+                uses_tea: false,
+                uses_server: false,
+                uses_http: false,
+                uses_config: false,
+                uses_compression: false,
+                uses_csv: false,
+                uses_cache: false,
+                uses_encoding: false,
+                uses_regex: false,
+                uses_uuid: false,
+                uses_random: false,
+                uses_log: false,
+                uses_decimal: false,
+                uses_char_category: false,
+                uses_crypto_core: false,
+                uses_secret: false,
+                uses_json: false,
+                uses_crypto: false,
+                uses_jwt: false,
+                uses_url: false,
+                uses_ui: false,
+                uses_web: false,
+                uses_tui: false,
+                uses_console: false,
+                uses_webview: false,
+                uses_css: false,
+                uses_auth: false,
+                uses_principal: false,
+                uses_websocket: false,
+                uses_email: false,
+                uses_locale: false,
+                uses_time: false,
+                uses_env_public: false,
+                uses_db_operator: false,
+                uses_debug: false,
+                uses_ffi: false,
+                uses_async_runtime: false,
+            }],
+        };
+
+        let ctx = EmitCtx::build(&interner, &program, crate::EmitSettings::unconfigured())?;
+        assert!(ctx.uses_tea, "`Cmd` must link `tea`");
+        assert!(ctx.uses_db, "`Db` must link `db`");
+        assert!(ctx.uses_console, "`Cells` must link `tui`");
+        assert!(ctx.uses_ui, "`Cells` renders through `ui`");
+        assert!(!ctx.uses_tui, "a view type is no `Tui.tea` app");
+        assert!(ctx.uses_async_runtime, "these modules run on the reactor");
         Ok(())
     }
 

@@ -2618,6 +2618,11 @@ pub enum RuntimeFeatureId {
     HttpClient,
     /// `web` — the `ipe_runtime::web::{WebReq, route::Route}` app types.
     Web,
+    /// `async` — the `ipe_runtime::tea` types: `IpeCmd`, `IpeSub` and the shape
+    /// app handles.
+    Async,
+    /// `tui` — the `ipe_runtime::tui` terminal view and attribute types.
+    Tui,
 }
 
 impl RuntimeFeatureId {
@@ -2643,6 +2648,8 @@ impl RuntimeFeatureId {
             Self::Server => "server",
             Self::HttpClient => "http_client",
             Self::Web => "web",
+            Self::Async => "async",
+            Self::Tui => "tui",
         }
     }
 }
@@ -2720,7 +2727,9 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::DbLocation
         | IrType::Connection
         | IrType::ConnReadOnly
-        | IrType::ConnReadWrite => Some(RuntimeFeatureId::Db),
+        | IrType::ConnReadWrite
+        // `Db` (the app connection pool) renders `ipe_runtime::db::Db`.
+        | IrType::Db => Some(RuntimeFeatureId::Db),
         // ── `server` — the opaque server-side handles ────────────────────────
         IrType::ServerRequest
         | IrType::ServerResponse
@@ -2736,6 +2745,19 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         IrType::HttpRequest => Some(RuntimeFeatureId::HttpClient),
         // ── `web` — the Live web app request + route types ───────────────────
         IrType::WebReq | IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
+        // ── `async` — the `tea` module: effect descriptors + shape apps ──────
+        IrType::Cmd(_)
+        | IrType::Sub(_)
+        | IrType::WebApp
+        | IrType::TuiApp
+        | IrType::CliApp
+        | IrType::WorkerApp => Some(RuntimeFeatureId::Async),
+        // ── `tui` — the terminal view + attribute carriers ───────────────────
+        IrType::Ui {
+            ctor:
+                UiCtor::Cells | UiCtor::TuiAttribute | UiCtor::CliLines | UiCtor::CliAttribute,
+            ..
+        } => Some(RuntimeFeatureId::Tui),
         // ── ungated leaves: primitives, always-compiled runtime types, and the
         // transparent CARRIERS (their own node renders to an ungated container;
         // element leaves are visited by the transitive walk, not here). ────────
@@ -2746,9 +2768,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::Char
         | IrType::Unit
         | IrType::Bytes
-        // `Db` (the app connection pool) is re-exported ungated; the `db`-gated
-        // reach is the `SqlFragment` / `Dsn` / `Connection` set above.
-        | IrType::Db
         | IrType::BackoffStrategy
         // `SessionHandle` renders to a plain `i64` (the session-registry key) — no
         // gated runtime type, so it is ungated like the primitives.
@@ -2776,14 +2795,20 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // always-compiled `system` module.
         | IrType::ProcessRunWithCfg
         | IrType::ProcessRunInPtyCfg
-        // The shape app leaves render to the always-compiled `tea` module.
-        | IrType::WebApp
-        | IrType::TuiApp
-        | IrType::CliApp
-        | IrType::WorkerApp
-        // The `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
+        // The other `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
         // `ui` / `html` modules; their message parameter is visited by the walk.
-        | IrType::Ui { .. }
+        | IrType::Ui {
+            ctor:
+                UiCtor::Html
+                | UiCtor::Element
+                | UiCtor::UiAttribute
+                | UiCtor::HtmlAttribute
+                | UiCtor::HtmlEvent
+                | UiCtor::Label
+                | UiCtor::Placeholder
+                | UiCtor::RadioOption,
+            ..
+        }
         | IrType::UiPlain(_)
         // The widget handle renders to the always-compiled `ui::widget` module.
         | IrType::CustomElement { .. }
@@ -2794,8 +2819,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // Transparent carriers + effect wrappers: the node renders to an ungated
         // container / alias; the transitive walk visits the carried leaves.
         | IrType::Task(_)
-        | IrType::Cmd(_)
-        | IrType::Sub(_)
         | IrType::Maybe(_)
         | IrType::List(_)
         | IrType::Set(_)
@@ -4942,6 +4965,25 @@ mod tests {
             (IrType::SqlFragment, RuntimeFeatureId::Db),
             (IrType::Dsn, RuntimeFeatureId::Db),
             (IrType::DbLocation, RuntimeFeatureId::Db),
+            (IrType::Db, RuntimeFeatureId::Db),
+            (IrType::Cmd(Box::new(IrType::Unit)), RuntimeFeatureId::Async),
+            (IrType::Sub(Box::new(IrType::Unit)), RuntimeFeatureId::Async),
+            (IrType::WebApp, RuntimeFeatureId::Async),
+            (IrType::TuiApp, RuntimeFeatureId::Async),
+            (
+                IrType::Ui {
+                    ctor: UiCtor::Cells,
+                    msg: Box::new(IrType::Unit),
+                },
+                RuntimeFeatureId::Tui,
+            ),
+            (
+                IrType::Ui {
+                    ctor: UiCtor::CliLines,
+                    msg: Box::new(IrType::Unit),
+                },
+                RuntimeFeatureId::Tui,
+            ),
             (IrType::Connection, RuntimeFeatureId::Db),
             (IrType::ServerRequest, RuntimeFeatureId::Server),
             (IrType::StreamWriter, RuntimeFeatureId::Server),
@@ -4970,7 +5012,6 @@ mod tests {
             IrType::Int,
             IrType::Str,
             IrType::Bytes,
-            IrType::Db,
             IrType::Order,
             IrType::HttpMethod,
             IrType::Error,
@@ -4978,7 +5019,10 @@ mod tests {
             IrType::Principal,
             IrType::Setting,
             IrType::Locale,
-            IrType::TuiApp,
+            IrType::Ui {
+                ctor: UiCtor::Element,
+                msg: Box::new(IrType::Unit),
+            },
             IrType::UiPlain(UiPlain::Color),
             IrType::Generic(Symbol::from_raw(0)),
             // Carriers: `Some` requirement only ever comes from carried leaves,
@@ -5017,6 +5061,8 @@ mod tests {
             RuntimeFeatureId::Server,
             RuntimeFeatureId::HttpClient,
             RuntimeFeatureId::Web,
+            RuntimeFeatureId::Async,
+            RuntimeFeatureId::Tui,
         ] {
             assert!(!id.feature_name().is_empty(), "empty name for {id:?}");
         }

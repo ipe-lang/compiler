@@ -915,6 +915,8 @@ fn assert_wasm_admissible(ctx: &EmitCtx) -> DResult<()> {
         ("db", ctx.uses_db),
         ("server", ctx.uses_server),
         ("tui", ctx.uses_tui),
+        // Also set by a terminal view type with no kernel call behind it.
+        ("console", ctx.uses_console),
         ("webview", ctx.uses_webview),
         ("email", ctx.uses_email),
         ("auth", ctx.uses_auth),

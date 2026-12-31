@@ -1934,28 +1934,11 @@ fn links_web_runtime_is_the_widget_registration_target() {
 /// terminal `Ui` constructors render into a gated module while their row
 /// requires nothing; `WebReq` requires `web` while its `dom` module is ungated.
 const ROW_GATE_DISAGREEMENTS: &[(&str, &str)] = &[
-    ("Cells", "the row requires nothing, yet `tui` is gated"),
-    ("CliApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "CliAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("CliLines", "the row requires nothing, yet `tui` is gated"),
-    ("Cmd", "the row requires nothing, yet `tea` is gated"),
-    ("Db", "the row requires nothing, yet `db` is gated"),
     (
         "Principal",
         "the row requires nothing, yet `principal` is gated",
     ),
-    ("Sub", "the row requires nothing, yet `tea` is gated"),
-    ("TuiApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "TuiAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("WebApp", "the row requires nothing, yet `tea` is gated"),
     ("WebReq", "`dom` is ungated, yet the row requires `web`"),
-    ("WorkerApp", "the row requires nothing, yet `tea` is gated"),
 ];
 
 /// One sample per leaf `IrType` whose node renders its own runtime type.
@@ -2230,10 +2213,10 @@ fn every_type_feature_row_matches_its_module_gate() {
         "an `HttpMethod` row requiring `http_client` must disagree with its ungated module"
     );
 
-    // A second disagreement on an already pinned leaf is new: `Db` keeps
-    // disagreeing, for another reason, so only the exact pair catches it.
+    // A second disagreement on an already pinned leaf is new: `Principal`
+    // keeps disagreeing, for another reason, so only the exact pair catches it.
     let reasons_moved = row_disagreements(
-        &with_row(&rows, "Db", Some(RuntimeFeatureId::Csv)),
+        &with_row(&rows, "Principal", Some(RuntimeFeatureId::Csv)),
         &pins,
         &gates,
         &table,
@@ -2244,7 +2227,7 @@ fn every_type_feature_row_matches_its_module_gate() {
     assert_eq!(
         leaves(&reasons_moved),
         leaves(&found),
-        "the `Db` mutation must keep the same leaves disagreeing"
+        "the `Principal` mutation must keep the same leaves disagreeing"
     );
     let moved: BTreeSet<(&str, &str)> = reasons_moved
         .iter()
