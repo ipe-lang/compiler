@@ -5,6 +5,7 @@ module Main exposing (main)
 -- against the native echo server `tools/scripts/wasm-test/ws_echo_server.py`
 -- (ws://127.0.0.1:8033/ws, which echoes every text frame prefixed "echo: ").
 
+import Ipe.Error as Error exposing (Error)
 import Ipe.String as String
 import Ipe.Task as Task
 import Ipe.Tea.Web exposing (tea)
@@ -84,7 +85,7 @@ update msg model =
             ( { model | sock = Just sock, status = "connected (waiting for onOpen)" }, Cmd.none )
 
         Connected (Err e) ->
-            ( { model | status = "connect failed: " ++ errorToString e }, Cmd.none )
+            ( { model | status = "connect failed: " ++ Error.toString e }, Cmd.none )
 
         Opened ->
             ( { model | status = "open" }, Cmd.none )
@@ -99,7 +100,7 @@ update msg model =
             ( { model | status = "closed", sock = Nothing }, Cmd.none )
 
         Errored e ->
-            ( { model | status = "error: " ++ errorToString e }, Cmd.none )
+            ( { model | status = "error: " ++ Error.toString e }, Cmd.none )
 
         SendHello ->
             case model.sock of

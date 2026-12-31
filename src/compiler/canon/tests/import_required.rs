@@ -209,3 +209,21 @@ fn gated_unimported_kernel_qualifier_never_suggested() {
     let names = unknown_module_suggestions(&diag).expect("expected IPE-N0004");
     assert!(!names.contains(&"Crypto"), "{names:?}");
 }
+
+/// `Error.toString` has no bare spelling in scope.
+#[test]
+fn error_to_string_is_not_a_bare_name() {
+    let source = "module Main exposing (main)\n\nmain : String\nmain =\n    errorToString 1\n";
+    let error = last_error(&[source], &[]);
+    assert!(
+        matches!(
+            &error,
+            Diagnostic::Name {
+                msg: NameError::ValueNotFound { name, .. },
+                ..
+            } if name.as_ref() == "errorToString"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.code().as_str(), "IPE-N0001");
+}

@@ -30,8 +30,6 @@ mod golden_display_bound;
 mod golden_display_false_positive;
 #[path = "g_core_data/golden_equality.rs"]
 mod golden_equality;
-#[path = "g_core_data/golden_errortostring_poly.rs"]
-mod golden_errortostring_poly;
 #[path = "g_core_data/golden_float_literal.rs"]
 mod golden_float_literal;
 #[path = "g_core_data/golden_list_append_op.rs"]
@@ -58,5 +56,7 @@ mod golden_set_hofs;
 mod golden_string_fills;
 #[path = "g_core_data/golden_stringify.rs"]
 mod golden_stringify;
+#[path = "g_core_data/golden_stringify_poly.rs"]
+mod golden_stringify_poly;
 #[path = "g_core_data/golden_tco.rs"]
 mod golden_tco;

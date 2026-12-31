@@ -2,9 +2,10 @@
 //!
 //! `show_policy_every_leaf` shows one value of each constructible leaf the
 //! old fallback printed through `Debug` (`Char`, `Set`, `Bytes`, `Regex`,
-//! `Dsn`, `Task`), directly and inside a record and an enum: `ipe` accepts
-//! it, and under `IPE_E2E=1` the emitted crate builds and runs, rendering each
-//! `Redacted` leaf as its marker and never the DSN password.
+//! `Dsn`, `Task`), directly and inside a record and an enum (`Task` through
+//! `Debug.log`): `ipe` accepts it, and under `IPE_E2E=1` the emitted crate
+//! builds and runs, rendering each `Redacted` leaf as its marker and never the
+//! DSN password.
 //!
 //! `show_refused_foreign` shows an opaque `Rust.*` handle, which has no show
 //! row: `ipe` refuses it with IPE-T0014 before any Rust is emitted.
@@ -51,12 +52,21 @@ fn every_shown_leaf_renders_through_its_row() {
         return;
     }
     let out = build_every_leaf();
-    let outcome = crate::support::build_and_run_emitted("show_policy_every_leaf", &out);
-    assert_eq!(outcome.exit_code, Some(0), "{}", outcome.stdout);
+    let outcome =
+        crate::support::build_and_run_emitted_capturing_stderr("show_policy_every_leaf", &out);
+    assert_eq!(outcome.exit_code, Some(0), "{}", outcome.stderr);
     let stdout = outcome.stdout;
+    let stderr = outcome.stderr;
+    assert!(
+        stderr.lines().any(|l| l == "task: <Ipe.Task.Task>"),
+        "Debug.log renders the Task marker:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(DSN_PASSWORD),
+        "the DSN password reached stderr:\n{stderr}"
+    );
     for line in [
         "bytes: <5 bytes>",
-        "task: <Ipe.Task.Task>",
         "holds bytes: HoldsBytes <5 bytes>",
         "regex: <redacted>",
         "holds regex: HoldsRegex <redacted>",

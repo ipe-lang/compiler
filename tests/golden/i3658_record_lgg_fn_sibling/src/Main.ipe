@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Debug as Debug
 import Ipe.Io as Io
 import Ipe.String as String
 
@@ -27,7 +28,7 @@ readX rec =
 main : Task Error ()
 main =
     Io.println
-        (errorToString { f = 1, x = 2 }
+        (String.fromInt (readX (Debug.log "rec" { f = 1, x = 2 }))
             ++ " "
             ++ String.fromInt (applyF { f = \n -> n + 1, x = "s" })
             ++ " "

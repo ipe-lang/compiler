@@ -96,7 +96,7 @@ type alias FuzzOptions =
 --         (\bytes -> Test.equal bytes (List.reverse (List.reverse bytes)))
 fuzz : Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzz fuzzer name property =
-    fuzzLeaf { runs = 100, seed = Nothing } (\value -> errorToString value) fuzzer name property
+    fuzzLeaf { runs = 100, seed = Nothing } (\value -> stringify value) fuzzer name property
 
 
 -- | `fuzzWith options fuzzer name property` — `fuzz` with the number of runs
@@ -104,11 +104,11 @@ fuzz fuzzer name property =
 -- the test, naming the range.
 fuzzWith : FuzzOptions -> Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzzWith options fuzzer name property =
-    fuzzLeaf options (\value -> errorToString value) fuzzer name property
+    fuzzLeaf options (\value -> stringify value) fuzzer name property
 
 
 -- The property test both `fuzz` and `fuzzWith` build. Each passes
--- `errorToString` itself, so the value type owes a text rendering at the
+-- `stringify` itself, so the value type owes a text rendering at the
 -- caller's type, the one `Test.equal` prints with.
 fuzzLeaf : FuzzOptions -> (a -> String) -> Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzzLeaf options show fuzzer name property =
@@ -163,9 +163,9 @@ equal expected actual =
     else
         Failed
             ("expected "
-                ++ errorToString expected
+                ++ stringify expected
                 ++ " but got "
-                ++ errorToString actual
+                ++ stringify actual
             )
 
 
@@ -177,7 +177,7 @@ notEqual expected actual =
         Passed
 
     else
-        Failed ("expected inequality but both were " ++ errorToString actual)
+        Failed ("expected inequality but both were " ++ stringify actual)
 
 
 -- | `ok result` — pass when `result` is `Ok`; a failure reports the error.
@@ -188,7 +188,7 @@ ok result =
             Passed
 
         Err e ->
-            Failed ("expected Ok but got Err " ++ errorToString e)
+            Failed ("expected Ok but got Err " ++ stringify e)
 
 
 -- | `err result` — pass when `result` is `Err`; a failure reports the `Ok`
@@ -200,7 +200,7 @@ err result =
             Passed
 
         Ok v ->
-            Failed ("expected Err but got Ok " ++ errorToString v)
+            Failed ("expected Err but got Ok " ++ stringify v)
 
 
 -- | Render an `ErrorKind` as its stable variant name (`"Io"`, `"Network"`, …).
@@ -235,7 +235,7 @@ expectErr expected result =
                 ("expected Err "
                     ++ kindName expected
                     ++ " but got Ok "
-                    ++ errorToString v
+                    ++ stringify v
                 )
 
 
@@ -299,6 +299,13 @@ runWithPrefix prefix tests =
 reasonBreak : String
 reasonBreak =
     "\n          "
+
+
+-- The text every assertion prints a value with. A value type owes this
+-- rendering at the caller's type.
+stringify : a -> String
+stringify =
+    Kernel.kernel "Error_toString"
 
 
 println : String -> Task Error ()

@@ -1,21 +1,14 @@
-//! errorToString polymorphic-Stringify regression suite.
+//! Polymorphic value rendering: `Stringify a => a -> String`.
 //!
-//! Root cause: hard-typing `K::ErrorToString` as monomorphic `Error -> String`
-//! in `stdlib_scheme` (without the direct-build arm that `Interpolate` has)
-//! forces the solver to unify a rigid annotation var `a` with the `Error` type →
-//! IPE-T0001.  Instead `errorToString : Stringify a => a -> String` (same
-//! chokepoint as `{{…}}` interpolation).
-//!
-//! The unify.rs super-super arm is extended to allow cross-rigidity merging for
-//! non-dispatch obligations (Eq, Ord, Stringify), letting `equal : a -> a ->
-//! TestResult` accumulate both `Eq` and `Stringify` on the same rigid var.
+//! The kernel behind `Error.toString` and the `Ipe.Test` assertions owes the
+//! text-rendering bound on its argument, and unify merges it with the equality
+//! bound on one rigid annotation variable.
 //!
 //! Seal tested here:
-//!   - `showAny : a -> String; showAny x = errorToString x`  → compiles
-//!   - `eqOrShow : a -> a -> String` (Eq ∧ Stringify on same rigid)  → compiles
-//!   - `errorToString addOne` (function)  → fails closed at type-check
-//!   - `f : a -> a; f x = x + 1` (Number literal pins rigid)  → still fails
-//!   - `double : a -> a; double x = x + x` (no literal)  → still compiles
+//!   - `showAny : a -> String` over a rendering  -> compiles
+//!   - `eqOrShow : a -> a -> String` (equality and rendering on one rigid) -> compiles
+//!   - rendering a function -> refused at type-check
+//!   - `f : a -> a; f x = x + 1` (number literal pins a rigid) -> still refused
 //!
 //! E2E (cargo build + run) is behind `IPE_E2E=1`.
 
@@ -45,7 +38,7 @@ fn try_build(entry: &Path) -> Result<PathBuf, ipe::CliError> {
 /// both compile — proving the polymorphic Stringify bound and the multi-bound
 /// accumulation on a rigid annotation var.
 #[test]
-fn errortostring_polymorphic_compiles() {
+fn stringify_polymorphic_compiles() {
     let root = repo_root();
     let entry = golden_project_dir(&root, "m_ipe_test_stringify");
     let runtime = e2e_support::require_runtime().into_path_buf();
@@ -54,14 +47,14 @@ fn errortostring_polymorphic_compiles() {
     let built = crate::support::build_golden(&entry, &out, &runtime);
     assert!(
         built.is_ok(),
-        "errorToString polymorphic / Eq+Stringify multi-bound must compile: {:?}",
+        "polymorphic / Eq+Stringify multi-bound must compile: {:?}",
         built.err()
     );
 }
 
 /// Under `IPE_E2E=1`: the emitted project builds with cargo and runs correctly.
 #[test]
-fn errortostring_polymorphic_e2e() {
+fn stringify_polymorphic_e2e() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
@@ -81,9 +74,9 @@ fn errortostring_polymorphic_e2e() {
 #[test]
 fn eqshow_eq_plus_stringify_compiles() {
     let root = repo_root();
-    let entry = golden_project_dir(&root, "m_errortostring_eqshow");
+    let entry = golden_project_dir(&root, "m_error_tostring_eqshow");
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m_errortostring_eqshow");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m_error_tostring_eqshow");
     e2e_support::scratch::fresh(&out);
     let built = crate::support::build_golden(&entry, &out, &runtime);
     assert!(
@@ -100,31 +93,35 @@ fn eqshow_e2e() {
         return;
     }
     let root = repo_root();
-    let entry = golden_project_dir(&root, "m_errortostring_eqshow");
-    let out = crate::support::scratch_root().join("ipec_m_errortostring_eqshow_e2e");
+    let entry = golden_project_dir(&root, "m_error_tostring_eqshow");
+    let out = crate::support::scratch_root().join("ipec_m_error_tostring_eqshow_e2e");
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
     let built = crate::support::build_golden(&entry, &out, &runtime);
     assert!(built.is_ok(), "must compile: {:?}", built.err());
-    let outcome = crate::support::build_and_run_emitted("m_errortostring_eqshow", &out);
+    let outcome = crate::support::build_and_run_emitted("m_error_tostring_eqshow", &out);
     assert_eq!(outcome.exit_code, Some(0));
     assert_eq!(outcome.stdout.trim(), "42");
 }
 
 // ─── negative gates ───────────────────────────────────────────────────────────
 
-/// SEAL: `errorToString` on a function `Int -> Int` must fail at ipe
+/// SEAL: rendering a function `Int -> Int` must fail at ipe
 /// type-check (Stringify obligation rejects functions), not pass and defer
 /// the failure to cargo.
 #[test]
-fn errortostring_on_function_rejected_at_typecheck() {
+fn stringify_on_function_rejected_at_typecheck() {
     let root = repo_root();
-    let entry = golden_project_dir(&root, "m_errortostring_fn_gate");
+    let entry = golden_project_dir(&root, "m_error_tostring_fn_gate");
     let res = try_build(&entry);
-    assert!(
-        res.is_err(),
-        "errorToString on a function MUST fail at ipec type-check, \
-         not exit 0 and defer to cargo"
+    let code = match &res {
+        Err(ipe::CliError::Pipeline { diag, .. }) => Some(diag.code().as_str()),
+        _ => None,
+    };
+    assert_eq!(
+        code,
+        Some("IPE-T0014"),
+        "rendering a function must be refused at type-check, got: {res:?}"
     );
 }
 
