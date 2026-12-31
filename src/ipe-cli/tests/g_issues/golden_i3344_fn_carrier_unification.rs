@@ -312,21 +312,20 @@ fn param_join_with_a_stored_read_builds_and_runs() {
         built.is_ok(),
         "{PARAM_JOIN}: ipe must accept the fixture; got {built:?}"
     );
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return;
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted(PARAM_JOIN, &out);
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "{PARAM_JOIN}: emitted crate must build and exit 0; stdout:\n{}",
+            outcome.stdout
+        );
+        assert_eq!(
+            outcome.stdout.trim_end(),
+            PARAM_JOIN_STDOUT,
+            "{PARAM_JOIN}: emitted crate built (SEAL held) but ran to the wrong output"
+        );
     }
-    let outcome = crate::support::build_and_run_emitted(PARAM_JOIN, &out);
-    assert_eq!(
-        outcome.exit_code,
-        Some(0),
-        "{PARAM_JOIN}: emitted crate must build and exit 0; stdout:\n{}",
-        outcome.stdout
-    );
-    assert_eq!(
-        outcome.stdout.trim_end(),
-        PARAM_JOIN_STDOUT,
-        "{PARAM_JOIN}: emitted crate built (SEAL held) but ran to the wrong output"
-    );
 }
 
 const PARTIAL_MOVES_PAYLOAD: &str = "fn_carrier_partial_moves_payload";
