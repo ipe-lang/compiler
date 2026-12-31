@@ -17,7 +17,7 @@ use std::cell::Cell;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 use ipe_runtime_rust::dom::{PageUrl, RENDER_HISTORY_DEPTH, Rendered, SessionKeys};
-use ipe_runtime_rust::html::{Attribute, Event, Html, assign_ipe_ids};
+use ipe_runtime_rust::html::{Attribute, Event, Html, RuntimeMarker, assign_ipe_ids};
 use ipe_runtime_rust::{Bytes, RetainedBytes};
 
 /// Rows in the queue-rail fixture.
@@ -443,10 +443,7 @@ fn stamped_ids_of_keyed_named_and_grouped_elements_are_pinned() {
             Html::HText("gap".into()),
             Html::HElement(
                 "fieldset".into(),
-                vec![Attribute::Attr(
-                    "data-ipe-radio-group".into(),
-                    String::new(),
-                )],
+                vec![Attribute::Marker(RuntimeMarker::RadioGroup, String::new())],
                 vec![radio(), radio()],
             ),
         ],

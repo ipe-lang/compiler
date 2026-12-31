@@ -457,6 +457,8 @@ impl UiTemplateAttr {
             Attribute::AttrEvent(_) | Attribute::AttrNearby(..) | Attribute::AttrExplain => {
                 return None;
             }
+            // A runtime marker has no wire form, so a decoded template builds none.
+            Attribute::AttrMarker(..) => return None,
             // Checkedness follows the model per render; it has no static wire form.
             Attribute::AttrChecked(_) => return None,
             // A page link's route renders under the session's base at the sink;

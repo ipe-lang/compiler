@@ -21,7 +21,7 @@
 //! `rootAttrs` to the root column.
 
 use super::super::css_safety::{CssValueOrigin, SafeCssPropertyName, SafeCssValue};
-use super::super::html::{Attribute as HtmlAttribute, Html, admit_element};
+use super::super::html::{Attribute as HtmlAttribute, Html, RuntimeMarker, admit_element};
 use super::super::page_style::UI_CSS;
 use super::element::{
     Attribute, BaseLength, Description, Element, HAlign, HeadingLevel, Length, Location,
@@ -372,6 +372,7 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
             | Attribute::AttrClass(_)
             | Attribute::AttrEvent(_)
             | Attribute::AttrAttribute(_, _)
+            | Attribute::AttrMarker(..)
             | Attribute::AttrChecked(_)
             | Attribute::AttrPseudoRule(_, _) => {}
             #[cfg(feature = "web-core")]
@@ -412,6 +413,9 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
             Attribute::AttrAttribute(k, v) => {
                 // Pass through — the HTML render sink applies SafeAttrName + URL gates.
                 out.push(HtmlAttribute::Attr(k.clone(), v.clone()));
+            }
+            Attribute::AttrMarker(marker, v) => {
+                out.push(HtmlAttribute::Marker(*marker, v.clone()));
             }
             Attribute::AttrEvent(html_attr) => {
                 out.push(html_attr.clone());
@@ -509,8 +513,8 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
         }
     }
     if !pseudo_rules.is_empty() {
-        out.push(HtmlAttribute::Attr(
-            "data-ipe-pc-rules".to_owned(),
+        out.push(HtmlAttribute::Marker(
+            RuntimeMarker::PcRules,
             pseudo_rules.join("||"),
         ));
     }
@@ -1522,7 +1526,7 @@ fn claim_attr<M>(html_attrs: &mut Vec<HtmlAttribute<M>>, attr: HtmlAttribute<M>)
             HtmlAttribute::Attr(k, _) | HtmlAttribute::BoolAttr(k, _) => {
                 !k.trim().eq_ignore_ascii_case(name)
             }
-            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr => true,
+            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr | HtmlAttribute::Marker(..) => true,
             // A page link's href is an `href` the claim replaces too.
             #[cfg(feature = "web-core")]
             HtmlAttribute::PageHref(_) => !name.trim().eq_ignore_ascii_case("href"),
@@ -3415,12 +3419,9 @@ mod tests {
         // (the "col" text), NOT a re-wrapped column node.
         match &elem {
             Element::Node(_, attrs, kids) => {
-                let has_marker = attrs.iter().any(|a| {
-                    matches!(
-                        a,
-                        Attribute::AttrAttribute(k, _) if k == "data-ipe-mq-q"
-                    )
-                });
+                let has_marker = attrs
+                    .iter()
+                    .any(|a| matches!(a, Attribute::AttrMarker(RuntimeMarker::MqQuery, _)));
                 assert!(has_marker, "markers must land on the child's own attrs");
                 assert_eq!(kids.len(), 1, "column's own single child, no wrapper");
                 assert!(

@@ -19,7 +19,7 @@
 
 use std::num::NonZeroU32;
 
-use super::super::html::{Attribute as HtmlAttribute, Html};
+use super::super::html::{Attribute as HtmlAttribute, Html, RuntimeMarker};
 use crate::length::PxBounds;
 
 /// `Ipe.Ui.Color` = `Rgba Int Int Int Float` (R/G/B 0-255 ints, alpha 0..1).
@@ -460,6 +460,8 @@ pub enum Attribute<M> {
     /// renderer that bypasses that path would reintroduce the `onerror=` /
     /// `href="javascript:"` XSS class — do not write one.
     AttrAttribute(String, String),
+    /// A runtime-owned marker and its value; only the runtime builds one.
+    AttrMarker(RuntimeMarker, String),
     /// Native checkedness of a checkbox or radio; constructed only by
     /// `ui::input`, never an Ipê-visible constructor.
     AttrChecked(bool),
@@ -626,6 +628,7 @@ fn attribute_is_inert<M>(attr: &Attribute<M>) -> bool {
         | Attribute::AttrClass(_)
         | Attribute::AttrEvent(_)
         | Attribute::AttrAttribute(_, _)
+        | Attribute::AttrMarker(..)
         | Attribute::AttrChecked(_)
         | Attribute::AttrBgColor(_)
         | Attribute::AttrBgImage(_)

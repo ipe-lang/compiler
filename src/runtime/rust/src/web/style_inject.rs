@@ -16,11 +16,10 @@
 //! `bars_style`), the block is hoisted after the outermost such element.
 //!
 //! SECURITY: the `<style>` body is emitted as an `HRaw` node (CSS cannot be
-//! entity-escaped without breaking it). The marker attrs are raw Strings a
-//! caller can FORGE via `Ui.htmlAttribute` (bypassing every producer-side
-//! `SafeCss*` gate), so the PRIMARY gate lives at THIS sink: every builder
-//! below re-validates its marker payload through the shared `css_safety`
-//! policy (`SafeCssMediaQuery` / `sink_safe_declaration_list` / `SafeCssValue`
+//! entity-escaped without breaking it). A marker is its own attribute variant
+//! ([`RuntimeMarker`]), which no program-facing constructor builds, but its
+//! value is a plain string, so every builder below also re-validates its marker
+//! payload through the shared `css_safety` policy (`SafeCssMediaQuery` / `sink_safe_declaration_list` / `SafeCssValue`
 //! / `sink_safe_keyframes_body`) and drops the block fail-closed on any
 //! breakout. The close-tag strip applied to EVERY CSS fragment stays as
 //! belt-and-braces and must never be dropped. The selector uses the element's
@@ -32,7 +31,7 @@
 //! (matches  idempotency contract), a belt-and-braces against a missed
 //! call site.
 
-use crate::html::{Attribute, Html, RAW_OR_RCDATA_TAGS, is_void};
+use crate::html::{Attribute, Html, RAW_OR_RCDATA_TAGS, RuntimeMarker, is_void};
 
 /// True when no `<style>` element may be written in the subtree of a `tag`
 /// element, the element itself included.
@@ -79,20 +78,20 @@ impl StyleBlock {
     /// The marker attrs this kind's pass consumes.
     const fn markers(self) -> &'static [&'static str] {
         match self {
-            Self::MediaQuery => &["data-ipe-mq-q", "data-ipe-mq-rules"],
-            Self::PseudoClass => &["data-ipe-pc-rules"],
-            Self::Transition => &["data-ipe-tr-rules", "data-ipe-tr-respect"],
-            Self::Animation => &["data-ipe-anim-rules"],
+            Self::MediaQuery => &[RuntimeMarker::MqQuery, RuntimeMarker::MqRules],
+            Self::PseudoClass => &[RuntimeMarker::PcRules],
+            Self::Transition => &[RuntimeMarker::TrRules, RuntimeMarker::TrRespect],
+            Self::Animation => &[RuntimeMarker::AnimRules],
         }
     }
 
     /// The attr naming the owner's `ipe-id` on this kind's block.
-    const fn owner_attr(self) -> &'static str {
+    const fn owner_attr(self) -> RuntimeMarker {
         match self {
-            Self::MediaQuery => "data-ipe-mq",
-            Self::PseudoClass => "data-ipe-pc",
-            Self::Transition => "data-ipe-tr",
-            Self::Animation => "data-ipe-anim",
+            Self::MediaQuery => RuntimeMarker::MqOwner,
+            Self::PseudoClass => RuntimeMarker::PcOwner,
+            Self::Transition => RuntimeMarker::TrOwner,
+            Self::Animation => RuntimeMarker::AnimOwner,
         }
     }
 
@@ -226,8 +225,8 @@ fn build_style_blocks<M>(attrs: &mut Vec<Attribute<M>>) -> StyleBlocks<M> {
 /// True when `attrs` holds any kind's marker key, empty-valued included.
 fn has_marker_key<M>(attrs: &[Attribute<M>]) -> bool {
     attrs.iter().any(|a| {
-        matches!(a, Attribute::Attr(k, _)
-            if StyleBlock::ALL.iter().any(|kind| kind.markers().contains(&k.as_str())))
+        matches!(a, Attribute::Marker(m, _)
+            if StyleBlock::ALL.iter().any(|kind| kind.markers().contains(m)))
     })
 }
 
@@ -246,7 +245,7 @@ fn build_style_node<M>(attrs: &mut Vec<Attribute<M>>, kind: StyleBlock) -> Optio
     };
     let has_any = markers
         .iter()
-        .any(|m| attr_get(attrs, m).is_some_and(|v| !v.is_empty()));
+        .any(|m| marker_get(attrs, *m).is_some_and(|v| !v.is_empty()));
     if !has_any {
         strip_markers(attrs, markers);
         return None;
@@ -260,7 +259,7 @@ fn build_style_node<M>(attrs: &mut Vec<Attribute<M>>, kind: StyleBlock) -> Optio
         "style".to_string(),
         vec![
             Attribute::Attr("ipe-id".to_string(), kind.block_id(&ipe_id)),
-            Attribute::Attr(kind.owner_attr().to_string(), ipe_id),
+            Attribute::Marker(kind.owner_attr(), ipe_id),
         ],
         vec![Html::HRaw(css)],
     ))
@@ -288,8 +287,17 @@ fn attr_get<M>(attrs: &[Attribute<M>], key: &str) -> Option<String> {
     })
 }
 
-fn strip_markers<M>(attrs: &mut Vec<Attribute<M>>, markers: &[&str]) {
-    attrs.retain(|a| !matches!(a, Attribute::Attr(k, _) if markers.contains(&k.as_str())));
+/// Read a runtime marker's value. A program attribute spelling the same name is
+/// not one.
+fn marker_get<M>(attrs: &[Attribute<M>], marker: RuntimeMarker) -> Option<String> {
+    attrs.iter().find_map(|a| match a {
+        Attribute::Marker(m, v) if *m == marker => Some(v.clone()),
+        _ => None,
+    })
+}
+
+fn strip_markers<M>(attrs: &mut Vec<Attribute<M>>, markers: &[RuntimeMarker]) {
+    attrs.retain(|a| !matches!(a, Attribute::Marker(m, _) if markers.contains(m)));
 }
 
 // `strip_style_close` moved to the shared `css_safety` module (design §Q5: one
@@ -302,16 +310,14 @@ use super::super::css_safety::{
 };
 
 fn build_mq<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let query = attr_get(attrs, "data-ipe-mq-q").unwrap_or_default();
-    let rules = attr_get(attrs, "data-ipe-mq-rules").unwrap_or_default();
+    let query = marker_get(attrs, RuntimeMarker::MqQuery).unwrap_or_default();
+    let rules = marker_get(attrs, RuntimeMarker::MqRules).unwrap_or_default();
     if query.is_empty() || rules.is_empty() {
         return String::new();
     }
-    // Sink-side re-validation. The markers are raw String attributes a caller
-    // can FORGE via `Ui.htmlAttribute`, bypassing the producer's
-    // `SafeCssMediaQuery` / `SafeCssValue` gates — so validate at THIS boundary
-    // and drop the whole block fail-closed on any breakout. `strip_style_close`
-    // stays as sink-final belt-and-braces below.
+    // Sink-side re-validation. A marker value is a plain string, so it is
+    // validated at THIS boundary and a breakout drops the whole block
+    // fail-closed. `strip_style_close` stays as the final gate below.
     let (safe_query, safe_rules) = match (
         SafeCssMediaQuery::parse(&query),
         sink_safe_declaration_list(&rules),
@@ -354,7 +360,7 @@ fn mark_declarations_important(rules: &str) -> String {
 }
 
 fn build_pc<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let encoded = attr_get(attrs, "data-ipe-pc-rules").unwrap_or_default();
+    let encoded = marker_get(attrs, RuntimeMarker::PcRules).unwrap_or_default();
     if encoded.is_empty() {
         return String::new();
     }
@@ -372,7 +378,7 @@ fn build_pc<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
             Some(x) => x,
             None => continue,
         };
-        // Sink-side re-validation (forgeable marker — see `build_mq`). A
+        // Sink-side re-validation (see `build_mq`). A
         // declaration that fails drops THIS pseudo-rule only; sibling rules and
         // the element still render.
         let safe_css = match sink_safe_declaration_list(css) {
@@ -404,15 +410,15 @@ fn pseudo_selector_for_tag(tag: &str) -> Option<(&'static str, bool)> {
 }
 
 fn build_tr<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let rules = attr_get(attrs, "data-ipe-tr-rules").unwrap_or_default();
+    let rules = marker_get(attrs, RuntimeMarker::TrRules).unwrap_or_default();
     if rules.is_empty() {
         return String::new();
     }
-    let respect = attr_get(attrs, "data-ipe-tr-respect")
+    let respect = marker_get(attrs, RuntimeMarker::TrRespect)
         .unwrap_or_default()
         .as_str()
         != "0";
-    // Sink-side re-validation (forgeable marker — see `build_mq`). The
+    // Sink-side re-validation (see `build_mq`). The
     // transition value is a single declaration value; a breakout drops the
     // whole block fail-closed.
     let safe_rules = match SafeCssValue::parse(&rules) {
@@ -430,7 +436,7 @@ fn build_tr<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
 }
 
 fn build_anim<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let encoded = attr_get(attrs, "data-ipe-anim-rules").unwrap_or_default();
+    let encoded = marker_get(attrs, RuntimeMarker::AnimRules).unwrap_or_default();
     if encoded.is_empty() {
         return String::new();
     }
@@ -449,7 +455,7 @@ fn build_anim<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
         if name.is_empty() || body.is_empty() {
             continue;
         }
-        // Sink-side re-validation (forgeable marker — see `build_mq`). The
+        // Sink-side re-validation (see `build_mq`). The
         // keyframes BODY legitimately contains `{ } ;`, so it goes through the
         // keyframe-grammar validator instead of the flat declaration policy;
         // the shorthand TAIL is a single declaration value. An entry that
@@ -514,8 +520,41 @@ fn sanitise_animation_name(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The runtime's marker under its painted name, or a program attribute.
     fn attr(k: &str, v: &str) -> Attribute<()> {
-        Attribute::Attr(k.to_string(), v.to_string())
+        [
+            RuntimeMarker::MqQuery,
+            RuntimeMarker::MqRules,
+            RuntimeMarker::PcRules,
+            RuntimeMarker::TrRules,
+            RuntimeMarker::TrRespect,
+            RuntimeMarker::AnimRules,
+        ]
+        .into_iter()
+        .find(|m| m.name() == k)
+        .map_or_else(
+            || Attribute::Attr(k.to_string(), v.to_string()),
+            |m| Attribute::Marker(m, v.to_string()),
+        )
+    }
+
+    /// Prove the refusal: a program attribute spelling a marker name is not the
+    /// marker, so it builds no `<style>` block.
+    #[test]
+    fn program_attribute_spelling_a_marker_name_builds_no_style_block() {
+        let mut tree: Html<()> = Html::HElement(
+            "button".to_string(),
+            vec![
+                attr("ipe-id", "r"),
+                Attribute::Attr("data-ipe-pc-rules".into(), "h|color: red".into()),
+                Attribute::Attr("data-ipe-mq-q".into(), "screen".into()),
+                Attribute::Attr("data-ipe-mq-rules".into(), "color:red".into()),
+                Attribute::Attr("data-ipe-tr-rules".into(), "color 200ms".into()),
+            ],
+            vec![],
+        );
+        apply_style_injections(&mut tree);
+        assert_eq!(count_styles(&tree), 0);
     }
 
     fn count_styles(n: &Html<()>) -> usize {
@@ -803,7 +842,7 @@ mod tests {
                 Html::HElement(_, attrs, _) => assert!(
                     !attrs
                         .iter()
-                        .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                        .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                     "marker must be stripped for {forged:?}"
                 ),
                 _ => panic!("expected element"),
@@ -838,7 +877,7 @@ mod tests {
                 assert!(
                     !attrs
                         .iter()
-                        .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                        .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                     "marker must be stripped"
                 );
                 assert!(
@@ -1059,7 +1098,7 @@ mod tests {
             assert!(
                 !attrs
                     .iter()
-                    .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                    .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                 "void-root marker must be stripped"
             );
         } else {
@@ -1374,11 +1413,9 @@ mod tests {
     }
 
     // ── Sink-side forgery gates ───────────────
-    // The style markers are raw String attributes. The program-facing
-    // attribute constructors drop a `data-ipe-*` name, but the marker string
-    // carries no proof it came from the producer's SafeCssValue /
-    // SafeCssMediaQuery gates, so the sink builders re-validate (parse, don't
-    // validate at the real boundary) and drop a forged block fail-closed. `strip_style_close` alone did NOT catch `{ } ; @import`.
+    // A marker value is a plain string that carries no proof it passed the
+    // producer's `SafeCssValue` / `SafeCssMediaQuery` gates, so the sink builders
+    // re-validate it and drop the block fail-closed on any breakout.
 
     #[test]
     fn build_mq_sink_drops_forged_rules_breakout() {

@@ -1696,12 +1696,13 @@ pub fn ui_media_query_<M: Clone>(
     child: Element<M>,
 ) -> Element<M> {
     use crate::css_safety::SafeCssMediaQuery;
+    use crate::html::RuntimeMarker;
 
     let rules = super::render::block_style_string(&attrs);
     let markers = match SafeCssMediaQuery::parse(&query) {
         Some(q) if !rules.is_empty() => vec![
-            Attribute::AttrAttribute("data-ipe-mq-q".to_owned(), q.as_str().to_owned()),
-            Attribute::AttrAttribute("data-ipe-mq-rules".to_owned(), rules),
+            Attribute::AttrMarker(RuntimeMarker::MqQuery, q.as_str().to_owned()),
+            Attribute::AttrMarker(RuntimeMarker::MqRules, rules),
         ],
         // Gate failure or nothing to style → no markers (fail-closed drop of
         // the styling only; the child still renders unchanged).

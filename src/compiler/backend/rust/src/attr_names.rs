@@ -6,10 +6,10 @@
 //! predicate). A view that spells one as a literal, at the call or through a
 //! `let` (a partial application's hoisted argument), is refused here
 //! (IPE-L0163). The runtime's program-facing attribute constructors drop a
-//! runtime-owned name computed at run time; the page renderer drops the
-//! `ipe-*` markers, `nonce`, `data-ipe-hid`, and `data-ipe-path` again at the
-//! sink, and the style sinks re-validate the `data-ipe-*` style markers they
-//! read.
+//! runtime-owned name computed at run time, and the page renderer drops `nonce`
+//! and every program-spelled `ipe-*` and `data-ipe-*` name again at the sink. The
+//! runtime's own markers are a separate attribute variant
+//! (`ipe_runtime_rust::html::RuntimeMarker`).
 
 use ipe_diagnostics::{DResult, Diagnostic, LowerError, Span};
 use ipe_ir::KernelFn;

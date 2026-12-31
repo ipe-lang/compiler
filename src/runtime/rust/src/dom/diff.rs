@@ -185,7 +185,10 @@ pub fn focus_target<M>(old: &Html<M>, new: &Html<M>) -> Option<StampedId> {
 fn has_autofocus<M>(attrs: &[Attribute<M>]) -> bool {
     attrs.iter().any(|a| match a {
         Attribute::Attr(k, _) | Attribute::BoolAttr(k, true) => k.eq_ignore_ascii_case("autofocus"),
-        Attribute::BoolAttr(_, false) | Attribute::EventAttr(_) | Attribute::NoAttr => false,
+        Attribute::BoolAttr(_, false)
+        | Attribute::EventAttr(_)
+        | Attribute::NoAttr
+        | Attribute::Marker(..) => false,
         #[cfg(feature = "web-core")]
         Attribute::PageHref(_) => false,
     })
