@@ -47,7 +47,7 @@ import Ipe.Result as Result exposing (Result)
 {-| `title text` — the page's `<title>`. The text is HTML-escaped.
 
 ```ipe
-title "Notes" --> Html.title [] [ Html.text "Notes" ]
+title "Notes"
 ```
 -}
 title : String -> Html msg
@@ -142,7 +142,7 @@ canonical url =
 their own chrome. `color` is a CSS color.
 
 ```ipe
-themeColor "#1a1a2e" --> meta "theme-color" "#1a1a2e"
+themeColor "#1a1a2e"
 ```
 -}
 themeColor : String -> Html msg
