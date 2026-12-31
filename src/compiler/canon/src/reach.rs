@@ -124,30 +124,13 @@ impl EntryClosure {
             }
         }
 
-        let mut by_name: HashMap<Symbol, Vec<usize>> = HashMap::new();
-        for (i, def) in linked.defs.iter().enumerate() {
-            by_name.entry(def.name().value).or_default().push(i);
-        }
+        let by_name = defs_by_name(linked);
 
         while let Some(i) = queue.pop_front() {
             let Some(def) = linked.defs.get(i) else {
                 continue;
             };
-            let mut callees: Vec<usize> = Vec::new();
-            walk_expr(def_body(def), &mut |e| {
-                if let Expr_::VarTopLevel { module, name } = &e.value
-                    && let Some(candidates) = by_name.get(name)
-                {
-                    callees.extend(candidates.iter().copied().filter(|&j| {
-                        linked
-                            .defs
-                            .get(j)
-                            .is_some_and(|callee| callee.home() == module.as_slice())
-                    }));
-                }
-            });
-            callees.sort_unstable();
-            callees.dedup();
+            let mut callees = callees_of(linked, &by_name, def);
             callees.sort_by_cached_key(|&j| {
                 linked.defs.get(j).map(|callee| {
                     (
@@ -218,6 +201,77 @@ impl EntryClosure {
         chain.reverse();
         chain
     }
+}
+
+/// The positions of `linked`'s defs, grouped by name, for edge resolution.
+fn defs_by_name(linked: &Module) -> HashMap<Symbol, Vec<usize>> {
+    let mut by_name: HashMap<Symbol, Vec<usize>> = HashMap::new();
+    for (i, def) in linked.defs.iter().enumerate() {
+        by_name.entry(def.name().value).or_default().push(i);
+    }
+    by_name
+}
+
+/// The defs `def` references: its call edges, sorted by position, each once.
+fn callees_of(linked: &Module, by_name: &HashMap<Symbol, Vec<usize>>, def: &Def) -> Vec<usize> {
+    let mut callees: Vec<usize> = Vec::new();
+    walk_expr(def_body(def), &mut |e| {
+        if let Expr_::VarTopLevel { module, name } = &e.value
+            && let Some(candidates) = by_name.get(name)
+        {
+            callees.extend(candidates.iter().copied().filter(|&j| {
+                linked
+                    .defs
+                    .get(j)
+                    .is_some_and(|callee| callee.home() == module.as_slice())
+            }));
+        }
+    });
+    callees.sort_unstable();
+    callees.dedup();
+    callees
+}
+
+/// Whether each def of `linked` reaches a foreign call, by position in `Module::defs`.
+///
+/// A def reaches one when its body holds an [`Expr_::ForeignCall`] or it
+/// references a def that reaches one: the same edges [`EntryClosure`] follows.
+#[must_use]
+pub fn foreign_reaching(linked: &Module) -> Vec<bool> {
+    let count = linked.defs.len();
+    let by_name = defs_by_name(linked);
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut reaching = vec![false; count];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for (i, def) in linked.defs.iter().enumerate() {
+        for j in callees_of(linked, &by_name, def) {
+            if let Some(of_callee) = callers.get_mut(j) {
+                of_callee.push(i);
+            }
+        }
+        let mut foreign = false;
+        walk_expr(def_body(def), &mut |e| {
+            foreign |= matches!(e.value, Expr_::ForeignCall { .. });
+        });
+        if foreign && let Some(mark) = reaching.get_mut(i) {
+            *mark = true;
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let Some(of_callee) = callers.get(i) else {
+            continue;
+        };
+        for &caller in of_callee {
+            if let Some(mark) = reaching.get_mut(caller)
+                && !*mark
+            {
+                *mark = true;
+                queue.push_back(caller);
+            }
+        }
+    }
+    reaching
 }
 
 /// Whether `def` is a function the backend invokes with no call edge naming it.
@@ -512,5 +566,39 @@ mod tests {
         let closure = EntryClosure::of(&linked, &interner, Roots::Entry);
         assert_eq!(closure.breadth_first().collect::<Vec<_>>(), vec![2, 0, 1]);
         assert_eq!(closure.chain_to(1), vec![2, 0, 1]);
+    }
+
+    /// A def reaches native code through any chain of references, and only then.
+    #[test]
+    fn foreign_reaching_follows_every_reference_chain() {
+        let mut interner = Interner::new();
+        let lib = vec![sym(&mut interner, "Lib")];
+        let ffi = vec![sym(&mut interner, "Ffi")];
+        let wrap = sym(&mut interner, "wrap");
+        let direct = sym(&mut interner, "direct");
+        let outer = sym(&mut interner, "outer");
+        let pure = sym(&mut interner, "pure");
+        let top = |home: &[Symbol], name: Symbol| Expr_::VarTopLevel {
+            module: home.to_vec(),
+            name,
+        };
+        let linked = module(
+            lib.clone(),
+            vec![
+                def(lib.clone(), outer, top(&lib, direct)),
+                def(lib.clone(), direct, top(&ffi, wrap)),
+                def(
+                    ffi.clone(),
+                    wrap,
+                    Expr_::ForeignCall {
+                        ident: wrap,
+                        args: Vec::new(),
+                        asserted: false,
+                    },
+                ),
+                def(lib.clone(), pure, Expr_::Unit),
+            ],
+        );
+        assert_eq!(foreign_reaching(&linked), vec![true, true, true, false]);
     }
 }
