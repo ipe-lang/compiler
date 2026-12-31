@@ -108,6 +108,9 @@ const RESOLVING: &str = "resolving the emitted crate's dependencies…";
 /// The label of the dependency-download stage.
 const FETCHING: &str = "fetching dependencies…";
 
+/// How long a dependency download that fetches nothing runs before it is shown.
+const FETCH_QUIET_FOR: Duration = Duration::from_secs(1);
+
 /// The characters of a crate name a progress label shows.
 const CRATE_NAME_SHOWN: usize = 64;
 
@@ -1042,6 +1045,9 @@ fn establish_lock(
 /// Download the crates the proven lock names before the build, under a stage of
 /// their own, so a slow download does not read as a slow compile.
 ///
+/// The stage shows only when the step downloads or runs past
+/// [`FETCH_QUIET_FOR`], so a warm build or rebuild prints no line for it.
+///
 /// A failed download is not the build's outcome: cargo fetches what is still
 /// missing while it builds, and reports its own failure.
 fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
@@ -1050,16 +1056,26 @@ fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
     };
     let mut fetch = Command::new(build.get_program());
     fetch
-        .args(["fetch", "--locked", "--quiet", "--target"])
+        .args(["fetch", "--locked", "--target"])
         .arg(build_target(build))
         .current_dir(dir);
     forward_build_env(build, &mut fetch);
-    let stderr = std::io::stderr();
-    let mode = Mode::for_stream(&stderr);
-    let mut stage = Stage::with_mode(stderr, mode, FETCHING);
-    let fetched = timed(&mut stage, mode, FETCHING, || {
-        run_local(fetch, ceiling, LocalSource::LockFetch)
-    });
+    let mode = Mode::for_stream(&std::io::stderr());
+    let (fetched, stage) = shown_when_notable(
+        || Stage::with_mode(std::io::stderr(), mode, FETCHING),
+        mode,
+        FETCHING,
+        FETCH_QUIET_FOR,
+        || run_local(fetch, ceiling, LocalSource::LockFetch),
+        |fetched| {
+            fetched
+                .as_ref()
+                .is_ok_and(|captured| reports_a_download(captured.stderr.bytes()))
+        },
+    );
+    let Some(stage) = stage else {
+        return;
+    };
     if fetched.is_ok_and(|captured| captured.status.success()) {
         stage.success("dependencies ready");
     } else {
@@ -1068,6 +1084,13 @@ fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
             "dependency download failed; the build retries it",
         );
     }
+}
+
+/// Whether cargo's status lines in `stderr` (`Downloading`, `Downloaded`)
+/// report a download.
+fn reports_a_download(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains("Downloading") || text.contains("Downloaded")
 }
 
 /// The triple `build` names with `--target`, else cargo's name for the host.
@@ -1100,6 +1123,37 @@ fn timed<T>(
         },
         work,
     )
+}
+
+/// Run `work`, opening a stage with `open` only when there is something to
+/// tell: `work` is still running after `delay`, or `notable` holds for what it
+/// returned. An opened stage prints `label` again at each [`Beat`].
+///
+/// Returns what `work` returned and the stage still to be settled, if one opened.
+fn shown_when_notable<W: Write + Send + 'static, T>(
+    mut open: impl FnMut() -> Stage<W> + Send,
+    mode: Mode,
+    label: &str,
+    delay: Duration,
+    work: impl FnOnce() -> T,
+    notable: impl FnOnce(&T) -> bool,
+) -> (T, Option<Stage<W>>) {
+    let mut stage = None;
+    let mut beat = Beat::new(mode);
+    let out = with_clock(
+        |elapsed| {
+            if elapsed < delay {
+                return;
+            }
+            let stage = stage.get_or_insert_with(&mut open);
+            if beat.due(elapsed) {
+                stage.relabel(format!("{label} {}", elapsed_text(elapsed)));
+            }
+        },
+        work,
+    );
+    let stage = stage.or_else(|| notable(&out).then(&mut open));
+    (out, stage)
 }
 
 /// Run `work` on this thread while `tick` is called, every [`CLOCK_TICK`], with
@@ -2892,6 +2946,67 @@ mod tests {
         );
     }
 
+    /// A step over `buf` that lasts until `buf` shows a line when `lasting`,
+    /// else returns at once; `downloaded` is what it reports afterwards.
+    fn notable_step(
+        buf: &Capture,
+        delay: std::time::Duration,
+        lasting: bool,
+        downloaded: bool,
+    ) -> Option<Stage<Capture>> {
+        let ((), stage) = super::shown_when_notable(
+            || Stage::with_timing(buf.clone(), Mode::Plain, super::FETCHING, FROZEN),
+            Mode::Plain,
+            super::FETCHING,
+            delay,
+            || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while lasting && buf.text().is_empty() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            },
+            |()| downloaded,
+        );
+        stage
+    }
+
+    #[test]
+    fn a_fast_step_that_downloads_nothing_prints_nothing() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, super::FETCH_QUIET_FOR, false, false);
+        assert!(stage.is_none());
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn a_step_still_running_past_its_delay_prints_its_stage() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, std::time::Duration::ZERO, true, false);
+        assert!(stage.is_some());
+        assert!(buf.text().contains(super::FETCHING), "{}", buf.text());
+    }
+
+    #[test]
+    fn a_fast_step_that_downloaded_prints_its_stage() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, super::FETCH_QUIET_FOR, false, true);
+        assert!(stage.is_some());
+        assert_eq!(buf.text().lines().count(), 1, "{}", buf.text());
+    }
+
+    #[test]
+    fn only_cargo_download_lines_report_a_download() {
+        for said in [
+            "  Downloading crates ...\n",
+            "\u{1b}[1m\u{1b}[92m  Downloaded\u{1b}[0m a v1.0.0\n",
+        ] {
+            assert!(super::reports_a_download(said.as_bytes()), "{said:?}");
+        }
+        for said in ["", "error: failed to download `a v1.0.0`\n"] {
+            assert!(!super::reports_a_download(said.as_bytes()), "{said:?}");
+        }
+    }
+
     #[test]
     fn an_elapsed_time_reads_in_seconds_then_minutes() {
         let text = |secs| super::elapsed_text(std::time::Duration::from_secs(secs));
@@ -3322,7 +3437,7 @@ mod tests {
                 assert!(locked.is_ok(), "{verbosity:?}: {:?}", locked.err());
                 assert_eq!(
                     ran.iter()
-                        .any(|call| call.starts_with("fetch --locked --quiet --target ")),
+                        .any(|call| call.starts_with("fetch --locked --target ")),
                     downloads,
                     "{verbosity:?}: {ran:?}"
                 );
