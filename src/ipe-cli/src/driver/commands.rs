@@ -3,8 +3,7 @@ use super::{
     Packaged, RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
     attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
     bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
-    find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines, home_to_source_map,
-    run_version,
+    frame_infer_error, gate_decoder_pipelines, home_to_source_map, run_version,
 };
 use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use std::num::NonZeroU8;
@@ -779,26 +778,6 @@ pub const fn admit_dev_run(delivery: delivery::Delivery) -> Result<(), delivery:
             Err(delivery::DeliveryError::ClientHostHasNoDevRun { delivery })
         }
         (Some(Runtime::Client), Host::Default) | (Some(Runtime::Served) | None, _) => Ok(()),
-    }
-}
-
-/// Route an entry argument to its `package.ipe`, when one governs it.
-///
-/// A directory must contain one, and a `.ipe` entry walks up the tree looking
-/// for one (returning no manifest — single-file mode — when none exists, and
-/// refusing one that fails the owner rule). A directory carrying only a legacy
-/// `ipe.toml` is a clear legacy-toml error.
-pub fn discover_manifest(entry_path: &Path) -> Result<Option<PathBuf>, CliError> {
-    if entry_path.is_dir() {
-        if let Some(manifest) = project::manifest_in_dir(entry_path) {
-            return Ok(Some(manifest));
-        }
-        if project::has_only_legacy_toml(entry_path) {
-            return Err(CliError::Usage(text::msg::legacy_toml_hint()));
-        }
-        Err(CliError::Usage(text::msg::watch_dir_no_manifest()))
-    } else {
-        find_manifest_for_ipe_file(entry_path)
     }
 }
 
@@ -2155,11 +2134,7 @@ pub fn release_pipeline(
             let flag = args.target.or_else(|| plan.release_triple());
             // The database driver a release profile's socket allowances follow: the
             // one the emit links, read from the same build shape.
-            let driver = SettingsSource::discovered(
-                Some((manifest, held.manifest_path())),
-                HostIntent::Served,
-            )
-            .db_driver();
+            let driver = manifest.driver;
             let route = release_route(member_delivery)
                 .map_err(|e| CliError::Usage(text::msg::command_refusal(&verb, &e)))?;
             let host = match route {
@@ -4344,9 +4319,8 @@ pub fn emitted_bin_filename(crate_dir: &Path) -> Result<String, CliError> {
 /// The user-facing artifact name for a project — the plain (sanitized) friendly
 /// name, NEVER carrying the crate-identity hash. Used for a distributed artifact
 /// filename or a "built X" message, so the hash the emitted crate uses to own a
-/// unique shared-target slot stays internal. A single-file (no-manifest) build
-/// has no project name and falls back to `"ipe-app"`, matching the emitted
-/// single-file default.
+/// unique shared-target slot stays internal. Handed no manifest, it is the
+/// default emitted name, `"ipe-app"`.
 fn friendly_artifact_name(manifest: Option<&project::ProjectManifest>) -> String {
     manifest.map_or_else(
         || ipe_backend_rust::SINGLE_FILE_CRATE_NAME.to_owned(),

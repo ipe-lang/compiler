@@ -321,12 +321,6 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "driver/commands.rs",
-        "discover_manifest",
-        2,
-        "built in a file another lane owns; its route is decided there",
-    ),
-    (
-        "driver/commands.rs",
         "emitted_bin_name",
         1,
         "built in a file another lane owns; its route is decided there",

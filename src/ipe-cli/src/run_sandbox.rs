@@ -51,7 +51,7 @@ pub fn is_native_bearing(union: &BTreeSet<Capability>) -> bool {
 pub struct ResolvedCapabilities {
     /// The Ipê-inferred set (over the reachable kernels).
     pub inferred: BTreeSet<Capability>,
-    /// The manifest-declared set (empty for a single-file program).
+    /// The manifest-declared set.
     pub declared: BTreeSet<Capability>,
     /// The listener the built entry serves, read from its lowered program.
     pub served: ServedListener,

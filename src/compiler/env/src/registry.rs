@@ -262,20 +262,6 @@ pub const EMBED_PROFILE: EnvKey = EnvKey::new(
     },
 );
 
-/// The `IPE_EMIT_PACKAGE_NAME` setting.
-pub const EMIT_PACKAGE_NAME: EnvKey = EnvKey::new(
-    "IPE_EMIT_PACKAGE_NAME",
-    Doc {
-        default: "unset (`ipe-app`)",
-        purpose: "Overrides the emitted crate's package name for a single-file build \
-                  (validated through the package-name sanitizer), so single-file builds \
-                  sharing one cargo target keep distinct crate identities; not intended \
-                  for operator use.",
-        class: Class::Tunable,
-        subsystem: Subsystem::Build,
-    },
-);
-
 /// The `IPE_EXHAUST_BUDGET` setting.
 pub const EXHAUST_BUDGET: EnvKey = EnvKey::new(
     "IPE_EXHAUST_BUDGET",
@@ -875,7 +861,6 @@ pub const ENTRIES: &[EnvKey] = &[
     E2E_STATIC,
     EMBED_APP,
     EMBED_PROFILE,
-    EMIT_PACKAGE_NAME,
     EXHAUST_BUDGET,
     FFI_ALLOW_UNSANDBOXED,
     FFI_CPU_SECS,

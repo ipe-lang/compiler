@@ -115,7 +115,8 @@ impl std::error::Error for LintConfigLoadError {}
 
 /// The directory holding the `lint.ipe` of the project anchored at `anchor`.
 ///
-/// `anchor` is the project's resolved manifest or loose entry file. `ipe lint`
+/// `anchor` is the project's resolved manifest, or the open file when the
+/// language server's load is degraded. `ipe lint`
 /// and the language server both name the directory through this function, so
 /// the editor and the batch linter read one `lint.ipe`.
 #[must_use]

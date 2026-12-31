@@ -621,8 +621,8 @@ impl RebuildTimings {
     }
 }
 
-/// One resolved project snapshot — the ingredients [`compile_modules`]
-/// (the one-shot driver) would consume, but returned to the CALLER instead
+/// One resolved project snapshot — the ingredients a one-shot build
+/// would consume, but returned to the CALLER instead
 /// of immediately compiled, so `ipe dev watch` can re-resolve on every settled
 /// batch and feed the result through a WARM, reused database via
 /// `ipe_db::LongLivedDb` rather than constructing a fresh one per
@@ -790,7 +790,7 @@ fn rescope<W: notify::Watcher>(
     let scope = next
         .build()
         .map_err(|e| CliError::ProjectRefused(crate::text::Message::relay(&e)))?;
-    let recursive_mode = scope.recursive_mode();
+    let recursive_mode = ipe_watch::scope::WatchScope::recursive_mode();
     let old_roots = watched_roots(&shared.read().unwrap_or_else(PoisonError::into_inner));
     let new_roots = watched_roots(&scope);
     let mut added: Vec<PathBuf> = Vec::new();
@@ -916,7 +916,7 @@ fn watch_emit_settings(
     let options = watch_build_options(debugger, hot_appearance, runtime_emit);
     let manifest_path = resolved.blame_path();
     crate::driver::emit_settings(
-        &crate::driver::SettingsSource::Manifest {
+        &crate::driver::SettingsSource {
             manifest: resolved.root.manifest(),
             manifest_path: &manifest_path,
             host: crate::delivery::HostIntent::Served,
@@ -1227,7 +1227,7 @@ fn run_inner(
 
     let mut scope_spec = initial.scope;
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
-    let recursive_mode = scope.recursive_mode();
+    let recursive_mode = ipe_watch::scope::WatchScope::recursive_mode();
     let initial_roots = watched_roots(&scope);
     let shared_scope = Arc::new(RwLock::new(scope));
     let mut watcher = {
@@ -2490,7 +2490,7 @@ fn entry_shape(
 /// backend emits ONLY at the app entry?
 ///
 /// Scans the WHOLE emitted source, not just `src/main.rs`: the entry call lands
-/// in `src/main.rs` for a single-file app but in a module file
+/// in `src/main.rs` for a single-module app but in a module file
 /// (`src/ipe_mods/ipe_mod_main.rs`) for a multi-module project, where `src/main.rs`
 /// is only a generic `ipe_main()` shim, so `src/main.rs` alone would miss every
 /// multi-module listener. The emitted tree is compiler-controlled and the needle is a

@@ -7,10 +7,8 @@
 //! A package also watches each dependency library it compiles: the library's
 //! `package.ipe` and the sources under its `src/`, each event confined to that
 //! library's own directory.
-//! For a loose file: the entry's import closure only — its directory and the
-//! closure's module directories, each watched non-recursively. No directory
-//! is walked here: the source files a scope counts are the ones the caller's
-//! own bounded module discovery found.
+//! No directory is walked here: the source files a scope counts are the ones
+//! the caller's own bounded module discovery found.
 //!
 //! The two hazards this module forecloses (design doc H18):
 //! - a symlink resolving OUTSIDE the project root must never be watched
@@ -25,7 +23,7 @@
 //! don't validate).
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The source-extension this project's `.ipe` modules use. Kept as a single
 /// named constant so a future rename only touches one place.
@@ -175,36 +173,18 @@ pub struct WatchScope {
     /// tmp-write + rename, so a new file under a watched DIRECTORY is
     /// observed even though its own inode never existed before the rename.
     roots_to_watch: Vec<WatchedPath>,
-    /// Which files under the watched roots are relevant.
-    mode: ScopeMode,
+    /// The dependency libraries the package compiles.
+    libraries: Vec<LibraryScope>,
+    /// The canonical root-level `tests/` directory, when one exists.
+    ///
+    /// Scoped so the "any extension is relevant under `tests/`" rule only ever
+    /// matches THIS directory, never an unrelated `tests` component nested
+    /// elsewhere in the tree (e.g. a supervised app's own
+    /// `examples/foo/tests/`).
+    tests_root: Option<PathBuf>,
     /// Total distinct `.ipe` source files discovered at scope-build time —
     /// the `DoS`-guard count (H18: "bound watched-file count").
     file_count: usize,
-}
-
-/// How a [`WatchScope`] watches its roots and judges an event path.
-#[derive(Debug, Clone)]
-enum ScopeMode {
-    /// A package: every root is watched recursively, and any source file under it is relevant.
-    ///
-    /// Under a library directory only that library's `package.ipe` and the
-    /// sources under its `src/` are relevant.
-    Package {
-        /// The dependency libraries the package compiles.
-        libraries: Vec<LibraryScope>,
-        /// The canonical root-level `tests/` directory, when one exists.
-        ///
-        /// Scoped so the "any extension is relevant under `tests/`" rule
-        /// only ever matches THIS directory, never an unrelated `tests`
-        /// component nested elsewhere in the tree (e.g. a supervised app's
-        /// own `examples/foo/tests/`).
-        tests_root: Option<PathBuf>,
-    },
-    /// A loose file: every root is watched non-recursively, and only the closure's paths are relevant.
-    LooseFile {
-        /// The entry, every probed module file, and every directory leading to one, under the root.
-        relevant: BTreeSet<PathBuf>,
-    },
 }
 
 /// A dependency library a package scope watches, confined to its own directory.
@@ -446,113 +426,16 @@ impl WatchScope {
         Ok(Self {
             root: canon_root,
             roots_to_watch,
-            mode: ScopeMode::Package {
-                tests_root,
-                libraries: library_scopes,
-            },
-            file_count,
-        })
-    }
-
-    /// Build the scope for a loose file: its directory and the directories its closure's modules live in.
-    ///
-    /// `module_files` are the sibling paths the entry's import closure
-    /// probes, relative to the entry's directory (`A/B.ipe` for module
-    /// `A.B`), whether or not they exist yet. `loaded_files` are the ones
-    /// the build loaded: with the entry they are [`Self::file_count`], so the
-    /// count is the build's read set, never a separate look at the disk. No directory is walked or
-    /// listed: the entry's directory and each real (non-symlink) directory
-    /// leading to a module file are watched non-recursively, and only the
-    /// entry, the module files, those directories and a `package.ipe` or
-    /// `ipe.lock` beside the entry are relevant. A path in `module_files` or `loaded_files`
-    /// that is absolute or holds a `..` or root component is ignored.
-    ///
-    /// # Errors
-    /// [`ScopeError::RootNotFound`] when the entry's directory does not
-    /// canonicalise or the entry has no file name;
-    /// [`ScopeError::TooManyFiles`] when the relevant paths or the loaded
-    /// files exceed [`MAX_WATCHED_FILES`].
-    pub fn loose_file(
-        entry: &Path,
-        module_files: &[PathBuf],
-        loaded_files: &[PathBuf],
-    ) -> Result<Self, ScopeError> {
-        let entry_dir = entry
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let canon_root = std::fs::canonicalize(entry_dir)
-            .map_err(|_| ScopeError::RootNotFound(entry_dir.to_path_buf()))?;
-        let entry_name = entry
-            .file_name()
-            .ok_or_else(|| ScopeError::RootNotFound(entry.to_path_buf()))?;
-        let root_watch = WatchedPath::confine(&canon_root, &canon_root)
-            .ok_or_else(|| ScopeError::RootNotFound(entry_dir.to_path_buf()))?;
-
-        let mut relevant = BTreeSet::from([
-            canon_root.join(entry_name),
-            canon_root.join(MANIFEST_FILE),
-            canon_root.join(LOCK_FILE),
-        ]);
-        let mut roots_to_watch = vec![root_watch];
-        let mut watched_dirs = BTreeSet::from([canon_root.clone()]);
-        for module_file in module_files {
-            let Some(components) = normal_components(module_file) else {
-                continue;
-            };
-            let mut path = canon_root.clone();
-            let mut parent_watched = true;
-            for component in components {
-                parent_watched = parent_watched && watched_dirs.contains(&path);
-                path.push(component);
-                relevant.insert(path.clone());
-                if relevant.len() > MAX_WATCHED_FILES {
-                    return Err(ScopeError::TooManyFiles {
-                        found: relevant.len(),
-                        max: MAX_WATCHED_FILES,
-                    });
-                }
-                if !parent_watched || watched_dirs.contains(&path) || !is_real_dir(&path) {
-                    continue;
-                }
-                if let Some(watch) = WatchedPath::confine(&canon_root, &path) {
-                    watched_dirs.insert(path.clone());
-                    roots_to_watch.push(watch);
-                }
-            }
-        }
-
-        let read_set: BTreeSet<PathBuf> = std::iter::once(canon_root.join(entry_name))
-            .chain(loaded_files.iter().filter_map(|loaded| {
-                normal_components(loaded).map(|components| {
-                    components
-                        .iter()
-                        .fold(canon_root.clone(), |path, component| path.join(component))
-                })
-            }))
-            .collect();
-        let file_count = read_set.len();
-        if file_count > MAX_WATCHED_FILES {
-            return Err(ScopeError::TooManyFiles {
-                found: file_count,
-                max: MAX_WATCHED_FILES,
-            });
-        }
-        Ok(Self {
-            root: canon_root,
-            roots_to_watch,
-            mode: ScopeMode::LooseFile { relevant },
+            libraries: library_scopes,
+            tests_root,
             file_count,
         })
     }
 
     /// How deep the OS-level watcher observes each of [`Self::roots_to_watch`].
     #[must_use]
-    pub const fn recursive_mode(&self) -> notify::RecursiveMode {
-        match self.mode {
-            ScopeMode::Package { .. } => notify::RecursiveMode::Recursive,
-            ScopeMode::LooseFile { .. } => notify::RecursiveMode::NonRecursive,
-        }
+    pub const fn recursive_mode() -> notify::RecursiveMode {
+        notify::RecursiveMode::Recursive
     }
 
     #[must_use]
@@ -584,28 +467,11 @@ impl WatchScope {
     /// constructors ([`WatchedPath::confine`] and
     /// [`WatchedPath::confine_deleted`]), so there is exactly one confinement
     /// gate — no ad-hoc `canonicalize`/`starts_with` duplication that could drift.
-    ///
-    /// A loose-file scope accepts only the exact paths it was built from,
-    /// matched as the event spells them or as they canonicalise.
     #[must_use]
     pub fn is_relevant(&self, path: &Path) -> bool {
-        let tests_root = match &self.mode {
-            ScopeMode::Package {
-                tests_root,
-                libraries,
-            } => {
-                if let Some(library) = owning_library(libraries, &self.root, path) {
-                    return library.is_relevant(path);
-                }
-                tests_root.as_deref()
-            }
-            ScopeMode::LooseFile { relevant } => {
-                return relevant.contains(path)
-                    || WatchedPath::confine(&self.root, path)
-                        .or_else(|| WatchedPath::confine_deleted(&self.root, path))
-                        .is_some_and(|confined| relevant.contains(confined.as_path()));
-            }
-        };
+        if let Some(library) = owning_library(&self.libraries, &self.root, path) {
+            return library.is_relevant(path);
+        }
         // Cheap pre-filter on the raw event path (no syscall), so an
         // excluded-dir storm is dropped before canonicalisation.
         if under_excluded_dir_below(&self.root, path) {
@@ -621,23 +487,8 @@ impl WatchScope {
         if confined.under_excluded_dir() {
             return false;
         }
-        is_watchable_leaf(&self.root, tests_root, confined.as_path())
+        is_watchable_leaf(&self.root, self.tests_root.as_deref(), confined.as_path())
     }
-}
-
-/// The components of a relative path, when every one is a plain name (no root, prefix, `.` or `..`).
-fn normal_components(path: &Path) -> Option<Vec<&std::ffi::OsStr>> {
-    let components: Option<Vec<_>> = path
-        .components()
-        .map(|component| match component {
-            Component::Normal(name) => Some(name),
-            Component::Prefix(_)
-            | Component::RootDir
-            | Component::CurDir
-            | Component::ParentDir => None,
-        })
-        .collect();
-    components.filter(|components| !components.is_empty())
 }
 
 /// Whether `path` is a directory itself, not a symlink to one.
@@ -1166,159 +1017,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn loose_file_scope_never_descends_into_unrelated_directories() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tmp_dir("loose_no_descend");
-        let entry = dir.join("Main.ipe");
-        fs::write(&entry, "module Main exposing (main)\nmain = 1\n").unwrap();
-        let lib = dir.join("Lib");
-        fs::create_dir_all(&lib).unwrap();
-        fs::write(
-            lib.join("Util.ipe"),
-            "module Lib.Util exposing (x)\nx = 1\n",
-        )
-        .unwrap();
-        let mut deep = dir.join("deep");
-        for level in 0..64 {
-            deep.push(format!("d{level}"));
-        }
-        fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("notes.txt"), "not a source").unwrap();
-        fs::write(
-            deep.join("Hidden.ipe"),
-            "module Hidden exposing (x)\nx = 1\n",
-        )
-        .unwrap();
-        let locked = dir.join("locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-
-        let module_files = [PathBuf::from("Lib/Util.ipe"), PathBuf::from("Ipe/Io.ipe")];
-        let scope = WatchScope::loose_file(&entry, &module_files, &[PathBuf::from("Lib/Util.ipe")]);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(
-            scope.is_ok(),
-            "a loose-file scope must build beside an unreadable directory: {scope:?}"
-        );
-        let Ok(scope) = scope else { return };
-        let canon_dir = fs::canonicalize(&dir).unwrap();
-        let canon_lib = canon_dir.join("Lib");
-        let watched: Vec<&Path> = scope
-            .roots_to_watch()
-            .iter()
-            .map(WatchedPath::as_path)
-            .collect();
-        assert_eq!(watched, vec![canon_dir.as_path(), canon_lib.as_path()]);
-        assert!(matches!(
-            scope.recursive_mode(),
-            notify::RecursiveMode::NonRecursive
-        ));
-        assert_eq!(scope.file_count(), 2, "the entry and Lib/Util.ipe only");
-        assert!(scope.is_relevant(&entry));
-        assert!(scope.is_relevant(&lib.join("Util.ipe")));
-        assert!(
-            scope.is_relevant(&canon_dir.join("Ipe")),
-            "a missing module dir is followed once created"
-        );
-        assert!(scope.is_relevant(&canon_dir.join("Ipe").join("Io.ipe")));
-        assert!(scope.is_relevant(&canon_dir.join("package.ipe")));
-        assert!(scope.is_relevant(&canon_dir.join("ipe.lock")));
-        assert!(!scope.is_relevant(&deep.join("Hidden.ipe")));
-        assert!(!scope.is_relevant(&dir.join("Other.ipe")));
-        assert!(!scope.is_relevant(&locked));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn loose_file_scope_never_watches_a_symlinked_module_dir() {
-        let dir = tmp_dir("loose_symlink_dir");
-        let outside = tmp_dir("loose_symlink_outside");
-        fs::write(
-            outside.join("Util.ipe"),
-            "module Lib.Util exposing (x)\nx = 1\n",
-        )
-        .unwrap();
-        let entry = dir.join("Main.ipe");
-        fs::write(&entry, "module Main exposing (main)\nmain = 1\n").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("Lib")).unwrap();
-
-        let scope = WatchScope::loose_file(&entry, &[PathBuf::from("Lib/Util.ipe")], &[]).unwrap();
-        let canon_dir = fs::canonicalize(&dir).unwrap();
-        let watched: Vec<&Path> = scope
-            .roots_to_watch()
-            .iter()
-            .map(WatchedPath::as_path)
-            .collect();
-        assert_eq!(watched, vec![canon_dir.as_path()]);
-        assert_eq!(scope.file_count(), 1, "the symlinked module is not counted");
-        assert!(!scope.is_relevant(&outside.join("Util.ipe")));
-    }
-
-    #[test]
-    fn loose_file_scope_ignores_escaping_module_paths() {
-        let dir = tmp_dir("loose_escape");
-        let entry = dir.join("Main.ipe");
-        fs::write(&entry, "module Main exposing (main)\nmain = 1\n").unwrap();
-        let module_files = [PathBuf::from("../Escape.ipe"), PathBuf::from("/etc/passwd")];
-        let scope = WatchScope::loose_file(&entry, &module_files, &module_files).unwrap();
-        assert_eq!(scope.roots_to_watch().len(), 1);
-        assert_eq!(
-            scope.file_count(),
-            1,
-            "an escaping loaded path is not counted"
-        );
-        assert!(!scope.is_relevant(Path::new("/etc/passwd")));
-        assert!(!scope.is_relevant(&dir.join("..").join("Escape.ipe")));
-    }
-
-    /// A probed module on disk that the build did not load is not counted.
-    #[test]
-    fn loose_file_count_is_the_loaded_set_not_the_disk() {
-        let dir = tmp_dir("loose_count");
-        let entry = dir.join("Main.ipe");
-        fs::write(&entry, "module Main exposing (main)\nmain = 1\n").unwrap();
-        fs::write(dir.join("Seen.ipe"), "module Seen exposing (x)\nx = 1\n").unwrap();
-        fs::write(
-            dir.join("Unread.ipe"),
-            "module Unread exposing (x)\nx = 1\n",
-        )
-        .unwrap();
-        let probed = [PathBuf::from("Seen.ipe"), PathBuf::from("Unread.ipe")];
-        let scope = WatchScope::loose_file(&entry, &probed, &[PathBuf::from("Seen.ipe")]).unwrap();
-        assert_eq!(scope.file_count(), 2, "the entry and Seen.ipe only");
-        assert!(scope.is_relevant(&dir.join("Unread.ipe")), "still watched");
-    }
-
-    /// More loaded files than [`MAX_WATCHED_FILES`] refuse the loose-file scope.
-    #[test]
-    fn loose_file_refuses_too_many_loaded_files() {
-        let dir = tmp_dir("loose_too_many");
-        let entry = dir.join("Main.ipe");
-        let loaded: Vec<PathBuf> = (0..MAX_WATCHED_FILES)
-            .map(|i| PathBuf::from(format!("M{i}.ipe")))
-            .collect();
-        let refused = WatchScope::loose_file(&entry, &[], &loaded);
-        assert!(matches!(
-            refused,
-            Err(ScopeError::TooManyFiles { found, max: MAX_WATCHED_FILES })
-                if found == MAX_WATCHED_FILES + 1
-        ));
-        let (_, at_bound) = loaded.split_first().unwrap();
-        let at_bound = WatchScope::loose_file(&entry, &[], at_bound);
-        assert!(at_bound.is_ok_and(|scope| scope.file_count() == MAX_WATCHED_FILES));
-    }
-
-    #[test]
     fn package_scope_watches_recursively() {
         let root = tmp_dir("package_recursive");
         let src = root.join("src");
         fs::create_dir_all(&src).unwrap();
-        let scope = WatchScope::build(&root, &src, &[]).unwrap();
+        assert!(WatchScope::build(&root, &src, &[]).is_ok());
         assert!(matches!(
-            scope.recursive_mode(),
+            WatchScope::recursive_mode(),
             notify::RecursiveMode::Recursive
         ));
     }

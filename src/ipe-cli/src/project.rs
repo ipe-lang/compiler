@@ -37,7 +37,7 @@ use crate::text;
 // ---------------------------------------------------------------------------
 
 /// The SQL driver of a build that declares none: a manifest without
-/// `build.database`, and every build without a manifest.
+/// `build.database`.
 ///
 /// It is the documented default of `AGENTS.md`'s `package.ipe` schema table.
 pub const UNDECLARED_DB_DRIVER: ipe_backend_rust::DbDriver = ipe_backend_rust::DbDriver::Sqlite;
@@ -1436,7 +1436,7 @@ pub struct CompiledDeps {
 }
 
 impl CompiledDeps {
-    /// The proof for a build with no manifest (a loose file, a scratch build),
+    /// The proof for a compile with no manifest (a scratch compile),
     /// which declares no dependency.
     pub(crate) const fn none() -> Self {
         Self {
@@ -2111,7 +2111,7 @@ fn snapshot_modules(
     Ok((modules, sources))
 }
 
-/// What a candidate module path is, the one rule package discovery and loose-file imports share.
+/// What a candidate module path is, the one rule package discovery and the source snapshot share.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ModulePathShape<'s> {
     /// Non-empty, and every segment is a module segment.

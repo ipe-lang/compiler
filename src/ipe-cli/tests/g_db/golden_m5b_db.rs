@@ -656,7 +656,7 @@ fn db_sql_decimal_rejects_raw_string() {
 /// * `Db.exec … ["hello"]`               — `List String` (as in the ipemon example)
 /// * `Db.exec … [SqlNull …, SqlInt 42, SqlBool True]` — mixed `List SqlValue`
 ///
-/// Compile-only assertion: `ipe::build` must succeed (no `IPE-T0001`).
+/// Compile-only assertion: `ipe::build_project` must succeed (no `IPE-T0001`).
 /// E2E assertion (gated on `IPE_E2E=1`): binary prints `"3"` — three rows
 /// inserted and queried back.
 ///
@@ -670,7 +670,7 @@ fn db_poly_params_compiles() {
 
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    // Core assertion: `ipe::build` succeeds — no IPE-T0001 for any param-list shape.
+    // Core assertion: `ipe::build_project` succeeds — no IPE-T0001 for any param-list shape.
     let built = crate::support::build_golden(&dir, &out, &runtime);
     assert!(
         built.is_ok(),

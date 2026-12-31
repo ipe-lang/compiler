@@ -30,9 +30,8 @@ use ipe_diagnostics::{Diagnostic, IPE_L0200, IPE_L0201, IPE_P0003, IPE_T0022, Pa
 use nesting_shapes::{AtCeiling, Shape, access_chain, ceiling, interpolation, shapes};
 
 use crate::CliError;
-use crate::driver::{
-    BuildOptions, SettingsSource, compile_prepared, create_source_root, emit_settings,
-};
+use crate::driver::{BuildOptions, compile_prepared, create_source_root, served_dev_settings};
+use crate::project_root::ProjectRoot;
 
 /// The deepest `n` whose `shape(n)` the parser admits, searched up to twice its ceiling.
 fn parser_ceiling(shape: Shape) -> Option<usize> {
@@ -63,11 +62,8 @@ fn compile_here(src: String) -> Result<(), CliError> {
         intent: ipe_backend_rust::BuildIntent::Development,
         ..BuildOptions::default()
     };
-    let settings = emit_settings(
-        &SettingsSource::Loose,
-        &options,
-        crate::runtime_embed::BundleRole::Out,
-    );
+    let written = ProjectRoot::scratch("module Main exposing (main)\n\nmain = 1\n")?;
+    let settings = served_dev_settings(written.root(), &options);
     let config = ipe_db::BuildConfig::new(&db, settings);
     compile_prepared(
         &db,

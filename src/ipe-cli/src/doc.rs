@@ -5260,8 +5260,7 @@ fn claim_site(
     use crate::output_dir::{OutputRoot, ProjectPaths};
     let project = match crate::project::manifest_in_dir(path) {
         Some(manifest) => ProjectPaths::from_manifest(&crate::project::parse_manifest(&manifest)?),
-        None if path.is_dir() => ProjectPaths::of_file(path),
-        None => ProjectPaths::discover(path)?,
+        None => ProjectPaths::of_file(path),
     };
     let project = match inputs {
         DocInputs::Tree(tree) => project.with_sources(tree),

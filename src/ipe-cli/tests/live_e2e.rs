@@ -2635,8 +2635,8 @@ fn geo_clipboard_manifest() -> PathBuf {
 /// Compile and cargo-build the geo-clipboard example from its on-disk
 /// `package.ipe` manifest, returning the path to the compiled binary.
 ///
-/// Uses `ipe::build_project_with_options` (not `ipe::build_with_options`) so
-/// the capabilities consent gate is applied: without the `accepts = [JsPort Geolocation, JsPort
+/// Uses `ipe::build_project_with_options` so the capabilities consent gate is
+/// applied: without the `accepts = [JsPort Geolocation, JsPort
 /// Clipboard]` grant the build must fail closed (IPE-S0002).
 fn compile_and_build_geo_clipboard() -> Result<e2e_support::SharedBuild, BoxError> {
     let manifest = geo_clipboard_manifest();

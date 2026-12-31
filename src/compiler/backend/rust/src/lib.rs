@@ -134,8 +134,7 @@ pub enum BuildIntent {
 /// `ipe_backend_rust` boundary via [`RustBackend::with_db_driver`]) — drives
 /// the `ipe_runtime/config.rs` template and `Cargo.toml` sqlx feature
 /// [`crate::project::emit_program`] selects. `Sqlite` is the default: a
-/// program with no database setting, or one built via the single-file
-/// `ipe dev build` path (no manifest at all), emits byte-identical output to
+/// program with no database setting emits byte-identical output to
 /// pre-driver-selection backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DbDriver {
@@ -673,8 +672,7 @@ impl RuntimeContentId {
 }
 
 impl<'a> RustBackend<'a> {
-    /// Construct a backend with the settings of a bare single-file release
-    /// emit, for the backend's own tests and sweeps.
+    /// Construct a backend with the settings of a release emit with no project, for the backend's own tests and sweeps.
     #[must_use]
     pub const fn new(interner: &'a Interner) -> Self {
         Self {

@@ -455,24 +455,6 @@ pub fn prove_regular(role: PathRole, file: File, path: &Path) -> Result<RegularF
     RegularFile::prove(file).map_err(|refusal| refusal_error(role, path, refusal))
 }
 
-/// Read a file already proven regular on its own handle to a `String` under a `max`-byte budget.
-///
-/// The budget twin of [`read_proven`] for a running byte budget: a `max` of
-/// zero admits only an empty file.
-///
-/// # Errors
-///
-/// [`CliError::FileTooLarge`] past `max`; [`CliError::Io`] for content that
-/// is not UTF-8 or a failed read.
-pub fn read_proven_within(
-    role: PathRole,
-    file: RegularFile,
-    path: &Path,
-    max: u64,
-) -> Result<String, CliError> {
-    utf8(role, read_handle_bytes(role, file, path, max)?, path)
-}
-
 /// Read a file already proven regular on its own handle to a `String` under `cap`.
 ///
 /// For callers that opened and vetted the handle themselves (an owner-checked

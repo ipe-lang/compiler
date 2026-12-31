@@ -16,10 +16,11 @@ use ipe_runtime_rust::encoding::{FrameOriginEntries, FrameOriginEntry};
 /// The emitted crate's `[package] name`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CrateName {
-    /// A single-file build with no manifest: the fixed `ipe-app` name.
+    /// A compile with no project (the in-browser compiler, the default
+    /// settings): the fixed `ipe-app` name.
     SingleFile,
-    /// A name fixed by the caller: `IPE_EMIT_PACKAGE_NAME` for a single-file
-    /// build, or the project's own name for a tree handed to its owner.
+    /// A name fixed by the caller: the project's own name for a tree handed to
+    /// its owner.
     Pinned(CargoPackageName),
     /// A manifest project: the sanitized name joined with the project's
     /// canonical-path digest, built only by [`crate::crate_identity`].
@@ -42,7 +43,7 @@ impl CrateName {
     }
 }
 
-/// The crate name of a single-file build with no pinned name.
+/// The crate name of a compile with no project.
 pub const SINGLE_FILE_CRATE_NAME: &str = "ipe-app";
 
 /// The crate name of the `ipe test` runner.
@@ -169,7 +170,7 @@ pub struct EmitSettings {
 }
 
 impl EmitSettings {
-    /// The settings of a bare single-file release emit, for in-crate tests and
+    /// The settings of a release emit with no project, for in-crate tests and
     /// the internal sweeps that need an emit context but no build.
     #[must_use]
     pub(crate) const fn unconfigured() -> Self {

@@ -53,7 +53,6 @@ fn root_dir(workspace_roots: &[PathBuf], open_file: &Path) -> Option<PathBuf> {
 /// alone, so no edit to the open buffer lifts it.
 #[allow(clippy::too_many_lines)] // one arm list per `CliError` variant; a split needs a fallback arm
 fn load_error(err: &CliError) -> LoadError {
-    use crate::owner_trust::TrustSubject;
     let detail = err.to_string();
     match err {
         CliError::Io { .. }
@@ -86,10 +85,7 @@ fn load_error(err: &CliError) -> LoadError {
             lifted_by: LimitSource::Filesystem,
             detail,
         },
-        CliError::TrustRefused(refusal) => match refusal.subject() {
-            TrustSubject::Ffi => LoadError::FfiUntrusted(detail),
-            TrustSubject::Manifest => LoadError::RootRefused(detail),
-        },
+        CliError::TrustRefused(_) => LoadError::FfiUntrusted(detail),
         CliError::FfiPrep(refusal) => ffi_prep_load_error(refusal, detail),
         CliError::Usage(_)
         | CliError::ProjectRefused(_)
@@ -823,11 +819,7 @@ mod tests {
     /// Every trust refusal, one per variant.
     fn every_trust_refusal() -> Vec<TrustRefusal> {
         let path = || PathBuf::from("/p/.ipe/cache/ffi/rust");
-        let manifest = || PathBuf::from("/p/package.ipe");
         vec![
-            TrustRefusal::ManifestSymlink(manifest()),
-            TrustRefusal::ManifestUntrusted(manifest()),
-            TrustRefusal::ManifestUnverifiable(manifest()),
             TrustRefusal::FfiCacheUnverifiable(path()),
             TrustRefusal::FfiCacheSymlink(path()),
             TrustRefusal::FfiCacheEscapes(path()),
@@ -1080,19 +1072,9 @@ mod tests {
     #[test]
     fn every_trust_refusal_is_refused_not_degraded() {
         for refusal in every_trust_refusal() {
-            let manifest = matches!(
-                refusal,
-                TrustRefusal::ManifestSymlink(_)
-                    | TrustRefusal::ManifestUntrusted(_)
-                    | TrustRefusal::ManifestUnverifiable(_)
-            );
             let err = CliError::TrustRefused(refusal);
             let detail = err.to_string();
-            let expected = if manifest {
-                LoadError::RootRefused(detail)
-            } else {
-                LoadError::FfiUntrusted(detail)
-            };
+            let expected = LoadError::FfiUntrusted(detail);
             let got = load_error(&err);
             assert_eq!(got, expected, "{err:?}");
             assert_eq!(

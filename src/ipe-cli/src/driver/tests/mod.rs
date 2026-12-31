@@ -1132,6 +1132,7 @@ fn line_col_counts_from_one() {
 /// offline. Complements the backend crate's hand-built-IR e2e by exercising
 /// the whole frontend (record type annotations + generalisation + lowering).
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup or build is the test failure
 fn generic_record_program_builds_and_prints_forty_two() {
     const SRC: &str = "module Main exposing (main)\n\n\
          import Ipe.Io\n\
@@ -1146,17 +1147,13 @@ fn generic_record_program_builds_and_prints_forty_two() {
         return;
     }
 
-    let dir = ipe_test_temp::temp_root().join("ipec_generic_record_src_e2e");
-    let _ = fs::remove_dir_all(&dir);
-    let entry = dir.join("Main.ipe");
-    let created = fs::create_dir_all(&dir).and_then(|()| fs::write(&entry, SRC));
-    assert!(created.is_ok(), "write source: {created:?}");
+    let dir = session_scratch("generic_record_src_e2e");
+    let fixture = crate::RootFixture::main(SRC).expect("fixture");
 
     let runtime = e2e_support::require_runtime().into_path_buf();
 
     let out = dir.join("out");
-    let built = build(&entry, &out, &runtime);
-    assert!(built.is_ok(), "ipe dev build must succeed: {built:?}");
+    let built = crate::build_fixture(&fixture, &out, &runtime).expect("ipe dev build must succeed");
 
     let status = std::process::Command::new("cargo")
         .arg("build")
@@ -1168,7 +1165,9 @@ fn generic_record_program_builds_and_prints_forty_two() {
         "emitted generic-record crate must compile: {status:?}"
     );
 
-    let bin = out.join("target").join("debug").join("ipe-app");
+    let bin = built
+        .binary_in(&out.join("target").join("debug"))
+        .expect("the emitted crate names its binary");
     let run = std::process::Command::new(&bin).output();
     let Ok(run) = run else {
         assert!(false_marker(), "run binary: {run:?}");
@@ -1190,414 +1189,6 @@ fn false_marker() -> bool {
 }
 
 // -----------------------------------------------------------------------
-// find_manifest_for_ipe_file tests (IPE-N0020 fix)
-// -----------------------------------------------------------------------
-
-/// Creates a temp directory with a nested `src/Main.ipe` and a `package.ipe`
-/// at the project root, confirming the upward walk finds the manifest.
-#[cfg(unix)]
-#[test]
-fn find_manifest_walks_up_to_project_root() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_find_manifest_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-    let manifest = tmp.join("package.ipe");
-    fs::write(
-        &manifest,
-        "module Package exposing (package)\n\n\npackage =\n    { name = \"test\" }\n",
-    )
-    .expect("write package.ipe");
-    let main_ipe = src.join("Main.ipe");
-    fs::write(&main_ipe, "module Main exposing (main)\nmain = 0\n").expect("write Main.ipe");
-
-    let found = find_manifest_for_ipe_file(&main_ipe).expect("owned manifest is trusted");
-    assert_eq!(
-        found.as_deref(),
-        Some(manifest.as_path()),
-        "upward walk must find package.ipe at project root"
-    );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-/// Off Unix a manifest found above a file entry cannot be owner-checked, so
-/// the walk refuses it, naming the explicit-directory fix — the fail-closed
-/// twin of `find_manifest_walks_up_to_project_root`.
-#[cfg(not(unix))]
-#[test]
-fn find_manifest_refuses_an_unverifiable_manifest() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_find_manifest_unverifiable_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-    let manifest = tmp.join("package.ipe");
-    fs::write(&manifest, "module Package exposing (package)\n").expect("write package.ipe");
-    let main_ipe = src.join("Main.ipe");
-    fs::write(&main_ipe, "module Main exposing (main)\nmain = 0\n").expect("write Main.ipe");
-
-    let refused = find_manifest_for_ipe_file(&main_ipe);
-    assert!(
-        matches!(&refused, Err(crate::CliError::TrustRefused(t)) if t.message() == crate::text::msg::manifest_unverifiable(&manifest.display())),
-        "{refused:?}"
-    );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-/// A fresh scratch tree for one manifest-walk test, holding `src/Main.ipe` under `project`.
-fn manifest_walk_tree(tag: &str, project: &str) -> (PathBuf, PathBuf) {
-    let tmp =
-        ipe_test_temp::temp_root().join(format!("ipec_manifest_walk_{tag}_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join(project).join("src");
-    fs::create_dir_all(&src).expect("create src/");
-    let main_ipe = src.join("Main.ipe");
-    fs::write(&main_ipe, "module Main exposing (main)\nmain = 0\n").expect("write Main.ipe");
-    (tmp, main_ipe)
-}
-
-/// A `package.ipe` planted above the project's version-control root is never consulted.
-#[test]
-fn find_manifest_ignores_a_manifest_above_the_vcs_root() {
-    let (tmp, main_ipe) = manifest_walk_tree("above_vcs", "proj");
-    fs::write(
-        tmp.join("package.ipe"),
-        "module Package exposing (package)\n",
-    )
-    .expect("write planted package.ipe");
-    fs::create_dir_all(tmp.join("proj").join(".git")).expect("create .git/");
-    let found = find_manifest_for_ipe_file(&main_ipe);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(matches!(found, Ok(None)), "{found:?}");
-}
-
-/// A `.git` file (a worktree or submodule checkout) is a ceiling too.
-#[test]
-fn find_manifest_stops_at_a_git_file() {
-    let (tmp, main_ipe) = manifest_walk_tree("git_file", "proj");
-    fs::write(
-        tmp.join("package.ipe"),
-        "module Package exposing (package)\n",
-    )
-    .expect("write planted package.ipe");
-    fs::write(tmp.join("proj").join(".git"), "gitdir: elsewhere\n").expect("write .git");
-    let found = find_manifest_for_ipe_file(&main_ipe);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(matches!(found, Ok(None)), "{found:?}");
-}
-
-/// Every version-control root, as a directory or a file, is a ceiling.
-#[test]
-fn find_manifest_stops_at_every_vcs_marker() {
-    let markers: std::collections::BTreeSet<&str> = ipe_sandbox::VcsKind::ALL
-        .into_iter()
-        .map(ipe_sandbox::VcsKind::entry_name)
-        .collect();
-    assert_eq!(
-        markers,
-        std::collections::BTreeSet::from([".git", ".hg", ".jj", "_darcs"]),
-        "the ceiling covers every version-control root"
-    );
-    for marker in markers {
-        for as_dir in [true, false] {
-            let tag = format!("marker{marker}_{as_dir}");
-            let (tmp, main_ipe) = manifest_walk_tree(&tag, "proj");
-            fs::write(
-                tmp.join("package.ipe"),
-                "module Package exposing (package)\n",
-            )
-            .expect("write planted package.ipe");
-            let unbounded = find_manifest_for_ipe_file(&main_ipe);
-            let marker_path = tmp.join("proj").join(marker);
-            if as_dir {
-                fs::create_dir_all(&marker_path).expect("create marker dir");
-            } else {
-                fs::write(&marker_path, "").expect("write marker file");
-            }
-            let found = find_manifest_for_ipe_file(&main_ipe);
-            let _ = fs::remove_dir_all(&tmp);
-            assert!(
-                !matches!(unbounded, Ok(None)),
-                "{marker} dir={as_dir}: without the marker the planted manifest is reached: {unbounded:?}"
-            );
-            assert!(
-                matches!(found, Ok(None)),
-                "{marker} dir={as_dir}: {found:?}"
-            );
-        }
-    }
-}
-
-/// A home reached through a symlink stops the walk whichever spelling either side uses.
-#[cfg(unix)]
-#[test]
-fn find_manifest_stops_at_a_symlinked_home() {
-    let (tmp, _) = manifest_walk_tree("symlinked_home", "real_home");
-    fs::write(
-        tmp.join("package.ipe"),
-        "module Package exposing (package)\n",
-    )
-    .expect("write planted package.ipe");
-    let real_home = tmp.join("real_home");
-    let link_home = tmp.join("link_home");
-    std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink home");
-    let via_real = real_home.join("src").join("Main.ipe");
-    let via_link = link_home.join("src").join("Main.ipe");
-    let link_ceiling = HomeCeiling::of(Ok(&parsed_home(&link_home)));
-    let real_ceiling = HomeCeiling::of(Ok(&parsed_home(&real_home)));
-    let real_under_link = find_manifest_bounded(&via_real, &link_ceiling, MAX_MANIFEST_WALK_DEPTH);
-    let link_under_real = find_manifest_bounded(&via_link, &real_ceiling, MAX_MANIFEST_WALK_DEPTH);
-    let unbounded = find_manifest_bounded(&via_link, &HomeCeiling::Absent, MAX_MANIFEST_WALK_DEPTH);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        matches!(&link_ceiling, HomeCeiling::At(_)),
-        "{link_ceiling:?}"
-    );
-    assert_eq!(
-        link_ceiling, real_ceiling,
-        "both spellings resolve to one ceiling"
-    );
-    assert!(matches!(real_under_link, Ok(None)), "{real_under_link:?}");
-    assert!(matches!(link_under_real, Ok(None)), "{link_under_real:?}");
-    assert!(
-        !matches!(unbounded, Ok(None)),
-        "without the ceiling the planted manifest is reached: {unbounded:?}"
-    );
-}
-
-/// A manifest in the version-control root directory itself is still the project's.
-#[cfg(unix)]
-#[test]
-fn find_manifest_finds_the_manifest_at_the_vcs_root() {
-    let (tmp, main_ipe) = manifest_walk_tree("at_vcs", "proj");
-    let manifest = tmp.join("proj").join("package.ipe");
-    fs::write(&manifest, "module Package exposing (package)\n").expect("write package.ipe");
-    fs::create_dir_all(tmp.join("proj").join(".git")).expect("create .git/");
-    let found = find_manifest_for_ipe_file(&main_ipe);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        matches!(&found, Ok(Some(path)) if *path == manifest),
-        "{found:?}"
-    );
-}
-
-/// A `package.ipe` above the user's home directory is never consulted.
-#[test]
-fn find_manifest_ignores_a_manifest_above_home() {
-    let (tmp, main_ipe) = manifest_walk_tree("above_home", "home");
-    fs::write(
-        tmp.join("package.ipe"),
-        "module Package exposing (package)\n",
-    )
-    .expect("write planted package.ipe");
-    let home = HomeCeiling::of(Ok(&parsed_home(&tmp.join("home"))));
-    let found = find_manifest_bounded(&main_ipe, &home, MAX_MANIFEST_WALK_DEPTH);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(matches!(found, Ok(None)), "{found:?}");
-}
-
-/// A walk that passes the depth cap with no manifest and no ceiling is refused, not unbounded.
-#[test]
-fn find_manifest_refuses_a_walk_past_the_depth_cap() {
-    let (tmp, main_ipe) = manifest_walk_tree("depth_cap", "a/b");
-    let refused = find_manifest_bounded(&main_ipe, &HomeCeiling::Absent, 2);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        matches!(&refused, Err(CliError::DiscoveryLimitReached { .. })),
-        "{refused:?}"
-    );
-}
-
-/// A manifest in the last directory the cap allows is still found.
-#[cfg(unix)]
-#[test]
-fn find_manifest_finds_a_manifest_at_the_depth_cap() {
-    let (tmp, main_ipe) = manifest_walk_tree("at_depth_cap", "a/b");
-    let manifest = tmp.join("a").join("b").join("package.ipe");
-    fs::write(&manifest, "module Package exposing (package)\n").expect("write package.ipe");
-    let found = find_manifest_bounded(&main_ipe, &HomeCeiling::Absent, 2);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        matches!(&found, Ok(Some(path)) if *path == manifest),
-        "{found:?}"
-    );
-}
-
-/// A home reached through an alias stops a walk whose path steps through a symlinked subdirectory.
-///
-/// The project lives outside the home and is reached through a symlink
-/// inside it, so no canonical ancestor of the project is the home; the
-/// lexical steps still cross the home, and its identity ends the walk.
-#[cfg(unix)]
-#[test]
-fn find_manifest_stops_at_an_aliased_home_above_a_symlinked_subdir() {
-    let (tmp, _) = manifest_walk_tree("aliased_home", "data/code/proj");
-    fs::write(
-        tmp.join("package.ipe"),
-        "module Package exposing (package)\n",
-    )
-    .expect("write planted package.ipe");
-    let real_home = tmp.join("var_home");
-    fs::create_dir_all(&real_home).expect("create home");
-    let home_alias = tmp.join("home_link");
-    std::os::unix::fs::symlink(&real_home, &home_alias).expect("symlink home alias");
-    std::os::unix::fs::symlink(tmp.join("data").join("code"), real_home.join("code"))
-        .expect("symlink code/ into home");
-    let file_under = |root: &Path| root.join("code").join("proj").join("src").join("Main.ipe");
-    let ceiling = HomeCeiling::of(Ok(&parsed_home(&home_alias)));
-    let via_alias =
-        find_manifest_bounded(&file_under(&home_alias), &ceiling, MAX_MANIFEST_WALK_DEPTH);
-    let via_real =
-        find_manifest_bounded(&file_under(&real_home), &ceiling, MAX_MANIFEST_WALK_DEPTH);
-    let unbounded = find_manifest_bounded(
-        &file_under(&home_alias),
-        &HomeCeiling::Absent,
-        MAX_MANIFEST_WALK_DEPTH,
-    );
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(matches!(via_alias, Ok(None)), "{via_alias:?}");
-    assert!(matches!(via_real, Ok(None)), "{via_real:?}");
-    assert!(
-        !matches!(unbounded, Ok(None)),
-        "without the ceiling the planted manifest is reached: {unbounded:?}"
-    );
-}
-
-/// A symlink inside a package whose target sits shallow still finds the package's manifest.
-///
-/// The walk steps the path as given, so the target's own ancestors never
-/// decide where the walk goes.
-#[cfg(unix)]
-#[test]
-fn find_manifest_follows_the_lexical_path_through_a_shallow_symlink() {
-    let (tmp, _) = manifest_walk_tree("shallow_link", "s");
-    let pkg = tmp.join("pkg");
-    fs::create_dir_all(pkg.join("sub")).expect("create pkg/sub/");
-    let manifest = pkg.join("package.ipe");
-    fs::write(&manifest, "module Package exposing (package)\n").expect("write package.ipe");
-    std::os::unix::fs::symlink(tmp.join("s").join("src"), pkg.join("sub").join("deep"))
-        .expect("symlink deep/");
-    let main_ipe = pkg.join("sub").join("deep").join("Main.ipe");
-    let found = find_manifest_bounded(
-        &main_ipe,
-        &HomeCeiling::of(Ok(&parsed_home(&tmp))),
-        MAX_MANIFEST_WALK_DEPTH,
-    );
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        matches!(&found, Ok(Some(path)) if *path == manifest),
-        "{found:?}"
-    );
-}
-
-/// An unreadable home confines the walk to the start directory.
-#[cfg(unix)]
-#[test]
-fn find_manifest_under_an_unreadable_home_examines_only_the_start_directory() {
-    let (tmp, main_ipe) = manifest_walk_tree("unreadable_home", "proj");
-    let above = tmp.join("proj").join("package.ipe");
-    fs::write(&above, "module Package exposing (package)\n").expect("write package.ipe");
-    let skipped =
-        find_manifest_bounded(&main_ipe, &HomeCeiling::Unreadable, MAX_MANIFEST_WALK_DEPTH);
-    let beside = tmp.join("proj").join("src").join("package.ipe");
-    fs::write(&beside, "module Package exposing (package)\n").expect("write package.ipe");
-    let found = find_manifest_bounded(&main_ipe, &HomeCeiling::Unreadable, MAX_MANIFEST_WALK_DEPTH);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(matches!(skipped, Ok(None)), "{skipped:?}");
-    assert!(
-        matches!(&found, Ok(Some(path)) if *path == beside),
-        "{found:?}"
-    );
-}
-
-/// An unset home, or a home that does not exist, sets no ceiling.
-#[test]
-fn a_missing_home_sets_no_ceiling() {
-    let missing = ipe_test_temp::temp_root().join(format!(
-        "ipec_manifest_walk_missing_home_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&missing);
-    assert_eq!(
-        HomeCeiling::of(Err(crate::env_dir::HomeRefusal::Unset)),
-        HomeCeiling::Absent
-    );
-    assert_eq!(
-        HomeCeiling::of(Ok(&parsed_home(&missing))),
-        HomeCeiling::Absent
-    );
-}
-
-/// A home that is set but refused confines the walk to the start directory.
-///
-/// The refused value may still name the user's tree, so a `package.ipe` one
-/// level above the start is never reached; an unset home, by contrast, sets
-/// no ceiling and the same walk finds it.
-#[cfg(unix)]
-#[test]
-fn a_refused_home_never_widens_the_manifest_walk() {
-    use crate::env_dir::HomeRefusal;
-    let (tmp, main_ipe) = manifest_walk_tree("refused_home", "proj");
-    let above = tmp.join("proj").join("package.ipe");
-    fs::write(&above, "module Package exposing (package)\n").expect("write package.ipe");
-    let refusals = [
-        HomeRefusal::NotUtf8,
-        HomeRefusal::ContainsNul,
-        HomeRefusal::NotAbsolute,
-        HomeRefusal::ParentComponent,
-        HomeRefusal::WindowsDeviceOrVerbatim,
-        HomeRefusal::WindowsUnc,
-    ];
-    let walks: Vec<_> = refusals
-        .iter()
-        .map(|refusal| {
-            let ceiling = HomeCeiling::of(Err(*refusal));
-            let found = find_manifest_bounded(&main_ipe, &ceiling, MAX_MANIFEST_WALK_DEPTH);
-            (*refusal, ceiling, found)
-        })
-        .collect();
-    let unset = find_manifest_bounded(
-        &main_ipe,
-        &HomeCeiling::of(Err(HomeRefusal::Unset)),
-        MAX_MANIFEST_WALK_DEPTH,
-    );
-    let _ = fs::remove_dir_all(&tmp);
-    for (refusal, ceiling, found) in walks {
-        assert_eq!(ceiling, HomeCeiling::Unreadable, "{refusal:?}");
-        assert!(matches!(found, Ok(None)), "{refusal:?}: {found:?}");
-    }
-    assert!(
-        matches!(&unset, Ok(Some(path)) if *path == above),
-        "an unset home sets no ceiling: {unset:?}"
-    );
-}
-
-/// A parsed home over the absolute test path `path`.
-fn parsed_home(path: &Path) -> crate::env_dir::HomeDir {
-    crate::env_dir::HomeDir::try_parse(Some(path.as_os_str().to_owned()))
-        .expect("an absolute test home")
-}
-
-/// Two spellings of one directory share an identity; two directories never do.
-#[cfg(unix)]
-#[test]
-fn dir_identity_is_independent_of_spelling() {
-    let (tmp, _) = manifest_walk_tree("identity", "a");
-    let other = tmp.join("b");
-    fs::create_dir_all(&other).expect("create b/");
-    let alias = tmp.join("a_link");
-    std::os::unix::fs::symlink(tmp.join("a"), &alias).expect("symlink a/");
-    let direct = DirIdentity::read(&tmp.join("a")).ok();
-    let aliased = DirIdentity::read(&alias).ok();
-    let dotted = DirIdentity::read(&tmp.join("a").join("src").join("..")).ok();
-    let distinct = DirIdentity::read(&other).ok();
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(direct.is_some(), "identity of a/ is readable");
-    assert_eq!(direct, aliased);
-    assert_eq!(direct, dotted);
-    assert_ne!(direct, distinct);
-}
-
-// -----------------------------------------------------------------------
 // Regression: PAnything (wildcard lambda param with unconstrained Ty::Var)
 // -----------------------------------------------------------------------
 
@@ -1615,6 +1206,7 @@ fn dir_identity_is_independent_of_spelling() {
 ///
 /// Source mirrors the failing pattern from `examples/14-task-demo`.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn panything_wildcard_lambda_compiles_without_polymorphism_error() {
     const SRC: &str = "\
 module Main exposing (main)
@@ -1631,14 +1223,11 @@ Task.fail (Error.unexpected \"intentional\")
 
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    let dir = ipe_test_temp::temp_root().join("ipec_panything_regression");
-    let _ = fs::remove_dir_all(&dir);
-    let entry = dir.join("Main.ipe");
-    let created = fs::create_dir_all(&dir).and_then(|()| fs::write(&entry, SRC));
-    assert!(created.is_ok(), "write source: {created:?}");
+    let dir = session_scratch("panything_regression");
+    let fixture = crate::RootFixture::main(SRC).expect("fixture");
 
     let out = dir.join("out");
-    let result = build(&entry, &out, &runtime);
+    let result = build_project(&fixture.manifest_path(), &out, &runtime);
     assert!(
         result.is_ok(),
         "wildcard lambda with unconstrained type must not fire IPE-L0102: {result:?}"
@@ -1655,6 +1244,7 @@ Task.fail (Error.unexpected \"intentional\")
 /// `IpeResult<…>`. The internal `TaskRun` kernel is the auto-run mechanism
 /// at the entry boundary; the surface `Task.run` binding is gone.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn task_run_main_emits_ipetask_not_iperesult() {
     const SRC: &str = "\
 module Main exposing (main)
@@ -1666,14 +1256,11 @@ Io.println \"hello from main task\"
 
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    let dir = ipe_test_temp::temp_root().join("ipec_taskrun_elision_regression");
-    let _ = fs::remove_dir_all(&dir);
-    let entry = dir.join("Main.ipe");
-    let created = fs::create_dir_all(&dir).and_then(|()| fs::write(&entry, SRC));
-    assert!(created.is_ok(), "write source: {created:?}");
+    let dir = session_scratch("taskrun_elision_regression");
+    let fixture = crate::RootFixture::main(SRC).expect("fixture");
 
     let out = dir.join("out");
-    let built = build(&entry, &out, &runtime);
+    let built = build_project(&fixture.manifest_path(), &out, &runtime);
     assert!(built.is_ok(), "task-returning main must compile: {built:?}");
 
     let main_rs = out.join("src").join("main.rs");
@@ -1780,17 +1367,14 @@ Web.tea
 #[allow(clippy::expect_used)] // a failed scratch setup is the test failure
 fn emit_web_app_source(hot_appearance: bool, tag: &str) -> String {
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let dir = ipe_test_temp::temp_root().join(format!("ipec_hot_appearance_{tag}"));
-    let _ = fs::remove_dir_all(&dir);
-    let entry = dir.join("Main.ipe");
-    fs::create_dir_all(&dir).expect("scratch setup must succeed");
-    fs::write(&entry, WEB_APP_WITH_STYLE).expect("scratch setup must succeed");
+    let dir = session_scratch(&format!("hot_appearance_{tag}"));
+    let fixture = crate::RootFixture::main(WEB_APP_WITH_STYLE).expect("fixture");
     let out = dir.join("out");
     let options = BuildOptions {
         hot_appearance,
         ..BuildOptions::from_env().expect("BuildOptions from env")
     };
-    let built = build_loose_file_with_options(&entry, &out, &runtime, options);
+    let built = build_project_with_options(&fixture.manifest_path(), &out, &runtime, &options);
     assert!(built.is_ok(), "web app must compile ({tag}): {built:?}");
     // Walk `out/src` and concatenate every emitted `.rs` file: the view body
     // (and thus any hoisted `__ipe_lit` table) lands in a per-module file
@@ -1849,59 +1433,26 @@ fn watch_mode_emit_hoists_literal_table() {
     );
 }
 
-/// When no package.ipe exists in any parent directory, returns None.
+/// Two-module program: `Main.ipe` calls a helper in sibling `Helper.ipe`.
+/// `build_project` must compile both without IPE-N0020.
 #[test]
-fn find_manifest_returns_none_when_absent() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_no_manifest_test");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).expect("create dir");
-    let ipe = tmp.join("Standalone.ipe");
-    fs::write(&ipe, "module Standalone exposing (f)\nf = 0\n").expect("write ipe");
-    // Deliberately no package.ipe anywhere under tmp.
-    // The walk terminates at the filesystem root without finding one.
-    // We cannot guarantee the walk terminates before reaching /tmp or /
-    // on all systems, so we only assert non-panicking behaviour and that
-    // the returned path (if Some) is a real file.
-    let found = find_manifest_for_ipe_file(&ipe);
-    if let Ok(Some(ref p)) = found {
-        assert!(p.is_file(), "if Some, the manifest must exist on disk");
-    }
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-/// Two-module program: `Main.ipe` calls a helper in sibling `Lib.ipe`.
-/// `build_loose_file` must compile both without IPE-N0020.
-#[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn sibling_discovery_compiles_two_module_program() {
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    let tmp = ipe_test_temp::temp_root().join("ipec_sibling_disc_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-
-    // Helper module: src/Helper.ipe
-    fs::write(
-        src.join("Helper.ipe"),
-        "module Helper exposing (answer)\nanswer = 42\n",
-    )
-    .expect("write Helper.ipe");
-
-    // Entry module: src/Main.ipe — imports Helper
-    fs::write(
-        src.join("Main.ipe"),
+    let tree = SourceTree::main(
         "module Main exposing (main)\nimport Helper\nimport Ipe.Io\nimport Ipe.String\nmain = Io.println (String.fromInt Helper.answer)\n",
     )
-    .expect("write Main.ipe");
+    .module("Helper", "module Helper exposing (answer)\nanswer = 42\n");
+    let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
 
-    let out = tmp.join("out");
-    let result = build_loose_file(&src.join("Main.ipe"), &out, &runtime);
+    let out = session_scratch("sibling_disc_test").join("out");
+    let result = build_project(&fixture.manifest_path(), &out, &runtime);
     assert!(
         result.is_ok(),
-        "two-module program must compile via sibling discovery: {:?}",
+        "two-module program must compile: {:?}",
         result.err()
     );
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 /// A program that builds and prints one line.
@@ -2107,23 +1658,28 @@ fn a_test_run_in_a_subdirectory_of_a_project_is_refused() {
     ));
 }
 
-/// A loose build has no manifest and so no FFI scope: a cache above its entry
-/// is never opened, so one the owner rule refuses does not fail the build.
+/// The FFI scope is the project root: a cache above it is never opened, so one
+/// the owner rule refuses does not fail the build.
 #[cfg(unix)]
 #[test]
-fn a_loose_build_never_opens_a_cache_above_its_entry() {
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+fn a_project_build_never_opens_a_cache_above_its_root() {
     use std::os::unix::fs::PermissionsExt as _;
-    let outer = session_scratch("loose_ffi_scope");
+    let outer = session_scratch("project_ffi_scope");
     let cache = outer.join(ipe_ffi::driver::FFI_CACHE_REL);
     fs::create_dir_all(&cache).expect("mk cache");
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).expect("chmod");
-    let dir = outer.join("app");
-    fs::create_dir_all(&dir).expect("mk entry dir");
-    let entry = dir.join("Main.ipe");
-    fs::write(&entry, CLEAN_MAIN).expect("write Main.ipe");
+    let project = SourceTree::main(CLEAN_MAIN)
+        .resolve_under(&outer)
+        .expect("fixture");
 
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let built = build(&entry, &outer.join("out"), &runtime);
+    let manifest_path = project
+        .root()
+        .path()
+        .join(crate::package_manifest::PACKAGE_IPE);
+    let built = build_project(&manifest_path, &outer.join("out"), &runtime);
+    drop(project);
     let _ = fs::remove_dir_all(&outer);
     assert!(
         built.is_ok(),
@@ -2229,32 +1785,19 @@ fn a_planted_error_in_the_test_entry_fails_the_run_naming_it() {
 ///
 /// Runtime is not reached (infer aborts first), so we pass a dummy path.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn infer_error_in_dep_module_names_dep_file() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_144_dep_err_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-
-    // Helper.ipe: deliberate type error — `1 + "oops"` mixes Int and String.
-    let helper_path = src.join("Helper.ipe");
-    fs::write(
-        &helper_path,
-        "module Helper exposing (broken)\nbroken = 1 + \"oops\"\n",
-    )
-    .expect("write Helper.ipe");
-
-    // Main.ipe: imports Helper and uses `broken` — but the error is in Helper.
-    let main_path = src.join("Main.ipe");
-    fs::write(
-        &main_path,
+    let tree = SourceTree::main(
         "module Main exposing (main)\nimport Helper\nimport Ipe.Io\nimport Ipe.String\nmain = Io.println (String.fromInt Helper.broken)\n",
     )
-    .expect("write Main.ipe");
+    // Helper: deliberate type error — `1 + "oops"` mixes Int and String.
+    .module("Helper", "module Helper exposing (broken)\nbroken = 1 + \"oops\"\n");
+    let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
 
     // A type error fires at infer, before the runtime is read.
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let out = tmp.join("out");
-    let result = build_loose_file(&main_path, &out, &runtime);
+    let out = session_scratch("144_dep_err_test").join("out");
+    let result = build_project(&fixture.manifest_path(), &out, &runtime);
 
     // Must fail — the program has a type error in Helper.
     assert!(
@@ -2262,7 +1805,6 @@ fn infer_error_in_dep_module_names_dep_file() {
         "#144 fixture must fail with a pipeline diagnostic (type error in dep): {result:?}"
     );
     let Err(CliError::Pipeline { file, .. }) = result else {
-        let _ = fs::remove_dir_all(&tmp);
         return;
     };
 
@@ -2275,8 +1817,6 @@ fn infer_error_in_dep_module_names_dep_file() {
          not `{file_name}`; full path: {}",
         file.display()
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 // -----------------------------------------------------------------------
@@ -2297,7 +1837,7 @@ fn infer_error_in_dep_module_names_dep_file() {
 /// whenever the numerically-nearest def belongs to a different module.
 ///
 /// Every `Constraint` carries its source module's `home` path, so
-/// `compile_modules` routes `Err((diag, home))` directly via
+/// the pipeline routes `Err((diag, home))` directly via
 /// `home_to_source.get(&home)`, bypassing the heuristic entirely when a home
 /// is available.
 ///
@@ -2310,12 +1850,8 @@ fn infer_error_in_dep_module_names_dep_file() {
 /// as the error in `Lib.ipe` — any byte-offset resolver that ignores the home
 /// would be ambiguous.  The discriminant is the only reliable resolver.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn home_discriminant_cross_module_type_error_names_correct_file() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_home_disc_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-
     // Pad.ipe: a valid module whose single def body starts at roughly the
     // same byte offset as the type error in Lib.ipe.  Constructed so the
     // body span (a long arithmetic chain) numerically overlaps with Lib's
@@ -2326,12 +1862,7 @@ fn home_discriminant_cross_module_type_error_names_correct_file() {
     //   The body ends at byte 27+35 = 62.
     //
     // After link, Pad's def body covers bytes [27, 62] in Pad's namespace.
-    fs::write(
-        src.join("Pad.ipe"),
-        "module Pad exposing (pad)\npad = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9\n",
-    )
-    .expect("write Pad.ipe");
-
+    //
     // Lib.ipe: a module with a deliberate type error at a span that falls
     // numerically inside Pad's body range.
     //
@@ -2344,22 +1875,18 @@ fn home_discriminant_cross_module_type_error_names_correct_file() {
     // as equally-distanced candidates — and would pick the narrower body, which
     // happens to be Lib here.  But in general (different padding choices) it
     // can pick the wrong one.  The fix makes the home the authoritative signal.
-    fs::write(
-        src.join("Lib.ipe"),
-        "module Lib exposing (bad)\nbad = 1 + 2 + 3 + 4 + \"oops\"\n",
-    )
-    .expect("write Lib.ipe");
-
+    //
     // Main.ipe: imports both; the error is in Lib, not Main or Pad.
-    fs::write(
-        src.join("Main.ipe"),
+    let tree = SourceTree::main(
         "module Main exposing (main)\nimport Lib\nimport Pad\nimport Ipe.Io\nimport Ipe.String\nmain = Io.println (String.fromInt Lib.bad)\n",
     )
-    .expect("write Main.ipe");
+    .module("Lib", "module Lib exposing (bad)\nbad = 1 + 2 + 3 + 4 + \"oops\"\n")
+    .module("Pad", "module Pad exposing (pad)\npad = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9\n");
+    let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
 
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let out = tmp.join("out");
-    let result = build_loose_file(&src.join("Main.ipe"), &out, &runtime);
+    let out = session_scratch("home_disc_test").join("out");
+    let result = build_project(&fixture.manifest_path(), &out, &runtime);
 
     // Must fail — type error in Lib.
     assert!(
@@ -2367,7 +1894,6 @@ fn home_discriminant_cross_module_type_error_names_correct_file() {
         "home-discriminant fixture must fail with a pipeline diagnostic (type error in Lib): {result:?}"
     );
     let Err(CliError::Pipeline { file, .. }) = result else {
-        let _ = fs::remove_dir_all(&tmp);
         return;
     };
 
@@ -2382,8 +1908,6 @@ fn home_discriminant_cross_module_type_error_names_correct_file() {
          not `{file_name}`; full path: {}",
         file.display()
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 // -----------------------------------------------------------------
@@ -2433,6 +1957,8 @@ fn find_single_cache_entry(cache_root: &Path) -> Option<PathBuf> {
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
 fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     const SENTINEL: &str = "# CACHE-HIT-SENTINEL\n";
 
     let runtime = RuntimeSource::Embedded;
@@ -2466,7 +1992,7 @@ fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
         &emit_target(&out_a),
         &runtime,
         Path::new("<cache-e2e>"),
-        &SettingsSource::Loose,
+        &settings,
         Some(&cache_site),
         BuildOptions::default(),
     );
@@ -2501,7 +2027,7 @@ fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
         &emit_target(&out_b),
         &runtime,
         Path::new("<cache-e2e>"),
-        &SettingsSource::Loose,
+        &settings,
         Some(&cache_site),
         BuildOptions::default(),
     );
@@ -2534,6 +2060,8 @@ fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
 fn cold_build_with_the_cache_inside_a_fresh_output_dir_claims_it() {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     let runtime = RuntimeSource::Embedded;
 
     let tmp = ipe_test_temp::temp_root().join(format!("ipe-cache-in-out-{}", std::process::id()));
@@ -2568,7 +2096,7 @@ fn cold_build_with_the_cache_inside_a_fresh_output_dir_claims_it() {
             &emit_target(&out),
             &runtime,
             Path::new("<cache-in-out>"),
-            &SettingsSource::Loose,
+            &settings,
             Some(&cache_site),
             BuildOptions::default(),
         )
@@ -2618,6 +2146,8 @@ enum PlantedCacheLink {
 #[cfg(unix)]
 #[allow(clippy::expect_used)] // a failed precondition is the test failure
 fn build_through_planted_cache_link(tag: &str, planted: PlantedCacheLink) {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     // A refusal test that skips proves nothing, so a missing runtime fails it.
     let runtime = RuntimeSource::Embedded;
 
@@ -2665,7 +2195,7 @@ fn build_through_planted_cache_link(tag: &str, planted: PlantedCacheLink) {
             &emit_target(&out),
             &runtime,
             Path::new("<cache-link>"),
-            &SettingsSource::Loose,
+            &settings,
             Some(&cache_site),
             BuildOptions::default(),
         )
@@ -2773,12 +2303,21 @@ impl DriverEditProject {
     }
 }
 
+/// A trivial project whose parsed manifest supplies a direct compile's settings.
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+fn settings_fixture() -> (crate::RootFixture, PathBuf) {
+    let fixture = crate::RootFixture::main("module Main exposing (main)\n\nmain =\n    1\n")
+        .expect("settings fixture");
+    let manifest_path = fixture.manifest_path();
+    (fixture, manifest_path)
+}
+
 /// The served build shape of `manifest`, read from `manifest_path`.
 const fn served<'a>(
     manifest: &'a project::ProjectManifest,
     manifest_path: &'a Path,
 ) -> SettingsSource<'a> {
-    SettingsSource::Manifest {
+    SettingsSource {
         manifest,
         manifest_path,
         host: crate::delivery::HostIntent::Served,
@@ -3093,6 +2632,8 @@ fn shipped_artifact_builds_are_release() {
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
 fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     let runtime = RuntimeSource::Embedded;
     let tmp =
         ipe_test_temp::temp_root().join(format!("ipec-ir-cache-blame-{}", std::process::id()));
@@ -3124,7 +2665,7 @@ fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
         &emit_target(&tmp.join("out-dev")),
         &runtime,
         &blame_path,
-        &SettingsSource::Loose,
+        &settings,
         Some(&cache_site),
         BuildOptions {
             intent: ipe_backend_rust::BuildIntent::Development,
@@ -3139,7 +2680,7 @@ fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
         &emit_target(&tmp.join("out-release")),
         &runtime,
         &blame_path,
-        &SettingsSource::Loose,
+        &settings,
         Some(&cache_site),
         BuildOptions {
             intent: ipe_backend_rust::BuildIntent::Release,
@@ -3179,6 +2720,8 @@ fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
 /// caching purposes and always runs the full pipeline.
 #[test]
 fn cache_dir_none_disables_caching_entirely() {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     let runtime = RuntimeSource::Embedded;
     let tmp = ipe_test_temp::temp_root().join(format!("ipe-cache-disabled-{}", std::process::id()));
     let out_dir = tmp.join("out");
@@ -3206,7 +2749,7 @@ fn cache_dir_none_disables_caching_entirely() {
         &emit_target(&out_dir),
         &runtime,
         Path::new("<cache-e2e>"),
-        &SettingsSource::Loose,
+        &settings,
         None,
         BuildOptions::default(),
     );
@@ -5306,44 +4849,40 @@ fn unsafe_scan_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// The entry's parse failure renders exactly as the compiler diagnostic it always was.
+/// An unparsable entry module is reported as the compiler's parse diagnostic.
 ///
-/// `CliError::from` an entry-parse failure is the `Pipeline` value built from
-/// the entry, its text and its parse diagnostic: same kind, same human
-/// screen, same `--json` document.
+/// The build error is the `Pipeline` value built from the entry, its text and
+/// its parse diagnostic: same kind, same human screen, same `--json` document.
 #[test]
-#[allow(clippy::expect_used)] // test fixture: an unwritable scratch file IS the failure
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn entry_parse_renders_as_pipeline() {
-    let dir = unsafe_scan_test_dir("entry-parse-render");
-    let entry = dir.join("Main.ipe");
+    let fixture = crate::RootFixture::main(CLEAN_MAIN).expect("fixture");
+    let entry = fixture.path().join("src").join("Main.ipe");
     let broken = "module Main exposing (main)\n\nmain =\n";
     fs::write(&entry, broken).expect("write unparsable entry");
-    let loaded = crate::loose_file::resolve_loose_file(
-        &entry,
-        None,
-        crate::loose_file::LooseFileLimits::DEFAULT,
-    );
-    let _ = fs::remove_dir_all(&dir);
+
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let out = session_scratch("entry-parse-render").join("out");
+    let built = build_project(&fixture.manifest_path(), &out, &runtime);
     let expected_diag = ipe_parse::parse_module(broken, &mut ipe_intern::Interner::new()).err();
 
-    assert!(
-        matches!(
-            loaded,
-            Err(crate::loose_file::LooseFileError::EntryParse(_))
-        ),
-        "an unparsable entry is the entry-parse case, got: {loaded:?}"
-    );
     assert!(expected_diag.is_some(), "the fixture entry does not parse");
-    let (Err(failure), Some(expected_diag)) = (loaded, expected_diag) else {
+    assert!(
+        matches!(&built, Err(CliError::Pipeline { file, src, .. })
+            if file.ends_with("src/Main.ipe") && src == broken),
+        "the Pipeline names the entry and carries its text, got: {built:?}"
+    );
+    let (Err(actual), Some(expected_diag)) = (built, expected_diag) else {
+        return;
+    };
+    let CliError::Pipeline { file, src, diag } = &actual else {
         return;
     };
     let expected = CliError::Pipeline {
-        file: entry.clone(),
+        file: file.clone(),
         src: broken.to_owned(),
         diag: Box::new(expected_diag),
     };
-    let actual = CliError::from(failure);
-
     assert_eq!(actual.machine_kind(), "pipeline");
     assert_eq!(actual.machine_kind(), expected.machine_kind());
     assert_eq!(
@@ -5351,17 +4890,10 @@ fn entry_parse_renders_as_pipeline() {
         expected.to_string(),
         "human screen parity"
     );
-    assert!(
-        matches!(&actual, CliError::Pipeline { file, src, .. } if *file == entry && src == broken),
-        "the Pipeline names the entry and carries its text, got: {actual:?}"
-    );
-    let (
-        CliError::Pipeline { file, src, diag },
-        CliError::Pipeline {
-            diag: expected_diag,
-            ..
-        },
-    ) = (&actual, &expected)
+    let CliError::Pipeline {
+        diag: expected_diag,
+        ..
+    } = &expected
     else {
         return;
     };
@@ -5371,7 +4903,7 @@ fn entry_parse_renders_as_pipeline() {
     );
     assert_eq!(
         crate::render_json(diag, &file.to_string_lossy(), src),
-        crate::render_json(expected_diag, &entry.to_string_lossy(), broken),
+        crate::render_json(expected_diag, &file.to_string_lossy(), broken),
         "--json parity"
     );
 }
@@ -5514,41 +5046,28 @@ fn homeless_span_resolves_byte_stably_regardless_of_def_order() {
 /// picks `Pad` (verified: pre-fix this fixture blames `Pad.ipe`). The threaded
 /// home is the only signal that recovers `Lib.ipe`.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
 fn obligation_error_blames_owning_module_not_narrower_padded_sibling() {
-    let tmp = ipe_test_temp::temp_root().join("ipec_obligation_home_test");
-    let _ = fs::remove_dir_all(&tmp);
-    let src = tmp.join("src");
-    fs::create_dir_all(&src).expect("create src/");
-
     // `Lib.bad`'s body `[(\a -> a)] == [(\a -> a)]` starts at byte 32 (a 26-byte
     // header + `bad = `). The IPE-T0014 error span is the 11-byte left operand
     // `[(\a -> a)]` at [32, 43]; the whole def body spans [32, 57] (width 25).
-    fs::write(
-        src.join("Lib.ipe"),
-        "module Lib exposing (bad)\nbad = [(\\a -> a)] == [(\\a -> a)]\n",
-    )
-    .expect("write Lib.ipe");
-
+    //
     // `Pad.pad`'s body `123456789012` also starts at byte 32 (`Pad` header is the
     // same 26 bytes as `Lib`), spanning [32, 44] (width 12). It ENCLOSES the
     // [32, 43] error span and is narrower than Lib's [32, 57] body, so the
     // heuristic's `(lo_dist=0, width)` order prefers Pad — the wrong file.
-    fs::write(
-        src.join("Pad.ipe"),
-        "module Pad exposing (pad)\npad = 123456789012\n",
-    )
-    .expect("write Pad.ipe");
-
+    //
     // `bad : Bool`; `main` uses it so both siblings link into one program.
-    fs::write(
-        src.join("Main.ipe"),
+    let tree = SourceTree::main(
         "module Main exposing (main)\nimport Lib\nimport Pad\nimport Ipe.Io\nmain = if Lib.bad then Io.println \"y\" else Io.println \"n\"\n",
     )
-    .expect("write Main.ipe");
+    .module("Lib", "module Lib exposing (bad)\nbad = [(\\a -> a)] == [(\\a -> a)]\n")
+    .module("Pad", "module Pad exposing (pad)\npad = 123456789012\n");
+    let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
 
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let out = tmp.join("out");
-    let result = build_loose_file(&src.join("Main.ipe"), &out, &runtime);
+    let out = session_scratch("obligation_home_test").join("out");
+    let result = build_project(&fixture.manifest_path(), &out, &runtime);
 
     assert!(
         result.is_err(),
@@ -5557,7 +5076,6 @@ fn obligation_error_blames_owning_module_not_narrower_padded_sibling() {
     let Err(CliError::Pipeline { file, .. }) = result else {
         // A non-Pipeline error kind is a separate concern, not this test's failure
         // (house idiom; the workspace clippy deny-set forbids panic! in tests).
-        let _ = fs::remove_dir_all(&tmp);
         return;
     };
 
@@ -5570,8 +5088,6 @@ fn obligation_error_blames_owning_module_not_narrower_padded_sibling() {
          got `{file_name}` (path: {})",
         file.display()
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 // --- the wasm/wasi artifact size probe --------------------------------------
@@ -6191,14 +5707,14 @@ fn emitting_into_a_user_directory_is_refused_untouched() {
 fn an_emit_target_overlapping_the_project_is_refused() {
     let base = ipe_test_temp::temp_root().join(format!("ipe_emit_overlap_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    let project_dir = base.join("app");
-    fs::create_dir_all(&project_dir).expect("project dir");
-    fs::write(
-        project_dir.join("Main.ipe"),
-        "module Main exposing (main)\n",
-    )
-    .expect("module");
-    let project = ProjectPaths::of_file(&project_dir.join("Main.ipe"));
+    fs::create_dir_all(&base).expect("base dir");
+    let written = SourceTree::main(CLEAN_MAIN)
+        .resolve_under(&base)
+        .expect("fixture");
+    let project_dir = written.root().path().to_path_buf();
+    let manifest_path = project_dir.join(crate::package_manifest::PACKAGE_IPE);
+    let project = ProjectPaths::from_manifest(written.root().manifest());
+    let before = fs::read_dir(&project_dir).map_or(0, Iterator::count);
 
     let root = EmitTarget::at(&project_dir, &project);
     assert!(
@@ -6218,9 +5734,9 @@ fn an_emit_target_overlapping_the_project_is_refused() {
         ),
         "a directory holding the project must be refused, got {holder:?}"
     );
-    let runtime = base.join("no-runtime");
+    let runtime = e2e_support::require_runtime().into_path_buf();
     for out in [project_dir.clone(), base.clone()] {
-        let built = build_loose_file(&project_dir.join("Main.ipe"), &out, &runtime);
+        let built = build_project(&manifest_path, &out, &runtime);
         assert!(
             matches!(built, Err(CliError::OutputRefused(_))),
             "a bare out overlapping the project must be refused, got {built:?}"
@@ -6228,9 +5744,10 @@ fn an_emit_target_overlapping_the_project_is_refused() {
     }
     let entries = fs::read_dir(&project_dir).map_or(0, Iterator::count);
     assert_eq!(
-        entries, 1,
-        "the project directory keeps exactly its own file"
+        entries, before,
+        "the project directory keeps exactly its own files"
     );
+    drop(written);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -6952,6 +6469,8 @@ const DEBUG_LOG_MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io
 
 /// Compile [`DEBUG_LOG_MAIN`] under `verb`'s posture, uncached.
 fn compile_debug_log_as(verb: Verb, label: &str) -> Result<crate::driver::EmittedCrate, CliError> {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     let runtime = RuntimeSource::Embedded;
     let tmp = ipe_test_temp::temp_root()
         .join(format!("ipec-verb-posture-{label}-{}", std::process::id()));
@@ -6976,7 +6495,7 @@ fn compile_debug_log_as(verb: Verb, label: &str) -> Result<crate::driver::Emitte
         &emit_target(&tmp.join("out")),
         &runtime,
         &entry_file,
-        &SettingsSource::Loose,
+        &settings,
         None,
         BuildOptions {
             intent: verb.intent(),
@@ -7719,6 +7238,8 @@ fn wrapper_source_ignores_planted_ancestor() {
 /// debugger, so the emitted project would otherwise fail at `cargo build`.
 #[test]
 fn vendored_debugger_build_is_refused_before_compiling() {
+    let (settings_project, manifest_path) = settings_fixture();
+    let settings = served(settings_project.root().manifest(), &manifest_path);
     let out = ipe_test_temp::temp_root().join(format!(
         "ipe-vendored-debugger-refused-{}",
         std::process::id()
@@ -7746,7 +7267,7 @@ fn vendored_debugger_build_is_refused_before_compiling() {
             &emit_target(&out),
             &RuntimeSource::Embedded,
             Path::new("<vendored-debugger>"),
-            &SettingsSource::Loose,
+            &settings,
             None,
             BuildOptions {
                 debugger: true,

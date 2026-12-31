@@ -67,7 +67,6 @@ pub mod lint;
 pub mod lockfile;
 pub mod login;
 mod loopback_http;
-pub mod loose_file;
 mod lsp;
 pub mod machine_output;
 pub mod materialize;
@@ -385,8 +384,7 @@ mod driver;
 pub use driver::{
     AdvisoryVulnerablePayload, BuildOptions, CliError, INSTALL_SH_URL, ManifestHint,
     PackageFrontEnd, PackageSourceSet, RuntimeContext, RuntimeEmit, UPGRADE_TAG_FILE_ENV,
-    UPGRADE_WRAPPED_ENV, apply_fixes, bluegreen_enabled, build, build_loose_file,
-    build_loose_file_with_options, build_project, build_project_with_options, build_with_options,
+    UPGRADE_WRAPPED_ENV, apply_fixes, bluegreen_enabled, build_project, build_project_with_options,
     code_index, compile_prepared, create_source_root, emit_ir_text, explain_lookup, front_check,
     hot_appearance_enabled, infer_package_capabilities, infer_package_capabilities_in,
     report_failure, run_cli, run_upgrade, select_non_overlapping, verify_capabilities,
@@ -404,7 +402,7 @@ pub use project_root::golden::build_golden_dir;
 // (`watch`, `pkg`, …). Kept `pub(crate)` so no originally-private helper widens
 // to public API; the block above re-exports the genuine public surface as `pub`.
 pub(crate) use driver::{
-    DevMarkedCrate, find_manifest_for_ipe_file, read_progress_chunk, read_yes_no,
-    read_yes_no_default, run_capabilities, run_fix, run_installer, run_package, run_test,
-    run_type_check, run_verify, run_version, write_emitted_project,
+    DevMarkedCrate, read_progress_chunk, read_yes_no, read_yes_no_default, run_capabilities,
+    run_fix, run_installer, run_package, run_test, run_type_check, run_verify, run_version,
+    write_emitted_project,
 };
