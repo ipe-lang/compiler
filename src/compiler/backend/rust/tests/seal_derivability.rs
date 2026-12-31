@@ -157,7 +157,7 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
     let f = interner.intern("getN")?;
 
     let mut fields = BTreeMap::new();
-    fields.insert(dec, IrType::Decoder(Box::new(IrType::Int)));
+    fields.insert(dec, IrType::decoder(IrType::Int));
     fields.insert(n, IrType::Int);
     let rec = IrType::Record(fields);
 

@@ -3975,7 +3975,7 @@ const fn is_non_serde_leaf(ty: &IrType) -> bool {
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Db
         | IrType::ServerRequest
         | IrType::ServerResponse

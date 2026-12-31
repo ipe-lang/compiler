@@ -89,7 +89,7 @@ fn type_var_in_ui_carrier(ret: &IrType, sym: Symbol) -> bool {
         | IrType::Maybe(inner)
         | IrType::List(inner)
         | IrType::Set(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::WebRoute(inner) => type_var_in_ui_carrier(inner, sym),
@@ -115,7 +115,7 @@ fn ty_mentions_var(ty: &IrType, sym: Symbol) -> bool {
         | IrType::Maybe(inner)
         | IrType::List(inner)
         | IrType::Set(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::WebRoute(inner) => ty_mentions_var(inner, sym),
@@ -154,7 +154,7 @@ fn ty_mentions_var_under_fn(ty: &IrType, sym: Symbol, under_fn: bool) -> bool {
         | IrType::Maybe(inner)
         | IrType::List(inner)
         | IrType::Set(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::WebRoute(inner) => ty_mentions_var_under_fn(inner, sym, under_fn),

@@ -4147,7 +4147,7 @@ fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::Run
         IrType::Task(inner)
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Maybe(inner)
         | IrType::Set(inner)
         | IrType::WebRoute(inner)
@@ -4348,7 +4348,7 @@ fn collect_record_shapes(
             collect_record_shapes(interner, a, shapes)?;
             collect_record_shapes(interner, b, shapes)?;
         }
-        IrType::Decoder(inner) | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
+        IrType::Decoder { 0: inner, .. } | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
             collect_record_shapes(interner, inner, shapes)?;
         }
         IrType::Int
@@ -4516,7 +4516,7 @@ fn type_reaches_enum(
         IrType::Set(a) => type_reaches_enum(a, target, enums, visited),
         // `Decoder<T>` / `Task<A>` / `IpeCmd<M>` / `IpeSub<M>` are all heap-
         // allocated; descend into their inner types for completeness.
-        IrType::Decoder(inner) | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
+        IrType::Decoder { 0: inner, .. } | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
             type_reaches_enum(inner, target, enums, visited)
         }
         IrType::Int
@@ -4746,7 +4746,7 @@ fn match_template(
         | IrType::Result(..)
         | IrType::Dict(..)
         | IrType::Set(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)

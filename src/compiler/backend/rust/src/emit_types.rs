@@ -480,7 +480,7 @@ pub fn render_type_at(
         // preamble as `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
         // The lowerer decides the payload's carrier (`IrType::decoder` puts a
         // function payload on its `FnOnceChain`); the payload renders as it is.
-        IrType::Decoder(inner) => match inner.as_ref() {
+        IrType::Decoder { 0: inner, .. } => match inner.as_ref() {
             IrType::Fun(..) | IrType::SharedFun(..) => {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::render_type",
@@ -1853,7 +1853,7 @@ mod show_pin_agreement {
             IrType::Task(unit()),
             IrType::Bytes,
             IrType::Json,
-            IrType::Decoder(unit()),
+            IrType::decoder(*unit()),
             IrType::Db,
             IrType::Cmd(unit()),
             IrType::Sub(unit()),
@@ -2273,8 +2273,13 @@ mod decoder_payload_render {
             IrType::Fun(vec![IrType::Str], Box::new(IrType::Int)),
             IrType::SharedFun(vec![IrType::Str], Box::new(IrType::Int)),
         ] {
+            // `decoder` never yields an off-chain arrow, so write one in place.
+            let mut decoder = IrType::decoder(IrType::Unit);
+            if let IrType::Decoder { 0: payload, .. } = &mut decoder {
+                **payload = off_chain;
+            }
             assert!(matches!(
-                render(IrType::Decoder(Box::new(off_chain))),
+                render(decoder),
                 Err(Diagnostic::CompilerBug { .. })
             ));
         }

@@ -108,7 +108,7 @@ pub(super) fn ir_type_mentions(ty: &IrType, leaf: &impl Fn(&IrType) -> bool) -> 
         IrType::Task(inner)
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Maybe(inner)
         | IrType::Set(inner)
         | IrType::WebRoute(inner)

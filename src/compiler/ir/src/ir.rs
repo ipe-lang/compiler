@@ -1398,7 +1398,20 @@ pub enum IrType {
     /// `Decoder<T>` using the emitted project's preamble type alias:
     /// `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
     /// Built only through [`Self::decoder`], which puts a function payload
-    /// on its [`Self::FnOnceChain`] carrier.
+    /// on its [`Self::FnOnceChain`] carrier: outside this crate the variant
+    /// cannot be constructed directly.
+    ///
+    /// ```compile_fail,E0603
+    /// use ipe_ir::IrType;
+    /// let _ = IrType::Decoder(Box::new(IrType::Int));
+    /// ```
+    ///
+    /// ```
+    /// use ipe_ir::IrType;
+    /// let decoder = IrType::decoder(IrType::Int);
+    /// assert!(matches!(decoder, IrType::Decoder { .. }));
+    /// ```
+    #[non_exhaustive]
     Decoder(Box<Self>),
     /// The `Db` connection pool type — an opaque handle to an open database
     /// connection pool (`Ipe.Db`).

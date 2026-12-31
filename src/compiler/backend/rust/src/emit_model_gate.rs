@@ -233,7 +233,7 @@ fn leaf_of_bounded(ctx: &EmitCtx, ty: &IrType, app: AppShape, fuel: u32) -> Mode
         IrType::Cmd(_) => ModelLeaf::Command,
         IrType::Sub(_) => ModelLeaf::Subscription,
         IrType::Task(_) => ModelLeaf::Task,
-        IrType::Decoder(_) => ModelLeaf::Decoder,
+        IrType::Decoder { .. } => ModelLeaf::Decoder,
         IrType::Ui { .. } | IrType::UiPlain(_) => ModelLeaf::ViewValue,
         // Transparent carriers: descend into the first non-admissible child.
         IrType::Maybe(e) | IrType::List(e) | IrType::Set(e) => leaf_of_bounded(ctx, e, app, next),

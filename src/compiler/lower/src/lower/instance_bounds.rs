@@ -394,7 +394,7 @@ const fn leaf_kind(t: &IrType) -> Option<ModelLeaf> {
         IrType::Cmd(_) => Some(ModelLeaf::Command),
         IrType::Sub(_) => Some(ModelLeaf::Subscription),
         IrType::Task(_) => Some(ModelLeaf::Task),
-        IrType::Decoder(_) => Some(ModelLeaf::Decoder),
+        IrType::Decoder { .. } => Some(ModelLeaf::Decoder),
         _ => None,
     }
 }
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn equality_is_refused_for_a_decoder_and_supplied_for_values() {
         with_env(|env| {
-            let decoder = IrType::Decoder(Box::new(IrType::Int));
+            let decoder = IrType::decoder(IrType::Int);
             for ty in [
                 decoder.clone(),
                 IrType::List(Box::new(decoder.clone())),
@@ -1146,7 +1146,7 @@ mod tests {
             IrType::Record(BTreeMap::from([(count, IrType::Int), (widget, element)]));
         let with_decoder = IrType::Record(BTreeMap::from([
             (count, IrType::Int),
-            (parse, IrType::Decoder(Box::new(IrType::Int))),
+            (parse, IrType::decoder(IrType::Int)),
         ]));
         assert_eq!(
             role_blame(env, &derivable, Bound::Clone, &with_element),
