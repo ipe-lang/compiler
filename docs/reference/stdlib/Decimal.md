@@ -4,11 +4,18 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Decimal — arbitrary-precision decimal arithmetic.
+Ipe.Decimal — exact decimal arithmetic.
 
 `Decimal` is an opaque decimal number. Use it where `Float` rounding is not
 acceptable, such as prices and quantities; see `Ipe.Money` for amounts with a
-currency.
+currency. It holds at most 28 decimal places, and a magnitude up to
+79228162514264337593543950335.
+
+No function clamps to a bound or swaps in a default. A result outside the
+range stops the program with a typed error, as `Int` overflow does; a
+function that returns a `Result` answers `Err` instead. `add`, `sub` and
+`mul` round a result that needs more than the 28 to 29 significant digits a
+`Decimal` holds.
 
 ## `zero`
 
@@ -40,7 +47,9 @@ The value 100.
 fromString : String -> Result Error Decimal
 ```
 
-Parse a decimal from its string representation.
+Parse a decimal from its string representation, plain or scientific.
+Returns `Err` for text that is no number, or that has more digits than a
+`Decimal` holds: the value is never rounded.
 
     Decimal.fromString "3.14" |> Result.map Decimal.toString --> Ok "3.14"
     Decimal.fromString "nope" |> Result.toMaybe --> Nothing
@@ -65,7 +74,9 @@ fromFloat : Float -> Decimal
 ```
 
 Convert a `Float` to a `Decimal`.  Subject to the same precision limits as
-IEEE 754 double; prefer `fromString` when exactness matters.
+IEEE 754 double; prefer `fromString` when exactness matters. NaN, an
+infinity, and a `Float` too large or too small for a `Decimal` stop the
+program with a typed error: none of them becomes zero.
 
 ## `fromMinor`
 
@@ -73,7 +84,9 @@ IEEE 754 double; prefer `fromString` when exactness matters.
 fromMinor : Int -> Int -> Decimal
 ```
 
-Construct a `Decimal` from a minor-unit integer and a scale.
+Construct a `Decimal` from a scale and a minor-unit integer. A negative
+scale, or a value with more than 28 decimal places, stops the program with a
+typed error.
 
     Decimal.toString (Decimal.fromMinor 2 314) --> "3.14"
 
@@ -91,7 +104,8 @@ Render the decimal as a plain decimal string (no thousands separators).
 toStringFixed : Int -> Decimal -> String
 ```
 
-Render with a fixed number of decimal places.
+Render with a fixed number of decimal places, rounding half away from
+zero. A count outside 0 to 28 stops the program with a typed error.
 
     Decimal.toStringFixed 2 (Decimal.fromString "3.1" |> Result.withDefault Decimal.zero)
         --> "3.10"
@@ -117,7 +131,8 @@ Decimal.toFloat (Decimal.fromInt 7) --> 7.0
 toInt : Decimal -> Int
 ```
 
-Truncate to an `Int` (towards zero).
+Truncate to an `Int` (towards zero). A value outside the `Int` range stops
+the program with a typed error.
 
 ## `toMinor`
 
@@ -125,7 +140,10 @@ Truncate to an `Int` (towards zero).
 toMinor : Int -> Decimal -> Int
 ```
 
-Return the minor-unit integer at the given scale.
+Return the minor-unit integer at the given scale, exactly. An amount with
+digits below that unit (round it first, say with `roundHalfUp`), a negative
+scale, or a result outside the `Int` range stops the program with a typed
+error.
 
     Decimal.toMinor 2 (Decimal.fromString "3.14" |> Result.withDefault Decimal.zero)
         --> 314
@@ -136,7 +154,8 @@ Return the minor-unit integer at the given scale.
 add : Decimal -> Decimal -> Decimal
 ```
 
-Add two decimals.
+Add two decimals. A sum outside the `Decimal` range stops the program with
+a typed error.
 
 ## `sub`
 
@@ -144,7 +163,8 @@ Add two decimals.
 sub : Decimal -> Decimal -> Decimal
 ```
 
-Subtract the second decimal from the first.
+Subtract the second decimal from the first. A difference outside the
+`Decimal` range stops the program with a typed error.
 
 ## `mul`
 
@@ -152,7 +172,8 @@ Subtract the second decimal from the first.
 mul : Decimal -> Decimal -> Decimal
 ```
 
-Multiply two decimals.
+Multiply two decimals. A product outside the `Decimal` range stops the
+program with a typed error.
 
 ## `div`
 
@@ -160,7 +181,9 @@ Multiply two decimals.
 div : Decimal -> Decimal -> Result Error Decimal
 ```
 
-Divide the first decimal by the second.  Returns `Err` on division by zero.
+Divide the first decimal by the second, rounding the quotient to 16
+decimal places (half away from zero).  Returns `Err` on division by zero or
+a quotient outside the `Decimal` range.
 
 ## `mod`
 
@@ -169,7 +192,7 @@ mod : Decimal -> Decimal -> Result Error Decimal
 ```
 
 Remainder of dividing the first decimal by the second.  Returns `Err` on
-division by zero.
+division by zero, or when the computation leaves the `Decimal` range.
 
 ## `neg`
 
@@ -210,6 +233,7 @@ round : Int -> Decimal -> Decimal
 ```
 
 Round to `n` decimal places using banker's rounding (round-half-to-even).
+A negative `n` stops the program with a typed error.
 
 ## `roundHalfUp`
 
@@ -217,7 +241,8 @@ Round to `n` decimal places using banker's rounding (round-half-to-even).
 roundHalfUp : Int -> Decimal -> Decimal
 ```
 
-Round to `n` decimal places always rounding 0.5 away from zero.
+Round to `n` decimal places always rounding 0.5 away from zero. A negative
+`n` stops the program with a typed error.
 
 ## `truncate`
 
@@ -225,7 +250,8 @@ Round to `n` decimal places always rounding 0.5 away from zero.
 truncate : Int -> Decimal -> Decimal
 ```
 
-Truncate to `n` decimal places (towards zero, no rounding).
+Truncate to `n` decimal places (towards zero, no rounding). A negative `n`
+stops the program with a typed error.
 
 ## `compare`
 
@@ -330,7 +356,8 @@ True when the decimal is strictly less than zero.
 percentOf : Decimal -> Decimal -> Decimal
 ```
 
-`percentOf pct base` — the value of `pct`% of `base`.
+`percentOf pct base` — the value of `pct`% of `base`. A computation outside
+the `Decimal` range stops the program with a typed error.
 
     Decimal.toString (Decimal.percentOf (Decimal.fromInt 10) (Decimal.fromInt 200))
         --> "20"
@@ -341,7 +368,8 @@ percentOf : Decimal -> Decimal -> Decimal
 addPercent : Decimal -> Decimal -> Decimal
 ```
 
-`addPercent pct base` — `base` increased by `pct`%.
+`addPercent pct base` — `base` increased by `pct`%. A computation outside
+the `Decimal` range stops the program with a typed error.
 
 ## `subPercent`
 
@@ -349,7 +377,8 @@ addPercent : Decimal -> Decimal -> Decimal
 subPercent : Decimal -> Decimal -> Decimal
 ```
 
-`subPercent pct base` — `base` decreased by `pct`%.
+`subPercent pct base` — `base` decreased by `pct`%. A computation outside
+the `Decimal` range stops the program with a typed error.
 
 ## `formatWith`
 
@@ -357,7 +386,9 @@ subPercent : Decimal -> Decimal -> Decimal
 formatWith : String -> String -> Int -> Decimal -> String
 ```
 
-`formatWith thousandsSep decimalSep places value` — locale-style formatting.
+`formatWith thousandsSep decimalSep places value` — locale-style formatting,
+rounding half away from zero. A `places` outside 0 to 28 stops the program
+with a typed error.
 
     Decimal.formatWith "," "." 2 (Decimal.fromInt 1234567)
         --> "1,234,567.00"

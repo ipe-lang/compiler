@@ -40,9 +40,9 @@ pub struct RecXY {
 impl IpeStringify for RecXY {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.x),
-            IpeStringify::ipe_show(&self.y)
+            "{{ x = {}, y = {} }}",
+            IpeStringify::ipe_field(&self.x),
+            IpeStringify::ipe_field(&self.y)
         )
     }
 }

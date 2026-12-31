@@ -8,7 +8,7 @@ pub(crate) enum IpeDbStoreColumn {
 impl IpeStringify for IpeDbStoreColumn {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -36,25 +36,29 @@ impl IpeStringify for IpeDbStoreColumnSpec {
     fn ipe_show(&self) -> String {
         match self {
             IpeDbStoreColumnSpec::PrimaryKey(p0) => {
-                format!("PrimaryKey {}", IpeStringify::ipe_show(p0))
+                format!("PrimaryKey {}", IpeStringify::ipe_argument(p0))
             }
-            IpeDbStoreColumnSpec::Serial(p0) => format!("Serial {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreColumnSpec::Unique(p0) => format!("Unique {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumnSpec::Serial(p0) => {
+                format!("Serial {}", IpeStringify::ipe_argument(p0))
+            }
+            IpeDbStoreColumnSpec::Unique(p0) => {
+                format!("Unique {}", IpeStringify::ipe_argument(p0))
+            }
             IpeDbStoreColumnSpec::DefaultNow(p0) => {
-                format!("DefaultNow {}", IpeStringify::ipe_show(p0))
+                format!("DefaultNow {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStoreColumnSpec::DefaultText(p0, p1) => format!(
                 "DefaultText {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::DefaultInt(p0, p1) => format!(
                 "DefaultInt {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::TouchOnUpdate(p0) => {
-                format!("TouchOnUpdate {}", IpeStringify::ipe_show(p0))
+                format!("TouchOnUpdate {}", IpeStringify::ipe_argument(p0))
             }
         }
     }
@@ -88,13 +92,13 @@ impl IpeStringify for IpeDbStorePrimaryKeyDecl {
         match self {
             IpeDbStorePrimaryKeyDecl::NoPk => "NoPk".to_string(),
             IpeDbStorePrimaryKeyDecl::SinglePk(p0) => {
-                format!("SinglePk {}", IpeStringify::ipe_show(p0))
+                format!("SinglePk {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStorePrimaryKeyDecl::CompositePk(p0, p1, p2) => format!(
                 "CompositePk {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
         }
     }
@@ -122,11 +126,11 @@ pub(crate) enum IpeDbStoreIndexSpec {
 impl IpeStringify for IpeDbStoreIndexSpec {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_argument(p0)),
             IpeDbStoreIndexSpec::IndexNamed(p0, p1) => format!(
                 "IndexNamed {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -152,13 +156,13 @@ impl IpeStringify for IpeDbStoreSchemaOp {
         match self {
             IpeDbStoreSchemaOp::RenameColumn(p0, p1) => format!(
                 "RenameColumn {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreSchemaOp::RenameTable(p0, p1) => format!(
                 "RenameTable {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -239,8 +243,8 @@ impl IpeStringify for IpeDbStoreColumnView {
         match self {
             IpeDbStoreColumnView::ColumnView(p0, p1) => format!(
                 "ColumnView {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -301,30 +305,30 @@ impl IpeStringify for IpeDbStoreCond {
         match self {
             IpeDbStoreCond::Compare(p0, p1, p2) => format!(
                 "Compare {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
             IpeDbStoreCond::Like(p0, p1) => format!(
                 "Like {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreCond::StartsWith(p0, p1) => format!(
                 "StartsWith {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
-            IpeDbStoreCond::IsNull(p0) => format!("IsNull {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreCond::NotNull(p0) => format!("NotNull {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreCond::IsNull(p0) => format!("IsNull {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStoreCond::NotNull(p0) => format!("NotNull {}", IpeStringify::ipe_argument(p0)),
             IpeDbStoreCond::InList(p0, p1) => format!(
                 "InList {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
-            IpeDbStoreCond::AndList(p0) => format!("AndList {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreCond::OrList(p0) => format!("OrList {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreCond::NotCond(p0) => format!("NotCond {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreCond::AndList(p0) => format!("AndList {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStoreCond::OrList(p0) => format!("OrList {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStoreCond::NotCond(p0) => format!("NotCond {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -366,21 +370,23 @@ pub(crate) enum IpeDbStorePred {
 impl IpeStringify for IpeDbStorePred {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStorePred::PAll(p0) => format!("PAll {}", IpeStringify::ipe_show(p0)),
-            IpeDbStorePred::PAny(p0) => format!("PAny {}", IpeStringify::ipe_show(p0)),
-            IpeDbStorePred::PNotP(p0) => format!("PNotP {}", IpeStringify::ipe_show(p0)),
+            IpeDbStorePred::PAll(p0) => format!("PAll {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStorePred::PAny(p0) => format!("PAny {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStorePred::PNotP(p0) => format!("PNotP {}", IpeStringify::ipe_argument(p0)),
             IpeDbStorePred::PAlways => "PAlways".to_string(),
             IpeDbStorePred::PNever => "PNever".to_string(),
-            IpeDbStorePred::PMatch(p0) => format!("PMatch {}", IpeStringify::ipe_show(p0)),
-            IpeDbStorePred::POwner(p0) => format!("POwner {}", IpeStringify::ipe_show(p0)),
-            IpeDbStorePred::PRole(p0) => format!("PRole {}", IpeStringify::ipe_show(p0)),
-            IpeDbStorePred::PMemberOf(p0) => format!("PMemberOf {}", IpeStringify::ipe_show(p0)),
+            IpeDbStorePred::PMatch(p0) => format!("PMatch {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStorePred::POwner(p0) => format!("POwner {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStorePred::PRole(p0) => format!("PRole {}", IpeStringify::ipe_argument(p0)),
+            IpeDbStorePred::PMemberOf(p0) => {
+                format!("PMemberOf {}", IpeStringify::ipe_argument(p0))
+            }
             IpeDbStorePred::PClaimEquals(p0, p1) => format!(
                 "PClaimEquals {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
-            IpeDbStorePred::PExists(p0) => format!("PExists {}", IpeStringify::ipe_show(p0)),
+            IpeDbStorePred::PExists(p0) => format!("PExists {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -412,7 +418,7 @@ impl IpeStringify for IpeDbStoreExistsRef {
     fn ipe_show(&self) -> String {
         match self {
             IpeDbStoreExistsRef::ExistsRef(p0) => {
-                format!("ExistsRef {}", IpeStringify::ipe_show(p0))
+                format!("ExistsRef {}", IpeStringify::ipe_argument(p0))
             }
         }
     }
@@ -434,7 +440,7 @@ pub(crate) enum IpeDbStorePolicy {
 impl IpeStringify for IpeDbStorePolicy {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStorePolicy::Policy(p0) => format!("Policy {}", IpeStringify::ipe_show(p0)),
+            IpeDbStorePolicy::Policy(p0) => format!("Policy {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -462,9 +468,11 @@ impl<T1: Clone + 'static> Clone for IpeDbStoreSecured<T1> {
 impl<T1: IpeStringify + 'static> IpeStringify for IpeDbStoreSecured<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreSecured::Secured(_, p1) => {
-                format!("Secured {} {}", "<function>", IpeStringify::ipe_show(p1))
-            }
+            IpeDbStoreSecured::Secured(_, p1) => format!(
+                "Secured {} {}",
+                "<function>",
+                IpeStringify::ipe_argument(p1)
+            ),
         }
     }
 }

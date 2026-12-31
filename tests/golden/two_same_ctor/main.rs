@@ -40,7 +40,7 @@ pub enum MainBox<T1> {
 impl<T1: IpeStringify> IpeStringify for MainBox<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            MainBox::Wrap(p0) => format!("Wrap {}", IpeStringify::ipe_show(p0)),
+            MainBox::Wrap(p0) => format!("Wrap {}", IpeStringify::ipe_argument(p0)),
             MainBox::Empty => "Empty".to_string(),
         }
     }

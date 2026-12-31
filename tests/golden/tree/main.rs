@@ -43,9 +43,9 @@ impl IpeStringify for MainTree {
             MainTree::Leaf => "Leaf".to_string(),
             MainTree::Node(p0, p1, p2) => format!(
                 "Node {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
         }
     }

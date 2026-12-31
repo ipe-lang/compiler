@@ -40,9 +40,9 @@ pub struct RecCountFormat<T1, T2> {
 impl<T1: IpeStringify, T2: IpeStringify> IpeStringify for RecCountFormat<T1, T2> {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.count),
-            IpeStringify::ipe_show(&self.format)
+            "{{ count = {}, format = {} }}",
+            IpeStringify::ipe_field(&self.count),
+            IpeStringify::ipe_field(&self.format)
         )
     }
 }

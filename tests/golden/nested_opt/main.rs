@@ -40,7 +40,7 @@ pub enum MainOpt<T1> {
 impl<T1: IpeStringify> IpeStringify for MainOpt<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            MainOpt::Som(p0) => format!("Som {}", IpeStringify::ipe_show(p0)),
+            MainOpt::Som(p0) => format!("Som {}", IpeStringify::ipe_argument(p0)),
             MainOpt::Non => "Non".to_string(),
         }
     }

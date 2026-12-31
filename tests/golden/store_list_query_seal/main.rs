@@ -48,15 +48,17 @@ pub enum MainSqlValue {
 impl IpeStringify for MainSqlValue {
     fn ipe_show(&self) -> String {
         match self {
-            MainSqlValue::SqlString(p0) => format!("SqlString {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlInt(p0) => format!("SqlInt {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlFloat(p0) => format!("SqlFloat {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlBool(p0) => format!("SqlBool {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlBytes(p0) => format!("SqlBytes {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlTime(p0) => format!("SqlTime {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlDecimal(p0) => format!("SqlDecimal {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlMoney(p0) => format!("SqlMoney {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlNull(p0) => format!("SqlNull {}", IpeStringify::ipe_show(p0)),
+            MainSqlValue::SqlString(p0) => format!("SqlString {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlInt(p0) => format!("SqlInt {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlFloat(p0) => format!("SqlFloat {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlBool(p0) => format!("SqlBool {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlBytes(p0) => format!("SqlBytes {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlTime(p0) => format!("SqlTime {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlDecimal(p0) => {
+                format!("SqlDecimal {}", IpeStringify::ipe_argument(p0))
+            }
+            MainSqlValue::SqlMoney(p0) => format!("SqlMoney {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlNull(p0) => format!("SqlNull {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -86,7 +88,7 @@ pub enum MainSqlField {
 impl IpeStringify for MainSqlField {
     fn ipe_show(&self) -> String {
         match self {
-            MainSqlField::SetField(p0) => format!("SetField {}", IpeStringify::ipe_show(p0)),
+            MainSqlField::SetField(p0) => format!("SetField {}", IpeStringify::ipe_argument(p0)),
             MainSqlField::OmitField => "OmitField".to_string(),
         }
     }
@@ -157,16 +159,16 @@ impl<T1: IpeStringify + 'static> IpeStringify
 {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {} {} {} {} {} {}}}",
+            "{{ codec = {}, currentColumns = {}, frozenColumns = {}, frozenTable = {}, indexes = {}, ops = {}, pk = {}, specs = {}, table = {} }}",
             "<function>",
-            IpeStringify::ipe_show(&self.currentColumns),
-            IpeStringify::ipe_show(&self.frozenColumns),
-            IpeStringify::ipe_show(&self.frozenTable),
-            IpeStringify::ipe_show(&self.indexes),
-            IpeStringify::ipe_show(&self.ops),
-            IpeStringify::ipe_show(&self.pk),
-            IpeStringify::ipe_show(&self.specs),
-            IpeStringify::ipe_show(&self.table)
+            IpeStringify::ipe_field(&self.currentColumns),
+            IpeStringify::ipe_field(&self.frozenColumns),
+            IpeStringify::ipe_field(&self.frozenTable),
+            IpeStringify::ipe_field(&self.indexes),
+            IpeStringify::ipe_field(&self.ops),
+            IpeStringify::ipe_field(&self.pk),
+            IpeStringify::ipe_field(&self.specs),
+            IpeStringify::ipe_field(&self.table)
         )
     }
 }
@@ -188,9 +190,9 @@ pub struct RecColTypeName {
 impl IpeStringify for RecColTypeName {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.colType),
-            IpeStringify::ipe_show(&self.name)
+            "{{ colType = {}, name = {} }}",
+            IpeStringify::ipe_field(&self.colType),
+            IpeStringify::ipe_field(&self.name)
         )
     }
 }
@@ -222,10 +224,10 @@ impl<T1: Clone + 'static> Clone for RecEncMkDecShp<T1> {
 impl<T1: IpeStringify + 'static> IpeStringify for RecEncMkDecShp<T1> {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {}}}",
+            "{{ enc = {}, mkDec = {}, shp = {} }}",
             "<function>",
             "<function>",
-            IpeStringify::ipe_show(&self.shp)
+            IpeStringify::ipe_field(&self.shp)
         )
     }
 }

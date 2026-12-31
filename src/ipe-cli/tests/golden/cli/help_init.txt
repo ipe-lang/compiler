@@ -14,6 +14,7 @@ exit: 0
 
   Notes:
     Host and target are delivery choices, chosen later at build/release.
+    A web app runs served or client. Served (the default) runs `update` on your server and streams the page to the browser, so the program may use `Ipe.Db`, files, and secrets. Client compiles the app to WebAssembly that runs in the browser: it reaches a backend over HTTP, and native effects such as `Ipe.Db` are refused. `ipe doc guide:delivery` compares them.
     On a TTY an omitted positional is prompted; a re-run reconciles (creates only missing files) and refuses a shape that conflicts with the existing `main`.
 
   Options:

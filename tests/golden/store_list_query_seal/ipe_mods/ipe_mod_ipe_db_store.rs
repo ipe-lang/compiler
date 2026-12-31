@@ -8,7 +8,7 @@ pub(crate) enum IpeDbStoreColumn {
 impl IpeStringify for IpeDbStoreColumn {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -36,25 +36,29 @@ impl IpeStringify for IpeDbStoreColumnSpec {
     fn ipe_show(&self) -> String {
         match self {
             IpeDbStoreColumnSpec::PrimaryKey(p0) => {
-                format!("PrimaryKey {}", IpeStringify::ipe_show(p0))
+                format!("PrimaryKey {}", IpeStringify::ipe_argument(p0))
             }
-            IpeDbStoreColumnSpec::Serial(p0) => format!("Serial {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreColumnSpec::Unique(p0) => format!("Unique {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumnSpec::Serial(p0) => {
+                format!("Serial {}", IpeStringify::ipe_argument(p0))
+            }
+            IpeDbStoreColumnSpec::Unique(p0) => {
+                format!("Unique {}", IpeStringify::ipe_argument(p0))
+            }
             IpeDbStoreColumnSpec::DefaultNow(p0) => {
-                format!("DefaultNow {}", IpeStringify::ipe_show(p0))
+                format!("DefaultNow {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStoreColumnSpec::DefaultText(p0, p1) => format!(
                 "DefaultText {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::DefaultInt(p0, p1) => format!(
                 "DefaultInt {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::TouchOnUpdate(p0) => {
-                format!("TouchOnUpdate {}", IpeStringify::ipe_show(p0))
+                format!("TouchOnUpdate {}", IpeStringify::ipe_argument(p0))
             }
         }
     }
@@ -88,13 +92,13 @@ impl IpeStringify for IpeDbStorePrimaryKeyDecl {
         match self {
             IpeDbStorePrimaryKeyDecl::NoPk => "NoPk".to_string(),
             IpeDbStorePrimaryKeyDecl::SinglePk(p0) => {
-                format!("SinglePk {}", IpeStringify::ipe_show(p0))
+                format!("SinglePk {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStorePrimaryKeyDecl::CompositePk(p0, p1, p2) => format!(
                 "CompositePk {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
         }
     }
@@ -122,11 +126,11 @@ pub(crate) enum IpeDbStoreIndexSpec {
 impl IpeStringify for IpeDbStoreIndexSpec {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_argument(p0)),
             IpeDbStoreIndexSpec::IndexNamed(p0, p1) => format!(
                 "IndexNamed {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -152,13 +156,13 @@ impl IpeStringify for IpeDbStoreSchemaOp {
         match self {
             IpeDbStoreSchemaOp::RenameColumn(p0, p1) => format!(
                 "RenameColumn {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreSchemaOp::RenameTable(p0, p1) => format!(
                 "RenameTable {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }

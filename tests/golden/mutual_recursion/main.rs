@@ -41,7 +41,7 @@ impl IpeStringify for MainEven {
     fn ipe_show(&self) -> String {
         match self {
             MainEven::EZero => "EZero".to_string(),
-            MainEven::ESucc(p0) => format!("ESucc {}", IpeStringify::ipe_show(p0)),
+            MainEven::ESucc(p0) => format!("ESucc {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -63,7 +63,7 @@ pub enum MainOdd {
 impl IpeStringify for MainOdd {
     fn ipe_show(&self) -> String {
         match self {
-            MainOdd::OSucc(p0) => format!("OSucc {}", IpeStringify::ipe_show(p0)),
+            MainOdd::OSucc(p0) => format!("OSucc {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }

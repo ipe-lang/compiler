@@ -8,6 +8,7 @@ Every `ipe` command, its synopsis, arguments, and flags — the surface the disp
 
 - [Development](#development)
 - [Quality](#quality)
+- [Dependencies](#dependencies)
 - [Package authoring](#package-authoring)
 - [Foreign-function interface (FFI)](#foreign-function-interface-ffi)
 - [Tools](#tools)
@@ -32,6 +33,7 @@ ipe init [<directory>] [<shape>] [<runtime>]
 **Notes:**
 
 - Host and target are delivery choices, chosen later at build/release.
+- A web app runs served or client. Served (the default) runs `update` on your server and streams the page to the browser, so the program may use `Ipe.Db`, files, and secrets. Client compiles the app to WebAssembly that runs in the browser: it reaches a backend over HTTP, and native effects such as `Ipe.Db` are refused. `ipe doc guide:delivery` compares them.
 - On a TTY an omitted positional is prompted; a re-run reconciles (creates only missing files) and refuses a shape that conflicts with the existing `main`.
 
 **Flags:**
@@ -66,7 +68,7 @@ Verbs:
 
 ### `ipe type-check`
 
-Check a program through type inference and lowering, without building or running it.
+Check a program for compile errors, without building or running it.
 
 ```
 ipe type-check [<path>]
@@ -75,6 +77,12 @@ ipe type-check [<path>]
 **Arguments:**
 
 - `[<path>]` — a module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe (default: the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present; nothing is built)
+
+**Notes:**
+
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
+- It checks what a build checks before it writes code: syntax, names, types, a `case` that misses a branch, constructs the compiler cannot translate, and that each program has a `main`.
+- It does not run tests, check formatting or lint, or apply the settings of a delivery. `ipe verify` also checks formatting, builds, and runs the tests.
 
 **Flags:**
 
@@ -138,6 +146,7 @@ ipe test [<path>]
 **Notes:**
 
 - The tests always run from the project's tests/Main.ipe and build with its package.ipe settings, its database driver included.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -145,7 +154,7 @@ ipe test [<path>]
 
 ### `ipe verify`
 
-Run the whole project gate: format, type-check, build, then test.
+Run the whole project gate: format, type-check, build, then test. A library builds no program, so its build stage is reported as skipped.
 
 ```
 ipe verify [<path>]
@@ -158,6 +167,44 @@ ipe verify [<path>]
 **Flags:**
 
 - `[--json]` — emit one `ipe.cli.verify/1` envelope on stdout (payload {"result":…}; non-zero exit at the first failing stage)
+
+## Dependencies
+
+### `ipe add`
+
+Add a published package to package.ipe and pin it in ipe.lock.
+
+```
+ipe add <package>
+```
+
+**Arguments:**
+
+- `<package>` — the package name, optionally with a version requirement such as `name@^1.2` (default: any version)
+
+**Notes:**
+
+- resolves the package and everything it depends on, fetches each at its pinned revision, verifies its content hash, then writes `package.ipe` and `ipe.lock`
+- prints the capabilities each added package reaches; `ipe release` asks your `package.ipe` to grant `Unsafe`, `JsPort` and `NativeFfi` ones
+- running it again for a dependency you already have replaces its requirement and locks a matching version
+- the package index is the public registry at `ipe-lang/registry`
+- a library in a local directory is declared by hand with `depPath`; see `ipe doc guide:getting-started-packages`
+
+### `ipe remove`
+
+Remove a dependency from package.ipe and ipe.lock.
+
+```
+ipe remove <package>
+```
+
+**Arguments:**
+
+- `<package>` — the package name
+
+**Notes:**
+
+- `ipe.lock` keeps only the packages the remaining dependencies still need
 
 ## Package authoring
 
@@ -190,13 +237,15 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 **Subcommands:**
 
 - `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and applies the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
-- `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for every new version
+- `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for the one new version
 - `publish` — takes the project directory or `package.ipe` (default: the current project)
 - `validate-entry` — takes a `packages/<name>.toml` entry file (schema check only)
 
 **Flags:**
 
 - `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
+- `[--advisory-db <dir>]` — audit: check locked dependencies against this advisory database (default: the registry's)
+- `[--no-advisory-db]` — audit: skip the advisory check, with a warning
 - `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
 - `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
 - `[--source <url>]` — publish: the source URL to pin (overrides the git remote)
@@ -248,14 +297,15 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Subcommands:**
 
-- `list` — list all stdlib + project modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias)
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 **Notes:**
 
-- Without a subcommand: generate docs.json + renderings for the project and stdlib.
-- `<key>`, `<Module.Name>` and `list` without a `<path>` read project modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
+- `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe dev build` fetches a locked package that is missing.
 
 **Flags:**
 
@@ -304,7 +354,7 @@ Remove the project's ipe-owned build output (out/, .ipe/).
 ipe clean
 ```
 
-**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days; with `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`.
+**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days; with `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`. A development build into `out/` also links a copy of the Ipê runtime shared by every project, in `<IPE_HOME>/runtime/` (`IPE_HOME` defaults to `$XDG_DATA_HOME/ipe`, else `~/.ipe`). `ipe clean` keeps it, a later build removes a copy unused for 30 days, and deleting the directory while no build is running is safe: the next build writes it again.
 
 **Flags:**
 
@@ -443,6 +493,7 @@ ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 - With no delivery args, `dev build` builds the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent) and ignores its static or cross target; when `ships` declares several, it refuses and lists the command for each.
 - `release build` builds every declared delivery.
 - Delivery args select a subset or override for this invocation only and never edit package.ipe.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Output:** a native build lands the runnable binary at `out/bin/<project-name>` under the project (copied there within the build), so it is findable even when a shared `CARGO_TARGET_DIR` places cargo's own output outside the project. A `web client` build publishes the browser bundle at `out/www/`, beside the emitted crate at `out/rust/`.
 
@@ -479,6 +530,7 @@ ipe dev run [<dir>] [<shape>] [<runtime>] [<host>]
 
 - With no delivery args, `dev run` runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
 - A `web client` delivery has no binary to run: `dev run` publishes its bundle to out/www/ and serves it, read-only, on 127.0.0.1 — on the port `IPE_WEB_PORT` names, else a free one — then prints the URL and opens it in a browser; Ctrl-C stops it.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -510,6 +562,7 @@ ipe dev watch [<dir>]
 **Notes:**
 
 - `dev watch` serves the delivery declared in package.ipe and refuses a `web client` delivery, stated or declared, which has no server to restart: build it with `ipe dev build web client`.
+- At start and on each change, `ipe.lock` included, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched, and `ipe.lock` is never written.
 
 **Flags:**
 
@@ -541,6 +594,7 @@ ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 
 - With no delivery args, `release build` builds every delivery declared in `ships` in package.ipe, each for the target its ship names (the served default when `ships` is absent).
 - Each delivery lands in its own `out/release/<delivery>/` (its words joined by `-`, e.g. `out/release/web-client/`, then `-<triple>` for a cross target), one delivery included.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -573,6 +627,7 @@ ipe release run [<dir>|<artifact-dir>] [<shape>] [<runtime>] [<host>]
 - Every run is confined: the default single binary jails itself, a bundle is verified against the floor embedded in its app and then jailed, and a pure-native binary runs jailed to its consented capabilities.
 - With no delivery args, `release run` builds and runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
 - A `web client` build (with or without `desktop`/`ios`/`android`) or a served `web desktop` bundle has no run form and is refused: build it with `ipe release build`.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 

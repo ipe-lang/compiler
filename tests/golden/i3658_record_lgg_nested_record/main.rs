@@ -38,7 +38,7 @@ pub struct RecQ<T1, T2> {
 
 impl<T1: IpeStringify, T2: IpeStringify> IpeStringify for RecQ<T1, T2> {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.q))
+        format!("{{ q = {} }}", IpeStringify::ipe_field(&self.q))
     }
 }
 
@@ -55,7 +55,7 @@ pub struct RecR<T1, T2> {
 
 impl<T1: IpeStringify, T2: IpeStringify> IpeStringify for RecR<T1, T2> {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.r))
+        format!("{{ r = {} }}", IpeStringify::ipe_field(&self.r))
     }
 }
 
@@ -72,7 +72,7 @@ pub struct RecR2 {
 
 impl IpeStringify for RecR2 {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.r))
+        format!("{{ r = {} }}", IpeStringify::ipe_field(&self.r))
     }
 }
 

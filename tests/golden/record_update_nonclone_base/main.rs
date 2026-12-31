@@ -39,9 +39,9 @@ pub struct RecActionCount {
 impl IpeStringify for RecActionCount {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.action),
-            IpeStringify::ipe_show(&self.count)
+            "{{ action = {}, count = {} }}",
+            IpeStringify::ipe_field(&self.action),
+            IpeStringify::ipe_field(&self.count)
         )
     }
 }

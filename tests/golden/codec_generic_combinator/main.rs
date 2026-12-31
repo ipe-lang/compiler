@@ -91,7 +91,7 @@ impl<T1: Clone + 'static> Clone for RecEncMkDec<T1> {
 
 impl<T1: IpeStringify + 'static> IpeStringify for RecEncMkDec<T1> {
     fn ipe_show(&self) -> String {
-        format!("{{{} {}}}", "<function>", "<function>")
+        format!("{{ enc = {}, mkDec = {} }}", "<function>", "<function>")
     }
 }
 

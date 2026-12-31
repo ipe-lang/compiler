@@ -260,6 +260,9 @@ decodeToml : String -> Decoder a -> Result Error a
 
 Run a decoder against a TOML document.
 
+A float `inf` or `nan` is refused with its position: every number a decoder
+reads is finite.
+
 ## `decodeYaml`
 
 ```ipe
@@ -289,6 +292,10 @@ decodeJson : String -> Decoder a -> Result Error a
 
 Run a decoder against a JSON document.  Alias for
 `Ipe.Json.Decode.decodeString` from the Config namespace.
+
+The whole document is parsed before the decoder runs, so a number outside
+the 64-bit float range, such as `1e1000`, is refused with its position even
+in a field no decoder reads.
 
 ## `loadFromFile`
 

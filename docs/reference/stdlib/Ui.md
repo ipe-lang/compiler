@@ -167,6 +167,8 @@ button : List (Attribute msg) -> { onPress : Maybe msg, label : Element msg } ->
 ```
 
 `button attrs { onPress, label }` — a `<button>` with an optional press msg.
+It does not submit an enclosing `form`, unless `attrs` set its `type`
+to `submit`.
 
 ## `link`
 

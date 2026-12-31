@@ -16,6 +16,12 @@ The record type-checks against this module: a value of the wrong type (such
 as `database = "sqlite"` where a `Database` is wanted) is a type error, and a
 misspelt choice (`Postgress`) is a name error.
 
+A library is a package without a program: it holds pure Ipê under `src/` and
+lists the modules it offers in `exposedModules`. Another project depends on it
+with `dep` (from the package index, added by `ipe add`) or `depPath` (a local
+directory). To create, publish and use one, see
+`ipe doc guide:getting-started-packages` and `ipe doc guide:publishing`.
+
 ## `Package`
 
 The whole manifest. Only `name` is strictly required; every other field
@@ -29,11 +35,13 @@ inside it. An installable `web served` app (`installable` in
 
 The security capabilities a package declares and pre-accepts.
 
-`declares` is the set of effects the author asserts the program exercises
-(verified against the compiler's inferred set). `accepts` is a durable,
-reviewable pre-acceptance of a disclosed risk — today only `Unsafe`, whose
-presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly built
-project never re-prompts.
+`declares` is the set of capabilities the author says the package uses; a
+published package's set must equal the inferred one. `accepts` grants, ahead
+of `ipe release`, each `Unsafe` import and each `JsPort` axis the program and
+its dependencies use; native code is granted by `NativeFfi` in `declares`. A
+dependency's own grants never count. The record also reads `acceptsControl`, a
+list of `Tea` / `Direct` that limits the control model a program may run
+under; left out, it limits nothing.
 
 ## `Program`
 
@@ -47,7 +55,7 @@ One Ipê dependency: its name and its source. Constructed with the `dep` /
 `depGit` / `depGitRev` / `depPath` builders so a dependency's source is
 exactly one of index / git / path, never a bag of optional keys.
 
-No dependency is compiled yet. A package that declares one is refused by
+Index and path dependencies are compiled. A git dependency is refused by
 every compiling command (`ipe type-check`, `ipe dev build`, `ipe test`,
 `ipe lint`), with an error naming the dependency and its kind; `ipe fmt` and
 `ipe add` keep working. Each name appears once in `dependencies`.
@@ -274,7 +282,10 @@ required; each is 1 to 128 bytes of `A-Z a-z 0-9 : _ . -`.
 Configuration for the browser host.
 
 `basePath` is the URL path the client bundle is served at: the `web client`
-host, static hosts, and mobile shells all serve the bundle under it. Use
+host, static hosts, and mobile shells all serve the bundle under it. The
+client also routes under it: it reads its page from the address-bar path
+below `basePath`, hands `req.path` that relative path, and writes every page
+link and history entry under `basePath`. Use
 `"/"` (or `""`) for the root and `"/app"` when the client lives at a sub-path
 behind a reverse proxy. Any other value is one or more `/segment` parts, each
 made only of the bytes `A-Z a-z 0-9 - . _ ~`, with no trailing `/`, no empty,

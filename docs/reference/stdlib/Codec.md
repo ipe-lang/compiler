@@ -44,10 +44,56 @@ Build other codecs from parts:
     `var3` for a union with arguments.
   * `map` to wrap a codec in your own type, given the conversion both ways.
 
-To write a record codec by hand, build a `Codec` with `enc` (an
-`Ipe.Json.Encode.object` over the fields), `mkDec` (a
-`Decode.succeed` constructor piped through `Pipeline.required`) and `shp`
-(an `SRecord` list of columns).
+To write a record codec by hand, apply the `Codec` constructor to three
+parts: `enc` writes the value with `Ipe.Json.Encode.object`, `mkDec` returns
+the decoder, built with `Ipe.Json.Decode.Pipeline`, and `shp` lists the
+columns. The constructor is in scope only when the import exposes
+`Codec(..)`, and the columns need `Shape(..)` and `ColType(..)`:
+
+    import Ipe.Codec as Codec exposing (Codec(..), ColType(..), Shape(..))
+    import Ipe.Json.Decode as Decode
+    import Ipe.Json.Decode.Pipeline as Pipeline
+    import Ipe.Json.Encode as Encode
+
+
+    type alias Item =
+        { name : String, quantity : Int }
+
+
+    itemCodec : Codec Item
+    itemCodec =
+        Codec
+            { enc =
+                \item ->
+                    Encode.object
+                        [ ( "name", Encode.string item.name )
+                        , ( "quantity", Encode.int item.quantity )
+                        ]
+            , mkDec = \_ -> itemDecoder
+            , shp = SRecord [ ( "name", CText ), ( "quantity", CInt ) ]
+            }
+
+
+    itemDecoder : Decoder Item
+    itemDecoder =
+        Decode.succeed makeItem
+            |> Pipeline.required "name" Decode.string
+            |> Pipeline.required "quantity" Decode.int
+
+
+    makeItem : String -> Int -> Item
+    makeItem name quantity =
+        { name = name, quantity = quantity }
+
+
+    encoded : String
+    encoded =
+        Codec.toJson itemCodec { name = "nut", quantity = 3 }
+
+
+    decoded : Result Error Item
+    decoded =
+        Codec.fromJson itemCodec encoded
 
 In a database, each record field is one column; a nested record, list, dict
 or union with arguments is stored as JSON text in one column. `shape` shows

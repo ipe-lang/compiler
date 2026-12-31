@@ -40,9 +40,9 @@ pub struct RecFX<T1, T2> {
 impl<T1: IpeStringify, T2: IpeStringify> IpeStringify for RecFX<T1, T2> {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.f),
-            IpeStringify::ipe_show(&self.x)
+            "{{ f = {}, x = {} }}",
+            IpeStringify::ipe_field(&self.f),
+            IpeStringify::ipe_field(&self.x)
         )
     }
 }

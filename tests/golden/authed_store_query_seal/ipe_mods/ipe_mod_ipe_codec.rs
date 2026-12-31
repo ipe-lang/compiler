@@ -24,7 +24,7 @@ impl IpeStringify for IpeCodecColType {
             IpeCodecColType::CTime => "CTime".to_string(),
             IpeCodecColType::CDecimal => "CDecimal".to_string(),
             IpeCodecColType::CMoney => "CMoney".to_string(),
-            IpeCodecColType::CNull(p0) => format!("CNull {}", IpeStringify::ipe_show(p0)),
+            IpeCodecColType::CNull(p0) => format!("CNull {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -55,8 +55,8 @@ pub(crate) enum IpeCodecShape {
 impl IpeStringify for IpeCodecShape {
     fn ipe_show(&self) -> String {
         match self {
-            IpeCodecShape::SRecord(p0) => format!("SRecord {}", IpeStringify::ipe_show(p0)),
-            IpeCodecShape::SScalar(p0) => format!("SScalar {}", IpeStringify::ipe_show(p0)),
+            IpeCodecShape::SRecord(p0) => format!("SRecord {}", IpeStringify::ipe_argument(p0)),
+            IpeCodecShape::SScalar(p0) => format!("SScalar {}", IpeStringify::ipe_argument(p0)),
             IpeCodecShape::SBlob => "SBlob".to_string(),
         }
     }

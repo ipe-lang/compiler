@@ -57,6 +57,8 @@ unsafeGetString : String -> Dict String String -> String
 
 `unsafeGetString key payload` — read field `key` of a payload map as a
 `String`, with no decode proof. The caller asserts the field holds a string.
+An absent key reads as `""` and writes a line to stderr; `Dict.get` tells an
+absent key from an empty value.
 
 ## `unsafeGetInt`
 
@@ -67,7 +69,8 @@ unsafeGetInt : String -> Dict String String -> Int
 `unsafeGetInt key payload` — read field `key` of a payload map as an `Int`,
 with no decode proof. The caller asserts the field holds an integer. A field
 that is not a whole number in digits (`"3"`, `"3.0"`) within the `Int` range
-reads as `0`; it is never rounded or truncated.
+reads as `0`; it is never rounded or truncated. An absent key reads as `0`
+and writes a line to stderr.
 
 ## `unsafeGetBool`
 
@@ -77,6 +80,7 @@ unsafeGetBool : String -> Dict String String -> Bool
 
 `unsafeGetBool key payload` — read field `key` of a payload map as a
 `Bool`, with no decode proof. The caller asserts the field holds a boolean.
+An absent key reads as `False` and writes a line to stderr.
 
 ## `unsafeGetField`
 
@@ -86,6 +90,7 @@ unsafeGetField : String -> Dict String String -> String
 
 `unsafeGetField key payload` — read field `key` of a payload map as an
 untyped string, with no decode proof. The caller asserts the field's type.
+An absent key reads as `""` and writes a line to stderr.
 
 ## `unsafeFragment`
 

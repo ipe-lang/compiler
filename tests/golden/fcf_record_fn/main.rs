@@ -45,7 +45,7 @@ impl Clone for RecRun {
 
 impl IpeStringify for RecRun {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", "<function>")
+        format!("{{ run = {} }}", "<function>")
     }
 }
 
@@ -69,7 +69,7 @@ impl Clone for RecShouldRetry {
 
 impl IpeStringify for RecShouldRetry {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", "<function>")
+        format!("{{ shouldRetry = {} }}", "<function>")
     }
 }
 

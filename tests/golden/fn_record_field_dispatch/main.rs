@@ -47,7 +47,7 @@ impl Clone for RecAddMul {
 
 impl IpeStringify for RecAddMul {
     fn ipe_show(&self) -> String {
-        format!("{{{} {}}}", "<function>", "<function>")
+        format!("{{ add = {}, mul = {} }}", "<function>", "<function>")
     }
 }
 

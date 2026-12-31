@@ -48,9 +48,9 @@ impl Clone for RecInnerName {
 impl IpeStringify for RecInnerName {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
+            "{{ inner = {}, name = {} }}",
             "<function>",
-            IpeStringify::ipe_show(&self.name)
+            IpeStringify::ipe_field(&self.name)
         )
     }
 }
@@ -77,7 +77,11 @@ impl Clone for RecOpTag {
 
 impl IpeStringify for RecOpTag {
     fn ipe_show(&self) -> String {
-        format!("{{{} {}}}", "<function>", IpeStringify::ipe_show(&self.tag))
+        format!(
+            "{{ op = {}, tag = {} }}",
+            "<function>",
+            IpeStringify::ipe_field(&self.tag)
+        )
     }
 }
 

@@ -49,17 +49,17 @@ pub struct RecDebugHostLogLevelPortRegionRetriesTimeoutTlsWorkersZone {
 impl IpeStringify for RecDebugHostLogLevelPortRegionRetriesTimeoutTlsWorkersZone {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {} {} {} {} {} {} {}}}",
-            IpeStringify::ipe_show(&self.debug),
-            IpeStringify::ipe_show(&self.host),
-            IpeStringify::ipe_show(&self.logLevel),
-            IpeStringify::ipe_show(&self.port),
-            IpeStringify::ipe_show(&self.region),
-            IpeStringify::ipe_show(&self.retries),
-            IpeStringify::ipe_show(&self.timeout),
-            IpeStringify::ipe_show(&self.tls),
-            IpeStringify::ipe_show(&self.workers),
-            IpeStringify::ipe_show(&self.zone)
+            "{{ debug = {}, host = {}, logLevel = {}, port = {}, region = {}, retries = {}, timeout = {}, tls = {}, workers = {}, zone = {} }}",
+            IpeStringify::ipe_field(&self.debug),
+            IpeStringify::ipe_field(&self.host),
+            IpeStringify::ipe_field(&self.logLevel),
+            IpeStringify::ipe_field(&self.port),
+            IpeStringify::ipe_field(&self.region),
+            IpeStringify::ipe_field(&self.retries),
+            IpeStringify::ipe_field(&self.timeout),
+            IpeStringify::ipe_field(&self.tls),
+            IpeStringify::ipe_field(&self.workers),
+            IpeStringify::ipe_field(&self.zone)
         )
     }
 }

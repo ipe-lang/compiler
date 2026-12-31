@@ -52,10 +52,10 @@ impl Clone for RecCountFormatLabelOnChange {
 impl IpeStringify for RecCountFormatLabelOnChange {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {}}}",
-            IpeStringify::ipe_show(&self.count),
+            "{{ count = {}, format = {}, label = {}, onChange = {} }}",
+            IpeStringify::ipe_field(&self.count),
             "<function>",
-            IpeStringify::ipe_show(&self.label),
+            IpeStringify::ipe_field(&self.label),
             "<function>"
         )
     }

@@ -179,6 +179,7 @@ Each module listed below links to a detail page with the full documentation and 
 - [Ui.Cli](#uicli)
 - [Ui.Events](#uievents)
 - [Ui.Font](#uifont)
+- [Ui.Form](#uiform)
 - [Ui.Grid](#uigrid)
 - [Ui.Input](#uiinput)
 - [Ui.Keyed](#uikeyed)
@@ -1834,34 +1835,34 @@ Ipe.Debug — development-only escape hatches.
 
 [Full reference](stdlib/Decimal.md)
 
-Ipe.Decimal — arbitrary-precision decimal arithmetic.
+Ipe.Decimal — exact decimal arithmetic.
 
 | Export | Summary |
 |--------|----------|
 | `zero` | The additive identity. |
 | `one` | The multiplicative identity. |
 | `oneHundred` | The value 100. |
-| `fromString` | Parse a decimal from its string representation. |
+| `fromString` | Parse a decimal from its string representation, plain or scientific. |
 | `fromInt` | Convert an `Int` to a `Decimal` exactly, with no precision loss — unlike |
 | `fromFloat` | Convert a `Float` to a `Decimal`.  Subject to the same precision limits as |
-| `fromMinor` | Construct a `Decimal` from a minor-unit integer and a scale. |
+| `fromMinor` | Construct a `Decimal` from a scale and a minor-unit integer. A negative |
 | `toString` | Render the decimal as a plain decimal string (no thousands separators). |
-| `toStringFixed` | Render with a fixed number of decimal places. |
+| `toStringFixed` | Render with a fixed number of decimal places, rounding half away from |
 | `toFloat` | Convert to the nearest `Float`. May lose precision past `2^53`, the same |
-| `toInt` | Truncate to an `Int` (towards zero). |
-| `toMinor` | Return the minor-unit integer at the given scale. |
-| `add` | Add two decimals. |
-| `sub` | Subtract the second decimal from the first. |
-| `mul` | Multiply two decimals. |
-| `div` | Divide the first decimal by the second.  Returns `Err` on division by zero. |
+| `toInt` | Truncate to an `Int` (towards zero). A value outside the `Int` range stops |
+| `toMinor` | Return the minor-unit integer at the given scale, exactly. An amount with |
+| `add` | Add two decimals. A sum outside the `Decimal` range stops the program with |
+| `sub` | Subtract the second decimal from the first. A difference outside the |
+| `mul` | Multiply two decimals. A product outside the `Decimal` range stops the |
+| `div` | Divide the first decimal by the second, rounding the quotient to 16 |
 | `mod` | Remainder of dividing the first decimal by the second.  Returns `Err` on |
 | `neg` | Negate a decimal. |
 | `abs` | Absolute value. |
 | `floor` | Round down to the nearest integer-valued decimal (towards negative infinity). |
 | `ceil` | Round up to the nearest integer-valued decimal (towards positive infinity). |
 | `round` | Round to `n` decimal places using banker's rounding (round-half-to-even). |
-| `roundHalfUp` | Round to `n` decimal places always rounding 0.5 away from zero. |
-| `truncate` | Truncate to `n` decimal places (towards zero, no rounding). |
+| `roundHalfUp` | Round to `n` decimal places always rounding 0.5 away from zero. A negative |
+| `truncate` | Truncate to `n` decimal places (towards zero, no rounding). A negative `n` |
 | `compare` | Total ordering: `compare a b` returns a negative `Int` if `a < b`, zero if |
 | `eq` | Decimal equality. |
 | `neq` | Decimal inequality. |
@@ -1874,10 +1875,10 @@ Ipe.Decimal — arbitrary-precision decimal arithmetic.
 | `isZero` | True when the decimal equals zero. |
 | `isPositive` | True when the decimal is strictly greater than zero. |
 | `isNegative` | True when the decimal is strictly less than zero. |
-| `percentOf` | `percentOf pct base` — the value of `pct`% of `base`. |
-| `addPercent` | `addPercent pct base` — `base` increased by `pct`%. |
-| `subPercent` | `subPercent pct base` — `base` decreased by `pct`%. |
-| `formatWith` | `formatWith thousandsSep decimalSep places value` — locale-style formatting. |
+| `percentOf` | `percentOf pct base` — the value of `pct`% of `base`. A computation outside |
+| `addPercent` | `addPercent pct base` — `base` increased by `pct`%. A computation outside |
+| `subPercent` | `subPercent pct base` — `base` decreased by `pct`%. A computation outside |
+| `formatWith` | `formatWith thousandsSep decimalSep places value` — locale-style formatting, |
 
 ## Dict
 
@@ -2581,8 +2582,8 @@ Ipe.Money — amounts of money that carry their currency.
 | `currencyCode` | (no summary) |
 | `add` | Add two Money values. Returns `Err` when the currencies differ — a |
 | `sub` | Subtract two Money values. Returns `Err` when the currencies differ — a |
-| `mul` | Multiply by a scalar (Decimal). Currency carries through. |
-| `allocate` | Allocate a Money value across N parts as evenly as possible, with any |
+| `mul` | Multiply by a scalar (Decimal). Currency carries through. A product outside |
+| `allocate` | Allocate a Money value across N parts as evenly as possible, so the |
 | `sumOf` | Sum a list of Money values for a given currency. Returns `Err` if any |
 | `neg` | (no summary) |
 | `abs` | (no summary) |
@@ -2598,7 +2599,7 @@ Ipe.Money — amounts of money that carry their currency.
 | `isNegative` | (no summary) |
 | `format` | Default symbol-prefixed form: "$12.34", "¥1234" (JPY). The amount is |
 | `formatWithCode` | ISO-code suffix form: "12.34 USD". Preferred for B2B. Same |
-| `toMinor` | Integer-cents representation, for DB persistence. |
+| `toMinor` | Integer-cents representation, for DB persistence. Exact: an amount with |
 | `percentOf` | (no summary) |
 | `addPercent` | (no summary) |
 | `subPercent` | (no summary) |
@@ -2947,13 +2948,13 @@ Ipe.Set — collection of unique elements, traversed in ascending order.
 | `slice` | `slice start end s` — characters from index `start` to `end` (exclusive). |
 | `dropLeft` | `dropLeft n s` — remove the first `n` characters; `""` when `n >= length`. |
 | `dropRight` | `dropRight n s` — remove the last `n` characters; `""` when `n >= length`. |
-| `toInt` | `toInt s` — parse `s` as a decimal integer; `Nothing` if not valid. |
-| `toFloat` | `toFloat s` — parse `s` as a floating-point number; `Nothing` if not valid. |
+| `toInt` | `toInt s` — parse `s` as a decimal `Int`, or `Nothing`. |
+| `toFloat` | `toFloat s` — parse `s` as a `Float`, or `Nothing`. |
 | `toUpper` | `toUpper s` — convert all letters in `s` to upper case. |
 | `toLower` | `toLower s` — convert all letters in `s` to lower case. |
-| `trim` | `trim s` — remove leading and trailing whitespace. |
-| `trimStart` | `trimStart s` — remove leading whitespace only. |
-| `trimEnd` | `trimEnd s` — remove trailing whitespace only. |
+| `trim` | `trim s` — remove leading and trailing white space. |
+| `trimStart` | `trimStart s` — remove leading white space only (the set `trim` removes). |
+| `trimEnd` | `trimEnd s` — remove trailing white space only (the set `trim` removes). |
 | `toUpperIn` | `toUpperIn locale s` — locale-sensitive upper-case conversion. |
 | `toLowerIn` | `toLowerIn locale s` — locale-sensitive lower-case conversion. |
 | `reverse` | `reverse s` — the string with its characters in reverse order. |
@@ -2969,7 +2970,7 @@ Ipe.Set — collection of unique elements, traversed in ascending order.
 | `equalFold` | `equalFold a b` — case-insensitive equality: `casefold a == casefold b`. |
 | `isEmail` | `isEmail s` — `True` when `s` looks like a valid email address. |
 | `isUrl` | `isUrl s` — `True` when `s` looks like a valid URL. |
-| `words` | `words s` — split `s` into words on whitespace boundaries. |
+| `words` | `words s` — split `s` into words on runs of white space (the set `trim` |
 | `lines` | `lines s` — split `s` into lines on newline boundaries. |
 | `fromBool` | `fromBool b` — the canonical text of a `Bool`: lowercase `"true"` or |
 | `fromChar` | `fromChar c` — a one-character string from a `Char`. |
@@ -3500,6 +3501,37 @@ Ipe.Ui.Events — re-exports of event helpers (onClick / onSubmit / onInput) for
 ## Ui.Font
 
 A kernel module: `ipe doc Ipe.Ui.Font` lists its types and values.
+
+## Ui.Form
+
+[Full reference](stdlib/Ui.Form.md)
+
+`Ipe.Ui.Form` — one definition that checks a submitted form and draws it.
+
+| Export | Summary |
+|--------|----------|
+| `Form` | A form definition producing a value of type `a`. |
+| `Field` | One named text input and how to read its value as an `a`. |
+| `SecretField` | One named password input. Its value is read only as a `Secret`. |
+| `State` | What a submit leaves behind to show again: the non-secret text by field |
+| `Problem` | Why one field was refused. |
+| `PasswordRule` | One rule a `newPassword` field must satisfy. |
+| `Strength` | How strong an accepted password is, by length. |
+| `text` | `text name` — a required text field of at most 1024 characters, sent under |
+| `password` | `password name` — an existing password, as typed at login. Only its |
+| `newPassword` | `newPassword name rules` — a password being chosen, as typed at sign-up. |
+| `check` | `check rule field` — refine the value `field` reads. `Err message` refuses |
+| `fields` | `fields { email = emailForm, password = passwordForm }` — a form that |
+| `field` | `field input` — a form that reads the one text field `input`. |
+| `secretField` | `secretField input` — a form that reads the one password field `input` as a |
+| `map` | `map change form` — the form that applies `change` to the value `form` |
+| `map2` | `map2 combine first second` — the form that reads both forms and combines |
+| `run` | `run form pairs` — check submitted name/value pairs against `form`. |
+| `blank` | The `State` of a form nobody has submitted: no text and no problems. |
+| `strength` | `strength field password` — rate `password` against the rules of |
+| `input` | `input state field label` — the labelled text input of `field`, holding |
+| `secretInput` | `secretInput state field label` — the labelled password input of `field`, |
+| `onSubmit` | `onSubmit form toMsg` — on submit, run `form` over the fields and send the |
 
 ## Ui.Grid
 

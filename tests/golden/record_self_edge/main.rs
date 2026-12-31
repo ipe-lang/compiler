@@ -41,7 +41,7 @@ impl IpeStringify for MainRChain {
     fn ipe_show(&self) -> String {
         match self {
             MainRChain::REnd => "REnd".to_string(),
-            MainRChain::RNode(p0) => format!("RNode {}", IpeStringify::ipe_show(p0)),
+            MainRChain::RNode(p0) => format!("RNode {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -64,9 +64,9 @@ pub struct RecRestVal {
 impl IpeStringify for RecRestVal {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.rest),
-            IpeStringify::ipe_show(&self.val)
+            "{{ rest = {}, val = {} }}",
+            IpeStringify::ipe_field(&self.rest),
+            IpeStringify::ipe_field(&self.val)
         )
     }
 }

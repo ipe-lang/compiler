@@ -6,15 +6,15 @@ pub(crate) fn main_doc_codec() -> IpeCodecCodec<RecAuthorBody> {
         enc: {
             let __ipe_fn: ::std::sync::Arc<
                 dyn Fn(RecAuthorBody) -> JsonVal + Send + Sync + 'static,
-            > = ::std::sync::Arc::new(move |__u_codec_rec_4026639940: RecAuthorBody| -> JsonVal {
+            > = ::std::sync::Arc::new(move |__u_codec_rec_4026531844: RecAuthorBody| -> JsonVal {
                 json_enc_object(vec![
                     (
                         "author".to_string(),
-                        json_enc_string((__u_codec_rec_4026639940.clone()).author.clone()),
+                        json_enc_string((__u_codec_rec_4026531844.clone()).author.clone()),
                     ),
                     (
                         "body".to_string(),
-                        json_enc_string((__u_codec_rec_4026639940).body.clone()),
+                        json_enc_string((__u_codec_rec_4026531844).body.clone()),
                     ),
                 ])
             });
@@ -104,15 +104,15 @@ pub(crate) fn main_share_codec() -> IpeCodecCodec<RecDocRefMember> {
         enc: {
             let __ipe_fn: ::std::sync::Arc<
                 dyn Fn(RecDocRefMember) -> JsonVal + Send + Sync + 'static,
-            > = ::std::sync::Arc::new(move |__u_codec_rec_4026691588: RecDocRefMember| -> JsonVal {
+            > = ::std::sync::Arc::new(move |__u_codec_rec_4026531893: RecDocRefMember| -> JsonVal {
                 json_enc_object(vec![
                     (
                         "doc_ref".to_string(),
-                        json_enc_string((__u_codec_rec_4026691588.clone()).docRef.clone()),
+                        json_enc_string((__u_codec_rec_4026531893.clone()).docRef.clone()),
                     ),
                     (
                         "member".to_string(),
-                        json_enc_string((__u_codec_rec_4026691588).member.clone()),
+                        json_enc_string((__u_codec_rec_4026531893).member.clone()),
                     ),
                 ])
             });

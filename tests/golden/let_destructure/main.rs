@@ -38,7 +38,7 @@ pub struct RecX {
 
 impl IpeStringify for RecX {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.x))
+        format!("{{ x = {} }}", IpeStringify::ipe_field(&self.x))
     }
 }
 

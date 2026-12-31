@@ -38,7 +38,7 @@ pub struct RecValue {
 
 impl IpeStringify for RecValue {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.value))
+        format!("{{ value = {} }}", IpeStringify::ipe_field(&self.value))
     }
 }
 

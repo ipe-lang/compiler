@@ -47,7 +47,7 @@ impl<T1: Clone + 'static> Clone for MainDecBox<T1> {
 impl<T1: IpeStringify + 'static> IpeStringify for MainDecBox<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            MainDecBox::DecBox(p0) => format!("DecBox {}", IpeStringify::ipe_show(p0)),
+            MainDecBox::DecBox(p0) => format!("DecBox {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -74,7 +74,7 @@ impl<T1: Clone + 'static> Clone for RecDec<T1> {
 
 impl<T1: IpeStringify + 'static> IpeStringify for RecDec<T1> {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.dec))
+        format!("{{ dec = {} }}", IpeStringify::ipe_field(&self.dec))
     }
 }
 
