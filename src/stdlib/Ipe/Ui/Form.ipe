@@ -78,8 +78,20 @@
 -- Lengths here count Unicode code points as submitted. The browser rating also
 -- normalizes to NFC and takes the stricter of the two counts.
 --
--- A sign-up form differs only in its password field. An empty rule list keeps
--- the defaults: at least 15 characters, at most 1024.
+-- A sign-up form chooses a password with `newPassword`; an empty rule list keeps
+-- the defaults: at least 15 characters, at most 1024. `check` adds a rule of your
+-- own to any field.
+--
+--     import Ipe.Secret exposing (Secret)
+--     import Ipe.String as String
+--     import Ipe.Ui.Form as Form
+--
+--     type alias Login =
+--         { email : String, password : Secret }
+--
+--     emailField : Form.Field String
+--     emailField =
+--         Form.text "email"
 --
 --     requireAt : String -> Result String String
 --     requireAt address =
