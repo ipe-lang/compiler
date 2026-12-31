@@ -14,7 +14,9 @@ Checks performed
      top-level `permissions:`. No `permissions:` value, at any level of any
      workflow, is `write-all` or grants `statuses`/`checks` write (a token
      that could forge a required context); every other write grant is a
-     `WRITE_GRANTS` row, and a row nothing grants is refused as stale.
+     `WRITE_GRANTS` row, and a row nothing grants is refused as stale. A job
+     `outputs:` value reads only step outputs, needed jobs' outputs and
+     `github.event_name`, so no token or secret reaches another job through it.
   1. Every status context produced by .github/workflows/*.yml or *.yaml
      (matrix legs expanded) is present in the manifest.  An unclassified
      check is the exact "silent advisory red" this SSOT exists to forbid.
@@ -331,7 +333,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `!=`, `&&`, `||` and `!`; any other context, function, number literal
       or mixed-type comparison is refused.  `LATEST_WINS_PUSH_GROUPS` names the workflows whose run acts on the
       branch head it reads at run time, each with its reason, and every entry
-      must be a push-triggered workflow.
+      must be a push-triggered workflow. Every workflow- and job-level
+      `concurrency:` also equals its `CONCURRENCY_SITES` row.
   14. One lock per dependency graph: a tracked `Cargo.lock` other than the
       root one may resolve no path package (a workspace member or a path
       dependency) the root `Cargo.lock` also resolves, since two locks over

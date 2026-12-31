@@ -10,7 +10,14 @@ from unittest import mock
 from manifest_checks import testkit  # noqa: F401  # sys.path: the sibling CI tools
 from manifest_checks import model
 from manifest_checks import push_concurrency
-from manifest_checks.testkit import _MERGE_GROUP_WF, _PUSH_WF, _load, _write, check_push_concurrency
+from manifest_checks.testkit import (
+    _MERGE_GROUP_WF,
+    _PUSH_WF,
+    _load,
+    _write,
+    check_concurrency_sites,
+    check_push_concurrency,
+)
 
 
 class TestPushConcurrency(unittest.TestCase):
@@ -190,3 +197,40 @@ class TestMergeGroupConcurrency(unittest.TestCase):
     def test_workflow_without_merge_group_ignored(self) -> None:
         wf = _MERGE_GROUP_WF.replace("  merge_group:\n", "").replace("GROUP", "queue").replace("CANCEL", "false")
         self.assertEqual(self.errors(wf), [])
+
+
+class TestConcurrencySites(unittest.TestCase):
+    """Every `concurrency:` site is a reviewed row."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+
+    def errors(self, text: str, table: dict) -> list[str]:
+        _write(os.path.join(self.root, "workflows", "w.yml"), text)
+        errors: list[str] = []
+        check_concurrency_sites(_load(self.root, errors), errors, table)
+        return errors
+
+    def assertKind(self, kind: str, text: str, table: dict) -> None:
+        errors = self.errors(text, table)
+        self.assertTrue(any(e.endswith(f"[{kind}]") for e in errors), (kind, errors))
+
+    def test_listed_site_admitted_and_any_drift_refused(self) -> None:
+        text = _PUSH_WF.replace("GROUP", "g")
+        self.assertEqual(self.errors(text, {("w.yml", None): ("g", True)}), [])
+        self.assertKind("CONCURRENCY_SITE_UNLISTED", text, {})
+        for row in (("other", True), ("g", False), ("g", None), ("g", 1)):
+            with self.subTest(row=row):
+                self.assertKind("CONCURRENCY_SITE_CHANGED", text, {("w.yml", None): row})
+        job = text.replace("jobs:\n  j:\n", "jobs:\n  j:\n    concurrency: h\n")
+        self.assertKind("CONCURRENCY_SITE_UNLISTED", job, {("w.yml", None): ("g", True)})
+
+    def test_stale_row_refused(self) -> None:
+        self.assertKind("CONCURRENCY_ROW_STALE", _PUSH_WF.replace("GROUP", "g"), {("gone.yml", None): ("g", None)})
+
+    def test_live_sites_are_the_table(self) -> None:
+        errors: list[str] = []
+        check_concurrency_sites(_load(model.REPO_ROOT, errors), errors)
+        self.assertEqual(errors, [])

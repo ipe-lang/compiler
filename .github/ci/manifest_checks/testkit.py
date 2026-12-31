@@ -63,6 +63,7 @@ check_release_only_skips = release_only.check_release_only_skips
 check_fast_gate_first = fast_gate.check_fast_gate_first
 check_pull_request_target = pull_request_target.check_pull_request_target
 check_trust_roots = trust_roots_live.check_trust_roots
+check_concurrency_sites = push_concurrency.check_concurrency_sites
 check_push_concurrency = push_concurrency.check_push_concurrency
 check_one_lock_per_graph = one_lock.check_one_lock_per_graph
 check_one_ipe_build = one_ipe_build.check_one_ipe_build

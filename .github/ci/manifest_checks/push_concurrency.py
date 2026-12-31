@@ -1,11 +1,12 @@
-"""Check 13: every push commit gets its own concurrency group."""
+"""Check 13: every push commit gets its own concurrency group, and every
+`concurrency:` site is a reviewed row."""
 
 from __future__ import annotations
 
 
 import gha_expr  # the one GitHub Actions expression parser
 
-from .model import Check, Model, WorkflowSet, _triggers
+from .model import Check, ErrorKind, ManifestError, Model, WorkflowSet, _triggers
 from .shared import _Unevaluable
 
 
@@ -55,6 +56,75 @@ _MERGE_GROUP_CONTEXTS = tuple(
         (_MERGE_GROUP_QUEUE_REFS[1], "c" * 40, "3"),
     )
 )
+
+
+_PR_OR_QUEUE = "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"
+# Every `concurrency:` site: (workflow, job id or None for the workflow level)
+# -> (group, cancel-in-progress). A site not listed or differing from its row,
+# and a row no workflow declares, is refused: a new or edited group can cancel
+# or hold back another run.
+CONCURRENCY_SITES: dict[tuple[str, str | None], tuple[str, object]] = {
+    ("admission-sandbox.yml", None): ("admission-sandbox-${{ github.event_name }}-${{ github.ref }}", _PR_OR_QUEUE),
+    ("ci-health.yml", None): ("ci-health-${{ github.event.workflow_run.head_sha || github.sha }}", False),
+    ("ci.yml", None): (
+        "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}",
+        _PR_OR_QUEUE,
+    ),
+    ("docs-pages.yml", None): ("pages", False),
+    ("install-smoke.yml", None): ("install-smoke-${{ github.event_name == 'push' && github.sha || github.ref }}", True),
+    ("nightly-full-gate.yml", None): ("nightly-full-gate", False),
+    ("nightly-green.yml", None): ("nightly-green-${{ github.ref }}", True),
+    ("playground.yml", None): ("playground-${{ github.ref }}", _PR_OR_QUEUE),
+    ("registry-publish-smoke.yml", None): ("registry-publish-smoke", False),
+    ("release-please.yml", None): ("release-please", False),
+    ("release-targets.yml", None): ("release-targets-${{ github.ref }}", True),
+    ("release.yml", None): ("release", False),
+    ("rerun-failed-once.yml", None): ("rerun-failed-once-${{ github.event.workflow_run.id }}", False),
+    ("security.yml", None): ("security-${{ github.event_name == 'push' && github.sha || github.ref }}", True),
+    ("static.yml", None): ("static-${{ github.event_name == 'push' && github.sha || github.ref }}", True),
+    ("toolchain-emit.yml", None): ("toolchain-emit-${{ github.ref }}", True),
+}
+
+
+def _concurrency_row(conc: object) -> tuple[str, object] | None:
+    """A `concurrency:` value as its table row, or None for any other shape."""
+    if isinstance(conc, str):
+        return conc, None
+    if not isinstance(conc, dict) or not set(conc) <= {"group", "cancel-in-progress"}:
+        return None
+    group = conc.get("group")
+    return (group, conc.get("cancel-in-progress")) if isinstance(group, str) else None
+
+
+def check_concurrency_sites(
+    wfs: WorkflowSet, errors: list[str], table: dict[tuple[str, str | None], tuple[str, object]] | None = None
+) -> None:
+    """Every workflow- and job-level `concurrency:` equals its
+    `CONCURRENCY_SITES` row, and every row is declared."""
+    table = CONCURRENCY_SITES if table is None else table
+    seen: set[tuple[str, str | None]] = set()
+
+    def refuse(kind: ErrorKind, fname: str, jid: str | None, detail: str) -> None:
+        where = "concurrency:" if jid is None else f"job {jid!r} concurrency:"
+        errors.append(ManifestError(kind, fname, where, detail).render())
+
+    for wf in wfs.workflows:
+        sites = [(None, wf.doc)] + [(wj.job_id, wj.raw) for wj in wf.jobs]
+        for jid, holder in sites:
+            if "concurrency" not in holder:
+                continue
+            key = (wf.fname, jid)
+            seen.add(key)
+            row = _concurrency_row(holder["concurrency"])
+            if key not in table:
+                refuse(ErrorKind.CONCURRENCY_SITE_UNLISTED, wf.fname, jid,
+                       "is not a `CONCURRENCY_SITES` row; refused")
+            elif row is None or row != table[key] or type(row[1]) is not type(table[key][1]):
+                refuse(ErrorKind.CONCURRENCY_SITE_CHANGED, wf.fname, jid,
+                       "differs from its `CONCURRENCY_SITES` row; refused")
+    for fname, jid in sorted(set(table) - seen, key=str):
+        refuse(ErrorKind.CONCURRENCY_ROW_STALE, fname, jid,
+               "has a `CONCURRENCY_SITES` row but declares none; remove the row")
 
 
 def _truthy(v: object) -> bool:
@@ -210,12 +280,14 @@ def check_push_concurrency(wfs: WorkflowSet, errors: list[str]) -> None:
 
 
 def _run(model: Model) -> list[str]:
-    """Check 13: push runs: every push commit gets its own concurrency group."""
+    """Check 13: push runs: every push commit gets its own concurrency group,
+    and every concurrency site is a reviewed row."""
     errors: list[str] = []
     check_push_concurrency(model.workflows, errors)
+    check_concurrency_sites(model.workflows, errors)
     return errors
 
 
 CHECKS = (
-    Check('13', 'push runs: every push commit gets its own concurrency group', _run),
+    Check('13', 'push runs: every push commit gets its own concurrency group; every concurrency site is listed', _run),
 )

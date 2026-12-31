@@ -1,7 +1,10 @@
-"""Check 0: the one typed workflow load's refusals and every workflow's `permissions:`."""
+"""Check 0: the one typed workflow load's refusals, every workflow's `permissions:`
+and every job's `outputs:`."""
 
 from __future__ import annotations
 
+
+import gha_expr  # the one GitHub Actions expression parser
 
 from .model import Access, Check, ErrorKind, ManifestError, Model, WorkflowSet
 from .shared import TEST_WATCHER_PREFIX, TEST_WATCHER_WORKFLOW, load_test_watchers
@@ -88,14 +91,69 @@ def check_permissions(
         ).render())
 
 
+# The only `github` property a job output may read: it names no credential.
+_OUTPUT_GITHUB_PROPS = frozenset({"event_name"})
+
+
+def _output_read_refusal(value: str) -> str | None:
+    """Why the job output `value` is refused, or None. An output may read only
+    `steps.<id>.outputs.<name>`, `needs.<job>.outputs.<name>` and
+    `_OUTPUT_GITHUB_PROPS`, joined by literals and operators: a function call,
+    an index and every other context are refused."""
+    parsed = gha_expr.parse_template(value)
+    if isinstance(parsed, gha_expr.Refusal):
+        return f"does not parse ({parsed.why})"
+    for expr in parsed.exprs:
+        for node in gha_expr.walk(expr):
+            if isinstance(node, (gha_expr.Literal, gha_expr.Unary, gha_expr.Binary)):
+                continue
+            if not isinstance(node, gha_expr.ContextRef):
+                return "calls a function or reads a member of a computed value"
+            if not all(isinstance(s, gha_expr.Prop) for s in node.path):
+                return f"reads `{node.ctx}` by index or filter"
+            ctx = node.ctx.casefold()
+            names = [s.name.casefold() for s in node.path]
+            if ctx in ("steps", "needs") and len(names) == 3 and names[1] == "outputs":
+                continue
+            if ctx == "github" and len(names) == 1 and names[0] in _OUTPUT_GITHUB_PROPS:
+                continue
+            return f"reads `{'.'.join([node.ctx, *(s.name for s in node.path)])}`"
+    return None
+
+
+def check_job_outputs(wfs: WorkflowSet, errors: list[str]) -> None:
+    """No job `outputs:` value carries a token, secret or other context to
+    the jobs that need it: see `_output_read_refusal`."""
+    for wf in wfs.workflows:
+        for wj in wf.jobs:
+            if "outputs" not in wj.raw:
+                continue
+            path = f"job {wj.job_id!r} outputs:"
+            outputs = wj.raw["outputs"]
+            if not isinstance(outputs, dict):
+                errors.append(ManifestError(
+                    ErrorKind.JOB_OUTPUT_UNREAD, wf.fname, path, "is not a mapping; refused",
+                ).render())
+                continue
+            for name, value in outputs.items():
+                why = _output_read_refusal(value) if isinstance(value, str) else "is not a string"
+                if why is not None:
+                    errors.append(ManifestError(
+                        ErrorKind.JOB_OUTPUT_UNREAD, wf.fname, f"{path} {name!r}",
+                        f"{why}; an output may read only step outputs, needed jobs' outputs "
+                        "and `github.event_name`; refused",
+                    ).render())
+
+
 def _run(model: Model) -> list[str]:
-    """Check 0: one typed load of every workflow; its refusals are errors; permissions."""
+    """Check 0: one typed load of every workflow; its refusals are errors; permissions; job outputs."""
     errors: list[str] = []
     errors.extend(model.workflows.rendered())
     check_permissions(model.workflows, errors)
+    check_job_outputs(model.workflows, errors)
     return errors
 
 
 CHECKS = (
-    Check('0', 'one typed load of every workflow; its refusals are errors; permissions', _run),
+    Check('0', 'one typed load of every workflow; its refusals are errors; permissions; job outputs', _run),
 )
