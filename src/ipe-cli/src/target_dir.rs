@@ -886,15 +886,18 @@ fn prepare_shared(shared: SharedDir, cache_base: &Path, linker: HostLinker) -> O
 }
 
 /// Create the build directory `path` owner-only when absent, then prove it an
-/// [`is_private_dir`] under an [`is_private_root`].
+/// [`is_private_dir`] under an [`is_private_root`], with no directory above it
+/// that another user could write ([`crate::proven_dir::ProvenDir`]).
 ///
-/// Both are read through handles opened without following a final link, so
-/// the kind, owner and mode are the entries' own. The directory is created
-/// only once its parent is proven.
+/// The last two are read through handles opened without following a final
+/// link, so the kind, owner and mode are the entries' own. The directory
+/// itself is created only once every level above it is proven. A host without
+/// file ownership has no chain to prove.
 ///
 /// # Errors
 /// The I/O error of a creation or a read; `PermissionDenied` when either
-/// directory is not private; `NotFound` when the directory vanished.
+/// directory is not private or an ancestor could be written by another user;
+/// `NotFound` when the directory vanished.
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
@@ -920,14 +923,11 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     if !is_private_root(root_kind, Access::of(&parent.handle().metadata()?)) {
         return Err(refused());
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(false);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
+    crate::proven_dir::ProvenDir::create(path)
+        .map_err(crate::proven_dir::ProvenDirError::into_io)?;
+    #[cfg(not(unix))]
+    match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
@@ -3075,6 +3075,39 @@ mod tests {
             assert_eq!(
                 chosen(resolved),
                 Some((TargetDirOrigin::CrateLocal, crate_dir.join("target")))
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_dev_cache_under_a_world_writable_ancestor_is_never_used() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = temp("dev-hostile-ancestor");
+            let crate_dir = base.join("crate");
+            let open = base.join("open");
+            std::fs::create_dir_all(&open).expect("ancestor");
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777))
+                .expect("open the ancestor");
+            let hostile = open.join("cache");
+            let resolved =
+                LinkableTargetDir::resolve(LINKER, BuildPosture::Dev, &crate_dir, &cache(&hostile));
+            assert_eq!(
+                chosen(resolved),
+                Some((TargetDirOrigin::CrateLocal, crate_dir.join("target")))
+            );
+            assert!(
+                !dev_cache_target(&hostile).exists(),
+                "no dev dir is created under the refused ancestor"
+            );
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777))
+                .expect("set the sticky bit");
+            let accepted =
+                LinkableTargetDir::resolve(LINKER, BuildPosture::Dev, &crate_dir, &cache(&hostile));
+            assert_eq!(
+                chosen(accepted).map(|(origin, _)| origin),
+                Some(TargetDirOrigin::DevCache),
+                "a sticky ancestor is accepted"
             );
             let _ = std::fs::remove_dir_all(&base);
         }

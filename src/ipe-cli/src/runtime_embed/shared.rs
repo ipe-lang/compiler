@@ -5,9 +5,12 @@
 //! The directory is `<IPE_HOME>/runtime/shared-<k>`, where `k` keys every byte
 //! of the stamped bundle. Its name is never trusted on its own: every build
 //! reads the whole tree back and compares it byte for byte with the bundle it
-//! is about to link, and replaces a directory that differs. A directory that
-//! cannot be proven private and exact is never linked; the caller then
-//! bundles the runtime beside the crate instead.
+//! is about to link, and replaces a directory that differs. Every directory
+//! from the filesystem root down to the shared root is proven unwritable by
+//! other users ([`ProvenDir`]), and the keyed directory is private. A directory
+//! that cannot be proven private and exact is never linked; the caller then
+//! bundles the runtime beside the crate instead. A host without file ownership
+//! (Windows) cannot prove one, so every build there bundles.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +22,7 @@ use super::{
     BundleRole, BundledRuntime, RuntimeEmit, RuntimeOrigin, SKIPPED_ROOT_DIRS, capture_tree,
     digest_path,
 };
+use crate::proven_dir::{ProvenDir, ProvenDirError};
 use crate::target_dir::{Access, SHARED_RETENTION, is_private_dir, is_private_root, is_prunable};
 
 /// The directory under `IPE_HOME` holding every shared runtime directory.
@@ -96,7 +100,8 @@ pub struct SharedRuntimeDir {
 pub enum SharedRefusal {
     /// `IPE_HOME` is not absolute UTF-8, so no manifest can name it exactly.
     UnnamablePath,
-    /// The shared root or a directory under it is not the user's private directory.
+    /// A directory on the way to the shared root, the root, or a directory
+    /// under it could be written or replaced by another user.
     NotPrivate,
     /// A bundle path is not a plain relative path.
     BundlePath,
@@ -192,21 +197,20 @@ fn shared_name(files: &BTreeMap<PathBuf, String>) -> String {
     format!("{SHARED_PREFIX}{key}")
 }
 
-/// The shared root `path`, created owner-only when absent, opened and proven
-/// an [`is_private_root`].
+/// The shared root `path`, proven at every level and created owner-only where
+/// absent, then opened and proven an [`is_private_root`].
+///
+/// [`ProvenDir::create`] walks from the filesystem root, so no other user can
+/// write or replace any directory on the way: cargo, which later reads the
+/// shared source by path, reaches the bytes this process proved. A host without
+/// file ownership refuses the walk before creating anything.
 ///
 /// # Errors
-/// [`SharedRefusal::NotPrivate`] when it is not; [`SharedRefusal::Io`] when
-/// it cannot be created or opened.
+/// [`SharedRefusal::NotPrivate`] when another user could write or replace a
+/// level; [`SharedRefusal::Io`] when the root cannot be proven, created or
+/// opened.
 fn private_root(path: &Path) -> Result<HeldDir, SharedRefusal> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
+    ProvenDir::create(path).map_err(unproven)?;
     let root = HeldDir::open_root(path).map_err(|refusal| SharedRefusal::Io(refusal.kind()))?;
     let kind = ipe_fs_open::kind_of_file(root.handle())
         .map_err(|refusal| SharedRefusal::Io(refusal.kind()))?;
@@ -214,6 +218,23 @@ fn private_root(path: &Path) -> Result<HeldDir, SharedRefusal> {
         Ok(root)
     } else {
         Err(SharedRefusal::NotPrivate)
+    }
+}
+
+/// The refusal a failed walk to the shared root stands for.
+fn unproven(refusal: ProvenDirError) -> SharedRefusal {
+    match refusal {
+        ProvenDirError::Untrusted { .. }
+        | ProvenDirError::UntrustedLink(_)
+        | ProvenDirError::SymlinkLeaf(_) => SharedRefusal::NotPrivate,
+        other @ (ProvenDirError::Unsupported
+        | ProvenDirError::NotAbsolute(_)
+        | ProvenDirError::Absent(_)
+        | ProvenDirError::NotADirectory(_)
+        | ProvenDirError::TooManyLinks(_)
+        | ProvenDirError::TooDeep(_)
+        | ProvenDirError::NotRegularFile(_)
+        | ProvenDirError::Io { .. }) => SharedRefusal::Io(other.into_io().kind()),
     }
 }
 
@@ -530,10 +551,12 @@ mod tests {
     }
 
     /// The directory a proven `dir` names.
+    #[cfg(unix)]
     fn on_disk(dir: &SharedRuntimeDir) -> PathBuf {
         PathBuf::from(dir.path().as_str())
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_absent_directory_is_built_and_then_proven_in_place() {
         let home = fresh_home("absent");
@@ -550,6 +573,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[cfg(unix)]
     #[test]
     fn two_bundles_differing_in_one_byte_never_share_a_directory() {
         let home = fresh_home("distinct");
@@ -561,6 +585,7 @@ mod tests {
 
     /// A shared file whose bytes changed, its mtime kept, is caught by the
     /// byte comparison and the directory is rebuilt from the bundle.
+    #[cfg(unix)]
     #[test]
     fn a_flipped_byte_with_its_mtime_kept_is_replaced() {
         let home = fresh_home("flip");
@@ -587,6 +612,7 @@ mod tests {
 
     /// A file planted in the shared directory is a difference: the directory
     /// is rebuilt without it.
+    #[cfg(unix)]
     #[test]
     fn a_planted_file_is_a_difference() {
         let home = fresh_home("planted");
@@ -603,6 +629,7 @@ mod tests {
 
     /// An entry under a name the capture skips (`tests/`, `target/`) is a
     /// difference, never a directory proven exact around it.
+    #[cfg(unix)]
     #[test]
     fn an_entry_the_capture_skips_is_a_difference() {
         for skipped in SKIPPED_ROOT_DIRS {
@@ -633,6 +660,49 @@ mod tests {
         assert_eq!(refused.map(|dir| dir.path), Err(SharedRefusal::NotPrivate));
         let entries = std::fs::read_dir(&root).expect("list").count();
         assert_eq!(entries, 0, "nothing is written under a refused root");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An `IPE_HOME` under a directory every user may write is refused at that
+    /// ancestor, before anything is created under it; with the sticky bit,
+    /// which bars others from replacing an entry, the same path is accepted.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_under_a_world_writable_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = fresh_home("hostile_ancestor");
+        let open = base.join("open");
+        std::fs::create_dir_all(&open).expect("ancestor");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let home = open.join("ipe-home");
+        let refused = SharedRuntimeDir::prove_or_build(&bundle("x"), &home);
+        assert_eq!(refused.map(|dir| dir.path), Err(SharedRefusal::NotPrivate));
+        assert!(
+            !home.exists(),
+            "nothing is created under a refused ancestor"
+        );
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        let dir = SharedRuntimeDir::prove_or_build(&bundle("x"), &home)
+            .expect("a sticky ancestor is accepted");
+        assert!(on_disk(&dir).starts_with(&home));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A host without file ownership cannot prove a directory: nothing is
+    /// created under `IPE_HOME`, and the caller bundles the runtime.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_host_without_ownership_never_shares_the_runtime() {
+        let home = fresh_home("unprovable");
+        let refused = SharedRuntimeDir::prove_or_build(&bundle("x"), &home);
+        assert_eq!(
+            refused.map(|dir| dir.path),
+            Err(SharedRefusal::Io(std::io::ErrorKind::Unsupported))
+        );
+        assert!(
+            !home.join(SHARED_ROOT).exists(),
+            "nothing is created on refusal"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -703,6 +773,7 @@ mod tests {
     }
 
     /// A bundle path that climbs out of the stage is refused and the stage removed.
+    #[cfg(unix)]
     #[test]
     fn a_climbing_bundle_path_is_refused() {
         let home = fresh_home("climb");
@@ -724,6 +795,7 @@ mod tests {
 
     /// Two builds racing on one key both end with the same verified directory:
     /// the loser's rename fails onto the winner's, which it reads back.
+    #[cfg(unix)]
     #[test]
     fn two_racing_builds_both_end_verified() {
         let home = fresh_home("race");
@@ -744,6 +816,7 @@ mod tests {
     }
 
     /// A race whose winner left different bytes is refused, never linked.
+    #[cfg(unix)]
     #[test]
     fn a_race_winner_with_other_bytes_is_refused() {
         let home = fresh_home("race_other");
@@ -761,6 +834,7 @@ mod tests {
 
     /// The prune removes only this user's old entries carrying its own
     /// prefixes: a young sibling, another prefix and the kept key stay.
+    #[cfg(unix)]
     #[test]
     fn the_prune_judges_only_its_own_old_entries() {
         let home = fresh_home("prune");
