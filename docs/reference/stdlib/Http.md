@@ -47,6 +47,10 @@ What the program is protected from:
     `@` in the query is allowed, but an error for that URL then leaves out
     the host.
 
+In a client bundle running in the browser, a request may go only to the
+page's own origin or to an origin listed in `delivery.servers` in
+`package.ipe` (see `Ipe.Package`).
+
 ## `HttpMethod`
 
 The HTTP method of a request. Write the constructor directly; use

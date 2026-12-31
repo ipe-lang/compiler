@@ -114,9 +114,9 @@ own to any field.
             , password = Form.secretField (Form.newPassword "password" [])
             }
 
-`fields` is read by the compiler: write the record directly in the call. Each
-record key is the field of the built record, and the name each input is sent
-under comes from its `Field` or `SecretField`.
+`fields` is read by the compiler: write the record in the call, or bind it
+with `let` in the same definition. Each record key is the field of the built
+record; each input is sent under the name of its `Field` or `SecretField`.
 
 ## `Form`
 

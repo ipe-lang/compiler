@@ -123,13 +123,13 @@ ipe lint [<path>]
 - `no-redundant-cons` — consing onto a list literal, which restates a longer list literal
 - `no-redundant-concat` — `List.concat` / `String.concat` of a single-element list, which restates that element
 - `no-missing-type-annotation` — a top-level declaration with no `: T` signature
-- a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
+- a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` (optionally followed by ` -- <reason>`) in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
 
 **Flags:**
 
 - `[--fix]` — apply every machine-applicable (semantics-preserving) fix instead of only reporting
 - `[--json]` — emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
-- `[--plain]` — print one finding per line flush-left (rule:file:line:col: message), no decoration
+- `[--plain]` — print one finding per line flush-left (severity:file:line:col: message, severity `warn` or `deny`), no decoration
 
 ### `ipe test`
 
@@ -236,9 +236,9 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 
 **Subcommands:**
 
-- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and applies the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
+- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and runs `cargo-deny` (0.19.0 or newer, installed separately; a missing or older one is refused) with the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
 - `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for the one new version
-- `publish` — takes the project directory or `package.ipe` (default: the current project)
+- `publish` — takes the project directory or `package.ipe` (default: the current project); runs the same gate as `audit` over a checkout of the committed `HEAD`, so untracked and ignored files are never judged or published. The source it pins must be a GitHub repository
 - `validate-entry` — takes a `packages/<name>.toml` entry file (schema check only)
 
 **Flags:**
@@ -248,7 +248,7 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 - `[--no-advisory-db]` — audit: skip the advisory check, with a warning
 - `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
 - `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
-- `[--source <url>]` — publish: the source URL to pin (overrides the git remote)
+- `[--source <url>]` — publish: the GitHub source URL to pin (overrides the git remote)
 - `[--rev <sha>]` — publish: the revision to pin (overrides the committed HEAD)
 - `[--fork <owner>]` — publish: the owner of your index fork to push to (defaults to the source owner)
 
@@ -291,7 +291,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Arguments:**
 
-- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key more than one member shares (`map`) opens none and lists every owner, however many; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
+- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), lint rule (lint/prefer-pipeline), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key more than one member shares (`map`) opens none, exits 1 and lists every owner, however many; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
 - `<Module.Name>` — show one module's types and values with signatures (e.g. `ipe doc Ipe.List`)
 - `[<path>]` — a project directory to read modules from, used with `<key>`, `<Module.Name>`, and `list` (see Notes for the default)
 
@@ -354,7 +354,7 @@ Remove the project's ipe-owned build output (out/, .ipe/).
 ipe clean
 ```
 
-**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days; with `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`. A development build into `out/` also links a copy of the Ipê runtime shared by every project, in `<IPE_HOME>/runtime/` (`IPE_HOME` defaults to `$XDG_DATA_HOME/ipe`, else `~/.ipe`). `ipe clean` keeps it, a later build removes a copy unused for 30 days, and deleting the directory while no build is running is safe: the next build writes it again.
+**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days. A per-project directory there (`<cache>/ipe/t/<key>`, used when the host linker cannot open the project path) is removed by `ipe clean`, and otherwise once unused for 30 days. With `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`. A development build into `out/` also links a copy of the Ipê runtime shared by every project, in `<IPE_HOME>/runtime/` (`IPE_HOME` defaults to `$XDG_DATA_HOME/ipe`, else `~/.ipe`). `ipe clean` keeps it, a later build removes a copy unused for 30 days, and deleting the directory while no build is running is safe: the next build writes it again.
 
 **Flags:**
 
@@ -542,7 +542,7 @@ ipe dev run [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--cfree]` — build without linking any C code (incompatible with allocators that require C, e.g. mimalloc)
 - `[--debugger]` — compile the in-app time-travelling debugger overlay into the run app
 - `[--record]` — cli/worker apps: record the TEA session to out/session.ipelog (one plain `<msg> => <model>` line per step and, when the process ended inside `update`, a last line naming the message that was running) and, when its Msg is encodable, a replayable out/session.ipemsgs
-- `[--replay [<log>]]` — cli/worker apps: re-fold a recorded session (default: out/session.ipemsgs) from init with no Cmd fired, printing each step and the final model; a log from a changed program is refused. A plain trace (.ipelog, the default when no typed log was recorded, e.g. a Msg carrying a Secret) is shown instead, labelled, with every control character stripped and nothing re-run
+- `[--replay [<log>]]` — cli/worker apps: re-fold a recorded session (default: out/session.ipemsgs) with no Cmd fired, printing each step and the final model; it starts from init, or from the recorded model when the session overflowed the recorder's history. A log recorded with a different `Msg` type is refused, as is one that starts from a recorded model of a different `Model` type; no other change to the program is detected, so the log replays through the new code. A plain trace (.ipelog, the default when no typed log was recorded, e.g. a Msg carrying a Secret) is shown instead, labelled, with every control character stripped and nothing re-run
 - `[-q|--quiet]` — suppress progress chatter; only warnings and errors
 - `[--json]` — report the outcome as one JSON envelope instead of the human layout
 - `[-- <args>...]` — forward <args> to the compiled program
@@ -562,6 +562,7 @@ ipe dev watch [<dir>]
 **Notes:**
 
 - `dev watch` serves the delivery declared in package.ipe and refuses a `web client` delivery, stated or declared, which has no server to restart: build it with `ipe dev build web client`.
+- A change in a `depPath` library's `src/` or `package.ipe` rebuilds too.
 - At start and on each change, `ipe.lock` included, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched, and `ipe.lock` is never written.
 
 **Flags:**

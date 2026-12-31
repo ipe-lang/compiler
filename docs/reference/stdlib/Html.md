@@ -426,9 +426,13 @@ iframe : List (Attribute msg) -> List (Html msg) -> Html msg
 
 `iframe attrs children` — an `<iframe>` element. Always sandboxed. The
 runtime paints `sandbox` on every `iframe`, keeping only the browser's known
-tokens. `allow-same-origin` and `allow-popups-to-escape-sandbox` are always
-removed, so the framed document never shares the app's origin. Opt into
-other tokens with `Attr.attribute "sandbox" "allow-scripts allow-forms"`.
+tokens. Opt into them with
+`Attr.attribute "sandbox" "allow-scripts allow-forms"`.
+`allow-same-origin` and `allow-popups-to-escape-sandbox` are removed, so the
+framed document never shares the app's origin. The one exception is a served
+web page framing an origin listed in `delivery.frameOrigins` in
+`package.ipe` (see `Ipe.Package`): that frame is trusted and keeps the two
+tokens when they are written.
 
 ## `progress`
 
