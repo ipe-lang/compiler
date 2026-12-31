@@ -8,8 +8,9 @@ mod rust_keywords;
 mod rust_literal;
 mod stdlib_name;
 pub use ffi_scope::{
-    ERROR_USE_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, OK_RES_ITEM, RECURSION_GUARD_ITEM,
-    RUNTIME_GLOB_ITEM, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope, ffi_task_type,
+    ERROR_USE_ITEM, FFI_MOD_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, OK_RES_ITEM,
+    RECURSION_GUARD_ITEM, RUNTIME_GLOB_ITEM, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope,
+    ffi_package_module, ffi_task_type,
 };
 pub use rust_keywords::{RUST_KEYWORDS, is_rust_keyword};
 pub use rust_literal::{

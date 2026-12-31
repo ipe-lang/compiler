@@ -3545,7 +3545,9 @@ fn assemble_project_text(
                     where_: "ipe_backend_rust::project::assemble_project_files",
                     detail: "no src/main.rs in the assembled file set".to_owned(),
                 })?;
-            main.push_str("\nmod ffi;\n");
+            main.push('\n');
+            main.push_str(ipe_intern::FFI_MOD_ITEM);
+            main.push('\n');
             cargo_toml =
                 ffi_dependencies_cargo_toml(&cargo_toml, &named_ffi_dep_lines(ffi, &files))?;
         }
@@ -3855,7 +3857,9 @@ fn assemble_project_text(
                 where_: "ipe_backend_rust::project::assemble_project_files",
                 detail: "no src/main.rs in the assembled file set".to_owned(),
             })?;
-        main.push_str("\nmod ffi;\n");
+        main.push('\n');
+        main.push_str(ipe_intern::FFI_MOD_ITEM);
+        main.push('\n');
     }
     // Co-located WASI shares this native emission; its wasip1 link needs the
     // mold-escaping target-scoped config the browser wasm emit also carries.
