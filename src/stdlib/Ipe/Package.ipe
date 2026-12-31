@@ -23,7 +23,6 @@ module Ipe.Package exposing
     , RustDependency
     , DependencySource(..)
     , Database(..)
-    , Shape(..)
     , Allocator(..)
     , Target(..)
     , WasmClient(..)
@@ -311,13 +310,11 @@ type alias Capabilities =
     }
 
 
--- | One named build target: an entry module file (relative to the source root)
--- and a declared `Shape`. A declared shape is validated against the compiler's
--- inferred shape, never used to override it.
+-- | One named build target: a name and an entry module file (relative to the
+-- source root). The program's shape is the type of the entry's `main`.
 type alias Program =
     { name : String
     , entry : String
-    , shape : Shape
     }
 
 
@@ -357,15 +354,6 @@ type alias RustDependency =
 type Database
     = Sqlite
     | Postgres
-
-
--- | The declared shape of a program's entry: a `Web` server, a `WebView`
--- desktop app, a `Terminal` app, or a plain `Program`.
-type Shape
-    = Web
-    | WebView
-    | Terminal
-    | Program
 
 
 -- | The static-link allocator. Defaults to `AutoAlloc` (resolve by target).

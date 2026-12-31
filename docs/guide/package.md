@@ -35,11 +35,14 @@ package =
 | `rustDependencies` | `List RustDependency` | `[]` | Crates for FFI |
 | `capabilities` | `Capabilities` | empty | Declared / accepted capabilities |
 | `exposedModules` | `List String` | `[]` | Public modules (for a library) |
-| `programs` | `List Program` | `[]` | Extra entry programs |
+| `programs` | `List Program` | `[]` | Extra entry programs (`name`, `entry`) |
 | `wasm` | `WasmClient` | `Off` | Web wasm client (see below) |
 | `wrapper` | `WrapperSpec` | `NoWrapper` | Local native-crate wrapper |
 | `build` | `Build` | defaults | Database, allocator, target, static |
 | `delivery` | `Delivery` | defaults | Per-host packaging settings |
+
+A program's shape and control model are the type of its `main`; no field
+restates them.
 
 ## Dependencies
 

@@ -3250,12 +3250,10 @@ mod tests {
             crate::project::Program {
                 name: program_name("board"),
                 entry: "Main.ipe".to_owned(),
-                shape: None,
             },
             crate::project::Program {
                 name: program_name("sync"),
                 entry: "Sync.ipe".to_owned(),
-                shape: None,
             },
         ];
         let sources = ModuleSources::from([

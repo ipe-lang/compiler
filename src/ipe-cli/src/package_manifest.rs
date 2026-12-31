@@ -21,7 +21,7 @@
 //!
 //! The manifest is a `{ name = "…", version = "…", …, build = { … } }` record
 //! typed by the `Ipe.Package` stdlib schema. Every finite choice — the database
-//! driver, a program's shape, the allocator, the wasm mode, a capability — is a
+//! driver, the allocator, the wasm mode, a capability — is a
 //! closed-union constructor (`Sqlite`, `Web`, `Dlmalloc`, `Render`, `Network`), so
 //! a typo is a name that does not exist rather than a live-with-it string. Open
 //! text (`version`, an `entry` file, a `Cross` triple) is a `String`, parsed at
@@ -68,7 +68,7 @@ use crate::package_name::{NameRefusal, PackageName};
 use crate::program_name::ProgramName;
 use crate::project::{
     ApnsEnvironment, BUNDLE_ID_EXAMPLE, BrowserDelivery, BundleId, BundleIdRefusal, Capability,
-    DeliveryConfig, DesktopDelivery, EntryShape, FcmApiKey, FcmApplicationId, FcmIdentifierRefusal,
+    DeliveryConfig, DesktopDelivery, FcmApiKey, FcmApplicationId, FcmIdentifierRefusal,
     FcmIdentifiers, FcmProjectId, FcmSenderId, Install, IpeDep, JAVA_PLATFORM_LABEL,
     MAX_BUNDLE_ID_LEN, MobileDelivery, Program, ProjectManifest, PublicEnvAllowlist, PublicEnvName,
     PushDelivery, ReservedBy, RustDepSpec, RustFfi, ScreenOrientation, WasmBundle, WasmConfig,
@@ -292,6 +292,10 @@ const DELIVERY_FIELDS: [(&str, DeliveryField); 6] = [
     ("servers", DeliveryField::Servers),
     ("frameOrigins", DeliveryField::FrameOrigins),
 ];
+
+/// Why a program record's `shape` is refused: the manifest restates no fact of `main`.
+const PROGRAM_SHAPE_REMOVED: &str = "`shape` is not a program field — a program's shape is the \
+     type of its `main`; remove this field";
 
 /// Why `capabilities.acceptsControl` is refused: the manifest restates no fact of `main`.
 const ACCEPTS_CONTROL_REMOVED: &str = "`acceptsControl` is not a capabilities field — a \
@@ -1745,8 +1749,8 @@ impl Reader<'_> {
     }
 
     /// Read the `programs = [ … ]` list into the typed [`Program`] vector. Each
-    /// element is a `{ name = "…", entry = "…", shape = … }` record. `entry`
-    /// defaults to `Main.ipe`; `shape` is absent unless the record sets one.
+    /// element is a `{ name = "…", entry = "…" }` record. `entry`
+    /// defaults to `Main.ipe`.
     fn read_programs(&self, expr: &Expr) -> Result<Vec<Program>, CliError> {
         let mut programs = Vec::new();
         let mut seen_names: BTreeSet<ProgramName> = BTreeSet::new();
@@ -1766,23 +1770,19 @@ impl Reader<'_> {
         Ok(programs)
     }
 
-    /// Read one `{ name, entry, shape }` program record into a [`Program`].
+    /// Read one `{ name, entry }` program record into a [`Program`].
     fn read_one_program(&self, expr: &Expr) -> Result<Program, CliError> {
         let mut name: Option<ProgramName> = None;
         let mut entry: Option<String> = None;
-        let mut shape: Option<EntryShape> = None;
         for (fname, value) in self.expect_record(expr)? {
             match self.text(fname.value) {
                 "name" => name = Some(self.read_program_name(value)?),
                 "entry" => entry = Some(self.expect_string(value)?),
-                "shape" => shape = Some(self.read_shape(value)?),
+                "shape" => return Err(self.reject(fname.span, PROGRAM_SHAPE_REMOVED)),
                 other => {
                     return Err(self.reject(
                         fname.span,
-                        &format!(
-                            "`{other}` is not a program field — expected `name`, `entry`, or \
-                             `shape`"
-                        ),
+                        &format!("`{other}` is not a program field — expected `name` or `entry`"),
                     ));
                 }
             }
@@ -1792,25 +1792,7 @@ impl Reader<'_> {
         Ok(Program {
             name,
             entry: entry.unwrap_or_else(|| "Main.ipe".to_owned()),
-            shape,
         })
-    }
-
-    /// Read a program `shape` field: `Web` / `WebView` / `Terminal` / `Program`,
-    /// mapped to its [`EntryShape`].
-    fn read_shape(&self, expr: &Expr) -> Result<EntryShape, CliError> {
-        match self.expect_ctor(expr, "a program shape")? {
-            "Web" => Ok(EntryShape::Web),
-            "WebView" => Ok(EntryShape::WebView),
-            "Terminal" => Ok(EntryShape::Terminal),
-            "Program" => Ok(EntryShape::Program),
-            other => Err(self.reject(
-                expr.span,
-                &format!(
-                    "`{other}` is not a shape — use `Web`, `WebView`, `Terminal`, or `Program`"
-                ),
-            )),
-        }
     }
 
     /// Read the `exposedModules = [ "A", "B.C" ]` list of module-name string
@@ -2233,27 +2215,14 @@ fn render_programs(programs: &[Program]) -> String {
     let items: Vec<String> = programs
         .iter()
         .map(|p| {
-            let mut parts = vec![
-                format!("name = {}", quote(p.name.as_str())),
-                format!("entry = {}", quote(&p.entry)),
-            ];
-            if let Some(shape) = p.shape {
-                parts.push(format!("shape = {}", shape_ctor_name(shape)));
-            }
-            format!("{{ {} }}", parts.join(", "))
+            format!(
+                "{{ name = {}, entry = {} }}",
+                quote(p.name.as_str()),
+                quote(&p.entry)
+            )
         })
         .collect();
     format!("programs =\n        [ {} ]", items.join("\n        , "))
-}
-
-/// The `Ipe.Package` `Shape` constructor spelling for an [`EntryShape`].
-const fn shape_ctor_name(shape: EntryShape) -> &'static str {
-    match shape {
-        EntryShape::Web => "Web",
-        EntryShape::WebView => "WebView",
-        EntryShape::Terminal => "Terminal",
-        EntryShape::Program => "Program",
-    }
 }
 
 /// Render the `wasm = …` field, or `None` when the config is the default (no
@@ -4528,8 +4497,8 @@ mod tests {
             "{HEADER}package =\n\
              \x20   {{ name = \"my-app\"\n\
              \x20   , programs =\n\
-             \x20       [ {{ name = \"server\", entry = \"Main.ipe\", shape = Web }}\n\
-             \x20       , {{ name = \"cli\", entry = \"Cli/Main.ipe\", shape = Terminal }}\n\
+             \x20       [ {{ name = \"server\", entry = \"Main.ipe\" }}\n\
+             \x20       , {{ name = \"cli\", entry = \"Cli/Main.ipe\" }}\n\
              \x20       ]\n\
              \x20   , exposedModules = [ \"Core\", \"Core.Utils\" ]\n\
              \x20   }}\n"
@@ -4542,18 +4511,34 @@ mod tests {
                 Program {
                     name: ProgramName::parse("server").expect("a program name"),
                     entry: "Main.ipe".to_owned(),
-                    shape: Some(EntryShape::Web),
                 },
                 Program {
                     name: ProgramName::parse("cli").expect("a program name"),
                     entry: "Cli/Main.ipe".to_owned(),
-                    shape: Some(EntryShape::Terminal),
                 },
             ]
         );
 
         assert_eq!(m.exposed_modules, vec!["Core", "Core.Utils"]);
         assert_eq!(m.resolved_entry().expect("entry"), vec!["Main".to_owned()]);
+    }
+
+    #[test]
+    fn manifest_program_shape_field_is_refused_and_located() {
+        // A program's shape is the type of its `main`; a manifest that still
+        // writes the removed field is refused where it is written.
+        let source = format!(
+            "{HEADER}package =\n    {{ name = \"x\", programs = [ {{ name = \"app\", shape = Web }} ] }}\n"
+        );
+        let at = located_at(&source, "shape");
+        let result = read("program_shape_removed", &source);
+        assert!(
+            matches!(&result, Err(CliError::ProjectRefused(msg))
+                if msg.contains(PROGRAM_SHAPE_REMOVED) && msg.contains("`main`")
+                    && msg.contains(&at)),
+            "a program `shape` is refused at the field ({at}): {:?}",
+            result.map(|m| m.name)
+        );
     }
 
     #[test]
@@ -4568,7 +4553,6 @@ mod tests {
             vec![Program {
                 name: ProgramName::parse("app").expect("a program name"),
                 entry: "Main.ipe".to_owned(),
-                shape: None,
             }]
         );
         assert_eq!(m.resolved_entry().expect("entry"), vec!["Main".to_owned()]);
