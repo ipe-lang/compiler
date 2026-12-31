@@ -1,4 +1,5 @@
 use super::*;
+use crate::consent_source::{Owner, ScannedModule};
 use crate::io_bounded::SourceRefusal;
 use crate::output_dir::{EmitTarget, OutputRefusal, ProjectPaths};
 use crate::project_root::{ScratchRoot, SourceTree};
@@ -4960,12 +4961,17 @@ fn consent_scans_read_the_held_modules_never_the_tree() {
         let held = held_build(&dir, false).expect("the project reads");
         fs::write(dir.join("src").join("Main.ipe"), swapped).expect("swap Main");
         let sources = own_sources(&held);
-        let via =
-            crate::unsafe_ack::unsafe_modules_in_sources(sources.iter().map(|(_, text)| *text));
+        let via = crate::unsafe_ack::unsafe_modules_in_sources(
+            sources.iter().map(|(module, text)| (module, *text)),
+        );
         let _ = fs::remove_dir_all(&dir);
+        let main = ScannedModule {
+            module: "Main".to_owned(),
+            owner: Owner::Project,
+        };
         assert_eq!(
             sources,
-            vec![("Main".to_owned(), held_text)],
+            vec![(main, held_text)],
             "{tag}: the scan reads the held text"
         );
         assert_eq!(
@@ -4974,6 +4980,79 @@ fn consent_scans_read_the_held_modules_never_the_tree() {
             "{tag}: the `.Unsafe` scan judges the held text: {via:?}"
         );
     }
+}
+
+/// The `.Unsafe` refusal of a project whose `Main` is `main`, beside a `depPath`
+/// library `s-lib` whose module `SLib` is `library`, built from the held read.
+#[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+fn unsafe_refusal_beside_a_library(tag: &str, main: &str, library: &str) -> String {
+    let base = session_scratch(tag);
+    let files = [
+        (
+            "app/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"app\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+        ),
+        ("app/src/Main.ipe", main),
+        (
+            "s-lib/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+        ),
+        ("s-lib/src/SLib.ipe", library),
+    ];
+    for (rel, text) in files {
+        let path = base.join(rel);
+        fs::create_dir_all(path.parent().expect("a fixture file has a parent")).expect("mkdir");
+        fs::write(&path, text).expect("write fixture");
+    }
+    let held = held_build(&base.join("app"), false).expect("the project reads");
+    let sources = own_sources(&held);
+    let via = crate::unsafe_ack::unsafe_modules_in_sources(
+        sources.iter().map(|(module, text)| (module, *text)),
+    );
+    let mut stdin = std::io::Cursor::new(Vec::new());
+    let mut stderr = Vec::new();
+    let refused = crate::unsafe_ack::gate(
+        &std::collections::BTreeSet::from([ipe_ir::Capability::Unsafe]),
+        &std::collections::BTreeSet::new(),
+        &via,
+        false,
+        &mut stdin,
+        &mut stderr,
+    )
+    .expect_err("an unaccepted `.Unsafe` import is refused")
+    .to_string();
+    let _ = fs::remove_dir_all(&base);
+    refused
+}
+
+/// The `.Unsafe` consent screen names the dependency whose module imports the hatch.
+#[test]
+fn unsafe_consent_names_the_dependency_that_imports_it() {
+    let refused = unsafe_refusal_beside_a_library(
+        "unsafe-dependency",
+        "module Main exposing (main)\n\nimport SLib\n\n\nmain =\n    SLib.x\n",
+        "module SLib exposing (x)\n\nimport Ipe.Db.Unsafe\n\n\nx : Int\nx =\n    1\n",
+    );
+    assert!(
+        refused.contains("Ipe.Db.Unsafe (from package s-lib)"),
+        "{refused}"
+    );
+    assert!(!refused.contains("(from this project)"), "{refused}");
+}
+
+/// The `.Unsafe` consent screen names the project for its own import.
+#[test]
+fn unsafe_consent_from_own_code_names_the_project() {
+    let refused = unsafe_refusal_beside_a_library(
+        "unsafe-own",
+        "module Main exposing (main)\n\nimport Ipe.Db.Unsafe\nimport SLib\n\n\nmain =\n    SLib.x\n",
+        "module SLib exposing (x)\n\n\nx : Int\nx =\n    1\n",
+    );
+    assert!(
+        refused.contains("Ipe.Db.Unsafe (from this project)"),
+        "{refused}"
+    );
+    assert!(!refused.contains("(from package"), "{refused}");
 }
 
 /// `--fix` rewrites the tree before the one read, so the build reads the fixed bytes.

@@ -2052,6 +2052,35 @@ pub fn widget_file_root(entry_src_path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The dependency whose module `module_path` is, or `None` for a module of the
+/// project, the one package a widget-hook path resolves in.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when the module has no source file in the build,
+/// or is a stdlib or FFI interface module, none of which names a widget file.
+fn widget_dependency_owner(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    module_path: &[String],
+) -> Result<Option<ipe_db::DepPackage>, Diagnostic> {
+    let bug = |detail: &str| Diagnostic::CompilerBug {
+        where_: "driver.widget_dependency_owner",
+        detail: detail.to_owned(),
+    };
+    let file = source_root
+        .files(db)
+        .get(module_path)
+        .copied()
+        .ok_or_else(|| bug("a widget constructor names a module with no source file"))?;
+    match ipe_db::package_scope(db, file)? {
+        ipe_db::PackageScope::Project => Ok(None),
+        ipe_db::PackageScope::Dependency(scope) => Ok(Some(scope.package)),
+        ipe_db::PackageScope::Stdlib | ipe_db::PackageScope::Foreign => Err(bug(
+            "a widget constructor sits in a stdlib or FFI interface module",
+        )),
+    }
+}
+
 /// The program's widget manifest: each custom-element tag with the file that minted it and its content.
 ///
 /// The only mutator, [`WidgetManifest::insert`], mints the tag from the
@@ -2438,21 +2467,40 @@ pub fn compile_prepared(
     // widget register once. Empty for a program that uses no widget.
     let mut widget_manifest = WidgetManifest::default();
     for widget in ipe_canon::custom_element_gate::collect_widget_files(linked) {
-        if let Err(refusal) =
-            admit_widget_file(widget_root, &widget.cleaned_path, &mut widget_manifest)
-        {
-            let (file, src) = source_for_span(widget.span);
+        // The path is relative to the root of the package whose module names it,
+        // and only the project has one: a dependency's constructor is refused
+        // before any file is touched.
+        let module_path: Vec<String> = {
+            let interner = shared_interner.lock();
+            widget
+                .home
+                .iter()
+                .map(|sym| interner.resolve(*sym).unwrap_or_default().to_owned())
+                .collect()
+        };
+        let owner =
+            widget_dependency_owner(db, source_root, &module_path).map_err(&pipeline_err)?;
+        let admitted = match owner {
+            Some(package) => Err(CustomElementRefusal::FromDependency {
+                package: package.name().into(),
+            }),
+            None => admit_widget_file(widget_root, &widget.cleaned_path, &mut widget_manifest)
+                .map_err(|refusal| CustomElementRefusal::File {
+                    path: widget.cleaned_path.as_str().into(),
+                    refusal,
+                }),
+        };
+        if let Err(cause) = admitted {
+            let (file, src) = home_to_source
+                .get(&widget.home)
+                .cloned()
+                .unwrap_or_else(|| source_for_span(widget.span));
             return Err(CliError::Pipeline {
                 file,
                 src,
                 diag: Box::new(ipe_diagnostics::Diagnostic::Name {
                     span: widget.span,
-                    msg: ipe_diagnostics::NameError::CustomElementCtorMalformed {
-                        cause: CustomElementRefusal::File {
-                            path: widget.cleaned_path.as_str().into(),
-                            refusal,
-                        },
-                    },
+                    msg: ipe_diagnostics::NameError::CustomElementCtorMalformed { cause },
                 }),
             });
         }

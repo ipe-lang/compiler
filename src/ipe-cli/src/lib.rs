@@ -30,6 +30,7 @@ pub mod cli_args;
 pub mod cli_docs;
 pub mod cli_transcript;
 mod compile_stack;
+pub mod consent_source;
 pub mod contained_path;
 pub mod control_model_consent;
 pub mod coverage;

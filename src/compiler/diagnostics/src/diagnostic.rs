@@ -1003,7 +1003,9 @@ pub enum NameError {
     ///   annotation, a parameterised binding, a rooted path);
     /// * [`CustomElementRefusal::File`] — the shape is right, and the build stage
     ///   that owns the project root refuses the file it names (outside the
-    ///   project, missing, unreadable, or sharing its tag with another file).
+    ///   project, missing, unreadable, or sharing its tag with another file);
+    /// * [`CustomElementRefusal::FromDependency`] — a dependency's module holds
+    ///   the constructor, and only the project's own modules name a widget file.
     ///
     /// Fail-closed (Security #1): a build-time path is cleaned, contained,
     /// read whole and proven unique before the widget can be registered. [IPE-N0044]
@@ -1299,6 +1301,12 @@ pub enum CustomElementRefusal {
         path: Box<str>,
         /// Why the file is refused.
         refusal: WidgetFileRefusal,
+    },
+    /// The constructor sits in a dependency's module, whose path never names a
+    /// file of the project (build stage).
+    FromDependency {
+        /// The dependency whose module holds the constructor.
+        package: Box<str>,
     },
 }
 

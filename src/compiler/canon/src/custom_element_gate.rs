@@ -6,10 +6,11 @@
 //! inside the project root — needs the filesystem and the project root, which the
 //! salsa canon queries deliberately do not touch (a query keyed on source text
 //! must stay a pure function of that text). So this module only COLLECTS the
-//! cleaned path of every constructor in a linked program, each with its span; the
-//! build stage that owns the project root turns a missing file into the
-//! fail-closed IPE-N0044 (Security #5: a widget cannot register against a file
-//! that is not there).
+//! cleaned path of every constructor in a linked program, each with its span and
+//! the module that holds it; the build stage that owns the project root turns a
+//! missing file into the fail-closed IPE-N0044 (Security #5: a widget cannot
+//! register against a file that is not there) and refuses a constructor held by a
+//! dependency's module, whose path never names a file of the project.
 //!
 //! The same walk judges placement: a program that serves no web page refuses
 //! every constructor it links with IPE-L0147 ([`check_widget_placement`]). The
@@ -26,17 +27,21 @@
 //! existence check.
 
 use ipe_diagnostics::{DResult, Diagnostic, LowerError, NonWebShape, Span};
+use ipe_intern::Symbol;
 
 use crate::ast::{CaseBranch, Def, Expr, Expr_, LetBinding, Module};
 use crate::shape_runtime::Shape;
 
 /// One `CustomElement.fromFile "<js-path>"` constructor reached in a linked program: its
-/// CLEANED, in-project-checked relative path and the span to blame if the file
-/// is absent.
+/// CLEANED, in-project-checked relative path, the module holding it and the span
+/// to blame if the file is refused.
 #[derive(Clone, Debug)]
 pub struct WidgetFile {
-    /// The cleaned relative path the constructor named, ready to resolve against
-    /// the project root.
+    /// The module path of the definition holding the constructor: it decides
+    /// which package names the file.
+    pub home: Vec<Symbol>,
+    /// The cleaned relative path the constructor named, relative to the root of
+    /// the package holding [`Self::home`].
     pub cleaned_path: String,
     /// The constructor's source span, for the missing-file diagnostic.
     pub span: Span,
@@ -48,9 +53,15 @@ pub struct WidgetFile {
 pub fn collect_widget_files(module: &Module) -> Vec<WidgetFile> {
     let mut out = Vec::new();
     for def in &module.defs {
+        let mut found = Vec::new();
         match def {
-            Def::Untyped { body, .. } | Def::Typed { body, .. } => walk(body, &mut out),
+            Def::Untyped { body, .. } | Def::Typed { body, .. } => walk(body, &mut found),
         }
+        out.extend(found.into_iter().map(|(cleaned_path, span)| WidgetFile {
+            home: def.home().to_vec(),
+            cleaned_path,
+            span,
+        }));
     }
     out
 }
@@ -115,12 +126,9 @@ const fn non_web_shape(shape: Shape) -> Option<NonWebShape> {
     }
 }
 
-fn walk(e: &Expr, out: &mut Vec<WidgetFile>) {
+fn walk(e: &Expr, out: &mut Vec<(String, Span)>) {
     match &e.value {
-        Expr_::CustomElementCtor(path) => out.push(WidgetFile {
-            cleaned_path: path.clone(),
-            span: e.span,
-        }),
+        Expr_::CustomElementCtor(path) => out.push((path.clone(), e.span)),
         Expr_::Call(f, args) => {
             walk(f, out);
             for a in args {
