@@ -880,19 +880,17 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // the bare spawn is the task context under test
     async fn cpu_bound_work_runs_on_a_current_thread_runtime() {
         assert_eq!(run_cpu_bound(|| 7), 7);
-        let spawned = tokio::spawn(async { run_cpu_bound(|| 7) }).await;
+        let spawned = raw_for_tests::spawn(async { run_cpu_bound(|| 7) }).await;
         assert!(matches!(spawned, Ok(7)));
     }
 
     #[cfg(feature = "tokio")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[allow(clippy::disallowed_methods)] // the bare spawn is the task context under test
     async fn cpu_bound_work_runs_in_a_multi_thread_task() {
         assert_eq!(run_cpu_bound(|| 7), 7);
-        let spawned = tokio::spawn(async { run_cpu_bound(|| 7) }).await;
+        let spawned = raw_for_tests::spawn(async { run_cpu_bound(|| 7) }).await;
         assert!(matches!(spawned, Ok(7)));
     }
 
