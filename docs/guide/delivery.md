@@ -196,6 +196,11 @@ Xcode project on macOS (see [iOS (simulator)](#ios-simulator) below); a signed
 `.ipa` also needs a signing identity. As with desktop, `build web client <os>` lays out the same shell
 around a fast dev client; `release web client <os>` hosts the production client.
 
+Every client package, desktop or mobile, takes only regular files from the built
+`www/`. A symlink, FIFO, socket or device there is refused rather than skipped,
+and so is a file over 256 MiB, a bundle over 512 MiB, or an `index.html` over
+64 KiB.
+
 ## Running and simulating each host
 
 Building lays out a bundle; here is how to actually *run* one locally — including
