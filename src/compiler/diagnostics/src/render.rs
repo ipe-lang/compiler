@@ -1048,6 +1048,9 @@ fn name_prose(msg: &NameError) -> String {
             CustomElementRefusal::File { path, .. } => {
                 format!("I can't use the widget-hook file `{path}`.")
             }
+            CustomElementRefusal::FromDependency { package } => {
+                format!("I can't build the widget the dependency `{package}` declares.")
+            }
         },
         NameError::BoundarySealIllegal { seal_type, .. } => {
             format!("`{seal_type}` can't cross the boundary between Ipê and JavaScript.")
@@ -2261,6 +2264,11 @@ fn custom_element_label(cause: &CustomElementRefusal) -> String {
                  rename one of the two files"
             ),
         },
+        CustomElementRefusal::FromDependency { package } => format!(
+            "`{package}` is a dependency, and a dependency cannot ship a widget-hook file: \
+             only your project's own modules may use `CustomElement.fromFile`. Remove the use \
+             of this widget, or define it in your project with a file you wrote"
+        ),
     }
 }
 

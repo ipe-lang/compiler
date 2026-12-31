@@ -2249,6 +2249,83 @@ fn custom_element_web_entry_with_its_file_compiles() {
     }
 }
 
+/// Build a project depending on the `depPath` library `s-lib`, whose `SLib`
+/// module is `library`, with a `widget.js` beside both the entry and the library
+/// sources.
+fn build_with_widget_library(name: &str, main: &str, library: &str) -> Result<(), CliError> {
+    const HOOK: &str = "export function mount(host, emit) { return {}; }\n";
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-ce-dep")
+        .join(name);
+    e2e_support::scratch::fresh(&base);
+    let files = [
+        (
+            "project/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"app\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+        ),
+        ("project/src/Main.ipe", main),
+        ("project/src/widget.js", HOOK),
+        (
+            "s-lib/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+        ),
+        ("s-lib/src/SLib.ipe", library),
+        ("s-lib/src/widget.js", HOOK),
+    ];
+    for (rel, contents) in files {
+        let path = base.join(rel);
+        if let Some(parent) = path.parent() {
+            crate::support::expect_scratch_step(name, std::fs::create_dir_all(parent));
+        }
+        crate::support::expect_scratch_step(name, std::fs::write(&path, contents));
+    }
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    ipe::build_project_with_options(
+        &base.join("project").join("package.ipe"),
+        &base.join("out"),
+        &runtime,
+        &BuildOptions::default(),
+    )
+}
+
+/// A dependency's `CustomElement.fromFile` is refused, naming the dependency,
+/// even when the project holds a file at the path it names (IPE-N0044).
+#[test]
+fn a_dependency_widget_from_file_is_refused() {
+    let main = format!("{HEAD}import SLib\n{WEB_ENTRY}");
+    let library = "module SLib exposing (editor)\n\n\
+         import Ipe.Ffi.Js.CustomElement as CustomElement\n\n\n\
+         editor : CustomElement Int String\n\
+         editor =\n    CustomElement.fromFile \"widget.js\"\n";
+    let name = "custom_element_dependency_widget";
+    assert_cause(
+        name,
+        custom_element_cause(build_with_widget_library(name, &main, library)),
+        &ipe_diagnostics::CustomElementRefusal::FromDependency {
+            package: "s-lib".into(),
+        },
+    );
+}
+
+/// The control for the dependency refusal: the project's own widget compiles
+/// beside the same library once the library declares none.
+#[test]
+fn a_project_widget_beside_a_library_compiles() {
+    let main = format!(
+        "{HEAD}import SLib\n\
+         import Ipe.Ffi.Js.CustomElement as CustomElement\n\
+         {WEB_ENTRY}\
+         editor : CustomElement Int String\n\
+         editor = CustomElement.fromFile \"widget.js\"\n"
+    );
+    let library = "module SLib exposing (value)\n\n\nvalue : Int\nvalue =\n    1\n";
+    let built = build_with_widget_library("custom_element_project_widget", &main, library);
+    assert!(
+        built.is_ok(),
+        "the project's own widget must compile beside a library: {built:?}"
+    );
+}
+
 /// (d) `customElement "../escape.js"` is rejected by the shared path seal — a `..`
 /// that climbs out of the project root is refused at build (IPE-P0063).
 #[test]
