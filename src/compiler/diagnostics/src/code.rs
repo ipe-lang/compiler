@@ -481,7 +481,7 @@ code! {
     /// one of the alias's own record labels
     IPE_N0053 = "IPE-N0053", "a type alias row argument cannot extend its record", "IPE-N0053";
     /// `Form.fields` given anything but a non-empty record literal in a
-    /// direct call
+    /// call or pipe
     IPE_N0056 = "IPE-N0056", "`Form.fields` needs a record written in the call", "IPE-N0056";
 
     // -----------------------------------------------------------------------

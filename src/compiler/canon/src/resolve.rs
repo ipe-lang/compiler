@@ -6869,20 +6869,44 @@ fn canonicalise_binops(
 
     let basics = cx.interner.intern("Basics")?;
 
-    // Canonicalise every operand once, left to right, into a front-poppable
-    // queue; parse each operator into the closed set.
-    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(pairs.len() + 1);
-    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
-    for (operand, op) in pairs {
-        operands.push_back(canonicalise_expr(operand, env, cx)?);
+    let mut parsed = Vec::with_capacity(pairs.len());
+    for (_, op) in pairs {
         let text = resolve_or_bug(cx.interner, op.value, "ipe_canon::canonicalise_binops")?;
         let bin_op = BinOp::from_text(text).ok_or_else(|| Diagnostic::CompilerBug {
             where_: "ipe_canon::canonicalise_binops",
             detail: format!("operator `{text}` is outside the closed operator set"),
         })?;
-        ops.push_back(Located::new(op.span, bin_op));
+        parsed.push(Located::new(op.span, bin_op));
     }
-    operands.push_back(canonicalise_expr(final_, env, cx)?);
+    // `record |> Form.fields` is one call, matched on the source operands before
+    // either side is canonicalised as a value.
+    let pipes = form_fields::single_operand_pipes(&parsed)?;
+
+    // Canonicalise every operand once, left to right, into a front-poppable
+    // queue, keeping the operator that follows each.
+    let sources: Vec<&src::Expr> = pairs
+        .iter()
+        .map(|(operand, _)| operand)
+        .chain(std::iter::once(final_))
+        .collect();
+    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(sources.len());
+    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
+    let mut index = 0;
+    while let Some(&source) = sources.get(index) {
+        let piped = match (pipes.get(&index), sources.get(index + 1)) {
+            (Some(&op), Some(&next)) => form_fields::canonicalise_pipe(source, op, next, env, cx)?,
+            _ => None,
+        };
+        let (operand, last) = match piped {
+            Some(call) => (call, index + 1),
+            None => (canonicalise_expr(source, env, cx)?, index),
+        };
+        operands.push_back(operand);
+        if let Some(&op) = parsed.get(last) {
+            ops.push_back(op);
+        }
+        index = last + 1;
+    }
 
     let left = operands
         .pop_front()

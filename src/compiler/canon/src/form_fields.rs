@@ -1,14 +1,16 @@
 //! The compiler rule for `Ipe.Ui.Form.fields`.
 //!
 //! A call of `fields` with one non-empty record literal expands to `map` and
-//! `map2` calls that build the record by field name. Every other use of the name
-//! is refused, so no canonical expression references `fields`.
+//! `map2` calls that build the record by field name. `fields <| record` and
+//! `record |> fields` are spellings of that call. Every other use of the name is
+//! refused, so no canonical expression references `fields`.
 
 use std::collections::BTreeMap;
 
 use ipe_diagnostics::{DResult, Diagnostic, FormFieldsFault, Located, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 use ipe_syntax as src;
+use ipe_syntax::BinOp;
 
 use crate::ast as canon;
 use crate::env::{Env, VarHome};
@@ -130,6 +132,61 @@ pub fn canonicalise_call(
         return Err(refusal(argument.span, FormFieldsFault::EmptyRecord));
     }
     expand(fields, argument.span, span, module, env, cx).map(Some)
+}
+
+/// The pipes of an operator chain whose two sides are each one operand, keyed by
+/// the left operand's index. `ops[i]` sits between operands `i` and `i + 1`.
+///
+/// # Errors
+///
+/// [`Diagnostic::CompilerBug`] when the grouping loses an operand.
+pub fn single_operand_pipes(ops: &[Located<BinOp>]) -> DResult<BTreeMap<usize, BinOp>> {
+    let mut pipes = BTreeMap::new();
+    // Each node of the grouping is the operand range it spans.
+    ipe_syntax::fixity::climb(
+        (0_usize, 0_usize),
+        ops.iter()
+            .zip(1_usize..)
+            .map(|(op, operand)| (*op, (operand, operand))),
+        |left, op, right| {
+            if left.0 == left.1
+                && right.0 == right.1
+                && matches!(op.value, BinOp::PipeRight | BinOp::PipeLeft)
+            {
+                pipes.insert(left.0, op.value);
+            }
+            Ok((left.0, right.1))
+        },
+        || Diagnostic::CompilerBug {
+            where_: "canon.form_fields.single_operand_pipes",
+            detail: "pending stack empty after last() confirmed non-empty".to_owned(),
+        },
+    )?;
+    Ok(pipes)
+}
+
+/// Rewrite `record |> fields` or `fields <| record`, where `left` and `right`
+/// are the two operands of the pipe `op`. `Ok(None)` when the function side is
+/// something else.
+///
+/// # Errors
+///
+/// As [`canonicalise_call`].
+pub fn canonicalise_pipe(
+    left: &src::Expr,
+    op: BinOp,
+    right: &src::Expr,
+    env: &Env,
+    cx: &mut ResolveCx<'_>,
+) -> DResult<Option<canon::Expr>> {
+    let (callee, argument) = match op {
+        BinOp::PipeRight => (right, left),
+        BinOp::PipeLeft => (left, right),
+        _ => return Ok(None),
+    };
+    let span = Span::new(left.span.lo, right.span.hi);
+    let node = canonicalise_call(callee, std::slice::from_ref(argument), span, env, cx)?;
+    Ok(node.map(|node| Located::new(span, node)))
 }
 
 /// One field of the record written at the call.

@@ -1,8 +1,8 @@
 //! What the compiler accepts and refuses at `Ipe.Ui.Form.fields`.
 //!
-//! Under `IPE_E2E` the accepted program also runs: each field takes its own wire
-//! value, every bad field is reported and the first declared problem of a name
-//! wins.
+//! Under `IPE_E2E` each accepted program also runs: each field takes its own wire
+//! value, every bad field is reported, the first declared problem of a name wins
+//! and the two pipe spellings build what the direct call builds.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -93,6 +93,14 @@ fn an_argument_that_is_not_a_record_literal_is_refused() {
             "update",
             format!("{spec}bad =\n    Form.fields {{ spec | email = Form.field emailField }}\n"),
         ),
+        (
+            "piped_variable",
+            format!("{spec}bad =\n    spec |> Form.fields\n"),
+        ),
+        (
+            "back_piped_variable",
+            format!("{spec}bad =\n    Form.fields <| spec\n"),
+        ),
     ] {
         assert_fault(name, &body, FormFieldsFault::NotARecordLiteral);
     }
@@ -113,10 +121,17 @@ fn fields_used_without_a_direct_call_is_refused() {
             "bad =\n    { build = Form.fields }\n".to_owned(),
         ),
         (
-            "pipe_right",
-            format!("bad =\n    {record} |> Form.fields\n"),
+            "piped_into_a_composition",
+            format!("bad =\n    {record} |> Form.fields >> Form.map (\\x -> x)\n"),
         ),
-        ("pipe_left", format!("bad =\n    Form.fields <| {record}\n")),
+        (
+            "piped_through_another",
+            format!("keep x =\n    x\n\n\nbad =\n    {record} |> keep |> Form.fields\n"),
+        ),
+        (
+            "piped_away",
+            "keep x =\n    x\n\n\nbad =\n    Form.fields |> keep\n".to_owned(),
+        ),
         (
             "compose_right",
             "bad =\n    Form.fields >> Form.map (\\x -> x)\n".to_owned(),
@@ -157,6 +172,11 @@ fn an_extra_argument_and_an_empty_record_are_refused() {
     assert_fault(
         "empty",
         "bad =\n    Form.fields {}\n",
+        FormFieldsFault::EmptyRecord,
+    );
+    assert_fault(
+        "piped_empty",
+        "bad =\n    {} |> Form.fields\n",
         FormFieldsFault::EmptyRecord,
     );
 }
@@ -206,9 +226,10 @@ fn a_users_own_fields_is_an_ordinary_name() {
         );
     let fixture = ipe::RootFixture::from_tree(&tree);
     assert!(fixture.is_ok(), "fixture: {:?}", fixture.as_ref().err());
-    let Ok(fixture) = fixture else { return };
-    let (_, res) = build("own_module", &fixture);
-    assert!(res.is_ok(), "own module as `Form`: {res:?}");
+    if let Ok(fixture) = fixture {
+        let (_, res) = build("own_module", &fixture);
+        assert!(res.is_ok(), "own module as `Form`: {res:?}");
+    }
 }
 
 /// A record type, its form over `count` text fields named `{tag}0..`, the wire
@@ -289,17 +310,16 @@ fn every_field_takes_its_own_value_and_fields_is_never_emitted() {
         "`Form.fields` reached the emitted program"
     );
 
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return;
-    }
-    let outcome = crate::support::build_and_run_emitted("stdui_form_fields", &emit);
-    assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
-    for line in expected {
-        assert!(
-            outcome.stdout.lines().any(|printed| printed == line),
-            "missing {line:?} in:\n{}",
-            outcome.stdout
-        );
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted("stdui_form_fields", &emit);
+        assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
+        for line in expected {
+            assert!(
+                outcome.stdout.lines().any(|printed| printed == line),
+                "missing {line:?} in:\n{}",
+                outcome.stdout
+            );
+        }
     }
 }
 
@@ -340,12 +360,11 @@ report =
     let source = format!("{HEADER}\n{body}\n\nmain =\n    Io.println report\n");
     let (emit, res) = build_main("nested", &source);
     assert!(res.is_ok(), "nested `fields` builds: {res:?}");
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return;
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted("stdui_form_fields_nested", &emit);
+        assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
+        assert_eq!(outcome.stdout.trim(), "first");
     }
-    let outcome = crate::support::build_and_run_emitted("stdui_form_fields_nested", &emit);
-    assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
-    assert_eq!(outcome.stdout.trim(), "first");
 }
 
 #[test]
@@ -355,5 +374,205 @@ fn sixty_four_and_sixty_five_fields_build() {
         let source = format!("{HEADER}\n{body}\n\nmain =\n    Io.println {call}\n");
         let (_, res) = build_main(tag, &source);
         assert!(res.is_ok(), "{count} fields build: {res:?}");
+    }
+}
+
+#[test]
+fn the_pipe_spellings_are_the_same_call() {
+    let body = r#"type alias Contact =
+    { email : String }
+
+
+type alias Outer =
+    { inner : Contact }
+
+
+emailOf : Contact -> String
+emailOf contact =
+    contact.email
+
+
+innerEmail : Outer -> String
+innerEmail outer =
+    outer.inner.email
+
+
+piped : Form.Form String
+piped =
+    { email = Form.field emailField } |> Form.fields |> Form.map emailOf
+
+
+backed : Form.Form String
+backed =
+    Form.map emailOf <| Form.fields <| { email = Form.field emailField }
+
+
+nested : Form.Form Outer
+nested =
+    { inner = { email = Form.field emailField } |> Form.fields } |> Form.fields
+
+
+shown : String -> Form.Form String -> String
+shown tag form =
+    case Form.run form (Dict.fromList [ ( "email", "v" ) ]) of
+        Ok email ->
+            tag ++ ":" ++ email
+
+        Err _ ->
+            tag ++ ":bad"
+
+
+report =
+    String.join ","
+        [ shown "right" piped
+        , shown "left" backed
+        , shown "nested" (Form.map innerEmail nested)
+        ]
+"#;
+    let source = format!("{HEADER}\n{body}\n\nmain =\n    Io.println report\n");
+    let (emit, res) = build_main("pipes", &source);
+    assert!(res.is_ok(), "piped `fields` builds: {res:?}");
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted("stdui_form_fields_pipes", &emit);
+        assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
+        assert_eq!(outcome.stdout.trim(), "right:v,left:v,nested:v");
+    }
+}
+
+/// A web app whose Model keeps the function a `check` yields.
+const FUNCTION_IN_MODEL: &str = r#"module Main exposing (main)
+
+import Ipe.Dict as Dict
+import Ipe.Result exposing (Result(..))
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Form as Form
+
+
+type alias Settings =
+    { prefix : String -> String }
+
+
+type alias Model =
+    { saved : List Settings }
+
+
+type Msg
+    = Save
+    | Idle
+
+
+wrap : String -> Result String (String -> String)
+wrap prefix =
+    Ok (\text -> prefix ++ text)
+
+
+settings : Form.Form Settings
+settings =
+    Form.fields { prefix = Form.field (Form.check wrap (Form.text "prefix")) }
+
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { saved = [] }, Cmd.none )
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Save ->
+            case Form.run settings (Dict.fromList [ ( "prefix", "p" ) ]) of
+                Ok found ->
+                    ( { model | saved = [ found ] }, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        Idle ->
+            ( model, Cmd.none )
+
+
+view : Model -> Element Msg
+view _model =
+    Ui.none
+
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
+
+/// The refusal raised after the expansion points into the user's file, never at
+/// a synthetic span.
+#[test]
+#[allow(clippy::panic)] // an accepted program is the test failure
+fn a_function_a_check_yields_is_refused_in_the_model_at_a_user_span() {
+    let (_, res) = build_main("function_in_model", FUNCTION_IN_MODEL);
+    let Err(CliError::Pipeline { src, diag, .. }) = &res else {
+        panic!("a function in the Model must be refused: {res:?}");
+    };
+    assert_eq!(diag.code(), ipe_diagnostics::IPE_L0120, "{diag:?}");
+    assert_eq!(src.as_str(), FUNCTION_IN_MODEL);
+    let span = diag.primary_span();
+    assert_ne!(span, ipe_diagnostics::Span::DUMMY);
+    let at = usize::try_from(span.lo)
+        .ok()
+        .zip(usize::try_from(span.hi).ok())
+        .and_then(|(lo, hi)| src.get(lo..hi));
+    assert!(
+        at.is_some_and(|text| text.contains("tea")),
+        "the span must cover the app entry: {at:?}"
+    );
+}
+
+/// A `check` yielding a `Task` is built into a crate cargo accepts, or refused by
+/// `ipe` with a diagnostic about the program.
+#[test]
+fn a_task_a_check_yields_builds_or_is_refused_at_ipe_time() {
+    let body = r#"later text =
+    Ok (Task.succeed text)
+
+
+queued =
+    Form.fields { job = Form.field (Form.check later (Form.text "job")) }
+
+
+report =
+    case Form.run queued (Dict.fromList [ ( "job", "v" ) ]) of
+        Ok _ ->
+            "ok"
+
+        Err _ ->
+            "bad"
+"#;
+    let header = HEADER.replace(
+        "import Ipe.String as String\n",
+        "import Ipe.String as String\nimport Ipe.Task as Task\n",
+    );
+    let source = format!("{header}\n{body}\n\nmain =\n    Io.println report\n");
+    let (emit, res) = build_main("task_value", &source);
+    match &res {
+        Err(refusal) => assert!(
+            matches!(
+                refusal,
+                CliError::Pipeline { diag, .. } if !matches!(**diag, Diagnostic::CompilerBug { .. })
+            ),
+            "a `Task` value must be refused as a program diagnostic: {refusal:?}"
+        ),
+        Ok(()) if e2e_support::e2e_tier() == e2e_support::Tier::E2e => {
+            let outcome = crate::support::build_and_run_emitted("stdui_form_fields_task", &emit);
+            assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
+            assert_eq!(outcome.stdout.trim(), "ok");
+        }
+        Ok(()) => {}
     }
 }

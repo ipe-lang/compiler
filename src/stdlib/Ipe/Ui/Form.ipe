@@ -330,8 +330,9 @@ addRule rule asked =
 builds a record from the forms written under each key, reading every one.
 
 The record must be written in the call itself, with at least one field: the
-compiler reads the field names from it. Passing `fields` as a value, piping into
-it, or giving it anything but a record literal is refused.
+compiler reads the field names from it. `fields <| record` and `record |> fields`
+are the same call. Passing `fields` as a value, composing it, or giving it
+anything but a record literal is refused.
 
 The built record takes its keys from the record written here. The name each
 input is sent under comes from its `Field` or `SecretField`.

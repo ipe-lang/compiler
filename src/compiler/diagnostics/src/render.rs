@@ -1047,8 +1047,8 @@ fn name_prose(msg: &NameError) -> String {
                     "`Form.fields` needs a record literal here."
                 }
                 crate::diagnostic::FormFieldsFault::NotCalled => {
-                    "`Form.fields` must be called where it is written, not passed around, \
-                     piped into or composed."
+                    "`Form.fields` must be called where it is written, not passed around \
+                     or composed."
                 }
                 crate::diagnostic::FormFieldsFault::ExtraArgument => {
                     "`Form.fields` takes one argument, and this call gives it another."
@@ -2472,7 +2472,7 @@ fn name_label(msg: &NameError) -> Option<String> {
             }
         }),
         NameError::FormFieldsMalformed { cause } => Some(match cause {
-            crate::diagnostic::FormFieldsFault::NotCalled => "remove any `|>` or `<|` and write \
+            crate::diagnostic::FormFieldsFault::NotCalled => "call it with the record itself: \
                  `Form.fields { email = Form.field emailField }`"
                 .to_string(),
             crate::diagnostic::FormFieldsFault::NotARecordLiteral
