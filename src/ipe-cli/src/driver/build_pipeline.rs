@@ -650,13 +650,42 @@ impl BuildOptions {
     /// The options of a gate's build: the release, native, served emit linking
     /// only the compiler's embedded runtime.
     ///
-    /// Nothing here is read from the environment or the working directory.
+    /// Nothing here is read from the environment or the working directory, and
+    /// a gate build never uses the build cache.
     #[must_use]
     pub fn gate() -> Self {
         Self {
             runtime_emit: RuntimeEmit::Linked,
             runtime_origin: runtime_embed::RuntimeOrigin::Gate,
             ..Self::default()
+        }
+    }
+
+    /// The build-cache site of a build writing to `out_dir`, `None` when the
+    /// build runs uncached.
+    ///
+    /// A gate build never reads `IPE_BUILD_CACHE*`: its verdict comes from the
+    /// judged sources alone, never from a cached emit or an environment-named
+    /// directory.
+    ///
+    /// # Errors
+    /// [`CliError::EnvSwitchNotRecognised`] or [`CliError::EnvDirNotAbsolute`]
+    /// when a developer or release build's cache variables are malformed.
+    fn cache_site(&self, out_dir: &Path) -> Result<Option<cache::CacheSite>, CliError> {
+        self.cache_site_from(out_dir, cache::env_cache_dir)
+    }
+
+    /// [`Self::cache_site`] with `from_env` as the reader of the environment.
+    fn cache_site_from(
+        &self,
+        out_dir: &Path,
+        from_env: impl FnOnce(&Path) -> Result<Option<cache::CacheSite>, CliError>,
+    ) -> Result<Option<cache::CacheSite>, CliError> {
+        match self.runtime_origin {
+            runtime_embed::RuntimeOrigin::Gate => Ok(None),
+            runtime_embed::RuntimeOrigin::Developer | runtime_embed::RuntimeOrigin::Release => {
+                from_env(out_dir)
+            }
         }
     }
 
@@ -915,7 +944,7 @@ pub fn build_test_into(
     let blame_path = view
         .module(view.entry())
         .map_or_else(|| manifest_path.clone(), |held| held.path().to_path_buf());
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
+    let cache_site = options.cache_site(&target.path()?)?;
     compile_source_set_observed(
         &PackageFrontEnd::cold(super::PackageSourceSet::from_test_view(view)),
         view.entry(),
@@ -1202,7 +1231,7 @@ pub fn compile_modules(
     source: &SettingsSource<'_>,
     options: BuildOptions,
 ) -> Result<EmittedCrate, CliError> {
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
+    let cache_site = options.cache_site(&target.path()?)?;
     compile_modules_observed(
         sources,
         discovered,
@@ -4618,7 +4647,7 @@ fn build_from_sources_for(
         options,
         target.bundle_role(),
     );
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
+    let cache_site = options.cache_site(&target.path()?)?;
     compile_source_set_observed(
         front,
         &entry_path,
@@ -6055,6 +6084,22 @@ main =
         );
         assert_eq!(settings.db_driver, project::UNDECLARED_DB_DRIVER);
         assert_eq!(settings.crate_name, ipe_backend_rust::CrateName::Test);
+    }
+
+    /// A gate build resolves no cache site, whatever the environment asks; a
+    /// developer build takes what the environment names.
+    #[test]
+    fn gate_options_ignore_ipe_build_cache_env() {
+        let out = Path::new("out");
+        let env_asks = |_: &Path| Ok(Some(cache::CacheSite::Explicit(PathBuf::from("/cache"))));
+        assert!(matches!(
+            BuildOptions::gate().cache_site_from(out, env_asks),
+            Ok(None)
+        ));
+        assert!(matches!(
+            BuildOptions::default().cache_site_from(out, env_asks),
+            Ok(Some(_))
+        ));
     }
 
     /// A gate build links the embedded runtime as a dependency, whatever its
