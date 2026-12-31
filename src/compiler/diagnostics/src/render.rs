@@ -33,14 +33,14 @@ use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
     Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite, CaseDefect,
     ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
-    CustomElementShape, Diagnostic, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
-    FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint,
-    IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,
-    MountPrefixFault, NameError, OpenerText, ParseError, Refutation, RoutePatternDefect,
-    SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect,
-    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin,
-    UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
-    intercept_context_phrase,
+    CustomElementShape, Diagnostic, ElementRefusal, Expected, ExpectedSet, ExposedFault,
+    ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
+    HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError,
+    ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError, Refutation,
+    RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
+    TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
+    WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
@@ -1394,6 +1394,9 @@ fn lower_prose(msg: &LowerError) -> String {
     match msg {
         LowerError::InDefinition { refusal, .. } => lower_prose(refusal),
         LowerError::Unsupported(_) => "This uses something I can't compile yet.".to_string(),
+        LowerError::FunctionElementRefused { kernel, .. } => {
+            format!("`{kernel}` can't work on elements that hold functions.")
+        }
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
         }
@@ -3075,6 +3078,17 @@ fn lower_label(msg: &LowerError) -> String {
     match msg {
         LowerError::InDefinition { refusal, .. } => lower_label(refusal),
         LowerError::Unsupported(f) => feature_label(*f).to_string(),
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            let why = match reason {
+                ElementRefusal::Equality => "compares elements, and these hold functions",
+                ElementRefusal::Ordering => "orders elements, and these hold functions",
+                ElementRefusal::OpenMapper => "can't pass a stored function to its callback",
+                ElementRefusal::UncarriedCallback => {
+                    "can't pass a stored function to this callback"
+                }
+            };
+            format!("`{kernel}` {why}")
+        }
         LowerError::InadmissibleAppModel { app, field, leaf } => {
             crate::diagnostic::inadmissible_model_message(*app, field, *leaf)
         }
@@ -3739,7 +3753,6 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::ForeignHandleReuse
         | Feature::RowPolyRecordAnnotation
         | Feature::JsPortBoundarySeal
-        | Feature::FunctionElementEquality
         | Feature::HofCallbackFunctionResult
         | Feature::EtaSiteLimit
         | Feature::NonCloneValueReuse
@@ -3897,19 +3910,6 @@ const fn feature_label(f: Feature) -> &'static str {
              must be a plain, closed, concrete value type, exactly the seal the \
              `CustomElement down up` boundary enforces [feature: \
              js-port-boundary-seal]"
-        }
-        Feature::FunctionElementEquality => {
-            "a function value stored in a `List`/`Dict` is `Clone` (so it can be \
-             stored and forwarded, and mapped/folded/filtered by the `List.map` \
-             family), but some collection operations cannot represent it: an \
-             equality- or ordering-requiring operation (`List.member`, \
-             `List.sort`, `List.unique`, `List.maximum`, `List.minimum`) has no \
-             comparison for a function, and a higher-order operation whose mapper \
-             carrier is not yet function-aware (`List.partition`, `List.map2`…`5`, \
-             `Dict.map`, `Dict.foldl`/`foldr`, `Dict.filter`) cannot pass a stored \
-             function to its closure. Compare on a non-function key, or move the \
-             function out of the collection, instead [feature: \
-             function-element-equality]"
         }
         Feature::HofCallbackFunctionResult => {
             "a higher-order kernel (`List.map`, `List.foldl`, `Maybe.map2`, \

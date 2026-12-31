@@ -625,7 +625,7 @@ code! {
     ///
     /// `List.member`/`sort`/`unique`/… need `==`/`Ord` on the element; a stored
     /// function is `Clone` but not comparable.
-    IPE_L0134 = "IPE-L0134", "an equality- or ordering-requiring collection operation over a function-carrying element is not sound (a function is not comparable)", "IPE-L0134";
+    IPE_L0134 = "IPE-L0134", "a collection operation cannot work on elements that hold functions", "IPE-L0134";
     /// a non-`Clone` value (a `Task`/`Cmd`/`Sub` effect, bare or inside a
     /// union/tuple/record payload) is used more than once in a value-consuming
     /// position.

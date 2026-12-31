@@ -2237,21 +2237,6 @@ pub enum Feature {
     /// seal the `CustomElement down up` boundary enforces. Fail closed here rather
     /// than serialise a value the boundary cannot prove safe. [IPE-L0148]
     JsPortBoundarySeal,
-    /// A collection element that embeds a function reached a collection kernel
-    /// that cannot represent it: an equality-/ordering-requiring kernel
-    /// (`List.member` / `List.sort` / `List.unique` / `List.maximum` /
-    /// `List.minimum`), or a higher-order kernel whose mapper/comparator frontier
-    /// is not yet function-aware (`List.partition` / `List.map2`…`5` / `Dict.map`
-    /// / `Dict.foldl`/`foldr` / `Dict.filter` / `Dict.partition`). A stored
-    /// function value is carried on the `Clone` `Arc<dyn Fn>` carrier, so it CAN
-    /// live in a `List`/`Dict` value and flow through the frontier-closed
-    /// `List.map` family; but the equality/ordering kernels have no comparison for
-    /// it, and the open-frontier kernels would pass it to a `Box`-carrier closure
-    /// parameter (`Arc`-vs-`Box` mismatch). Rejected here at lowering — the
-    /// element capability audit (`StdlibKernel::element_capability`) forbids these
-    /// kernels over a function element — rather than emitting Rust `cargo`
-    /// rejects. [IPE-L0134]
-    FunctionElementEquality,
     /// A higher-order kernel reference whose solved callback final result is a function.
     ///
     /// The runtime kernel takes an exact-arity closure, while the IR flattens a
@@ -2497,6 +2482,21 @@ impl DecodeFamily {
     }
 }
 
+/// Why a collection kernel refuses a function-carrying element.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ElementRefusal {
+    /// The kernel compares elements.
+    Equality,
+    /// The kernel orders elements.
+    Ordering,
+    /// The kernel hands its callback the element in a shape the lowerer
+    /// cannot re-carry.
+    OpenMapper,
+    /// The callback passed here has no parameter types the lowerer can
+    /// re-carry (a non-lambda callback that is unsolved or unlowerable).
+    UncarriedCallback,
+}
+
 /// Errors raised during lowering / emission: "not supported yet" or
 /// "inadmissible for the target" — distinct from `CompilerBug` ("the compiler is
 /// broken").
@@ -2506,6 +2506,16 @@ impl DecodeFamily {
 pub enum LowerError {
     /// A feature the lowerer does not implement. [IPE-L01##]
     Unsupported(Feature),
+    /// A collection kernel cannot represent a function-carrying element.
+    ///
+    /// A stored function is `Clone` but has no equality or order, and reaches a
+    /// callback only where the lowerer aligns its carrier. [IPE-L0134]
+    FunctionElementRefused {
+        /// The refusing kernel, qualified (`Dict.update`).
+        kernel: Box<str>,
+        /// What the kernel needs that a function element cannot give.
+        reason: ElementRefusal,
+    },
     /// A `Web`/`Terminal`/`WebView` app-entry Model type whose Rust rendering
     /// does not satisfy the runtime bound the entry requires (`Web` needs
     /// `serde::Serialize + serde::de::DeserializeOwned + Clone + PartialEq`;
@@ -4041,6 +4051,7 @@ const fn lower_code(msg: &LowerError) -> Code {
     in_lower(match msg {
         LowerError::InDefinition { refusal, .. } => return lower_code(refusal),
         LowerError::Unsupported(f) => feature_code(*f),
+        LowerError::FunctionElementRefused { .. } => IPE_L0134,
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
         LowerError::FormTypeNotDecodable { .. } | LowerError::UndecodableFormHandler { .. } => {
@@ -4117,7 +4128,6 @@ const fn feature_code(f: Feature) -> Code {
         Feature::FunctionValueReuse => IPE_L0127,
         Feature::ForeignHandleReuse => IPE_L0130,
         Feature::RowPolyRecordAnnotation => IPE_L0131,
-        Feature::FunctionElementEquality => IPE_L0134,
         Feature::HofCallbackFunctionResult => IPE_L0154,
         Feature::EtaSiteLimit => IPE_L0155,
         Feature::NonCloneValueReuse => IPE_L0135,
@@ -4913,6 +4923,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            vec![HelpLine::Note(function_element_help(kernel, *reason))]
+        }
         LowerError::UndecodableFormHandler { .. } => vec![HelpLine::Note(
             "a form posts named text values: give the record one field per input, each a \
              `String`, `Int`, `Float`, `Bool`, `Char`, a custom type without payloads, or a \
@@ -5012,6 +5025,28 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
             store_select_projection_invalid_help(defect)
         }
     }
+}
+
+/// The fix for a [`LowerError::FunctionElementRefused`].
+fn function_element_help(kernel: &str, reason: ElementRefusal) -> Box<str> {
+    match reason {
+        ElementRefusal::Equality => format!(
+            "`{kernel}` compares elements, and functions can't be compared: keep a plain \
+             key beside each function and compare the key"
+        ),
+        ElementRefusal::Ordering => format!(
+            "`{kernel}` orders elements, and functions have no order: keep a plain key \
+             beside each function and order by the key"
+        ),
+        ElementRefusal::OpenMapper => format!(
+            "`{kernel}` can't hand a stored function to its callback: look the function up \
+             with `Dict.get` and call it, or replace the entry with `Dict.insert`"
+        ),
+        ElementRefusal::UncarriedCallback => format!(
+            "write the callback of `{kernel}` as an inline lambda (`\\x -> ...`) at this call"
+        ),
+    }
+    .into_boxed_str()
 }
 
 /// The help lines for [`LowerError::StoreSelectProjectionInvalid`], factored out
