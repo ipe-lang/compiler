@@ -182,10 +182,11 @@ A pattern may end in `*` only that way or as `"*"` alone, which admits every
 origin. Any other pattern ending in `*` leaves the end of the origin open, so it
 admits nothing and the server reports it.
 
-A served socket does not outlive its credential. It closes with code `1008` when
-a token verified for it expires, whether the route, the upgrade handler, or
-`onMessage` verified it. Closing it sooner, on logout or revocation, needs
-revocation turned on.
+A served socket does not outlive its credential. It closes with code `1008` once
+a token verified for it reaches its deadline (its absolute cap, or its `exp`
+when it has no cap), whether the route, the upgrade handler, or `onMessage`
+verified it. Closing it sooner, on logout or revocation, needs revocation turned
+on.
 
 The server also disconnects a client that does not answer a ping, or does not
 accept a frame, within two heartbeat intervals.
