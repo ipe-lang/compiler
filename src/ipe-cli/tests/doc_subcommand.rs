@@ -760,6 +760,16 @@ fn undocumented_member_resolves_bare_and_qualified() -> io::Result<()> {
     Ok(())
 }
 
+/// `println` opens `Ipe.Io.println`: the one module that exposes it.
+#[test]
+fn bare_println_opens_the_io_member() -> io::Result<()> {
+    let dir = fresh_dir("bare_println")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "println", "--plain"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Ipe.Io.println : "), "{stdout}");
+    Ok(())
+}
+
 /// A member opens under the alias `import … as` binds by default for a nested
 /// module, its last path segment.
 #[test]
@@ -2268,6 +2278,30 @@ fn a_dependency_module_is_listed_and_queryable() -> io::Result<()> {
 
     let (ok, internal, _) = run_in(&dir, &["doc", "SLib.Inner"]);
     assert!(!ok, "an internal module is not documented:\n{internal}");
+    Ok(())
+}
+
+/// A package with a dependency generates its site, and the disclosure covers
+/// the capabilities the dependency's modules use.
+#[test]
+fn generate_discloses_a_dependency_capability() -> io::Result<()> {
+    let base = fresh_dir("dependency_disclosure")?;
+    path_library(&base, "The library's number.")?;
+    write_under(
+        &base,
+        "s-lib/src/SLib/Inner.ipe",
+        "module SLib.Inner exposing (host, one)\n\nimport Ipe.File as File\nimport Ipe.Path as Path\nimport Ipe.Task as Task\n\n\none : Int\none =\n    1\n\n\nhost =\n    case Path.fromString \"/etc/hostname\" of\n        Ok p ->\n            File.readFile p\n\n        Err e ->\n            Task.fail e\n",
+    )?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+    let out = base.join("out");
+
+    let (ok, stdout, stderr) = run(&["doc", as_str(&dir), "--out", as_str(&out)]);
+    assert!(ok, "generate must succeed:\n{stdout}\n{stderr}");
+    let json = fs::read_to_string(out.join("json").join("docs.json"))?;
+    assert!(
+        json.contains("\"capabilities\": [\"filesystem\"]"),
+        "{json}"
+    );
     Ok(())
 }
 

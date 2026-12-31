@@ -357,6 +357,7 @@ fn add_then_remove_leaves_both_files_clean() {
 /// `depPath` escape sharing the same name is left untouched, and an index add
 /// that collides with an escape is refused (never overwritten).
 #[test]
+#[allow(clippy::too_many_lines)] // one scenario over one manifest, step by step
 fn add_appends_updates_and_never_overwrites_an_escape() {
     let source = fixture_source("block", "http-extras", "1.2.0", "HttpExtras");
     let sha = hash_source_tree(&source).expect("hash");
@@ -385,7 +386,21 @@ fn add_appends_updates_and_never_overwrites_an_escape() {
         index.join("packages").join("sibling.toml"),
     )
     .expect("list the sibling");
-    let proj = temp_dir("proj-block");
+    let base = temp_dir("proj-block");
+    let proj = base.join("app");
+    let locallib = base.join("locallib");
+    std::fs::create_dir_all(locallib.join("src")).expect("library src");
+    std::fs::write(
+        locallib.join("package.ipe"),
+        "module Package exposing (package)\n\npackage =\n    \
+         { name = \"locallib\", exposedModules = [ \"LocalLib\" ] }\n",
+    )
+    .expect("library manifest");
+    std::fs::write(
+        locallib.join("src").join("LocalLib.ipe"),
+        "module LocalLib exposing (x)\n\nx =\n    1\n",
+    )
+    .expect("library module");
     std::fs::create_dir_all(proj.join("src")).expect("src");
     std::fs::write(proj.join("src").join("Main.ipe"), "module Main\n").expect("main");
     // A hand-authored manifest with an existing dependencies block: one index
@@ -460,5 +475,5 @@ fn add_appends_updates_and_never_overwrites_an_escape() {
     let _ = std::fs::remove_dir_all(&esc_index);
     let _ = std::fs::remove_dir_all(&sibling);
     let _ = std::fs::remove_dir_all(&sibling_index);
-    let _ = std::fs::remove_dir_all(&proj);
+    let _ = std::fs::remove_dir_all(&base);
 }

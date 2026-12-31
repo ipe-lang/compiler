@@ -34,8 +34,11 @@
 //!
 //! - The store is per process: a revocation on one replica does not reach
 //!   another.
-//! - Only `Auth.verifyToken` binds. A token checked another way (`Jwt.decode`,
-//!   a raw compare) binds nothing.
+//! - Only `Auth.verifyToken` and an authed `Server` route bind. A token checked
+//!   another way (`Jwt.decode`, a raw compare) binds nothing.
+//! - Unarmed, no credential is bound, but a `Server` request still holds the
+//!   lifetime of every token verified for it, so no channel it opens outlives
+//!   one.
 //! - A channel that verifies another party's token is bound to it too, so
 //!   revoking that token ends the channel (over-deny, fail closed).
 //! - A script armed by the env starts with an empty store, so it refuses only
@@ -685,11 +688,14 @@ pub const MAX_SESSION_CREDENTIALS: usize = 8;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SessionBindings {
     credentials: Vec<SessionCredential>,
+    /// The earliest lifetime bound of the tokens verified for a `Server`
+    /// request, held whether or not a gate admits them. Never persisted.
+    lifetime: Option<UnixSecs>,
 }
 
 // The held credentials name callers and sessions, so `Debug` masks the set.
 crate::redact::redacting_debug!(SessionBindings {
-    shown: [],
+    shown: [lifetime],
     masked: [credentials],
 });
 
@@ -735,10 +741,36 @@ impl SessionBindings {
         self.credentials.iter().any(|held| held.session.0 == jti)
     }
 
-    /// The earliest deadline of the bound credentials.
+    /// The earliest deadline of the bound credentials and the lifetime bound.
     #[must_use]
     pub fn earliest_deadline(&self) -> Option<UnixSecs> {
-        self.credentials.iter().map(|held| held.deadline).min()
+        self.credentials
+            .iter()
+            .map(|held| held.deadline)
+            .chain(self.lifetime)
+            .min()
+    }
+
+    /// Bound the owner by the lifetime of the verified `claims`.
+    pub fn bound_lifetime(&mut self, claims: &VerifiedClaims) {
+        self.bound_by(deadline_of(claims));
+    }
+
+    /// Lower the lifetime bound to `deadline`; it never rises.
+    fn bound_by(&mut self, deadline: UnixSecs) {
+        self.lifetime = Some(self.lifetime.map_or(deadline, |held| held.min(deadline)));
+    }
+
+    /// Whether the lifetime bound still holds at `now_unix`; no store is read.
+    ///
+    /// # Errors
+    ///
+    /// [`Denial::PastDeadline`] once `now_unix` reaches the bound.
+    pub fn check_lifetime(&self, now_unix: i64) -> Result<(), Denial> {
+        match self.lifetime {
+            Some(deadline) if now_unix >= deadline.0 => Err(Denial::PastDeadline),
+            _ => Ok(()),
+        }
     }
 
     /// Bind every credential of `other`, as [`SessionBindings::bind`] does.
@@ -747,18 +779,23 @@ impl SessionBindings {
     ///
     /// [`Denial::BindingsFull`] when the union passes [`MAX_SESSION_CREDENTIALS`].
     pub fn absorb(&mut self, other: Self) -> Result<(), Denial> {
+        if let Some(deadline) = other.lifetime {
+            self.bound_by(deadline);
+        }
         other
             .credentials
             .into_iter()
             .try_for_each(|credential| self.bind(credential))
     }
 
-    /// Re-prove every bound credential at `now_unix`.
+    /// Re-prove the lifetime bound and every bound credential at `now_unix`.
     ///
     /// # Errors
     ///
-    /// The first [`Denial`] any credential's [`ArmedGate::recheck`] returns.
+    /// [`Denial::PastDeadline`] past the lifetime bound, else the first
+    /// [`Denial`] any credential's [`ArmedGate::recheck`] returns.
     pub fn recheck_all(&self, gate: ArmedGate, now_unix: i64) -> Result<(), Denial> {
+        self.check_lifetime(now_unix)?;
         self.credentials
             .iter()
             .try_for_each(|held| gate.recheck(held, now_unix))
@@ -779,6 +816,22 @@ pub fn bind_shared(
         .lock()
         .map_err(|_| Denial::StoreUnavailable)?
         .bind(credential)
+}
+
+/// Bound a shared set by the lifetime of the verified `claims`.
+///
+/// # Errors
+///
+/// [`Denial::StoreUnavailable`] for a poisoned lock.
+pub fn bound_lifetime_shared(
+    bindings: &Mutex<SessionBindings>,
+    claims: &VerifiedClaims,
+) -> Result<(), Denial> {
+    bindings
+        .lock()
+        .map_err(|_| Denial::StoreUnavailable)?
+        .bound_lifetime(claims);
+    Ok(())
 }
 
 /// Why persisted bindings did not decode.

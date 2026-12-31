@@ -32,10 +32,9 @@ use crate::code::{
     IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061,
     IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069,
     IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077,
-    IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002, IPE_T0003,
-    IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016,
-    IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024,
-    Severity,
+    IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_T0001, IPE_T0002, IPE_T0003, IPE_T0004,
+    IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016, IPE_T0017,
+    IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -701,6 +700,8 @@ pub enum NameError {
     ValueNotFound {
         name: Box<str>,
         suggestions: Candidates,
+        /// The stdlib modules that export `name`, none of them imported here.
+        exporters: Box<[StdlibHome]>,
     },
     /// A type name is undefined. [IPE-N0002]
     TypeNotFound {
@@ -932,9 +933,9 @@ pub enum NameError {
     /// An asserted foreign call (`Rust.Ffi.call`) is malformed at its use
     /// site: applied to a non-literal path, referenced without application,
     /// carrying an invalid Rust path, or placed anywhere other than the whole
-    /// body of an annotated top-level definition. `detail` names the specific
+    /// body of an annotated top-level definition. `cause` names the specific
     /// rule broken. [IPE-N0038]
-    AssertedCallMalformed { detail: Box<str> },
+    AssertedCallMalformed { cause: AssertedCallRefusal },
     /// A `CustomElement down up` boundary type parameter is not a plain, closed,
     /// concrete value type — the SEAL. Every value crossing the Ipê↔JS seam is
     /// encoded down / decoded up as canonical JSON, so a boundary parameter must
@@ -1292,6 +1293,132 @@ pub enum CodecAutoRejection {
     },
 }
 
+/// Which asserted-call surface a callee names.
+///
+/// Both spellings mint the SAME [`AssertedPath`] and the same generated
+/// forwarder; they differ only in how the path is written at the call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertedCallee {
+    /// The legacy single-literal spelling `Rust.Ffi.call "<crate>::<path>"`.
+    Call,
+    /// The taxonomy-native two-literal spelling
+    /// `Rust.fn "<crate>" "<path>"` (`import Ipe.Ffi.Rust as Rust`).
+    RustFn,
+    /// The native-constant two-literal spelling
+    /// `Rust.const "<crate>" "<path>"` — an infallible bare-scalar read.
+    RustConst,
+}
+
+/// Why an IPE-N0038 asserted call is refused.
+///
+/// Carried by [`NameError::AssertedCallMalformed`] and rendered in one place,
+/// so no producer lays out its own prose.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AssertedCallRefusal {
+    /// The definition takes parameters on the left of the `=`.
+    TakesParameters,
+    /// The definition has no type annotation to assert.
+    NoAnnotation,
+    /// The call is only part of the definition's body.
+    NotWholeBody,
+    /// `Rust.Ffi.call` is referenced without being applied.
+    BareReference,
+    /// `Rust.Ffi.call` is applied to no arguments at all.
+    NoArguments,
+    /// The call does not take the literal arguments its spelling names a path with.
+    PathArity(AssertedCallee),
+    /// A path argument is not a string literal.
+    NonLiteralArgument,
+    /// The path the literals spell breaks a path rule.
+    Path(AssertedPathDefect),
+    /// Another import owns the `Ffi` qualifier the binding resolves through.
+    ForeignFfiQualifier {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// No generated binding exists for the path.
+    NoBinding {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// `Rust.const` is applied to value arguments.
+    ConstTakesArguments,
+}
+
+/// The closed set of rules an asserted-call path can break.
+///
+/// Its rendered text is the detail of the IPE-N0038 diagnostic at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssertedPathDefect {
+    /// The path is empty.
+    Empty,
+    /// The path has leading or trailing whitespace.
+    SurroundingWhitespace,
+    /// The path has no `::` separating the crate from the item.
+    NoCrateSeparator {
+        /// The path as written.
+        raw: String,
+    },
+    /// The path has an empty `::` segment.
+    EmptySegment {
+        /// The path as written.
+        raw: String,
+    },
+    /// A segment is not a plain Rust identifier.
+    NotAPlainSegment {
+        /// The offending segment.
+        segment: String,
+    },
+    /// A segment is the lone `_` wildcard token.
+    WildcardSegment,
+    /// A segment is spelled as a Rust keyword.
+    RustKeyword {
+        /// The offending segment.
+        segment: String,
+    },
+    /// The crate half of the two-literal form is itself a `::` path.
+    CrateNotSingleIdent {
+        /// The crate half as written.
+        krate: String,
+    },
+}
+
+impl std::fmt::Display for AssertedPathDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the path is empty"),
+            Self::SurroundingWhitespace => {
+                f.write_str("the path has leading or trailing whitespace")
+            }
+            Self::NoCrateSeparator { raw } => write!(
+                f,
+                "`{raw}` has no `::` — the path must name both the crate and the function \
+                 (`<crate>::<function>`)"
+            ),
+            Self::EmptySegment { raw } => write!(f, "`{raw}` has an empty path segment"),
+            Self::NotAPlainSegment { segment } => write!(
+                f,
+                "`{segment}` is not a plain Rust path segment (letters, digits, `_`; \
+                 no generics or spaces)"
+            ),
+            Self::WildcardSegment => {
+                f.write_str("`_` is not an identifier and cannot be a path segment")
+            }
+            Self::RustKeyword { segment } => write!(
+                f,
+                "`{segment}` is a Rust keyword and cannot be a path segment"
+            ),
+            Self::CrateNotSingleIdent { krate } => write!(
+                f,
+                "the crate `{krate}` must be a single identifier, not a `::` path — \
+                 name the item beneath it in the second argument"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AssertedPathDefect {}
+
 /// Why an IPE-N0044 `CustomElement.fromFile` use is refused.
 ///
 /// Carried by [`NameError::CustomElementCtorMalformed`] and rendered in one
@@ -1449,9 +1576,10 @@ pub struct ImportedAs {
     pub alias: Box<str>,
 }
 
-/// A stdlib module that exports a name the written qualifier does not.
+/// A stdlib module that exports a name nothing where it was written binds.
 ///
-/// Boxed inside [`NameError::NoSuchMember`] so `NameError` stays small.
+/// Boxed inside [`NameError::NoSuchMember`] and listed by
+/// [`NameError::ValueNotFound`], so `NameError` stays small.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StdlibHome {
     /// The module path to import.
@@ -2195,14 +2323,14 @@ pub enum Feature {
 /// required-trait wording rendered for [`LowerError::InadmissibleAppModel`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppShape {
-    /// `Ipe.Web` — the Model is persisted to the session store, so
+    /// `Ipe.Tea.Web` — the Model is persisted to the session store, so
     /// it must be `serde`-serialisable (as well as `Clone` + `PartialEq`).
     Web,
     /// `Ipe.Tea.Tui` — the full-screen terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
     Tui,
-    /// `Ipe.WebView` — the Model is kept in memory, so it must
-    /// be `Clone`.
+    /// A `web desktop` app (a `Web.tea` app in a native webview window). The
+    /// Model is kept in memory, so it must be `Clone`.
     WebView,
     /// `Ipe.Tea.Cli` — the line-oriented terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
@@ -3187,12 +3315,6 @@ pub enum ConsentError {
         /// cross it, and the remedy.
         body: String,
     },
-    /// A derived control model the declared `acceptsControl` set does not cover
-    /// (`IPE-S0004`).
-    ControlModelUncovered {
-        /// The pre-formatted refusal: the entry module, the model, and the remedy.
-        body: String,
-    },
 }
 
 // ===========================================================================
@@ -3235,7 +3357,7 @@ pub enum Diagnostic {
     Sandbox {
         msg: SandboxError,
     },
-    /// A consent gate refused (`IPE-S0001` through `IPE-S0004`). Span-free: the
+    /// A consent gate refused (`IPE-S0001` through `IPE-S0003`). Span-free: the
     /// refusal is at build/run invocation time, not at a source location.
     Consent {
         msg: ConsentError,
@@ -3755,7 +3877,6 @@ const _: () = assert!(
         && matches!(IPE_S0001.family(), Family::Security)
         && matches!(IPE_S0002.family(), Family::Security)
         && matches!(IPE_S0003.family(), Family::Security)
-        && matches!(IPE_S0004.family(), Family::Security)
         && matches!(IPE_E0001.family(), Family::Environment)
         && matches!(IPE_E0002.family(), Family::Environment)
         && matches!(IPE_E0003.family(), Family::Environment)
@@ -4108,19 +4229,31 @@ fn triple_string_help(defect: TripleStringDefect) -> Vec<HelpLine> {
     }
 }
 
+/// The help for an unbound value, naming `Maybe` when it spells another
+/// language's absent value.
+fn unbound_value_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    let mut lines = value_not_found_help(name, suggestions, exporters);
+    if matches!(name, "null" | "nil" | "undefined" | "None") {
+        lines.push(HelpLine::Note(
+            "there is no `null`: a value that may be missing is a `Maybe`, written \
+             `Nothing` or `Just x`"
+                .into(),
+        ));
+    }
+    lines
+}
+
 fn name_help(msg: &NameError) -> Vec<HelpLine> {
     match msg {
-        NameError::ValueNotFound { name, suggestions } => {
-            let mut lines = did_you_mean(suggestions);
-            if matches!(&**name, "null" | "nil" | "undefined" | "None") {
-                lines.push(HelpLine::Note(
-                    "there is no `null`: a value that may be missing is a `Maybe`, written \
-                     `Nothing` or `Just x`"
-                        .into(),
-                ));
-            }
-            lines
-        }
+        NameError::ValueNotFound {
+            name,
+            suggestions,
+            exporters,
+        } => unbound_value_help(name, suggestions, exporters),
         NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }
@@ -4264,7 +4397,8 @@ fn mismatch_fix(
         ),
         (Some("Int"), Some("Float")) => Some(
             "`/` answers with a `Float`: divide whole numbers with `//`, or convert with \
-             `Math.round` (`import Ipe.Math as Math`)",
+             `Math.round` (`import Ipe.Math as Math`); to write a `Float` as text, use \
+             `String.fromFloat`",
         ),
         (Some("Float"), Some("Int")) => Some("turn the `Int` into a `Float` with `toFloat`"),
         (head, Some("Maybe"))
@@ -4519,11 +4653,12 @@ fn arity_note(count: ArgCount) -> String {
 pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let (shape, requirement) = match app {
         AppShape::Web => (
-            "Ipe.Web",
+            "Ipe.Tea.Web",
             "serialisable (it is persisted to the session store)",
         ),
-        AppShape::Tui | AppShape::Cli => ("Ipe.Terminal", "clonable"),
-        AppShape::WebView => ("Ipe.WebView", "clonable"),
+        AppShape::Tui => ("Ipe.Tea.Tui", "clonable"),
+        AppShape::Cli => ("Ipe.Tea.Cli", "clonable"),
+        AppShape::WebView => ("`web desktop`", "clonable"),
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4554,9 +4689,10 @@ pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -
 #[must_use]
 pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let shape = match app {
-        AppShape::Web => "Ipe.Web",
-        AppShape::Tui | AppShape::Cli => "Ipe.Terminal",
-        AppShape::WebView => "Ipe.WebView",
+        AppShape::Web => "Ipe.Tea.Web",
+        AppShape::Tui => "Ipe.Tea.Tui",
+        AppShape::Cli => "Ipe.Tea.Cli",
+        AppShape::WebView => "`web desktop`",
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4827,7 +4963,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         LowerError::UiCellsInWebShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a raw character grid onto the terminal, which a browser \
              cannot render. Use it only under `Tui.tea`; \
-             for the same content in a Web/WebView view, render it with `Ui.text` (or a \
+             for the same content in a Web view, render it with `Ui.text` (or a \
              `Ui.column` of rows) instead."
                 .into(),
         )],
@@ -5387,9 +5523,9 @@ fn consent_help(msg: &ConsentError) -> Vec<HelpLine> {
         ConsentError::InteractiveDenied { .. } => vec![unsafe_remedy],
         // The remedy for these refusals is part of the disclosed body: it names
         // the manifest field and value to add.
-        ConsentError::WebAxisUngranted { .. }
-        | ConsentError::NativeCrossingUngranted { .. }
-        | ConsentError::ControlModelUncovered { .. } => Vec::new(),
+        ConsentError::WebAxisUngranted { .. } | ConsentError::NativeCrossingUngranted { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -5399,7 +5535,6 @@ const fn consent_code(msg: &ConsentError) -> Code {
         ConsentError::NonInteractive { .. } | ConsentError::InteractiveDenied { .. } => IPE_S0001,
         ConsentError::WebAxisUngranted { .. } => IPE_S0002,
         ConsentError::NativeCrossingUngranted { .. } => IPE_S0003,
-        ConsentError::ControlModelUncovered { .. } => IPE_S0004,
     }
 }
 
@@ -5509,6 +5644,41 @@ fn no_such_member_help(
         .collect()
 }
 
+/// The help for a bare name nothing in scope binds: the stdlib modules that
+/// export it, else the spelling candidates.
+///
+/// Several exporters are listed by name, and the writer picks one.
+fn value_not_found_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    match exporters {
+        [] => no_such_member_help(name, suggestions, None),
+        [sole] => no_such_member_help(name, suggestions, Some(sole)),
+        several => {
+            let listed = several
+                .iter()
+                .map(|StdlibHome { module, qualifier }| {
+                    format!("`{qualifier}.{name}` (`import {module}`)")
+                })
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let import = HelpLine::Note(
+                format!("more than one module exports `{name}`: write {listed}.").into_boxed_str(),
+            );
+            std::iter::once(import)
+                .chain(
+                    suggestions
+                        .hits
+                        .iter()
+                        .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+                )
+                .collect()
+        }
+    }
+}
+
 // --- did_you_mean ------------------------------------------------------------
 
 /// Turns ranked candidates into help lines.
@@ -5613,14 +5783,6 @@ mod code_family_tests {
             (
                 Diagnostic::Consent {
                     msg: ConsentError::NativeCrossingUngranted {
-                        body: "test".to_owned(),
-                    },
-                },
-                Family::Security,
-            ),
-            (
-                Diagnostic::Consent {
-                    msg: ConsentError::ControlModelUncovered {
                         body: "test".to_owned(),
                     },
                 },
@@ -5928,6 +6090,7 @@ mod fix_note_tests {
             ("String", "Float", "String.fromFloat"),
             ("Int", "String", "String.toInt"),
             ("Int", "Float", "`//`"),
+            ("Int", "Float", "String.fromFloat"),
             ("Float", "Int", "toFloat"),
             ("Int", "Maybe", "Maybe.withDefault"),
         ];
@@ -5964,5 +6127,25 @@ mod fix_note_tests {
         assert!(returns_task(&task));
         assert!(!returns_task(&con("", "Int")));
         assert!(!returns_task(&con("Main", "Task")));
+    }
+}
+
+#[cfg(test)]
+mod app_shape_wording_tests {
+    use super::{AppShape, ModelLeaf, inadmissible_model_message, inadmissible_msg_message};
+
+    #[test]
+    fn inadmissible_app_messages_name_each_shape_as_written() {
+        for (app, lead) in [
+            (AppShape::Web, "a Ipe.Tea.Web "),
+            (AppShape::Tui, "a Ipe.Tea.Tui "),
+            (AppShape::Cli, "a Ipe.Tea.Cli "),
+            (AppShape::WebView, "a `web desktop` "),
+        ] {
+            let model = inadmissible_model_message(app, "", ModelLeaf::Function);
+            assert!(model.starts_with(lead), "{model}");
+            let msg = inadmissible_msg_message(app, "", ModelLeaf::Function);
+            assert!(msg.starts_with(lead), "{msg}");
+        }
     }
 }

@@ -21,21 +21,21 @@ pub mod terminal;
 // reachable through this re-export.
 pub use code::*;
 pub use diagnostic::{
-    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, BindingSite,
-    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, ClassRefusal, CmdSubShapeMismatch,
-    CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
-    CustomElementShape, DResult, DecodeFamily, Diagnostic, DutyOrigin, EditTarget, EmitSite,
-    Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, FormFieldsFault,
-    GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint,
-    INTERPOLABLE_TYPES, IfDefect, ImportedAs, InterceptContext, InterpolationDefect, LetDefect,
-    LookedIn, LowerError, MODULE_EXT, MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason,
-    ModulePlacementRejection, ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape,
-    OpenerText, Owed, PackageSide, ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation,
-    RoutePatternDefect, RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection,
-    SortedNames, SpanRole, StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect,
-    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass,
-    TypeDeclDefect, TypeError, TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf, WidgetFileRefusal,
-    WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, AssertedCallRefusal,
+    AssertedCallee, AssertedPathDefect, BindingSite, COMPARABLE_TYPES, CalleeDemand, Candidates,
+    CaseDefect, ClassRefusal, CmdSubShapeMismatch, CodecAutoRejection, ConsentError, Construct,
+    CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, DecodeFamily, Diagnostic,
+    DutyOrigin, EditTarget, EmitSite, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
+    FfiError, FormFieldsFault, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
+    HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs, InterceptContext,
+    InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT, MainRetName, ModelLeaf,
+    ModuleFile, ModulePlacementReason, ModulePlacementRejection, ModuleSpace, MountPrefixFault,
+    NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed, PackageSide, ParseError, QuotedByte,
+    ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect, RustNameFoldKind, SQL_PARAM_TYPES,
+    SandboxError, SealRejection, SortedNames, SpanRole, StdlibHome, StdlibReach, StepBudget,
+    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
+    TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf,
+    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
@@ -221,11 +221,6 @@ mod tests {
             IPE_S0003 => Diagnostic::Consent {
                 msg: ConsentError::NativeCrossingUngranted {
                     body: "`Rust.Csum` crossed by Dep.Widget".into(),
-                },
-            },
-            IPE_S0004 => Diagnostic::Consent {
-                msg: ConsentError::ControlModelUncovered {
-                    body: "`Main` runs the `direct` control model".into(),
                 },
             },
             // Compiler bug / internal — where_ strings must match code.rs mapping
@@ -463,6 +458,7 @@ mod tests {
         Diagnostic::Name {
             span,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: typo.into(),
                 suggestions: Candidates::at(EditTarget::whole(span, typo), ranked(typo, names)),
             },
@@ -475,6 +471,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::DUMMY,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "mab".into(),
                 suggestions: Candidates::hints(ranked("mab", &["map", "mad"])),
             },
@@ -892,7 +889,7 @@ mod tests {
     fn every_code_renders_through_the_pipeline() {
         let representatives: &[Code] = &[
             IPE_F4400, IPE_F4401, IPE_F4402, IPE_F4410, IPE_F4411, IPE_F4412, IPE_F4413, IPE_F4414,
-            IPE_F4415, IPE_F4416, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_I0001,
+            IPE_F4415, IPE_F4416, IPE_S0001, IPE_S0002, IPE_S0003, IPE_I0001,
         ];
 
         for &code in representatives {

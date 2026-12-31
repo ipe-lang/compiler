@@ -478,11 +478,10 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
 /// [`CliError::Usage`] naming the [`QueryRefusal`] of a lookup or module term.
 fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
     match TermShape::of(raw.trim(), generate_flags) {
-        TermShape::Operator
-        | TermShape::Qualified
-        | TermShape::LintRule
-        | TermShape::Member
-        | TermShape::Word => parsed_term(raw).map(Sub::Lookup),
+        TermShape::Operator | TermShape::Qualified | TermShape::Member | TermShape::Word => {
+            parsed_term(raw).map(Sub::Lookup)
+        }
+        TermShape::LintRule(rule) => lint_rule_term(rule).map(Sub::Lookup),
         TermShape::Token(token) => token_term(token).map(Sub::Lookup),
         TermShape::Module => DocQuery::parse(raw).map(Sub::Query).map_err(query_refused),
         TermShape::Path => Ok(Sub::Generate),
@@ -497,6 +496,16 @@ fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
 fn token_term(token: SyntaxToken) -> Result<LookupTerm, CliError> {
     let kind = DocKind::Construct.prefix();
     parsed_term(&format!("{kind}:{}", token.construct))
+}
+
+/// The lookup a finding's `lint/<rule>` label opens: the rule's page.
+///
+/// # Errors
+/// [`CliError::Usage`] naming the [`QueryRefusal`]; unreachable for a shipped
+/// rule, whose name is a plain key.
+fn lint_rule_term(rule: &str) -> Result<LookupTerm, CliError> {
+    let kind = DocKind::Lint.prefix();
+    parsed_term(&format!("{kind}:{rule}"))
 }
 
 /// A lookup term parsed into its [`LookupTerm`], the key part of a `kind:key`
@@ -1267,12 +1276,14 @@ fn run_doc_lookup_with_fuzzy(
 /// The error for a query that named no entry: [`CliError::DocNotFound`] with the entries of any
 /// kind that rank closest to it.
 ///
-/// A shipped lint rule's spelling ([`TermShape::LintRule`]) ranks like any
-/// other query; its headline, not a listed entry, names the pages that
-/// describe the rule ([`crate::doc_search::MissShape::LintRule`]).
+/// A query that is the exact key of several entries is ambiguity
+/// ([`shared_miss`]), never a name no entry has.
 ///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliError {
+    if let Some(owners) = crate::doc_search::shared_exact(bundle.all_entries(), query) {
+        return shared_miss(query.text(), owners, format);
+    }
     miss_error(
         query.text(),
         &crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), query),
@@ -1330,7 +1341,8 @@ fn rerun_term(entry: &DocEntry, stdlib_modules: &[String]) -> String {
         | DocKind::Idiom
         | DocKind::Topic
         | DocKind::Guide
-        | DocKind::Cli => false,
+        | DocKind::Cli
+        | DocKind::Lint => false,
     };
     if bare {
         entry.key.clone()
@@ -1445,21 +1457,27 @@ fn shared_key_error(
                 .ok()
         })
         .collect();
-    let closeness = if entries.is_empty() {
+    Ok(shared_miss(key, entries, format))
+}
+
+/// The miss for `shown` as a key its `owners` share: nothing is missing, and
+/// exactly the owners are listed, uncapped.
+fn shared_miss(shown: &str, owners: Vec<&DocEntry>, format: OutputFormat) -> CliError {
+    let closeness = if owners.is_empty() {
         Closeness::Nothing
     } else {
         Closeness::Match
     };
     let ranked = Ranked {
-        entries,
+        entries: owners,
         closeness,
         truncated: false,
     };
-    let mut miss = new_miss(key, &ranked);
+    let mut miss = new_miss(shown, &ranked);
     if !miss.hits.is_empty() {
         miss.shape = crate::doc_search::MissShape::Shared;
     }
-    Ok(report_miss(miss, format))
+    report_miss(miss, format)
 }
 
 /// Render the one row a key named: a module member through its module's doc,
@@ -4761,19 +4779,29 @@ fn link_fate(page_key: &str, href: &str, anchors: &SiteAnchors<'_>) -> LinkFate 
 }
 
 /// The generated page a Markdown source link means: `x.md` is the page
-/// `x.html`, and a bare key is the curated entry of that name.
+/// `x.html`, a `docs/<dir>/x.md` source is the page of that directory's kind,
+/// and a bare key is the curated entry of that name.
 fn curated_page_href(page_key: &str, path: &str, anchors: &SiteAnchors<'_>) -> Option<String> {
-    use crate::doc_bundle::DocKind;
+    use crate::doc_bundle::{DocKind, OVERLAY_KINDS};
+    let up = if page_key.contains('/') { "../" } else { "" };
     if let Some(stem) = path.strip_suffix(".md") {
         let page_href = format!("{stem}.html");
+        let target = resolve_site_href(page_key, &page_href);
+        if anchors.contains_key(target.as_str()) {
+            return Some(page_href);
+        }
+        // A curated source lives in `docs/<dir>/` and is served under its
+        // kind's prefix.
+        let (dir, file) = target.split_once('/')?;
+        let (_, kind) = OVERLAY_KINDS.iter().find(|(name, _)| *name == dir)?;
+        let page = format!("{}/{file}", kind.prefix());
         return anchors
-            .contains_key(resolve_site_href(page_key, &page_href).as_str())
-            .then_some(page_href);
+            .contains_key(page.as_str())
+            .then(|| format!("{up}{page}"));
     }
     if path.contains(['/', '.']) {
         return None;
     }
-    let up = if page_key.contains('/') { "../" } else { "" };
     [
         DocKind::Guide,
         DocKind::Topic,
@@ -7911,7 +7939,7 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
         DocKind::Topic => NavSection::Topic,
         DocKind::Idiom => NavSection::Idiom,
         DocKind::Construct => NavSection::Construct,
-        DocKind::Diagnostic => NavSection::Diagnostic,
+        DocKind::Diagnostic | DocKind::Lint => NavSection::Diagnostic,
         DocKind::Cli => NavSection::Cli,
         DocKind::Module | DocKind::Symbol => NavSection::Reference,
     }
@@ -8024,6 +8052,7 @@ fn render_entry_pages(
         DocKind::Topic,
         DocKind::Idiom,
         DocKind::Construct,
+        DocKind::Lint,
     ];
     for kind in kinds {
         for entry in bundle.entries_for_kind(kind) {
@@ -9802,35 +9831,51 @@ mod tests {
         ));
     }
 
-    /// A shipped lint rule's spelling misses with exactly the ranking's own
-    /// entries and closeness: the pointer to the rule's pages is its headline,
-    /// never an entry the ranking did not list nor a closeness it did not
-    /// reach.
+    /// A key two entries of different kinds share is ambiguity listing both,
+    /// never a name no entry has.
     #[test]
-    fn a_lint_rule_miss_lists_only_what_the_ranking_found() {
+    fn a_key_shared_across_kinds_is_ambiguous_not_missing() {
+        use crate::doc_bundle::{DocBundle, DocKind};
+        let mut bundle = DocBundle::empty();
+        for kind in [DocKind::Guide, DocKind::Topic] {
+            bundle
+                .insert(kind, "twin".to_owned(), "Twin".to_owned(), "")
+                .expect("distinct kinds");
+        }
+        let query = DocQuery::parse("twin").expect("a valid query");
+        let err = doc_miss(&query, &bundle, OutputFormat::Human);
+        assert!(
+            matches!(err, CliError::DocNotFound { .. }),
+            "the typed doc miss: {err:?}"
+        );
+        let CliError::DocNotFound { miss } = err else {
+            return;
+        };
+        assert_eq!(miss.shape, crate::doc_search::MissShape::Shared);
+        assert_eq!(miss.hits.len(), 2);
+    }
+
+    /// Every shipped rule's two spellings open its own page, in every build of
+    /// the bundle: a finding's `lint/<rule>` label never misses.
+    #[test]
+    fn every_lint_rule_label_opens_its_page() {
+        let index = build_index().expect("the doc index builds");
         let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
-        let modules = stdlib_module_names();
-        for raw in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
-            let query = DocQuery::parse(raw).expect("a valid query");
-            let ranked =
-                crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), &query);
-            let err = doc_miss(&query, &bundle, OutputFormat::Human);
-            assert!(
-                matches!(err, CliError::DocNotFound { .. }),
-                "{raw}: a lint-rule miss is the typed doc miss: {err:?}"
-            );
-            let CliError::DocNotFound { miss } = err else {
-                return;
-            };
-            assert_eq!(miss.shape, crate::doc_search::MissShape::LintRule, "{raw}");
-            assert_eq!(miss.closeness, ranked.closeness, "{raw}");
-            assert_eq!(miss.hits.len(), ranked.entries.len(), "{raw}");
-            for (hit, entry) in miss.hits.iter().zip(&ranked.entries) {
-                assert_eq!(hit.term.as_str(), rerun_term(entry, &modules), "{raw}");
+        for rule in ipe_lint::RULES {
+            for raw in [format!("lint/{}", rule.name), format!("lint:{}", rule.name)] {
+                let routed = route_term(&raw, false);
+                assert!(
+                    matches!(
+                        &routed,
+                        Ok(Sub::Lookup(lookup)) if matches!(
+                            resolve_term(&bundle, &index, lookup),
+                            Ok(Hit::Bundled(entry))
+                                if entry.kind == DocKind::Lint && entry.key == rule.name
+                        )
+                    ),
+                    "{raw} opens the rule's page"
+                );
             }
-            let headline = crate::text::doc_miss_headline(&miss).to_string();
-            assert!(headline.contains("`ipe lint --help`"), "{headline}");
-            assert!(headline.contains("`ipe doc guide:lint`"), "{headline}");
         }
     }
 
@@ -12620,12 +12665,39 @@ serve app
         );
     }
 
+    /// Every link on a curated page reaches a generated page or an absolute URL.
+    #[test]
+    fn no_curated_page_has_a_dead_link() {
+        use crate::doc_bundle::OVERLAY_KINDS;
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let site = render_site_for_serve(&docs, &bundle);
+
+        let mut dead = Vec::new();
+        for (dir, kind) in OVERLAY_KINDS {
+            assert!(
+                bundle.entries_for_kind(kind).next().is_some(),
+                "docs/{dir} has pages"
+            );
+            for entry in bundle.entries_for_kind(kind) {
+                let key = entry_page_key(kind, &entry.key).expect("a curated page");
+                let html = site.get(&key).expect("the page is generated");
+                for rest in html.split("<span class=\"dead-link\">").skip(1) {
+                    let text = rest.split("</span>").next().unwrap_or(rest);
+                    dead.push(format!("{key}: {text}"));
+                }
+            }
+        }
+        assert!(dead.is_empty(), "dead links:\n{}", dead.join("\n"));
+    }
+
     #[test]
     fn a_link_the_site_cannot_honour_is_rewritten_or_dropped() {
         let site: BTreeMap<String, String> = [
             ("guide/a.html", "<h2 id=\"top\">Top</h2>"),
             ("guide/b.html", "<h2 id=\"here\">Here</h2>"),
             ("topic/effects.html", ""),
+            ("idiom/do.html", ""),
         ]
         .into_iter()
         .map(|(key, html)| (key.to_owned(), html.to_owned()))
@@ -12642,6 +12714,17 @@ serve app
             fate("effects"),
             LinkFate::Rewrite("../topic/effects.html".to_owned())
         );
+        // A link written against the source tree reaches the served page.
+        assert_eq!(
+            fate("../idioms/do.md"),
+            LinkFate::Rewrite("../idiom/do.html".to_owned())
+        );
+        assert_eq!(
+            fate("../topics/effects.md"),
+            LinkFate::Rewrite("../topic/effects.html".to_owned())
+        );
+        assert_eq!(fate("../idioms/nothing.md"), LinkFate::MissingPage);
+        assert_eq!(fate("../examples/do.md"), LinkFate::MissingPage);
         assert_eq!(fate("#gone"), LinkFate::MissingAnchor { page_href: None });
         assert_eq!(
             fate("b.md#gone"),
@@ -12763,7 +12846,7 @@ serve app
         let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
         let site = render_site_for_serve(&docs, &bundle);
 
-        for kind in [DocKind::Diagnostic, DocKind::Cli] {
+        for kind in [DocKind::Diagnostic, DocKind::Cli, DocKind::Lint] {
             let mut count = 0usize;
             for entry in bundle.entries_for_kind(kind) {
                 let key = entry_page_key(kind, &entry.key).expect("kind has per-entry pages");

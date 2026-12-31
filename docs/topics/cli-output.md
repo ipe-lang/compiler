@@ -31,7 +31,7 @@ message. Illustrative — the three states of one line, not three commands:
 ```text
   ⠙ Resolving the latest release…      (while it runs)
   ✓ Found ipe-v0.1.36                  (on success — the same line)
-  ✗ Binary for latest release not found — set IPE_VERSION=vX.Y.Z   (on failure)
+  ✗ Binary for latest release not found — set IPE_VERSION=ipe-vX.Y.Z (on failure)
 ```
 
 Off a terminal (piped, redirected, or `NO_COLOR`) each step is a single
@@ -83,6 +83,7 @@ carries `payload.diagnostic`. A `doc` miss adds `payload.results` and
 | `package audit` | `ipe.cli.package-audit/1` | `package`, `version`, `certified`, then the tier results or the failing `reason` |
 | `health` | `ipe.cli.health/1` | `checks`, `critical_failure` |
 | `upgrade` | `ipe.cli.upgrade/1` | `current`, `latest`, `upgradeAvailable`, `reachedFeed`, `action` |
+| `upgrade --dry-run` | `ipe.cli.upgrade-dry-run/1` | `wouldRun` |
 | `upgrade --agents` | `ipe.cli.upgrade-agents/1` | `outcome`, `file` |
 | `dev build` | `ipe.cli.build/1` | `entry`, `out` |
 | `dev build --emit-ir` | `ipe.cli.emit-ir/1` | `ir` |

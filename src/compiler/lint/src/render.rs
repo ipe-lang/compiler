@@ -2,11 +2,10 @@
 //! ([`ipe_diagnostics::Frame`]).
 //!
 //! A finding renders as the title rule naming the rule and file, its message,
-//! the offending source with a caret underline, and the teaching help lines.
-//! A lint finding is not a compiler `Diagnostic`: it has no error code, so the
-//! frame carries no `ipe doc` footer. Colour is omitted so output is byte-stable
-//! for goldens and CI; each line carries its [`FrameRole`] so a terminal
-//! front-end can paint it.
+//! the offending source with a caret underline, the teaching help lines, and
+//! the `ipe doc` footer keyed by the rule's `lint/<rule>` label, which opens
+//! the rule's page. Colour is omitted so output is byte-stable for goldens and
+//! CI; each line carries its [`FrameRole`] so a terminal front-end can paint it.
 
 use ipe_diagnostics::{Frame, FrameRole, Span, frame_lines};
 
@@ -47,7 +46,7 @@ pub fn render_finding_lines(
         primary_label: "",
         secondaries: &[],
         help: &finding.help,
-        doc_key: None,
+        doc_key: Some(&title),
     })
 }
 
@@ -181,6 +180,10 @@ mod tests {
                 .collect()
         };
         let (from_compiler, from_lint) = (block(&compiler), block(&lint));
+        assert!(
+            lint.contains("lint/unused-imports · run `ipe doc lint/unused-imports`"),
+            "{lint}"
+        );
         assert_eq!(from_lint.len(), 5, "{lint}");
         for (theirs, ours) in from_compiler.iter().zip(&from_lint) {
             // The compiler row may carry a label after its carets.

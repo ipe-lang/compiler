@@ -148,8 +148,8 @@ pub fn resolve_os(explicit: Option<&str>) -> Result<MobileOs, MobileRefusal> {
 /// whether the app is a `Web` app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WebSpaCapability {
-    /// Whether the app's declared shape is `Web` (or unset — inference decides).
-    /// A `Terminal` / `WebView` / `Program` shape has no client-wasm SPA to host.
+    /// Whether the app's `main` pins the `Web` shape; no other shape has a
+    /// client-wasm SPA to host.
     pub shape_is_web: bool,
 }
 
@@ -160,7 +160,7 @@ pub struct WebSpaCapability {
 /// around an empty or non-existent SPA.
 ///
 /// # Errors
-/// [`MobileRefusal::NotWebShape`] when the declared shape is not `Web`.
+/// [`MobileRefusal::NotWebShape`] when the app's shape is not `Web`.
 pub const fn require_web_spa(cap: WebSpaCapability) -> Result<(), MobileRefusal> {
     if cap.shape_is_web {
         Ok(())
@@ -181,7 +181,7 @@ pub enum MobileRefusal {
     MissingOs,
     /// The mobile-OS host word named an OS outside the closed set.
     UnknownOs(String),
-    /// The app's declared shape is not `Web`, so it has no client-wasm SPA to host
+    /// The app's shape is not `Web`, so it has no client-wasm SPA to host
     /// in a webview.
     NotWebShape,
     /// The [`ManifestPin`] read after the wasm build differs from the one the
@@ -235,7 +235,7 @@ impl std::fmt::Display for MobileRefusal {
                 "error[IPE-P0022]: `web client <ios|android>` wraps a client-wasm `Web` SPA, \
                  but this app's shape is not `Web`\n  \
                  = a mobile bundle hosts the app's browser SPA in a system webview; only a \
-                 `Web` app compiled to wasm has such a bundle. Declare a `Web` program shape, \
+                 `Web` app compiled to wasm has such a bundle. Make `main` a `Web.tea` app, \
                  or choose the matching host for this app."
             ),
             Self::ManifestChanged { moved } => write!(

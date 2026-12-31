@@ -266,33 +266,79 @@ impl WatchOptions {
     }
 }
 
-/// Whether the last thing the watch reported about the build was a failure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A build result the running page has not been told yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageStatus {
+    /// A cargo rebuild is running.
+    Recompiling,
+    /// The last cycle produced a running build.
+    Green,
+    /// The last cycle failed, for the reason in this line.
+    Red(String),
+}
+
+impl PageStatus {
+    /// The `/_ipe/watch/status` request body.
+    fn body(&self) -> String {
+        match self {
+            Self::Recompiling => r#"{"ok":false,"phase":"recompiling"}"#.to_owned(),
+            Self::Green => watch_status_body(true, ""),
+            Self::Red(reason) => watch_status_body(false, reason),
+        }
+    }
+}
+
+/// The page reason of a failure whose message only the terminal holds.
+const SEE_TERMINAL: &str = "see the terminal";
+
+/// The page reason of a green build that did not start.
+const DID_NOT_START: &str = "the new build did not start; see the terminal";
+
+/// Whether the last thing the watch reported about the build was a failure,
+/// and what the running page is still owed about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BuildHealth {
     red: bool,
+    page: Option<PageStatus>,
 }
 
 impl BuildHealth {
-    /// Record a failure that no [`WatchEvent`] carries.
-    const fn mark_red(&mut self) {
+    /// Record a failure for `reason`, a message whose first line the page shows.
+    fn fail(&mut self, reason: &str) {
         self.red = true;
+        self.page = Some(PageStatus::Red(first_error_line(reason)));
+    }
+
+    /// Record that a cargo rebuild is starting.
+    fn recompiling(&mut self) {
+        self.page = Some(PageStatus::Recompiling);
+    }
+
+    /// Record a good result; `true` when it ends a failure.
+    fn recover(&mut self) -> bool {
+        self.page = Some(PageStatus::Green);
+        std::mem::replace(&mut self.red, false)
     }
 
     /// Record `event`; `true` when it ends a failure, which the watch announces.
-    const fn observe(&mut self, event: &WatchEvent) -> bool {
+    fn observe(&mut self, event: &WatchEvent) -> bool {
         match event {
             WatchEvent::CompileFailed { .. } | WatchEvent::CargoFailed { .. } => {
-                self.mark_red();
+                // The site that saw the failure has recorded its reason.
+                if !matches!(self.page, Some(PageStatus::Red(_))) {
+                    self.fail(SEE_TERMINAL);
+                }
+                self.red = true;
                 false
             }
-            WatchEvent::AppearanceHotSwapped { .. } => std::mem::replace(&mut self.red, false),
+            WatchEvent::AppearanceHotSwapped { .. } => self.recover(),
             WatchEvent::Restarted { outcome, .. } => match outcome {
                 RestartOutcomeKind::Spawned
                 | RestartOutcomeKind::UnchangedBinary
                 | RestartOutcomeKind::Restarted
-                | RestartOutcomeKind::Exited => std::mem::replace(&mut self.red, false),
+                | RestartOutcomeKind::Exited => self.recover(),
                 RestartOutcomeKind::RespawnedLastGood | RestartOutcomeKind::NothingRunning => {
-                    self.mark_red();
+                    self.fail(DID_NOT_START);
                     false
                 }
             },
@@ -301,6 +347,23 @@ impl BuildHealth {
             | WatchEvent::CargoKilled { .. } => false,
         }
     }
+}
+
+/// Print a failed cycle's `line` and leave `reason` for the page.
+fn report_build_failure(health: &mut BuildHealth, line: &str, reason: &str) {
+    health.fail(reason);
+    emit_watch_line(
+        &crate::style::TerminalSafe::sanitize(line),
+        WatchRole::Failure,
+    );
+}
+
+/// Print a refusal that leaves the current build cycle running.
+fn warn_watch(line: &str) {
+    emit_watch_line(
+        &crate::style::TerminalSafe::sanitize(line),
+        WatchRole::Failure,
+    );
 }
 
 /// The line that follows a failure once the build is good again.
@@ -1445,6 +1508,15 @@ fn run_inner(
     // outcome is returned.
     let mut ended: Result<(), CliError> = Ok(());
     loop {
+        // Every arm, its early `continue`s included, comes back through here,
+        // so a recorded result always reaches the page that is running.
+        post_page_status(
+            &mut health,
+            hot_token.as_deref(),
+            running_surface,
+            proxy.as_ref(),
+            opts.port,
+        );
         // While a dev child runs, whatever its surface, the loop wakes on a
         // bounded poll, and every wake first reaps a child that exited on its
         // own: an interrupted terminal owner ends the watch, any other exit
@@ -1514,9 +1586,10 @@ fn run_inner(
                         // an unrelated future edit.
                         let retry = matches!(refusal, CycleRefusal::Resolve(_));
                         let e = refusal.into_error();
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                            WatchRole::Failure,
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
                         );
                         if retry {
                             schedule_resolve_retry(&evt_tx);
@@ -1532,10 +1605,7 @@ fn run_inner(
                     &mut scope_spec,
                     &resolved.scope,
                 ) {
-                    emit_watch_line(
-                        &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                        WatchRole::Failure,
-                    );
+                    warn_watch(&format!("[ipe dev watch] {e}"));
                 }
                 let settings = watch_emit_settings(
                     &resolved,
@@ -1550,9 +1620,10 @@ fn run_inner(
                     Ok(reach) => cycle_reach = reach,
                     Err(e) => {
                         cycle_reach = None;
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                            WatchRole::Failure,
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
                         );
                         continue;
                     }
@@ -1560,9 +1631,10 @@ fn run_inner(
                 cycle_dep = match watch_runtime_dep(opts, out_target.bundle_role()) {
                     Ok(dep) => dep,
                     Err(e) => {
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                            WatchRole::Failure,
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
                         );
                         continue;
                     }
@@ -1709,17 +1781,12 @@ fn run_inner(
                             screen.palette(),
                         );
                         emit_watch_screen(screen.guttered(&frame));
+                        health.fail(&msg);
                         emit(
                             opts,
                             &mut health,
                             WatchEvent::CompileFailed { generation: g },
                         );
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_status(app_port, tok, false, &first_error_line(&msg));
-                        }
                         // A red compile is terminal for this cycle (no cargo,
                         // no restart) — report the partial breakdown here.
                         timings.report(g);
@@ -1866,13 +1933,6 @@ fn run_inner(
                                                             + hot.wirings.len(),
                                                     },
                                                 );
-                                                if let Some(app_port) = app_status_port(
-                                                    running_surface,
-                                                    proxy.as_ref(),
-                                                    opts.port,
-                                                ) {
-                                                    post_watch_status(app_port, tok, true, "");
-                                                }
                                                 timings.report(g);
                                                 continue;
                                             }
@@ -1921,13 +1981,13 @@ fn run_inner(
                         ) {
                             Ok(dir) => dir,
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
+                                report_build_failure(
+                                    &mut health,
+                                    &format!(
                                         "[ipe dev watch] failed to write emitted project: {e}"
-                                    )),
-                                    WatchRole::Failure,
+                                    ),
+                                    &format!("failed to write emitted project: {e}"),
                                 );
-                                health.mark_red();
                                 continue;
                             }
                         };
@@ -1936,13 +1996,13 @@ fn run_inner(
                         let marked = match crate_dir.dev_marked() {
                             Ok(marked) => marked,
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
+                                report_build_failure(
+                                    &mut health,
+                                    &format!(
                                         "[ipe dev watch] failed to write emitted project: {e}"
-                                    )),
-                                    WatchRole::Failure,
+                                    ),
+                                    &format!("failed to write emitted project: {e}"),
                                 );
-                                health.mark_red();
                                 continue;
                             }
                         };
@@ -1955,16 +2015,10 @@ fn run_inner(
                         }
                         pending_surface =
                             Some(ChildSurface::of(shape, emitted_binds_http(&emitted)));
-                        // A cargo rebuild is a multi-second silent window — tell
-                        // the running app to raise its "Recompiling app" banner so
-                        // the browser is never left guessing. Only meaningful when
-                        // an app is already up (a rebuild, not the first build).
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_recompiling(app_port, tok);
-                        }
+                        // A cargo rebuild is a multi-second silent window: the
+                        // running app raises its "Recompiling app" banner so the
+                        // browser is never left guessing.
+                        health.recompiling();
                         // The session's directory is resolved once and claimed
                         // before every build; one whose claim fails is resolved
                         // afresh on the next generation.
@@ -1982,11 +2036,10 @@ fn run_inner(
                         match claimed {
                             Ok(resolved) => session_target = Some(resolved),
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
-                                        "[ipe dev watch] cannot start cargo build:\n{e}"
-                                    )),
-                                    WatchRole::Failure,
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] cannot start cargo build:\n{e}"),
+                                    &format!("cannot start cargo build: {e}"),
                                 );
                                 emit(opts, &mut health, WatchEvent::CargoFailed { generation });
                                 continue;
@@ -2028,13 +2081,11 @@ fn run_inner(
                                 building = Some(crate_dir.into_dir());
                             }
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
-                                        "[ipe dev watch] cannot start cargo build: {e}"
-                                    )),
-                                    WatchRole::Failure,
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] cannot start cargo build: {e}"),
+                                    &format!("cannot start cargo build: {e}"),
                                 );
-                                health.mark_red();
                             }
                         }
                     }
@@ -2057,20 +2108,15 @@ fn run_inner(
                     }
                     CargoOutcome::Red(red) => {
                         let msg = red.to_string();
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!(
+                        report_build_failure(
+                            &mut health,
+                            &format!(
                                 "[ipe dev watch] cargo build failed ({}):\n{msg}",
                                 failure_fallback(&mut supervisor).text()
-                            )),
-                            WatchRole::Failure,
+                            ),
+                            &msg,
                         );
                         emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_status(app_port, tok, false, &first_error_line(&msg));
-                        }
                         // A red cargo build is terminal (no restart) — report
                         // the partial breakdown here.
                         timings.report(g);
@@ -2079,11 +2125,10 @@ fn run_inner(
                         let built = match prove_green_crate(building.take(), &opts.out_dir) {
                             Ok(dir) => dir,
                             Err(reason) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
-                                        "[ipe dev watch] refusing the build: {reason}"
-                                    )),
-                                    WatchRole::Failure,
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] refusing the build: {reason}"),
+                                    &format!("refusing the build: {reason}"),
                                 );
                                 emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
                                 timings.report(g);
@@ -2100,11 +2145,10 @@ fn run_inner(
                             match watch_store_path(built.path()) {
                                 Ok(path) => Some(path),
                                 Err(reason) => {
-                                    emit_watch_line(
-                                        &crate::style::TerminalSafe::sanitize(&format!(
-                                            "[ipe dev watch] refusing the build: {reason}"
-                                        )),
-                                        WatchRole::Failure,
+                                    report_build_failure(
+                                        &mut health,
+                                        &format!("[ipe dev watch] refusing the build: {reason}"),
+                                        &format!("refusing the build: {reason}"),
                                     );
                                     emit(
                                         opts,
@@ -2159,35 +2203,22 @@ fn run_inner(
                         // binds a FRESH internal loopback port behind it and is
                         // probed there; without one, the child binds the
                         // user's port itself.
-                        let child_port = if let Some(proxy) = proxy.as_ref() {
+                        let child_port = if proxy.is_some() {
                             match free_loopback_port() {
                                 Ok(p) => p,
                                 Err(e) => {
-                                    emit_watch_line(
-                                        &crate::style::TerminalSafe::sanitize(&format!(
+                                    // The green binary is built, but the cutover
+                                    // needs an internal port: report the failure
+                                    // and retry, so this build is not silently
+                                    // abandoned until an unrelated edit.
+                                    report_build_failure(
+                                        &mut health,
+                                        &format!(
                                             "[ipe dev watch] cannot allocate an internal port for \
-                                                 the blue-green cutover: {e}"
-                                        )),
-                                        WatchRole::Failure,
+                                             the blue-green cutover: {e}"
+                                        ),
+                                        &format!("internal-port allocation failed: {e}"),
                                     );
-                                    // The green binary is already built, but the
-                                    // cutover can't proceed without an internal
-                                    // port. Mirror the resolve-failure recovery:
-                                    // clear the browser "Recompiling" banner (it
-                                    // would otherwise hang forever) and schedule a
-                                    // retry so this build is re-driven rather than
-                                    // silently abandoned until an unrelated edit.
-                                    if let (Some(tok), Some(app_port)) = (
-                                        hot_token.as_deref(),
-                                        app_status_port(running_surface, Some(proxy), opts.port),
-                                    ) {
-                                        post_watch_status(
-                                            app_port,
-                                            tok,
-                                            false,
-                                            &format!("internal-port allocation failed: {e}"),
-                                        );
-                                    }
                                     schedule_resolve_retry(&evt_tx);
                                     continue;
                                 }
@@ -2279,19 +2310,6 @@ fn run_inner(
                         timings.restart = Some(restart_started.elapsed());
                         running_surface = surface_after(&outcome, running_surface, surface);
                         report_restart_outcome(&outcome, opts.quiet);
-                        // Clear any "Recompiling app" banner with a soft-green
-                        // "Updated!" the moment the rebuilt app is serving. Under
-                        // blue-green the client also greets its reconnect with the
-                        // swap toast; this covers the direct-bind path and closes
-                        // the recompiling banner deterministically either way.
-                        if outcome_is_running(&outcome)
-                            && let (Some(tok), Some(app_port)) = (
-                                hot_token.as_deref(),
-                                app_status_port(running_surface, proxy.as_ref(), opts.port),
-                            )
-                        {
-                            post_watch_status(app_port, tok, true, "");
-                        }
                         // Surface the open-URL prominently once the first web
                         // app is up: the address is the one thing the user must
                         // act on, and it would otherwise be buried above the
@@ -2772,7 +2790,10 @@ fn push_appearance_patches(
             "patch": vp.patch,
         })
         .to_string();
-        if !matches!(post_hot_appearance(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-appearance", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2788,49 +2809,11 @@ fn push_appearance_patches(
     true
 }
 
-/// Send one `POST /_ipe/hot-appearance` to loopback `port` over a raw HTTP/1.1
-/// connection, returning `Ok(true)` on a `200 OK` status line. Loopback-only and
-/// dev-only, so a minimal blocking request (no client crate, no keep-alive) is
-/// sufficient; a short connect/read timeout keeps a dead app from stalling the
-/// watch loop.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_appearance(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-appearance HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    // Read only the status line's worth; the body is empty (`OK`) either way.
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
-}
-
 /// Send one [`ControlFrame`] to the child's loopback control socket, presenting
 /// the session token, and read back the child's reply frame.
 ///
 /// The parent end of the tui/cli/worker control transport, mirroring
-/// `post_hot_appearance`: a minimal blocking exchange over a raw std socket
+/// `post_dev_endpoint`: a minimal blocking exchange over a raw std socket
 /// (loopback-only, dev-only), with a short connect/read timeout so a dead app
 /// cannot stall the watch loop. The wire is the runtime's ONE definition
 /// (`ipe_runtime_rust::control`) — the token is presented as its own
@@ -2964,7 +2947,10 @@ fn push_transition_patches(
             "new_json": tp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_transition(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-transition", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2980,41 +2966,6 @@ fn push_transition_patches(
     true
 }
 
-/// Send one `POST /_ipe/hot-transition` to loopback `port`, returning `Ok(true)`
-/// on a `200 OK` status line. Same minimal blocking-request shape and timeouts
-/// as [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_transition(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-transition HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
-}
-
 fn push_msg_set_patches(
     port: u16,
     token: &str,
@@ -3027,7 +2978,10 @@ fn push_msg_set_patches(
             "candidate_json": mp.candidate_json,
         })
         .to_string();
-        if !matches!(post_hot_msg(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-msg", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -3060,7 +3014,10 @@ fn push_sub_patches(
             "new_json": sp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_subs(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-subs", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -3076,76 +3033,6 @@ fn push_sub_patches(
     true
 }
 
-/// Send one `POST /_ipe/hot-msg` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_transition`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_msg(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-msg HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
-}
-
-/// Send one `POST /_ipe/hot-subs` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_transition`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_subs(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-subs HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
-}
-
 fn push_init_patches(
     port: u16,
     token: &str,
@@ -3158,7 +3045,10 @@ fn push_init_patches(
             "new_json": ip.new_json,
         })
         .to_string();
-        if !matches!(post_hot_init(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-init", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -3172,41 +3062,6 @@ fn push_init_patches(
         }
     }
     true
-}
-
-/// Send one `POST /_ipe/hot-init` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_init(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-init HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 /// POST every edited `update` arm's Cmd-wiring patch to the running app's
@@ -3227,7 +3082,10 @@ fn push_wiring_patches(
             "new_json": wp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_wiring(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-wiring", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -3241,41 +3099,6 @@ fn push_wiring_patches(
         }
     }
     true
-}
-
-/// Send one `POST /_ipe/hot-wiring` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_wiring(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-wiring HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 /// The dev child's launch `Command`: `exe_path` with `env` applied and `stdin` wired.
@@ -3450,10 +3273,6 @@ fn app_status_port(
     })
 }
 
-fn post_watch_status(port: u16, token: &str, ok: bool, error: &str) {
-    let _ = post_to_watch_status(port, token, &watch_status_body(ok, error));
-}
-
 /// Serialise the `{ok, error}` watch-status body. `serde_json` escapes every
 /// control char below 0x20 as `\u00XX`, so a compiler excerpt carrying carriage
 /// returns or ANSI escapes still yields RFC 8259-valid JSON the server can
@@ -3468,25 +3287,47 @@ fn watch_status_body(ok: bool, error: &str) -> String {
     value.to_string()
 }
 
-/// Tell the running app a rebuild has started, so it shows a soft-yellow
-/// "Recompiling app" banner during the otherwise-silent cargo build (the ok /
-/// error result follows when the build settles). Best-effort, like every other
-/// dev-endpoint POST.
-fn post_watch_recompiling(port: u16, token: &str) {
-    let _ = post_to_watch_status(port, token, r#"{"ok":false,"phase":"recompiling"}"#);
+/// Tell the running page the result it is owed, if a page is running.
+///
+/// The result stays owed while no page runs. The POST is best-effort: an app
+/// that does not mount the endpoint, or stops mid-request, is not an error.
+fn post_page_status(
+    health: &mut BuildHealth,
+    token: Option<&str>,
+    running: Option<ChildSurface>,
+    proxy: Option<&ipe_watch::DevProxy>,
+    port: u16,
+) {
+    let (Some(token), Some(app_port)) = (token, app_status_port(running, proxy, port)) else {
+        return;
+    };
+    if let Some(status) = health.page.take() {
+        let _ = post_dev_endpoint(app_port, "/_ipe/watch/status", token, &status.body());
+    }
 }
 
-/// Send one raw HTTP/1.1 POST to `/_ipe/watch/status`. Returns `Ok(())` when
-/// the server replied (any status); any I/O failure is silently discarded by
-/// the caller. Mirrors the structure of `post_hot_appearance`.
-fn post_to_watch_status(port: u16, token: &str, body: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// The start of the reply that accepts a dev-endpoint POST.
+const DEV_REPLY_OK: &[u8; 12] = b"HTTP/1.1 200";
+
+/// Send one `POST path` to loopback `port` with the session token; `Ok(true)`
+/// on a `200` status line.
+///
+/// Every dev endpoint is posted to here. The connection stays open until the
+/// reply's status line arrives, because the app's server drops a request whose
+/// client has closed. The read is bounded in bytes and each call in time, so a
+/// dead app does not stall the watch loop.
+///
+/// # Errors
+/// An I/O error if the connection cannot be made or the reply does not arrive.
+fn post_dev_endpoint(port: u16, path: &str, token: &str, body: &str) -> std::io::Result<bool> {
+    use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
     let req = format!(
-        "POST /_ipe/watch/status HTTP/1.1\r\n\
+        "POST {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          X-Ipe-Hot-Token: {token}\r\n\
          Content-Type: application/json\r\n\
@@ -3496,7 +3337,9 @@ fn post_to_watch_status(port: u16, token: &str, body: &str) -> std::io::Result<(
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
-    Ok(())
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head)?;
+    Ok(head == *DEV_REPLY_OK)
 }
 
 /// The `memory`-store warning: called once, at watch startup, so it is
@@ -4068,8 +3911,8 @@ mod tests {
         watch_status_body, watch_store_path,
     };
     use super::{
-        BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, outcome_is_running,
-        restart_outcome_kind, watch_line_in,
+        BuildHealth, PageStatus, RestartOutcomeKind, WatchEvent, hot_swap_line, outcome_is_running,
+        post_dev_endpoint, restart_outcome_kind, watch_line_in,
     };
     #[cfg(unix)]
     use super::{
@@ -5422,6 +5265,101 @@ mod tests {
         assert!(parsed.get("error").is_none());
     }
 
+    /// The app's server drops a request whose client has closed, so the sender
+    /// keeps the connection open until the reply's status line arrives.
+    #[test]
+    fn a_dev_post_keeps_the_connection_open_until_the_reply() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind an ephemeral loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept the sender");
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    stream.read_exact(&mut byte).expect("read the request");
+                    request.extend_from_slice(&byte);
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .expect("set the read timeout");
+                let waiting = stream.read(&mut byte).map_err(|e| e.kind());
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .expect("write the reply");
+                waiting
+            })
+            .expect("spawn test thread");
+
+        let accepted = post_dev_endpoint(port, "/_ipe/watch/status", "session-secret", "{}");
+        let waiting = server.join().expect("server thread joins");
+        assert!(
+            matches!(
+                waiting,
+                Err(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            ),
+            "the sender closed before the reply: {waiting:?}"
+        );
+        assert!(matches!(accepted, Ok(true)), "{accepted:?}");
+    }
+
+    /// Every red event leaves the page a red status, with the reason the
+    /// failing site recorded when it recorded one.
+    #[test]
+    fn a_red_event_leaves_the_page_a_red_status() {
+        let restarted = |outcome| WatchEvent::Restarted {
+            generation: 1,
+            outcome,
+        };
+        for event in [
+            WatchEvent::CompileFailed { generation: 1 },
+            WatchEvent::CargoFailed { generation: 1 },
+            restarted(RestartOutcomeKind::RespawnedLastGood),
+            restarted(RestartOutcomeKind::NothingRunning),
+        ] {
+            let mut health = BuildHealth::default();
+            health.recompiling();
+            health.observe(&event);
+            assert!(
+                matches!(health.page, Some(PageStatus::Red(_))),
+                "{health:?}"
+            );
+        }
+        let mut health = BuildHealth::default();
+        health.fail("\nTYPE MISMATCH\ndetail");
+        health.observe(&WatchEvent::CompileFailed { generation: 1 });
+        assert_eq!(
+            health.page,
+            Some(PageStatus::Red("TYPE MISMATCH".to_owned()))
+        );
+        health.observe(&restarted(RestartOutcomeKind::Restarted));
+        assert_eq!(health.page, Some(PageStatus::Green));
+    }
+
+    /// The loop prints no failure of its own: each one goes through the
+    /// reporter that also leaves it for the page, and the loop posts what the
+    /// page is owed.
+    #[test]
+    fn the_watch_loop_reports_failures_through_the_page_status() {
+        let source = include_str!("watch.rs");
+        let body = source
+            .split_once("    let mut ended: Result<(), CliError> = Ok(());\n    loop {\n")
+            .and_then(|(_, rest)| rest.split_once("\n    drop(watcher);\n"))
+            .map_or("", |(body, _)| body);
+        assert!(
+            body.contains("post_page_status("),
+            "the loop posts the page status"
+        );
+        assert!(
+            !body.contains("WatchRole::Failure"),
+            "a loop failure goes through `report_build_failure`"
+        );
+    }
+
     /// The parent sender presents its token as a length-delimited record ahead of
     /// the `encode_frame` body, then reads back one reply frame. Stand up a std
     /// loopback listener that reflects the child's accept-loop contract (token
@@ -6179,7 +6117,7 @@ mod tests {
             generation: 5,
             views: 1,
         }));
-        health.mark_red();
+        health.fail("boom");
         assert!(health.observe(&restarted(RestartOutcomeKind::UnchangedBinary)));
     }
 
@@ -6195,7 +6133,7 @@ mod tests {
         };
         assert_eq!(restart_outcome_kind(&exited), RestartOutcomeKind::Exited);
         let mut health = BuildHealth::default();
-        health.mark_red();
+        health.fail("boom");
         assert!(health.observe(&WatchEvent::Restarted {
             generation: 1,
             outcome: RestartOutcomeKind::Exited,

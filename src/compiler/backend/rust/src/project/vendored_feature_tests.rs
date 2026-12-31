@@ -4,8 +4,9 @@
 //! false, with only an `unexpected_cfgs` warning, so a gate naming a feature the
 //! vendored `Cargo.toml` never declares compiles its code out of every vendored
 //! build without a word. The scan lexes each vendored source (the runtime tree
-//! the driver copies into `src/ipe_runtime/`, the trimmed `ipe_runtime/mod.rs`
-//! and stub `config.rs` templates, and the `RUNTIME_MOD_RS_*` appends) and
+//! the driver copies into `src/ipe_runtime/`, the trimmed native and wasm
+//! `ipe_runtime/mod.rs` texts, the stub `config.rs` template, and the
+//! `RUNTIME_MOD_RS_*` appends) and
 //! refuses any feature name the BASE vendored manifest leaves undeclared. The
 //! augmenters never declare a name, only promote or upgrade one the base
 //! declares inert, so the base table is the declared set of every augmenter
@@ -19,12 +20,13 @@
 
 use super::{
     CARGO_DEP_TOML, CARGO_TOML, CARGO_WASM_DEP_TOML, GOLDEN as MAIN_RS, RUNTIME_CONFIG_RS,
-    RUNTIME_MOD_RS, WASM_CARGO_TOML, async_runtime_cargo_toml, compression_cargo_toml,
-    config_cargo_toml, crypto_cargo_toml, crypto_core_heavy_cargo_toml, csv_cargo_toml,
-    db_cargo_toml, dev_posture_cargo_toml, email_cargo_toml, http_client_cargo_toml,
-    jwt_cargo_toml, locale_cargo_toml, promote_declared_feature, secret_cargo_toml,
-    server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for,
-    wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml, webview_cargo_toml,
+    RUNTIME_CRATE_ROOT_ATTRS, RUNTIME_MOD_RS, WASM_CARGO_TOML, WASM_RUNTIME_MOD_RS,
+    async_runtime_cargo_toml, compression_cargo_toml, config_cargo_toml, crypto_cargo_toml,
+    crypto_core_heavy_cargo_toml, csv_cargo_toml, db_cargo_toml, dev_posture_cargo_toml,
+    email_cargo_toml, http_client_cargo_toml, jwt_cargo_toml, locale_cargo_toml,
+    promote_declared_feature, secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml,
+    vendored_tokio_for, wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml,
+    webview_cargo_toml,
 };
 use crate::crate_specs::tokio_base_features;
 use crate::runtime_features::{RuntimeFeature, RuntimeFeatureSet};
@@ -168,8 +170,11 @@ fn vendored_declared() -> BTreeSet<String> {
     declared_features(CARGO_TOML)
 }
 
-/// The vendored runtime tree, the `mod.rs` template and every append name only
-/// declared features; the exclusion list carries no stale entry.
+/// The vendored runtime tree, the native and wasm `mod.rs` texts and every
+/// append name only declared features; the exclusion list carries no stale
+/// entry. The vendored wasm manifest knows exactly this declared set
+/// (`wasm_vendored_manifest_knows_exactly_the_vendored_universe`), so the scan
+/// covers both (manifest, module set) pairs.
 #[test]
 fn vendored_cfg_features_are_declared() {
     let declared = vendored_declared();
@@ -199,6 +204,7 @@ fn vendored_cfg_features_are_declared() {
     }
     for (template, text) in [
         ("templates/ipe_runtime/mod.rs", RUNTIME_MOD_RS),
+        ("project.rs WASM_RUNTIME_MOD_RS", WASM_RUNTIME_MOD_RS),
         ("templates/ipe_runtime/config.rs", RUNTIME_CONFIG_RS),
     ] {
         for (line, name) in cfg_features(text) {
@@ -669,6 +675,83 @@ fn default_features(manifest: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Words that name how the compiler builds a manifest, not what the manifest
+/// does for the project that owns it.
+const COMPILER_JARGON: &[&str] = &[
+    "_cargo_toml",
+    "::",
+    "augment",
+    "anchor",
+    "vendored",
+    "surgery",
+    "escape hatch",
+    "golden",
+    "emit",
+    "load-bearing",
+];
+
+/// The comment lines of `manifest` that speak compiler internals: a jargon
+/// word, or a `#` followed by a digit (a ticket number).
+fn internal_comments(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .filter(|comment| {
+            let lower = comment.to_lowercase();
+            COMPILER_JARGON.iter().any(|word| lower.contains(word))
+                || lower.match_indices('#').any(|(at, _)| {
+                    lower
+                        .get(at + 1..)
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A native vendored manifest is the project's own once ejected, so its
+/// comments, on the base and after every augmenter in emit order, speak to its
+/// owner and name no compiler internal.
+#[test]
+fn owner_manifest_comments_name_no_compiler_internals() {
+    let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())
+        .expect("async base must build");
+    let mut manifests = vec![("base".to_owned(), CARGO_TOML.to_owned())];
+    let mut composed = async_base.clone();
+    for (name, augment) in AUGMENTERS {
+        manifests.push((
+            (*name).to_owned(),
+            augment(&async_base).expect("augments the async base"),
+        ));
+        composed = augment(&composed).expect("augments the composed manifest");
+    }
+    manifests.push(("composed".to_owned(), composed));
+    let drift: Vec<String> = manifests
+        .iter()
+        .flat_map(|(name, manifest)| {
+            internal_comments(manifest)
+                .into_iter()
+                .map(move |comment| format!("{name}: #{comment}"))
+        })
+        .collect();
+    assert!(
+        drift.is_empty(),
+        "an ejected manifest's comments must speak to its owner, not about the compiler:\n{}",
+        drift.join("\n")
+    );
+}
+
+/// A comment naming an augmenter, an anchor, or a ticket is refused, and a
+/// plain comment or a TOML value holding the words is not.
+#[test]
+fn internal_manifest_comment_is_refused() {
+    let planted = format!("{CARGO_TOML}# Rewritten by `webview_cargo_toml`.\n");
+    assert_eq!(internal_comments(&planted).len(), 1, "{planted}");
+    assert_eq!(internal_comments("# keep this line (see #3958)\n").len(), 1);
+    assert_eq!(internal_comments("  # an ANCHOR line\n").len(), 1);
+    assert!(internal_comments("# The page renderer.\nx = \"vendored::emit\"\n").is_empty());
+}
+
 /// No augmenter declares a feature, alone or composed in emit order, and every
 /// name an augmented `default` lists is declared.
 ///
@@ -789,8 +872,8 @@ fn base_manifest_declares_gates_inert() {
     }
     assert_eq!(default_features(CARGO_TOML), ["json"]);
     assert!(
-        check_cfg_names(CARGO_TOML).contains("ipe_asan"),
-        "templates/Cargo.toml must declare the `ipe_asan` check-cfg"
+        check_cfg_names(CARGO_TOML).is_empty(),
+        "templates/Cargo.toml declares no custom cfg: the vendored build script does"
     );
     let jwt = jwt_cargo_toml(CARGO_TOML).expect("jwt manifest must build");
     assert!(
@@ -956,8 +1039,9 @@ fn undeclared_custom_cfgs(
         .collect()
 }
 
-/// Every custom cfg name a vendored source tests is in the vendored manifests'
-/// `check-cfg` list, and that list is the runtime build script's.
+/// Every custom cfg name a vendored source tests is declared by the runtime
+/// build script a vendored emit carries, and no vendored manifest declares a
+/// custom cfg beside it.
 #[test]
 fn vendored_custom_cfgs_are_declared() {
     let from_build = runtime_build_check_cfg_names();
@@ -975,13 +1059,14 @@ fn vendored_custom_cfgs_are_declared() {
     .into_iter()
     .chain(rendered_wasm)
     {
-        assert_eq!(
-            check_cfg_names(&manifest),
-            from_build,
-            "{name}: the check-cfg list must equal the runtime build script's"
+        assert!(
+            check_cfg_names(&manifest).is_empty(),
+            "{name}: the vendored build script is the one custom-cfg declarer, \
+             yet the manifest declares {:?}",
+            check_cfg_names(&manifest)
         );
     }
-    let declared = check_cfg_names(CARGO_TOML);
+    let declared = from_build;
     let root = runtime_src();
     let mut drift = Vec::new();
     let mut custom = 0usize;
@@ -1017,10 +1102,43 @@ fn vendored_custom_cfgs_are_declared() {
     );
     assert!(
         drift.is_empty(),
-        "vendored sources test cfg names the vendored manifests never declare; add \
-         each to the runtime build script's check-cfg and to the vendored \
-         manifests' `[lints.rust]` check-cfg list:\n{}",
+        "vendored sources test cfg names the vendored build script never declares; \
+         add each to the runtime build script's check-cfg:\n{}",
         drift.join("\n")
+    );
+}
+
+/// The crate-root attributes a vendored emit places in `src/main.rs` are
+/// exactly the runtime `mod.rs` inner `cfg_attr` lines whose predicate names a
+/// cfg the runtime build script declares.
+#[test]
+fn vendored_crate_root_attrs_are_the_runtime_root_cfg_attrs() {
+    let from_build = runtime_build_check_cfg_names();
+    let path = runtime_src().join("mod.rs");
+    let mod_rs = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+        .expect("the runtime crate root reads");
+    let runtime: BTreeSet<&str> = mod_rs
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.strip_prefix("#![cfg_attr(")
+                .and_then(|rest| rest.split_once(','))
+                .is_some_and(|(predicate, _)| {
+                    predicate
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|word| from_build.contains(word))
+                })
+        })
+        .collect();
+    assert!(
+        !runtime.is_empty(),
+        "precondition: the runtime crate root consumes a build-script cfg"
+    );
+    let vendored: BTreeSet<&str> = RUNTIME_CRATE_ROOT_ATTRS.iter().copied().collect();
+    assert_eq!(
+        vendored, runtime,
+        "RUNTIME_CRATE_ROOT_ATTRS must equal the runtime crate root's build-script-cfg attributes"
     );
 }
 
@@ -1420,25 +1538,81 @@ fn feature_closure<'a>(
     edges: &BTreeMap<String, Vec<String>>,
     seeds: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    let mut on = BTreeSet::new();
+    closure(edges, seeds, &[]).features
+}
+
+/// What a feature selection turns on: features and optional dependencies.
+struct Closure {
+    features: BTreeSet<String>,
+    deps: BTreeSet<String>,
+}
+
+/// The features and dependencies `seeds` enable under `edges`, closed over
+/// the table; a feature named in `leaves` is on but its own edges are not
+/// followed.
+///
+/// `dep:name` enables the dependency `name`; a bare name the table does not
+/// declare is the implicit feature of the optional dependency `name`, so it
+/// enables that dependency; `name/feature` enables `name` (dependency and, when
+/// declared, feature) and `name?/feature` enables nothing of its own.
+fn closure<'a>(
+    edges: &BTreeMap<String, Vec<String>>,
+    seeds: impl IntoIterator<Item = &'a str>,
+    leaves: &[&str],
+) -> Closure {
+    let mut features = BTreeSet::new();
+    let mut deps = BTreeSet::new();
     let mut todo: Vec<String> = seeds.into_iter().map(str::to_owned).collect();
     while let Some(name) = todo.pop() {
-        if !on.insert(name.clone()) {
+        if !features.insert(name.clone()) {
+            continue;
+        }
+        if !edges.contains_key(&name) {
+            deps.insert(name.clone());
+        }
+        if leaves.contains(&name.as_str()) {
             continue;
         }
         for entry in edges.get(&name).into_iter().flatten() {
-            if entry.starts_with("dep:") {
+            if let Some(dep) = entry.strip_prefix("dep:") {
+                deps.insert(dep.to_owned());
                 continue;
             }
             let enabled = match entry.split_once('/') {
                 Some((dep, _)) if dep.ends_with('?') => continue,
-                Some((dep, _)) => dep,
+                Some((dep, _)) => {
+                    deps.insert(dep.to_owned());
+                    dep
+                }
                 None => entry.as_str(),
             };
             todo.push(enabled.to_owned());
         }
     }
-    on
+    Closure { features, deps }
+}
+
+/// The optional dependencies a manifest declares, in `[dependencies]` and in
+/// every `[target.*.dependencies]` table.
+fn optional_deps(manifest: &str) -> Result<BTreeSet<String>, String> {
+    let table = manifest
+        .parse::<toml::Table>()
+        .map_err(|e| format!("the manifest parses: {e}"))?;
+    let targets = table
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values())
+        .filter_map(|target| target.get("dependencies"));
+    Ok(table
+        .get("dependencies")
+        .into_iter()
+        .chain(targets)
+        .filter_map(toml::Value::as_table)
+        .flat_map(|deps| deps.iter())
+        .filter(|(_, spec)| spec.get("optional").and_then(toml::Value::as_bool) == Some(true))
+        .map(|(name, _)| name.clone())
+        .collect())
 }
 
 /// Every feature name a vendored source gates on.
@@ -1468,7 +1642,10 @@ fn vendored_gated_features() -> BTreeSet<String> {
 /// Reports each feature a vendored source gates on that the runtime
 /// selection enables and the augmented default leaves off (unless `exempt`
 /// names it), and each feature the augmenter switches on that the runtime
-/// selection does not.
+/// selection does not. The same holds for the optional dependencies the
+/// vendored manifest declares: each one the runtime selection turns on (other
+/// than through an exempt feature) is on in the vendored build, and each one
+/// the augmenter turns on the runtime selection turns on.
 fn mirror_drift(
     feature: &str,
     runtime: &str,
@@ -1486,6 +1663,23 @@ fn mirror_drift(
         base_default.iter().map(String::as_str),
     );
     let after = feature_closure(&vendored_edges, vendored_default.iter().map(String::as_str));
+    let runtime_edges = feature_edges(runtime)?;
+    let exempt_names: Vec<&str> = exempt.iter().map(|(name, _)| *name).collect();
+    let runtime_deps = closure(&runtime_edges, [feature], &exempt_names).deps;
+    let runtime_all_deps = closure(&runtime_edges, [feature], &[]).deps;
+    let before_deps = closure(
+        &feature_edges(base)?,
+        base_default.iter().map(String::as_str),
+        &[],
+    )
+    .deps;
+    let after_deps = closure(
+        &vendored_edges,
+        vendored_default.iter().map(String::as_str),
+        &[],
+    )
+    .deps;
+    let optional = optional_deps(vendored)?;
     let mut drift = Vec::new();
     for name in runtime_on.intersection(gated) {
         if !after.contains(name) && !exempt.iter().any(|(e, _)| e == name) {
@@ -1504,6 +1698,20 @@ fn mirror_drift(
     for (name, _) in exempt {
         if after.contains(*name) || !runtime_on.contains(*name) {
             drift.push(format!("{feature}: stale exemption {name:?}"));
+        }
+    }
+    for name in runtime_deps.intersection(&optional) {
+        if !after_deps.contains(name) {
+            drift.push(format!(
+                "{feature}: the runtime turns on dependency {name:?}, the vendored build leaves it off"
+            ));
+        }
+    }
+    for name in after_deps.difference(&before_deps) {
+        if optional.contains(name) && !runtime_all_deps.contains(name) {
+            drift.push(format!(
+                "{feature}: the vendored build turns on dependency {name:?}, the runtime does not"
+            ));
         }
     }
     Ok(drift)
@@ -1573,6 +1781,52 @@ fn feature_edge_drift_is_refused() {
         "a stale exemption is drift"
     );
 
+    let with_dep = format!(
+        "{}\n[dependencies]\nx = {{ version = \"1\", optional = true }}\n\
+         y = {{ version = \"1\", optional = true }}\n",
+        mirrored.replacen("a = [\"b\", \"t\"]", "a = [\"b\", \"t\", \"dep:x\"]", 1)
+    );
+    assert_eq!(check(&with_dep, &[]), Vec::<String>::new(), "{with_dep}");
+    let dropped_dep = with_dep.replacen(", \"dep:x\"]", "]", 1);
+    assert_eq!(
+        check(&dropped_dep, &[]),
+        ["a: the runtime turns on dependency \"x\", the vendored build leaves it off"],
+        "a dropped `dep:` edge is drift"
+    );
+    let added_dep = with_dep.replacen("\"dep:x\"]", "\"dep:x\", \"dep:y\"]", 1);
+    assert_eq!(
+        check(&added_dep, &[]),
+        ["a: the vendored build turns on dependency \"y\", the runtime does not"],
+        "an added `dep:` edge is drift"
+    );
+    let target_dep = format!(
+        "{mirrored}\n[target.'cfg(unix)'.dependencies]\nx = {{ version = \"1\", optional = true }}\n"
+    );
+    assert_eq!(
+        check(&target_dep, &[]).len(),
+        1,
+        "a target-table optional dependency the runtime turns on is mirrored too"
+    );
+    let via_exempt = closure(
+        &feature_edges("[features]\na = [\"e\"]\ne = [\"dep:z\", \"w\"]\n").expect("parses"),
+        ["a"],
+        &["e"],
+    );
+    assert!(
+        via_exempt.features.contains("e") && via_exempt.deps.is_empty(),
+        "an exempt feature's own dependency edges are not followed"
+    );
+    let implicit = closure(
+        &feature_edges("[features]\na = [\"w\", \"v/f\", \"u?/f\"]\n").expect("parses"),
+        ["a"],
+        &[],
+    );
+    assert_eq!(
+        implicit.deps,
+        BTreeSet::from(["v", "w"].map(str::to_owned)),
+        "a bare undeclared name and `v/f` turn on their dependency; `u?/f` does not"
+    );
+
     let vendored = webview_cargo_toml(CARGO_TOML).expect("the webview manifest builds");
     let lines: Vec<&str> = vendored.lines().collect();
     assert!(
@@ -1638,7 +1892,7 @@ fn wasm_vendored_manifests() -> Vec<(String, crate::BuildIntent, String)> {
             let mut ctx = crate::EmitCtx::build(&interner, &program, settings)
                 .expect("a bare wasm emit context builds");
             ctx.uses_env_public = env_public;
-            let project = super::assemble_project_files(&ctx, Vec::new())
+            let project = super::assemble_project_files(&ctx, super::bare_crate_root())
                 .expect("a bare vendored wasm emit assembles");
             manifests.push((
                 format!("{intent:?}, Env.public {env_public}"),
@@ -1852,8 +2106,7 @@ fn wasm_vendored_on_set_is_the_runtime_wasm_closure() {
 #[test]
 fn wasm_vendored_render_refuses_an_undeclared_projection() {
     const WHERE: &str = "ipe_backend_rust::project::wasm_vendored_cargo_toml";
-    const CHECK_CFG_ANCHOR: &str =
-        r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+    const CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn", check-cfg = [] }"#;
     let wasm: RuntimeFeatureSet = std::iter::once(RuntimeFeature::WasmClient).collect();
     let refused = |result: &DResult<String>| matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == WHERE);
     let rendered = wasm_vendored_cargo_toml(WASM_CARGO_TOML, CARGO_TOML, &wasm);

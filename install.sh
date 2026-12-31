@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/ipe-lang/compiler/main/install.sh -o ipe-install.sh && sh ipe-install.sh
 #
-# Overrides:  IPE_VERSION=v0.1.0  IPE_INSTALL_DIR=$HOME/.local/bin  sh install.sh
+# Overrides:  IPE_VERSION=ipe-v0.1.0  IPE_INSTALL_DIR=$HOME/.local/bin  sh install.sh
 set -eu
 
 # The whole installer is one group with stdout on /dev/null: it talks only
@@ -1334,7 +1334,7 @@ if [ -n "${IPE_VERSION:-}" ]; then
 else
   stage_start 'Resolving the latest release…'
   gh_latest_release \
-    || die 'Could not resolve the latest release from GitHub (set IPE_VERSION=vX.Y.Z).'
+    || die 'Could not resolve the latest release from GitHub, which limits anonymous requests per address. Retry later, or set IPE_VERSION=ipe-vX.Y.Z to a release listed at %s.' "https://github.com/$REPO/releases"
   require_release_tag "$tag"
   stage_ok 'Found %s.' "$tag"
 fi
@@ -1386,9 +1386,9 @@ else
 fi
 
 # ── Minimum Rust version (for building from source) ─────────────────
-# Kept in sync with the workspace Cargo.toml: edition = "2024" requires
-# Rust >= 1.85 (stable since 2025-02-20).
-MIN_CARGO_VERSION="1.85.0"
+# The toolchain rust-toolchain.toml pins; tests/toolchain_floor.rs holds
+# this value and install.bat's equal to it.
+MIN_CARGO_VERSION="1.98.1"
 
 # version_gte MAJ MIN PATCH MAJ MIN PATCH — true when A >= B.
 version_gte() {
@@ -1581,12 +1581,16 @@ fi
 # ── Extract + install ────────────────────────────────────────────────────────
 stage_start 'Installing to %s…' "$INSTALL_DIR"
 if [ "$ext" = zip ]; then
-  # `unzip` isn't guaranteed (e.g. Git Bash on Windows); bsdtar (`tar`) reads
-  # zips on Windows and macOS, so fall back to it.
+  # Only Windows ships a zip. Without `unzip`, the `tar` to run is the bsdtar in
+  # the Windows system directory: Git Bash's own `tar` is GNU tar, which reads
+  # no zip.
   if command -v unzip >/dev/null 2>&1; then
     unzip -q "$pkg" -d "$tmp" || die 'Could not unzip the download.'
   else
-    tar -xf "$pkg" -C "$tmp" || die 'Could not extract the download.'
+    _zip_sys="$(cygpath -S)" || die 'Could not extract the download: install unzip, then run the installer again.'
+    ( PATH="$_zip_sys:$PATH"
+      tar -xf "$(cygpath -w "$pkg")" -C "$(cygpath -w "$tmp")" ) \
+      || die 'Could not extract the download: install unzip, then run the installer again.'
   fi
 else
   tar xzf "$pkg" -C "$tmp" || die 'Could not extract the download.'

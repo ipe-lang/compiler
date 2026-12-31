@@ -47,8 +47,6 @@ const INVENTORY: &[(&str, usize, usize)] = &[
     // Golden tests asserting rendered HTML.
     ("src/ipe-cli/tests/g_stdui/golden_html_attrs.rs", 0, 2),
     ("src/ipe-cli/tests/g_stdui/golden_html_render_raw.rs", 0, 1),
-    // Tests of the docs site generator's escaped headings.
-    ("src/ipe-docs/src/bin/gen_site.rs", 0, 1),
     // The compiler-side owner (`ipe_docs::html::escape`).
     ("src/ipe-docs/src/html.rs", 1, 0),
     // Tests of the Markdown walker's escaping.

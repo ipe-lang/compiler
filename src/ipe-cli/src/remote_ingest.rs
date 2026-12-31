@@ -543,6 +543,15 @@ pub const SUPPLY_CHAIN_SCAN_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
     wall: LocalWall::of_remote(INDEX_CLONE.wall),
 });
 
+/// The ceilings of a `cargo metadata` that may fetch the graph it resolves.
+///
+/// Its stdout is held to 16 MiB and its run to ten minutes, the wall of
+/// [`INDEX_CLONE`].
+pub const RESOLUTION_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
+    stdout_bytes: ByteBudget::of::<{ 16 * MIB }>(),
+    wall: LocalWall::of_remote(INDEX_CLONE.wall),
+});
+
 /// The ceilings of a `rustc -vV` query.
 ///
 /// Its stdout (a handful of `key: value` lines) is held to 64 KiB and its run
@@ -3794,6 +3803,30 @@ impl IsolatedHostVar {
         Self::GitSslCaPath,
     ];
 
+    /// Whether the variable steers how a child reaches the network.
+    const fn reaches_the_network(self) -> bool {
+        match self {
+            Self::HttpProxy
+            | Self::HttpsProxy
+            | Self::HttpsProxyUpper
+            | Self::AllProxy
+            | Self::AllProxyUpper
+            | Self::NoProxy
+            | Self::NoProxyUpper
+            | Self::SslCertFile
+            | Self::SslCertDir
+            | Self::GitSslCaInfo
+            | Self::GitSslCaPath => true,
+            Self::Path
+            | Self::SystemRoot
+            | Self::SshAuthSock
+            | Self::Lang
+            | Self::LcAll
+            | Self::LcMessages
+            | Self::Language => false,
+        }
+    }
+
     /// The variable's name and its host value, `None` when the host leaves it unset.
     fn read(self) -> (&'static str, Option<std::ffi::OsString>) {
         match self {
@@ -3834,6 +3867,15 @@ fn isolated_host_env() -> Vec<(&'static str, std::ffi::OsString)> {
         .chain([isolated_home_env(home)])
         .filter_map(|(name, value)| value.map(|value| (name, value)))
         .collect()
+}
+
+/// The host's proxy and TLS trust variables, for a gate child that fetches.
+pub fn host_network_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    IsolatedHostVar::ALL
+        .into_iter()
+        .filter(|var| var.reaches_the_network())
+        .map(IsolatedHostVar::read)
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
 }
 
 /// The entry that writes the validated `home` into an isolated git's environment.

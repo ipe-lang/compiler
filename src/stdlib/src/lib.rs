@@ -3704,6 +3704,47 @@ mod tests {
             .collect()
     }
 
+    /// Every repository path under `examples/` that `source` names.
+    fn example_paths(source: &str) -> Vec<&str> {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+        source
+            .split(|c: char| !part(c))
+            .filter(|token| token.starts_with("examples/"))
+            .map(|token| token.trim_end_matches(['.', '/']))
+            .collect()
+    }
+
+    /// Every example a stdlib module points its reader at is in the repository.
+    #[test]
+    fn every_example_path_named_in_the_stdlib_exists() {
+        let stdlib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repository = stdlib.join("..").join("..");
+        let files = ipe_files(&stdlib.join("Ipe"));
+        let named: Vec<(&str, &str)> = files
+            .iter()
+            .flat_map(|(file, source)| {
+                example_paths(source)
+                    .into_iter()
+                    .map(move |path| (file.as_str(), path))
+            })
+            .collect();
+        assert!(!named.is_empty(), "no stdlib module names an example");
+        let missing: Vec<&(&str, &str)> = named
+            .iter()
+            .filter(|(_, path)| !repository.join(path).exists())
+            .collect();
+        assert_eq!(missing, Vec::<&(&str, &str)>::new());
+    }
+
+    /// Path extraction keeps the path and drops the prose around it.
+    #[test]
+    fn example_paths_are_read_out_of_prose() {
+        assert_eq!(
+            example_paths("-- See `examples/a/b-c`, then examples/d.\n-- doc-examples/e"),
+            ["examples/a/b-c", "examples/d"]
+        );
+    }
+
     /// Every `Ipe/**/*.ipe` file is the source of exactly one [`STDLIB`] row: a
     /// file no row registers is a module `ipe doc` and the compiler never see.
     #[test]

@@ -690,25 +690,71 @@ fn admit(
     }
 }
 
-/// Every module of `src/` and `tests/` of the project held at `project`, with its file.
+/// The held `src/` and `tests/` of a project; `None` for an absent or non-directory one.
+pub struct SourceDirs {
+    pub(crate) src: Option<HeldDir>,
+    pub(crate) tests: Option<HeldDir>,
+}
+
+impl SourceDirs {
+    /// Open the source directories of the project held at `project`.
+    ///
+    /// # Errors
+    /// [`CliError::SymlinkInSource`] for a link at either; [`CliError::Io`] on
+    /// another failure.
+    pub(crate) fn open(project: &HeldDir) -> Result<Self, CliError> {
+        let open = |dir: SourceDir| {
+            let name = OsStr::new(dir.name());
+            match project.child(name) {
+                Ok(top) => Ok(top),
+                Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => Ok(None),
+                Err(error) => Err(link_refusal(error, &project.path().join(name))),
+            }
+        };
+        Ok(Self {
+            src: open(SourceDir::Src)?,
+            tests: open(SourceDir::Tests)?,
+        })
+    }
+}
+
+/// The modules a build reads from disk beside its index dependencies.
+pub struct DiskModules {
+    /// The file of each module of `src/` and `tests/`.
+    pub(crate) own: BTreeMap<ModulePath, PathBuf>,
+    /// The package, module and file of each `depPath` library module, in walk order.
+    pub(crate) libraries: Vec<(PackageName, ModulePath, PathBuf)>,
+}
+
+/// Every module of `dirs` and of the `src/` of each of `libraries`, with its file.
 ///
-/// The walk a build reads them with, under the same ceilings and link
-/// refusals; an absent directory holds no module.
+/// The walk a build reads them with, under the same ceilings, link refusals
+/// and library owner checks.
 ///
 /// # Errors
 /// [`CliError::SymlinkInSource`] for a link; every other refusal of the walk.
-pub fn own_modules(project: &HeldDir) -> Result<BTreeMap<ModulePath, PathBuf>, CliError> {
+pub fn disk_modules(
+    dirs: &SourceDirs,
+    libraries: &[DepLibrary],
+) -> Result<DiskModules, CliError> {
     let mut walk = Walk::new(Limits::DEFAULT);
-    for dir in [SourceDir::Src, SourceDir::Tests] {
-        let name = OsStr::new(dir.name());
-        let top = match project.child(name) {
-            Ok(Some(top)) => top,
-            Ok(None) | Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => continue,
-            Err(error) => return Err(link_refusal(error, &project.path().join(name))),
-        };
-        walk.tree(&top, Tree::Own(dir))?;
+    if let Some(src) = &dirs.src {
+        walk.tree(src, Tree::Own(SourceDir::Src))?;
     }
-    Ok(held_paths(&walk.src, &walk.tests))
+    if let Some(tests) = &dirs.tests {
+        walk.tree(tests, Tree::Own(SourceDir::Tests))?;
+    }
+    for library in libraries {
+        walk.tree(library.src(), Tree::Dep(library))?;
+    }
+    Ok(DiskModules {
+        own: held_paths(&walk.src, &walk.tests),
+        libraries: walk
+            .deps
+            .into_iter()
+            .map(|(module, read)| (read.package, module, read.path))
+            .collect(),
+    })
 }
 
 /// The file of each module of `sources` and `tests`; `sources` wins a shared path.
@@ -1678,6 +1724,55 @@ mod tests {
                 DepRefusalKind::DependencyCycle { path }
                     if path.iter().map(PackageName::as_str).collect::<Vec<_>>()
                         == ["t-lib", "v-lib", "t-lib"]
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// A consumer of the chain `c00 -> c01 -> ...` of `count` index packages,
+    /// every tree cached and locked.
+    fn resolved_chain(count: usize) -> ScratchRoot {
+        let mut tree = SourceTree::main(&module_source("Main", &[]))
+            .field("dependencies = [ dep \"c00\" \"^1.0\" ]");
+        for index in 0..count {
+            let edges = if index + 1 < count {
+                format!("dependencies = [ dep \"c{:02}\" \"^1.0\" ]", index + 1)
+            } else {
+                "dependencies = []".to_owned()
+            };
+            let name = format!("c{index:02}");
+            let module = format!("C{index:02}");
+            let entry = format!(".ipe/packages/{name}-1.0.0");
+            tree = tree
+                .file(
+                    &format!("{entry}/package.ipe"),
+                    index_manifest_with(&name, "1.0.0", &module, &edges).as_bytes(),
+                )
+                .file(
+                    &format!("{entry}/src/{module}.ipe"),
+                    module_source(&module, &[]).as_bytes(),
+                );
+        }
+        let scratch = resolve(&tree);
+        let entries: Vec<String> = (0..count)
+            .map(|index| index_lock_entry(&scratch, &format!("c{index:02}"), "1.0.0"))
+            .collect();
+        write_lock(&scratch, &entries);
+        scratch
+    }
+
+    /// A transitive closure of exactly the dependency ceiling is read; one
+    /// package more is refused.
+    #[test]
+    fn the_closure_ceiling_admits_the_last_legal_count_and_refuses_one_more() {
+        let max = dep_library::max_dependencies();
+        let snapshot = read(&resolved_chain(max), Limits::DEFAULT);
+        assert!(snapshot.is_ok(), "{snapshot:?}");
+        let result = read(&resolved_chain(max + 1), Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::ClosureTooLarge { .. }
             )),
             "{result:?}"
         );

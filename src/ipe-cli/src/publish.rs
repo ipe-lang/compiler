@@ -31,7 +31,6 @@
 //! closed with a typed refusal rather than push a commit that would be rejected
 //! at merge (unsigned, or committed under a non-verifiable placeholder).
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -76,12 +75,9 @@ pub enum Refusal {
     /// The package directory is below its repository's root, so the pinned
     /// commit's tree is not the package.
     NotRepositoryRoot { source_root: PathBuf },
-    /// The package directory is a linked worktree or submodule, whose `.git`
-    /// file the tree digest covers and no clone holds.
-    LinkedCheckout { source_root: PathBuf },
-    /// The files the tree digest covers differ from the files the pinned commit
-    /// holds: `total` of them, the first of which are `listed`.
-    TreeDiffers { listed: Vec<String>, total: usize },
+    /// HEAD moved while publish ran, so the audited commit is not the one that
+    /// would be pinned.
+    HeadMoved,
     /// No usable commit-signing key is configured, so the publish commit could
     /// only be pushed unsigned. The curated index enforces `required_signatures`
     /// and would refuse to merge an unsigned commit, so publish fails closed
@@ -115,13 +111,7 @@ impl std::fmt::Display for Refusal {
             Self::NotRepositoryRoot { source_root } => f.write_str(
                 &crate::text::publish_not_repository_root(&source_root.display()),
             ),
-            Self::LinkedCheckout { source_root } => f.write_str(
-                &crate::text::publish_linked_checkout(&source_root.display()),
-            ),
-            Self::TreeDiffers { listed, total } => f.write_str(&crate::text::publish_tree_differs(
-                total,
-                &listed.join(", "),
-            )),
+            Self::HeadMoved => f.write_str(crate::text::publish_head_moved()),
             Self::UnsignedCommit => f.write_str(crate::text::publish_unsigned_commit()),
             Self::UnresolvableIdentity => f.write_str(crate::text::publish_unresolvable_identity()),
             Self::ForkEntryNotPlain { path } => {
@@ -175,18 +165,34 @@ const DEFAULT_INDEX_REPO: &str = "ipe-lang/registry";
 pub fn run_publish(rest: &[String]) -> Result<(), CliError> {
     let args = parse_args(rest)?;
 
-    // 1. Capture the package once, then compute the entry's version, source and
-    //    revision + the publisher this publish claims (the source repository's
-    //    owner — self-declared, written into the submitted entry). The snapshot
-    //    must be the pinned commit's tree. The audit below judges this one
-    //    snapshot, and the entry records the audit's own digest and capability
-    //    set, so what is published is what was audited.
-    let snapshot = crate::audit::capture_manifest_root(&locate_manifest(&args.path)?)?;
+    // 1. Check HEAD out apart from the working tree and capture that checkout
+    //    once, then compute the entry's version, source and revision + the
+    //    publisher this publish claims (the source repository's owner —
+    //    self-declared, written into the submitted entry). The registry hashes
+    //    the pinned commit, so nothing else on the author's disk is judged. The
+    //    audit below judges this one snapshot, and the entry records the audit's
+    //    own digest and capability set, so what is published is what was audited.
+    let manifest_path = locate_manifest(&args.path)?;
+    let source_root = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (head, export) = export_head(source_root)?;
+    let snapshot = crate::audit::capture_manifest_root(
+        &export.path().join(crate::package_manifest::PACKAGE_IPE),
+    )?;
     let manifest = snapshot.manifest().clone();
-    let draft = compute_entry_draft(&manifest, args.source.as_deref(), args.rev.as_deref())?;
+    let draft = compute_entry_draft(
+        &manifest,
+        source_root,
+        args.source.as_deref(),
+        args.rev.as_deref(),
+    )?;
+    if draft.rev != head {
+        return Err(refuse(Refusal::HeadMoved));
+    }
 
     let source_repo = source_repository(&draft.source)?;
-    refuse_tree_other_than_commit(&manifest.root, draft.rev.as_str(), snapshot.files())?;
     let claimed = source_repo.owner.0.clone();
 
     // 2. Prove the publishing identity. A real publish resolves the signing key
@@ -393,8 +399,8 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
 /// rev from `--rev` or the committed HEAD.
 ///
 /// Refuses a dirty tree on either path, an unpushed HEAD on the default path,
-/// and a `--rev` that is not the checked-out HEAD: the audited snapshot is the
-/// working tree, so the pinned revision must be the commit that tree is.
+/// and a `--rev` that is not the checked-out HEAD: the audited snapshot is an
+/// export of HEAD, so the pinned revision must be that commit.
 ///
 /// # Errors
 /// [`CliError::Publish`] on a publish precondition; [`CliError::Usage`] when
@@ -402,12 +408,12 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
 /// build metadata; resolution / IO errors otherwise.
 fn compute_entry_draft(
     manifest: &ProjectManifest,
+    source_root: &Path,
     source_override: Option<&str>,
     rev_override: Option<&str>,
 ) -> Result<EntryDraft, CliError> {
     let version = manifest_published_version(manifest)?;
 
-    let source_root = &manifest.root;
     let raw_source = match source_override {
         Some(s) => s.to_owned(),
         None => git_remote_url(source_root)?.ok_or_else(|| refuse(Refusal::NoSource))?,
@@ -462,7 +468,7 @@ fn refuse_rev_other_than_clean_head(source_root: &Path, rev_sha: &str) -> Result
     }
     Err(CliError::Usage(text::msg::publish_rev_refused(
         &crate::style::TerminalSafe::sanitize(&format!(
-            "`--rev` names {rev_sha}, but the working tree is {head}; check out that revision so the audited tree is the pinned one"
+            "`--rev` names {rev_sha}, but HEAD is {head}; check out that revision so the audited commit is the pinned one"
         )),
     )))
 }
@@ -1832,71 +1838,49 @@ fn source_repository(source: &SourceUrl) -> Result<GithubRepo, CliError> {
 }
 
 // ===========================================================================
-// the pinned commit's tree
+// the pinned commit, exported
 // ===========================================================================
 
-/// The most differing paths a [`Refusal::TreeDiffers`] lists.
-const LISTED_DIFFERENCES: usize = 10;
-
-/// Refuse a package whose snapshot is not the tree commit `rev` holds.
+/// HEAD of the package's repository and an export of it, the only tree publish
+/// judges.
 ///
-/// The registry hashes a checkout of the pinned commit, so the digest publish
-/// records must cover exactly that commit's files: an ignored or untracked file
-/// on disk, or a package below the repository root, would be pinned under a
-/// `sha256` no checkout reproduces.
+/// The working tree never reaches the export: an ignored build output, an
+/// untracked file or a setting of the author's cannot change what is audited
+/// and hashed.
 ///
 /// # Errors
-/// [`CliError::Publish`] naming which of those holds; [`CliError::Resolve`] when
-/// git cannot list the commit.
-fn refuse_tree_other_than_commit(
-    root: &Path,
-    rev: &str,
-    files: &BTreeSet<String>,
-) -> Result<(), CliError> {
-    let prefix =
-        run_git_capture(root, &["rev-parse", "--show-prefix"])?.ok_or_else(|| not_a_repo(root))?;
-    if !prefix.trim().is_empty() {
-        return Err(refuse(Refusal::NotRepositoryRoot {
-            source_root: root.to_path_buf(),
-        }));
-    }
-    if files.contains(".git") {
-        return Err(refuse(Refusal::LinkedCheckout {
-            source_root: root.to_path_buf(),
-        }));
-    }
-    let listing = run_git_capture(root, &["ls-tree", "-r", "-z", "--full-tree", rev])?
-        .ok_or_else(|| not_a_repo(root))?;
-    let on_disk: BTreeSet<&str> = files.iter().map(String::as_str).collect();
-    let committed = digested_commit_files(&listing);
-    let differing: Vec<&str> = on_disk.symmetric_difference(&committed).copied().collect();
-    if differing.is_empty() {
-        return Ok(());
-    }
-    Err(refuse(Refusal::TreeDiffers {
-        total: differing.len(),
-        listed: differing
-            .into_iter()
-            .take(LISTED_DIFFERENCES)
-            .map(str::to_owned)
-            .collect(),
-    }))
+/// [`Refusal::NotRepositoryRoot`] when `source_root` is below its repository's
+/// root; [`CliError::Resolve`] when it is no git repository or HEAD cannot be
+/// checked out; what [`crate::commit_export::export_commit`] refuses.
+fn export_head(source_root: &Path) -> Result<(PinnedRev, ScratchDir), CliError> {
+    refuse_below_repository_root(source_root)?;
+    let head =
+        PinnedRev::parse_sha(&git_head_rev(source_root)?).ok_or_else(|| not_a_repo(source_root))?;
+    let objects = run_git_capture(source_root, &["rev-parse", "--git-path", "objects"])?
+        .ok_or_else(|| not_a_repo(source_root))?;
+    let objects = source_root.join(objects.trim_end_matches(['\r', '\n']));
+    let export = crate::commit_export::export_commit(&objects, &head)?;
+    Ok((head, export))
 }
 
-/// The files of an `ls-tree -r -z` listing that the tree digest covers: every
-/// blob outside a hidden directory (a submodule entry holds no file).
-fn digested_commit_files(listing: &str) -> BTreeSet<&str> {
-    listing
-        .split('\0')
-        .filter_map(|record| record.split_once('\t'))
-        .filter(|(meta, _)| meta.split(' ').nth(1) == Some("blob"))
-        .map(|(_, path)| path)
-        .filter(|path| {
-            !path
-                .rsplit_once('/')
-                .is_some_and(|(dirs, _)| dirs.split('/').any(|dir| dir.starts_with('.')))
-        })
-        .collect()
+/// Refuse a package below its repository's root.
+///
+/// The registry hashes a checkout of the whole pinned commit, so the package
+/// must be that commit's root.
+///
+/// # Errors
+/// [`CliError::Publish`] for a package below the root; [`CliError::Resolve`]
+/// when `root` is no git repository.
+fn refuse_below_repository_root(root: &Path) -> Result<(), CliError> {
+    let prefix =
+        run_git_capture(root, &["rev-parse", "--show-prefix"])?.ok_or_else(|| not_a_repo(root))?;
+    if prefix.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(refuse(Refusal::NotRepositoryRoot {
+            source_root: root.to_path_buf(),
+        }))
+    }
 }
 
 // ===========================================================================
@@ -1980,9 +1964,8 @@ mod tests {
             Refusal::UnpushedHead {
                 rev: hostile.to_owned(),
             },
-            Refusal::TreeDiffers {
-                listed: vec![hostile.to_owned()],
-                total: 1,
+            Refusal::NotRepositoryRoot {
+                source_root: PathBuf::from(hostile),
             },
         ];
         for refusal in refusals {
@@ -2336,7 +2319,6 @@ mod tests {
             rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
-            control_models_accept: BTreeSet::new(),
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),
@@ -2771,27 +2753,37 @@ mod tests {
         git_in(dir, &["commit", "--quiet", "-m", "package"]);
     }
 
-    /// The tree check over a fresh snapshot of the package at `root`.
-    fn check_tree(root: &Path) -> Result<(), CliError> {
-        let snapshot = crate::project::PackageSnapshot::capture(root).expect("capture");
-        let head = git_head_rev(root).expect("HEAD");
-        refuse_tree_other_than_commit(root, &head, snapshot.files())
-    }
-
+    /// What git ignores is on the author's disk only: the export publish judges
+    /// holds the committed files and nothing else.
+    #[cfg(unix)]
     #[test]
-    fn an_ignored_file_in_the_tree_refuses_the_publish() {
+    fn an_ignored_file_never_reaches_the_published_tree() {
         let repo = make_git_repo("pub-ignored", "module Lib\n");
         commit_package(&repo);
-        check_tree(&repo).expect("the committed tree matches");
-
         std::fs::write(repo.join("notes.txt"), "private\n").expect("notes");
         assert!(!git_tree_is_dirty(&repo).expect("status"), "git ignores it");
-        let refused = check_tree(&repo);
-        assert!(
-            matches!(&refused, Err(CliError::Publish(Refusal::TreeDiffers { listed, total: 1 }))
-                if listed == &["notes.txt"]),
-            "{refused:?}"
-        );
+
+        let (head, export) = export_head(&repo).expect("export");
+        assert_eq!(head.as_str(), head_sha(&repo));
+        assert!(!export.path().join("notes.txt").exists());
+        assert!(export.path().join("package.ipe").is_file());
+        assert!(export.path().join(".ci").join("run").is_file());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The author's repository settings never change the exported bytes, which
+    /// are the ones a consumer's checkout holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_authors_line_ending_setting_never_reaches_the_published_tree() {
+        let repo = make_git_repo("pub-autocrlf", "module Lib\n");
+        commit_package(&repo);
+        git_in(&repo, &["config", "core.autocrlf", "true"]);
+
+        let (_, export) = export_head(&repo).expect("export");
+        let module =
+            std::fs::read(export.path().join("src").join("Lib.ipe")).expect("exported module");
+        assert_eq!(module, b"module Lib exposing (..)\n");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -2801,7 +2793,7 @@ mod tests {
         let package = repo.join("nested");
         std::fs::create_dir_all(&package).expect("nested");
         commit_package(&package);
-        let refused = check_tree(&package);
+        let refused = export_head(&package).map(|(head, _)| head);
         assert!(
             matches!(
                 refused,
@@ -2812,22 +2804,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// A linked worktree publishes its commit: its `.git` file never reaches
+    /// the export.
+    #[cfg(unix)]
     #[test]
-    fn a_linked_worktree_refuses_the_publish() {
+    fn a_linked_worktree_publishes_its_commit() {
         let repo = make_git_repo("pub-linked", "module Lib\n");
         commit_package(&repo);
         git_in(
             &repo,
             &["worktree", "add", "--quiet", "--detach", ".linked"],
         );
-        let refused = check_tree(&repo.join(".linked"));
-        assert!(
-            matches!(
-                refused,
-                Err(CliError::Publish(Refusal::LinkedCheckout { .. }))
-            ),
-            "{refused:?}"
-        );
+
+        let (_, export) = export_head(&repo.join(".linked")).expect("export");
+        assert!(export.path().join(".git").is_dir());
+        assert!(export.path().join("package.ipe").is_file());
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -3265,7 +3256,6 @@ mod tests {
             rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
-            control_models_accept: BTreeSet::new(),
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),
@@ -3294,16 +3284,16 @@ mod tests {
         let manifest = publishable_manifest(&repo);
         let source = Some("https://github.com/arthurmaciel/lib");
 
-        let err = compute_entry_draft(&manifest, source, Some(older.as_str()))
+        let err = compute_entry_draft(&manifest, &repo, source, Some(older.as_str()))
             .expect_err("an older commit than HEAD is refused");
         assert!(matches!(err, CliError::Usage(_)), "{err:?}");
 
-        let draft = compute_entry_draft(&manifest, source, Some("HEAD"))
+        let draft = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
             .expect("the clean checked-out HEAD is publishable");
         assert_eq!(draft.rev.as_str(), head);
 
         std::fs::write(repo.join("lib.ipe"), "module Lib exposing (x)\n").expect("write");
-        let err = compute_entry_draft(&manifest, source, Some("HEAD"))
+        let err = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
             .expect_err("a dirty tree is refused");
         assert!(
             matches!(err, CliError::Publish(Refusal::DirtyTree { .. })),
@@ -3327,16 +3317,20 @@ mod tests {
             let not_network = SourceUrl::parse(&pn("lib"), raw)
                 .expect_err("a local source is not an index source");
             let expected = text::msg::publish_source_refused(&not_network);
-            let err = compute_entry_draft(&manifest, source, Some("HEAD"))
+            let err = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
                 .expect_err("a local source is refused");
             assert!(
                 matches!(&err, CliError::Usage(got) if *got == expected),
                 "{source:?}: {err:?}"
             );
         }
-        let draft =
-            compute_entry_draft(&manifest, Some("https://example.invalid/lib"), Some("HEAD"))
-                .expect("a network source drafts");
+        let draft = compute_entry_draft(
+            &manifest,
+            &repo,
+            Some("https://example.invalid/lib"),
+            Some("HEAD"),
+        )
+        .expect("a network source drafts");
         assert_eq!(draft.source.as_str(), "https://example.invalid/lib");
         let _ = std::fs::remove_dir_all(&repo);
     }

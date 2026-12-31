@@ -36,7 +36,7 @@
 //! install runs a fixed `argv`; a package-manager command (which needs
 //! elevation the command deliberately does not take) is shown, never run.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::io::Write as _;
@@ -914,9 +914,11 @@ fn runtime_check(resolved: Result<runtime_embed::RuntimeSource, CliError>) -> Ch
 /// The check order:
 /// 0. The host's link driver is MSVC → not applicable, nothing to do.
 /// 1. Already configured in `~/.cargo/config.toml` → `Ok`, nothing to do.
-/// 2. A linker is on PATH AND passes a link probe → offer the `rustflags` fix.
-/// 3. A linker is on PATH but fails the probe → report found-but-rejected
-///    (neutral; never offer a fix that would break the user's builds).
+/// 2. The fastest linker on PATH that passes a link probe → offer the
+///    `rustflags` fix.
+/// 3. Linkers are on PATH but every one fails the probe → report
+///    found-but-rejected (neutral; never offer a fix that would break the
+///    user's builds).
 /// 4. Nothing found → suggest installation.
 fn check_linker() -> Check {
     // 0. MSVC links through `link.exe`, which has no `-fuse-ld=` concept.
@@ -948,72 +950,129 @@ fn check_linker() -> Check {
         };
     }
 
-    // 2 & 3. Probe candidates in fastest-first order.
-    let candidates: &[&str] = &["mold", "ld.lld", "lld", "ld.gold"];
-    for name in candidates {
-        let id: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => "linker",
-        };
-        let flag_name: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => name,
-        };
-        let Some(path) = which_on_path(name) else {
+    // 2, 3 & 4.
+    linker_check(select_linker(which_on_path, probe_linker))
+}
+
+/// The fast linkers, fastest first: the program looked up on `PATH` and the
+/// `-fuse-ld=` name that selects it.
+const LINKER_CANDIDATES: &[(&str, &str)] = &[
+    ("mold", "mold"),
+    ("ld.lld", "lld"),
+    ("lld", "lld"),
+    ("ld.gold", "gold"),
+];
+
+/// A candidate found on `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundLinker {
+    program: &'static str,
+    flag: &'static str,
+    path: PathBuf,
+}
+
+/// What probing the fast linkers on `PATH` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkerSelection {
+    /// The toolchain links with this one.
+    Usable(FoundLinker),
+    /// Each one found was rejected, `first` being the fastest.
+    Rejected {
+        first: FoundLinker,
+        rest: Vec<FoundLinker>,
+    },
+    /// None is on `PATH`.
+    Absent,
+}
+
+/// The first of [`LINKER_CANDIDATES`] that `find` locates and `probe` accepts.
+/// A rejected candidate never ends the search, and no `-fuse-ld=` name is
+/// probed twice.
+fn select_linker(
+    find: impl Fn(&str) -> Option<PathBuf>,
+    mut probe: impl FnMut(&str) -> LinkerProbeResult,
+) -> LinkerSelection {
+    let mut rejected: Vec<FoundLinker> = Vec::new();
+    for &(program, flag) in LINKER_CANDIDATES {
+        if rejected.iter().any(|linker| linker.flag == flag) {
+            continue;
+        }
+        let Some(path) = find(program) else {
             continue;
         };
-        match probe_linker(flag_name) {
-            LinkerProbeResult::Accepted => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Ok,
-                    detail: format!(
-                        "{name} found at {} — not yet configured for native builds",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
-                    ),
-                    fix: Some(Fix::ConfigEdit(linker_edit(flag_name))),
-                };
-            }
-            LinkerProbeResult::Rejected => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Warn,
-                    detail: format!(
-                        "{name} found at {} but the toolchain rejected -fuse-ld={flag_name} — \
-                         the current compiler cannot use it",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "upgrade your compiler toolchain or install a newer version of the linker"
-                            .to_owned(),
-                    ),
-                    fix: None,
-                };
-            }
+        let linker = FoundLinker {
+            program,
+            flag,
+            path,
+        };
+        match probe(flag) {
+            LinkerProbeResult::Accepted => return LinkerSelection::Usable(linker),
+            LinkerProbeResult::Rejected => rejected.push(linker),
         }
     }
+    let mut rejected = rejected.into_iter();
+    rejected
+        .next()
+        .map_or(LinkerSelection::Absent, |first| LinkerSelection::Rejected {
+            first,
+            rest: rejected.collect(),
+        })
+}
 
-    // 4. Nothing found.
-    Check {
-        group: Group::Linker,
-        id: "linker",
-        status: Status::Warn,
-        detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
-            .to_owned(),
-        suggestion: Some(installer_hint(
-            "mold",
-            "a fast linker that cuts native link time",
-        )),
-        fix: None,
+/// The fast-linker row for what [`select_linker`] found.
+fn linker_check(selection: LinkerSelection) -> Check {
+    match selection {
+        LinkerSelection::Usable(linker) => Check {
+            group: Group::Linker,
+            id: linker.flag,
+            status: Status::Ok,
+            detail: format!(
+                "{} found at {} — not yet configured for native builds",
+                linker.program,
+                linker.path.display()
+            ),
+            suggestion: Some(
+                "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
+            ),
+            fix: Some(Fix::ConfigEdit(linker_edit(linker.flag))),
+        },
+        LinkerSelection::Rejected { first, rest } => {
+            let detail = std::iter::once(&first)
+                .chain(&rest)
+                .map(|linker| {
+                    format!(
+                        "{} found at {} but the toolchain rejected -fuse-ld={}",
+                        linker.program,
+                        linker.path.display(),
+                        linker.flag
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Check {
+                group: Group::Linker,
+                id: first.flag,
+                status: Status::Warn,
+                detail: format!("{detail} — the current compiler cannot use it"),
+                suggestion: Some(
+                    "upgrade your compiler toolchain or install a newer version of the linker"
+                        .to_owned(),
+                ),
+                fix: None,
+            }
+        }
+        LinkerSelection::Absent => Check {
+            group: Group::Linker,
+            id: "linker",
+            status: Status::Warn,
+            detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
+                .to_owned(),
+            suggestion: Some(installer_hint(
+                "mold",
+                "a fast linker that cuts native link time",
+            )),
+            fix: None,
+        },
     }
 }
 
@@ -1132,8 +1191,8 @@ fn link_driver_for_host_triple(host: &str) -> LinkDriver {
 /// `None` when the query is refused: `rustc` is missing, crosses its ceiling,
 /// exits non-zero, or prints a report [`toolchain::RustcVersion::parse`] refuses.
 fn rustc_host_triple() -> Option<&'static str> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(toolchain::RustcVersion::host)
 }
 
@@ -1148,8 +1207,8 @@ fn host_link_driver() -> Option<LinkDriver> {
 ///
 /// `None` when the query is refused, as [`rustc_host_triple`] is.
 fn rustc_version_string() -> Option<String> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(|version| format!("release: {}", version.release()))
 }
 
@@ -1305,37 +1364,164 @@ fn linker_edit(flag_name: &'static str) -> ConfigEdit {
     }
 }
 
-/// `sccache` present → offer to set `build.rustc-wrapper` in the user Cargo
-/// config so repeated builds reuse cached compilations.
-// A `match` reads clearer than a `map_or_else` over two full `Check` literals.
-#[allow(clippy::option_if_let_else)]
+/// `sccache` present and nothing wrapping `rustc` yet → offer to set
+/// `build.rustc-wrapper` in the user Cargo config so repeated builds reuse
+/// cached compilations. A wrapper already named, or turned off, is left as is.
 fn check_cache() -> Check {
-    match which_on_path("sccache") {
-        Some(path) => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Ok,
-            detail: format!("sccache found at {}", path.display()),
-            suggestion: Some("set it as the rustc wrapper to cache compilations".to_owned()),
-            fix: Some(Fix::ConfigEdit(ConfigEdit {
-                target: ConfigTarget::Cargo,
-                key: vec!["build", "rustc-wrapper"],
-                value: ConfigValue::Str("sccache".to_owned()),
-                rationale: "cache Rust compilations across builds with sccache",
-            })),
-        },
-        None => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Warn,
-            detail: "sccache not found — compilations are not cached across builds".to_owned(),
-            suggestion: Some(installer_hint(
+    cache_check(which_on_path("sccache").as_deref(), &rustc_wrapper())
+}
+
+/// What cargo's user settings already run `rustc` through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustcWrapper {
+    /// No variable or user config key names one.
+    Unset,
+    /// `source` names `program`; an empty `program` turns wrapping off.
+    Set {
+        program: OsString,
+        source: WrapperSource,
+    },
+    /// The user config is there but could not be read, is not TOML, or holds no
+    /// string at the key.
+    Unreadable,
+}
+
+/// Where a [`RustcWrapper::Set`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperSource {
+    RustcWrapperVar,
+    CargoBuildVar,
+    Config,
+}
+
+impl WrapperSource {
+    const fn phrase(self) -> &'static str {
+        match self {
+            Self::RustcWrapperVar => "RUSTC_WRAPPER",
+            Self::CargoBuildVar => "CARGO_BUILD_RUSTC_WRAPPER",
+            Self::Config => "the Cargo user config",
+        }
+    }
+}
+
+/// The wrapper cargo would use, in its precedence: `RUSTC_WRAPPER`, then
+/// `CARGO_BUILD_RUSTC_WRAPPER`, then the user config.
+fn rustc_wrapper() -> RustcWrapper {
+    let variables = [
+        (
+            ipe_env::registry::RUSTC_WRAPPER,
+            WrapperSource::RustcWrapperVar,
+        ),
+        (
+            ipe_env::registry::CARGO_BUILD_RUSTC_WRAPPER,
+            WrapperSource::CargoBuildVar,
+        ),
+    ];
+    for (key, source) in variables {
+        if let Some(program) = key.var_os() {
+            return RustcWrapper::Set { program, source };
+        }
+    }
+    let Ok(config) = cargo_config_path() else {
+        return RustcWrapper::Unreadable;
+    };
+    // Cargo reads an extensionless `config` in preference to `config.toml`.
+    match config_wrapper(&config.with_file_name("config")) {
+        RustcWrapper::Unset => config_wrapper(&config),
+        found => found,
+    }
+}
+
+/// The wrapper the config file at `path` names; an absent file names none.
+fn config_wrapper(path: &Path) -> RustcWrapper {
+    match crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    ) {
+        Ok(text) => wrapper_in_config(&text),
+        Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            RustcWrapper::Unset
+        }
+        Err(_) => RustcWrapper::Unreadable,
+    }
+}
+
+/// The wrapper the Cargo config `text` names at `build.rustc-wrapper`.
+fn wrapper_in_config(text: &str) -> RustcWrapper {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return RustcWrapper::Unreadable;
+    };
+    let Some(item) = doc
+        .get("build")
+        .and_then(|build| build.get("rustc-wrapper"))
+    else {
+        return RustcWrapper::Unset;
+    };
+    item.as_str()
+        .map_or(RustcWrapper::Unreadable, |program| RustcWrapper::Set {
+            program: program.into(),
+            source: WrapperSource::Config,
+        })
+}
+
+/// The cache row for the `sccache` found on `PATH` (if any) and the wrapper
+/// already in force. Only an [`Unset`](RustcWrapper::Unset) wrapper is offered
+/// a fix.
+fn cache_check(sccache: Option<&Path>, wrapper: &RustcWrapper) -> Check {
+    let row = |status, detail: String, suggestion, fix| Check {
+        group: Group::Cache,
+        id: "sccache",
+        status,
+        detail,
+        suggestion,
+        fix,
+    };
+    if let RustcWrapper::Set { program, source } = wrapper {
+        let named = Path::new(program);
+        let by = source.phrase();
+        if program.is_empty() {
+            if sccache.is_some() {
+                let detail = format!("rustc wrapping is turned off by {by} — left as is");
+                return row(Status::Ok, detail, None, None);
+            }
+        } else if named.file_stem() != Some(OsStr::new("sccache")) {
+            let detail = format!("another rustc wrapper is set by {by} — left as is");
+            return row(Status::Ok, detail, None, None);
+        } else if sccache.is_some() || (named.is_absolute() && is_executable_file(named)) {
+            let detail = format!("sccache is the rustc wrapper, set by {by}");
+            return row(Status::Ok, detail, None, None);
+        }
+    }
+    let Some(path) = sccache else {
+        return row(
+            Status::Warn,
+            "sccache not found — compilations are not cached across builds".to_owned(),
+            Some(installer_hint(
                 "sccache",
                 "a compilation cache that speeds repeated builds",
             )),
-            fix: None,
-        },
+            None,
+        );
+    };
+    let found = format!("sccache found at {}", path.display());
+    if *wrapper != RustcWrapper::Unset {
+        let detail = format!(
+            "{found} — the Cargo user config could not be read, so the rustc wrapper was not checked"
+        );
+        return row(Status::Warn, detail, None, None);
     }
+    row(
+        Status::Ok,
+        found,
+        Some("set it as the rustc wrapper to cache compilations".to_owned()),
+        Some(Fix::ConfigEdit(ConfigEdit {
+            target: ConfigTarget::Cargo,
+            key: vec!["build", "rustc-wrapper"],
+            value: ConfigValue::Str("sccache".to_owned()),
+            rationale: "cache Rust compilations across builds with sccache",
+        })),
+    )
 }
 
 /// Whether the ipe-managed shared build target is configured, and — when it is
@@ -2900,6 +3086,102 @@ mod tests {
                 "rustflags array must contain -fuse-ld=mold, got: {elems:?}"
             );
         }
+    }
+
+    /// A wrapper already in force, or one that could not be read, is never
+    /// offered a replacement.
+    #[test]
+    fn cache_check_offers_the_wrapper_fix_only_when_none_is_set() {
+        let sccache = Path::new("/opt/tools/sccache");
+        let set = |program: &str, source| RustcWrapper::Set {
+            program: program.into(),
+            source,
+        };
+        let offered = cache_check(Some(sccache), &RustcWrapper::Unset);
+        assert!(offered.fix.is_some(), "an unset wrapper is offered sccache");
+        for wrapper in [
+            set("sccache", WrapperSource::Config),
+            set("/opt/tools/sccache", WrapperSource::RustcWrapperVar),
+            set("ccache", WrapperSource::Config),
+            set("/usr/local/bin/my-wrapper", WrapperSource::CargoBuildVar),
+            set("", WrapperSource::RustcWrapperVar),
+            RustcWrapper::Unreadable,
+        ] {
+            let found = cache_check(Some(sccache), &wrapper);
+            assert!(found.fix.is_none(), "{wrapper:?} must not be replaced");
+            let missing = cache_check(None, &wrapper);
+            assert!(missing.fix.is_none(), "{wrapper:?} with no sccache on PATH");
+        }
+    }
+
+    #[test]
+    fn wrapper_in_config_reads_the_key_or_refuses() {
+        assert_eq!(wrapper_in_config(""), RustcWrapper::Unset);
+        assert_eq!(
+            wrapper_in_config("[build]\njobs = 2\n"),
+            RustcWrapper::Unset
+        );
+        for text in [
+            "[build]\nrustc-wrapper = \"ccache\"\n",
+            "build = { rustc-wrapper = \"ccache\" }\n",
+        ] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Set {
+                    program: "ccache".into(),
+                    source: WrapperSource::Config,
+                },
+                "{text:?}"
+            );
+        }
+        for text in ["[build\n", "[build]\nrustc-wrapper = 3\n"] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Unreadable,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A linker the toolchain rejects never hides a later usable one.
+    #[test]
+    fn a_rejected_linker_does_not_end_the_search() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let selected = select_linker(on_path, |flag| match flag {
+            "lld" => LinkerProbeResult::Accepted,
+            _ => LinkerProbeResult::Rejected,
+        });
+        assert_eq!(
+            selected,
+            LinkerSelection::Usable(FoundLinker {
+                program: "ld.lld",
+                flag: "lld",
+                path: PathBuf::from("/opt/tools/ld.lld"),
+            })
+        );
+    }
+
+    /// With every linker rejected no fix is offered, and each name is probed
+    /// once.
+    #[test]
+    fn all_linkers_rejected_offers_no_fix() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let mut probed = Vec::new();
+        let selected = select_linker(on_path, |flag| {
+            probed.push(flag.to_owned());
+            LinkerProbeResult::Rejected
+        });
+        assert_eq!(probed, ["mold", "lld", "gold"]);
+        let check = linker_check(selected);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        for name in ["mold", "ld.lld", "ld.gold"] {
+            assert!(check.detail.contains(name), "{}", check.detail);
+        }
+        assert_eq!(
+            select_linker(|_| None, |_| LinkerProbeResult::Accepted),
+            LinkerSelection::Absent
+        );
     }
 
     #[test]

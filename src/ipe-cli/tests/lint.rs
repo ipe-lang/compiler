@@ -526,6 +526,24 @@ fn machine_output_is_never_framed() -> TestResult {
     Ok(())
 }
 
+/// `lint --plain` leads each record with the severity, and the help page says so.
+#[test]
+fn plain_record_leads_with_the_severity_the_help_names() -> TestResult {
+    let dir = fixture_project("plain_fields", "prim_param.ipe")?;
+    let (_ok, plain, _e) = run_ipe_in(&dir, &["lint", "--plain"])?;
+    assert!(!plain.is_empty(), "the fixture has a finding");
+    assert!(
+        plain
+            .lines()
+            .all(|l| matches!(l.split(':').next(), Some("warn" | "deny"))),
+        "the first field is the severity:\n{plain}"
+    );
+    let (ok, help, _e) = run_ipe_in(&dir, &["lint", "--help"])?;
+    assert!(ok, "lint --help exits 0:\n{help}");
+    assert!(help.contains("severity:file:line:col"), "{help}");
+    Ok(())
+}
+
 /// A module holding the one fixable `prefer-pipeline` finding.
 fn nested_call_module(module: &str) -> String {
     format!(
@@ -717,24 +735,15 @@ fn guide_rule_table_matches_registry() -> TestResult {
     Ok(())
 }
 
-/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` miss (no `DocKind` names a
-/// lint rule) but, for a rule that actually ships, point at `ipe lint --help`
-/// and the guide instead of a bare miss.
+/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` open the rule's page.
 #[test]
-fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
-    let dir = scratch("doc_miss_lint_rule")?;
+fn doc_opens_a_lint_rule_page() -> TestResult {
+    let dir = scratch("doc_lint_rule")?;
     for query in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
         let (ok, stdout, stderr) = run_ipe_in(&dir, &["doc", query])?;
+        assert!(ok, "query {query}:\n{stdout}{stderr}");
         assert!(
-            !ok,
-            "a lint-rule query names no doc entry:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("ipe lint --help"),
-            "query {query}:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("guide:lint"),
+            stdout.contains("ipe-lint: allow prefer-pipeline"),
             "query {query}:\n{stdout}{stderr}"
         );
     }

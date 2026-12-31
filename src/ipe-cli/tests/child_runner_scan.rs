@@ -117,7 +117,7 @@ type NameRow = (&'static str, &'static str, &'static str, usize);
 const SITES: &[SiteRow] = &[
     (
         "audit.rs",
-        "detect_cargo_deny_minor",
+        "detect_cargo_deny",
         "cargo_deny",
         Runner::Local("TOOL_QUERY_LIMITS"),
         1,
@@ -137,6 +137,13 @@ const SITES: &[SiteRow] = &[
         1,
     ),
     ("cargo_step.rs", "build_command", "cargo", Runner::Cargo, 1),
+    (
+        "cargo_step.rs",
+        "gate_metadata",
+        "cargo",
+        Runner::Local("RESOLUTION_LIMITS"),
+        1,
+    ),
     (
         "cargo_step.rs",
         "fetch_dependencies",
@@ -308,14 +315,7 @@ const SITES: &[SiteRow] = &[
     ),
     (
         "toolchain.rs",
-        "RustcSysroot::active",
-        "\"rustc\"",
-        Runner::Local("RUSTC_QUERY_LIMITS"),
-        1,
-    ),
-    (
-        "toolchain.rs",
-        "RustcVersion::active",
+        "probe_rustc_command",
         "\"rustc\"",
         Runner::Local("RUSTC_QUERY_LIMITS"),
         1,

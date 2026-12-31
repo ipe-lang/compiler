@@ -31,15 +31,16 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
-    ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
-    ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
-    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs,
-    InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError,
-    OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
-    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
-    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal,
-    WidgetPathEscape, WidgetUnreadable, WildcardDependence, intercept_context_phrase,
+    Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite, CaseDefect,
+    ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
+    CustomElementShape, Diagnostic, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
+    FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint,
+    IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,
+    MountPrefixFault, NameError, OpenerText, ParseError, Refutation, RoutePatternDefect,
+    SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin,
+    UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
@@ -482,8 +483,7 @@ fn consent_prose(msg: &ConsentError) -> String {
             format!("{body}The unsafe escape-hatch imports were not acknowledged — build stopped.")
         }
         ConsentError::WebAxisUngranted { body }
-        | ConsentError::NativeCrossingUngranted { body }
-        | ConsentError::ControlModelUncovered { body } => body.clone(),
+        | ConsentError::NativeCrossingUngranted { body } => body.clone(),
     }
 }
 
@@ -2280,6 +2280,76 @@ fn parse_label(msg: &ParseError) -> Option<String> {
     }
 }
 
+/// The label of an IPE-N0038 refusal, laid out once for every producer.
+fn asserted_call_label(cause: &AssertedCallRefusal) -> String {
+    format!(
+        "this `Rust.Ffi.call` is malformed: {}. The one accepted shape is a \
+         top-level annotated definition whose whole body is `Rust.Ffi.call \
+         \"<crate>::<function>\"`",
+        asserted_call_why(cause)
+    )
+}
+
+/// The rule a malformed asserted call breaks.
+fn asserted_call_why(cause: &AssertedCallRefusal) -> String {
+    let fixed = match cause {
+        AssertedCallRefusal::TakesParameters => {
+            "the definition takes parameters on the left — the annotation \
+             carries the whole arrow type and callers apply the value"
+        }
+        AssertedCallRefusal::NoAnnotation => {
+            "the definition has no type annotation — the annotation IS the \
+             asserted foreign signature"
+        }
+        AssertedCallRefusal::NotWholeBody => {
+            "an asserted call must be the ENTIRE body of a top-level \
+             annotated definition, not part of a larger expression"
+        }
+        AssertedCallRefusal::BareReference => {
+            "`Rust.Ffi.call` is not a value — it must be applied directly \
+             to a string-literal Rust path"
+        }
+        AssertedCallRefusal::NoArguments => {
+            "it is applied to no arguments — the first argument must be the \
+             string-literal Rust path"
+        }
+        AssertedCallRefusal::PathArity(AssertedCallee::Call) => {
+            "it must be applied to exactly one string-literal path"
+        }
+        AssertedCallRefusal::PathArity(AssertedCallee::RustFn) => {
+            "`Rust.fn` takes exactly two string literals: the crate and the item \
+             path (`Rust.fn \"libm\" \"sqrt\"`)"
+        }
+        AssertedCallRefusal::PathArity(AssertedCallee::RustConst) => {
+            "`Rust.const` takes exactly two string literals: the crate and the item \
+             path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
+        }
+        AssertedCallRefusal::NonLiteralArgument => {
+            "the argument must be a string literal, never a computed value"
+        }
+        AssertedCallRefusal::ConstTakesArguments => {
+            "`Rust.const` reads a bare native constant and takes no value arguments — \
+             it is applied to none"
+        }
+        AssertedCallRefusal::Path(defect) => return defect.to_string(),
+        AssertedCallRefusal::ForeignFfiQualifier { path } => {
+            return format!(
+                "`Ffi` names another module here, so `{path}` has no asserted \
+                 binding — a native binding resolves through the generated `Rust.Ffi` \
+                 module, which no other import may spell `Ffi`"
+            );
+        }
+        AssertedCallRefusal::NoBinding { path } => {
+            return format!(
+                "no asserted binding exists for `{path}` — a native binding needs \
+                 `import Rust.Ffi` (unaliased), the target crate installed via `ipe rust \
+                 add`, and a top-level annotated definition whose whole body is this call"
+            );
+        }
+    };
+    fixed.to_owned()
+}
+
 /// The label of an IPE-N0044 refusal, laid out once for every producer.
 fn custom_element_label(cause: &CustomElementRefusal) -> String {
     match cause {
@@ -2554,11 +2624,7 @@ fn name_label(msg: &NameError) -> Option<String> {
                 ))
             }
         }
-        NameError::AssertedCallMalformed { detail } => Some(format!(
-            "this `Rust.Ffi.call` is malformed: {detail}. The one accepted shape is a \
-             top-level annotated definition whose whole body is `Rust.Ffi.call \
-             \"<crate>::<function>\"`"
-        )),
+        NameError::AssertedCallMalformed { cause } => Some(asserted_call_label(cause)),
         NameError::CustomElementCtorMalformed { cause } => Some(custom_element_label(cause)),
         NameError::BoundarySealIllegal { seal_type, reason } => {
             let why = match reason {
@@ -3139,12 +3205,12 @@ fn lower_label(msg: &LowerError) -> String {
              `List.map (\\s -> Secret.fromString s) runtimeStrings`"
                 .to_string()
         }
-        LowerError::UiCellsInWebShape(app) => format!(
-            "`Ui.cells` is terminal-only; not available in the {} shape — it paints a \
+        LowerError::UiCellsInWebShape(_) => {
+            "`Ui.cells` is terminal-only; not available in the Web shape — it paints a \
              raw character grid directly to the terminal and has no browser rendering. \
-             Use it only under `Tui.tea`",
-            web_shape_label(*app)
-        ),
+             Use it only under `Tui.tea`"
+                .to_string()
+        }
         LowerError::UiCellsInCliShape(_) => {
             "`Ui.cells` is terminal-screen-only; not available in the Cli shape — a \
              Cli view returns `String` (line output) and has no character-grid surface. \
@@ -3380,18 +3446,6 @@ fn store_eq_accessor_label(defect: &StoreEqAccessorDefect) -> String {
             "the column name `{column}` derived from the accessor is not a valid \
              SQL identifier (letters, digits, and underscore only)"
         ),
-    }
-}
-
-/// The web-family shape name for the [`LowerError::UiCellsInWebShape`] message.
-/// Only `Web` / `WebView` ever reach this diagnostic (the gate fires solely for
-/// those shapes); the terminal shapes share the `Web/WebView` fallback wording
-/// defensively rather than a panic.
-const fn web_shape_label(app: AppShape) -> &'static str {
-    match app {
-        AppShape::Web => "Web",
-        AppShape::WebView => "WebView",
-        AppShape::Tui | AppShape::Cli => "Web/WebView",
     }
 }
 
@@ -4079,7 +4133,7 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
         IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
-        IfDefect::MissingElse => "expected `else` after the `then` branch",
+        IfDefect::MissingElse => "this `if` has no `else`: both outcomes must produce a value",
     }
 }
 
@@ -4769,6 +4823,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::hints(ranked("lenght", &["lengths", "length"])),
             },
@@ -4921,6 +4976,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(8, 11), // `foo` after the tab.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "foo".into(),
                 suggestions: Candidates::default(),
             },
@@ -4940,6 +4996,7 @@ mod tests {
         let dw = Diagnostic::Name {
             span: Span::new(16, 17), // the `x`.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "x".into(),
                 suggestions: Candidates::default(),
             },
@@ -4964,6 +5021,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),
@@ -4988,6 +5046,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),

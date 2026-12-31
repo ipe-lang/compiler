@@ -1,6 +1,6 @@
 # Browser ports
 
-`Ipe.Js` is the typed transport across the Ipê↔JS seam — ports. A port carries an
+`Ipe.Ffi.Js` is the typed transport across the Ipê↔JS seam — ports. A port carries an
 imperative effect or out-of-band data that has no place in the view tree
 (streaming, analytics, handing off to hand-written JS). It is not a new language
 construct: outbound is an ordinary `Cmd msg` (`Js.send`), inbound an ordinary
@@ -111,7 +111,7 @@ transitions you deliberately exposed.
 
 ## References
 
-- **Per-symbol reference:** `ipe doc Ipe.Js` — `send` (outbound one-shot effect),
+- **Per-symbol reference:** `ipe doc Ipe.Ffi.Js` — `send` (outbound one-shot effect),
   `subscribe` (guarded inbound stream), `request` (correlated one-shot), and the
   session ops `openSession` / `sessionFrames` / `sendToSession` / `closeSession`
   (a correlated bounded stream). A module whose reachable code uses a port

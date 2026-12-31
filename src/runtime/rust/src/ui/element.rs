@@ -2,7 +2,7 @@
 //!
 //! These types mirror `ipe-stdlib/Ipe/Ui.ipe`'s ADTs **variant-for-variant and
 //! field-for-field**. They live in the runtime (not generated per-project) so
-//! that every backend — Ipe.Web (→ HTML), Ipe.Tui (→ ANSI cells), Ipe.WebView
+//! that every backend — Ipe.Web (→ HTML), Ipe.Tui (→ ANSI cells), the `web desktop` webview
 //! (→ native webview) — renders the SAME structured `Element` tree to its own
 //! target (`
 //! structured Element ADT directly; it never round-trips through CSS).

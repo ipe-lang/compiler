@@ -152,10 +152,6 @@ pub enum MissShape {
     /// Every `.` segment of the query starts with an ASCII capital letter
     /// (`Ipe.Pdf`, `Pdf`): the query is spelled as a module name.
     Module,
-    /// A shipped lint rule's label (`lint/prefer-pipeline`) or its
-    /// `lint:` spelling: no entry kind names a lint rule, so the headline
-    /// names the pages that describe it.
-    LintRule,
     /// Any other spelling: a member, a code, a word, a phrase.
     Entry,
     /// A key two or more entries share: nothing is missing, and the listed
@@ -166,14 +162,11 @@ pub enum MissShape {
 impl MissShape {
     /// The shape `shown` is spelled as.
     ///
-    /// Reuses [`crate::doc_term::lint_rule_name`] and
-    /// [`crate::doc_term::is_module_name`], the grammars a term's routing
-    /// already reads, so a miss's shape and a term's routing can never
-    /// disagree on what reads as a lint rule or a module.
+    /// Reuses [`crate::doc_term::is_module_name`], the grammar a term's
+    /// routing already reads, so a miss's shape and a term's routing can never
+    /// disagree on what reads as a module.
     fn of(shown: &str) -> Self {
-        if crate::doc_term::lint_rule_name(shown).is_some() {
-            Self::LintRule
-        } else if crate::doc_term::is_module_name(shown) {
+        if crate::doc_term::is_module_name(shown) {
             Self::Module
         } else {
             Self::Entry
@@ -366,12 +359,31 @@ pub fn unique_exact<'a, I>(entries: I, query: &DocQuery) -> Option<&'a DocEntry>
 where
     I: IntoIterator<Item = &'a DocEntry>,
 {
-    let mut hits = entries
-        .into_iter()
-        .take(MAX_CANDIDATES)
-        .filter(|entry| fold(field(&entry.key)) == query.folded());
+    let mut hits = exact_key_hits(entries, query);
     let first = hits.next()?;
     hits.next().is_none().then_some(first)
+}
+
+/// Every entry whose key equals `query`, when two or more do: the key is
+/// ambiguous, not missing. Bounded as [`unique_exact`] is.
+#[must_use]
+pub fn shared_exact<'a, I>(entries: I, query: &DocQuery) -> Option<Vec<&'a DocEntry>>
+where
+    I: IntoIterator<Item = &'a DocEntry>,
+{
+    let owners: Vec<&DocEntry> = exact_key_hits(entries, query).collect();
+    (owners.len() > 1).then_some(owners)
+}
+
+/// The entries whose key equals `query` case-insensitively.
+fn exact_key_hits<'a, I>(entries: I, query: &DocQuery) -> impl Iterator<Item = &'a DocEntry>
+where
+    I: IntoIterator<Item = &'a DocEntry>,
+{
+    entries
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .filter(move |entry| fold(field(&entry.key)) == query.folded())
 }
 
 /// The best tier `entry` matches `query` in, with its secondary order.
@@ -1143,8 +1155,6 @@ mod tests {
         assert_eq!(MissShape::of("Ipe.pdf"), MissShape::Entry);
         assert_eq!(MissShape::of("topic:pipelines"), MissShape::Entry);
         assert_eq!(MissShape::of(""), MissShape::Entry);
-        assert_eq!(MissShape::of("lint/prefer-pipeline"), MissShape::LintRule);
-        assert_eq!(MissShape::of("lint:prefer-pipeline"), MissShape::LintRule);
         assert_eq!(MissShape::of("lint/no-such-rule"), MissShape::Entry);
     }
 

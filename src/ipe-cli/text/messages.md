@@ -423,7 +423,7 @@ the talc allocator is not wired yet: a hosted talc #[global_allocator] needs a s
 
 ## webview-static
 
-an Ipe.WebView app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
+a `web desktop` app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
 
 ## target-not-installed
 
@@ -722,10 +722,6 @@ no documentation entry is named `{query}`
 ## cli-doc-no-module
 
 no module is named `{query}`
-
-## cli-doc-lint-rule
-
-no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
 
 ## cli-doc-shared-key
 
@@ -1501,6 +1497,14 @@ the source root {path} cannot be resolved — ipe cannot prove the output stays 
 ## output-not-fresh
 
 {path} is not empty — eject writes a new project, so point --out at an absent or empty directory
+
+## output-handover-unlocked
+
+{path} has no Cargo.lock, so ipe does not hand it over: its first build would resolve dependencies ipe never tested
+
+## output-handover-cache
+
+{path} holds {cache}, ipe's build cache, which is named by a per-user secret, so ipe does not hand it over
 
 ## output-unsafe-component
 
@@ -3023,13 +3027,13 @@ ipe package publish: the source URL carries a user name or token, which would be
 
 {source_root} is below the root of its git repository, but the registry hashes the whole repository at the pinned commit — move the package to a repository of its own, with `package.ipe` at the root.
 
-## publish-linked-checkout
+## publish-head-moved
 
-{source_root} is a linked git worktree or submodule, whose `.git` file no clone holds — publish from a regular `git clone` of the repository.
+HEAD moved while publish was running, so the audited commit is not the one that would be pinned — publish again.
 
-## publish-tree-differs
+## publish-export-failed
 
-the files on disk differ from the files in the commit being published ({total} path(s), starting with: {paths}). The registry hashes the committed files, so commit each file that belongs to the package and delete the rest, including ignored ones (`ipe clean` removes build output), then publish again.
+git could not check out the commit being published: {detail}
 
 ## publish-no-manifest
 
@@ -3553,16 +3557,6 @@ a native crossing the build could not attribute to a crate
     consent. Grant it after review by adding `NativeFfi` to `declares = [ … ]` in
     the `capabilities` record of package.ipe, or drop the dependency.
 
-## control-model-consent-refusal
-
-`{entry_module}` runs the `{model}` control model, which the declared `acceptsControl` set does not cover
-  = the package opted into control-model consent by declaring `acceptsControl`,
-    so that set must cover the program's actual control model; it does not
-    list `{model}`, so the declared acceptance is stale.
-  = cover it after review by adding `{ctor}` to `acceptsControl = [ … ]` in
-    the `capabilities` record of package.ipe, or switch the entry to a listed
-    control model.
-
 ## permission-consent-header
 
 error[IPE-P0001]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
@@ -4000,3 +3994,457 @@ Install a musl C compiler for the target and set `CC_<triple>` to it, then try a
 ## init-before-first-build
 
 Before your first build, this machine needs:
+
+## manifest-read-import
+
+a package.ipe may import only `{schema}` (the manifest schema) — the manifest is read before dependencies are resolved, so no other module can be imported
+
+## manifest-read-type-declaration
+
+a package.ipe declares only the `package` value — a `type` declaration is not allowed
+
+## manifest-read-alias-declaration
+
+a package.ipe declares only the `package` value — a `type alias` declaration is not allowed
+
+## manifest-read-package-twice
+
+a package.ipe declares the `package` value exactly once
+
+## manifest-read-extra-binding
+
+a package.ipe declares only the `package` value — an extra top-level binding is not allowed
+
+## manifest-read-package-is-function
+
+`package` must be a value binding, not a function — it takes no parameters
+
+## manifest-read-version-invalid
+
+`version` {raw} is not valid semver: {error}
+
+## manifest-read-unknown-package-field
+
+`{got}` is not a package field — expected {expected}
+
+## manifest-read-push-unaccepted
+
+`delivery.mobile.push` is set, but `capabilities.accepts` lists no `JsPort Push` — push identifiers configure a capability the project accepts. Add `JsPort Push` to `accepts`, or remove `delivery.mobile.push`.
+
+## manifest-read-unknown-capabilities-field
+
+`{got}` is not a capabilities field — expected {expected}
+
+## manifest-read-unknown-build-field
+
+`{got}` is not a build field — expected {expected}
+
+## manifest-read-field-twice
+
+`{field}` is set twice in one record — a field is written once. Remove the repeat.
+
+## manifest-read-expected-record
+
+expected a record literal `{ … }` — a package.ipe section is written as a record of literals, never computed
+
+## manifest-read-expected-string
+
+expected a string literal — a package.ipe field may only be written as a literal, never computed
+
+## manifest-read-expected-bool
+
+expected `True` or `False` — a package.ipe boolean setting is a literal
+
+## manifest-read-expected-list
+
+expected a list literal `[ … ]`
+
+## manifest-read-expected-ctor
+
+expected {what} as a constructor, never a computed value or a local binding
+
+## manifest-read-expected-ctor-app
+
+expected {what} as a constructor applied to its argument, never a computed function
+
+## manifest-read-expected-bare-ctor
+
+expected {what} as a constructor
+
+## manifest-read-missing-argument
+
+`{ctor}` is missing argument #{index}
+
+## manifest-read-unknown-database
+
+`{got}` is not a database driver — use `Sqlite` or `Postgres`
+
+## manifest-read-unknown-target
+
+`{got}` is not a build target — use `HostTarget` or `Cross "<triple>"`
+
+## manifest-read-unknown-allocator
+
+`{got}` is not an allocator — use `System`, `Dlmalloc`, `Talc`, `Mimalloc`, or `AutoAlloc`
+
+## manifest-read-dependency-requirement
+
+dependency `{name}` version requirement {raw} is not valid: {error}
+
+## manifest-read-unknown-dependency-builder
+
+`{got}` is not a dependency builder — use `dep`, `depGit`, `depGitRev`, or `depPath`
+
+## manifest-read-unknown-rust-dependency-builder
+
+`{got}` is not a rust-dependency builder — use `rustDep` or `rustDepWith`
+
+## manifest-read-wrapper-rejected
+
+wrapper rejected: {refusal}
+
+## manifest-read-unknown-wrapper-spec
+
+`{got}` is not a wrapper spec — use `NoWrapper` or `Wrapper { … }`
+
+## manifest-read-unknown-wrapper-field
+
+`{got}` is not a wrapper field — expected {expected}
+
+## manifest-read-wrapper-path-required
+
+a wrapper must set `path = "<local path>"`
+
+## manifest-read-unknown-delivery-field
+
+`{got}` is not a delivery field — expected {expected}
+
+## manifest-read-frame-origins-in-shell
+
+`delivery.frameOrigins` is for served web pages only, but `ships` names a {shell} shell — remove the shell from `ships` or the `frameOrigins` field
+
+## manifest-read-ships-empty
+
+`ships` is empty — a project that ships nothing has no release. Omit the `ships` field entirely for the default single delivery, or list at least one entry.
+
+## manifest-read-ships-repeated
+
+duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
+
+## manifest-read-unsupported-triple
+
+`crossBinary` target {raw} is not a supported triple — use one of {supported}
+
+## manifest-read-unknown-ship-builder
+
+`{got}` is not a ship builder — use one of {known}
+
+## manifest-read-too-many-servers
+
+`delivery.servers` lists {count} origins — a bundle names at most {max}
+
+## manifest-read-server-twice
+
+`delivery.servers` lists {raw} twice — an origin is listed once. Remove the repeat.
+
+## manifest-read-servers-refused
+
+{refusal}
+
+## manifest-read-too-many-frame-origins
+
+`delivery.frameOrigins` lists {count} origins — a page trusts at most {max}
+
+## manifest-read-frame-origin-twice
+
+`delivery.frameOrigins` lists {raw} twice — an origin is listed once. Remove the repeat.
+
+## manifest-read-frame-origins-refused
+
+`delivery.frameOrigins` is refused: {refusal}
+
+## manifest-read-unknown-desktop-field
+
+`{got}` is not a desktop field — expected {expected}
+
+## manifest-read-unknown-mobile-field
+
+`{got}` is not a mobile field — expected {expected}
+
+## manifest-read-unknown-push-field
+
+`{got}` is not a push field — expected {expected}
+
+## manifest-read-push-needs-apns
+
+`delivery.mobile.push` needs `apns = Development` or `apns = Production`
+
+## manifest-read-push-needs-fcm
+
+`delivery.mobile.push` needs `fcm = { projectId, applicationId, apiKey, senderId }`
+
+## manifest-read-unknown-apns
+
+`{got}` is not an APNs environment — use `Development` or `Production`
+
+## manifest-read-unknown-fcm-field
+
+`{got}` is not an fcm field — expected {expected}
+
+## manifest-read-fcm-incomplete
+
+`delivery.mobile.push.fcm` needs all of `projectId`, `applicationId`, `apiKey`, and `senderId`
+
+## manifest-read-fcm-refused
+
+`delivery.mobile.push.fcm.{field}` is refused: {refusal}
+
+## manifest-read-unknown-orientation
+
+`{got}` is not an orientation — use `Portrait`, `Landscape`, or `Any`
+
+## manifest-read-unknown-browser-field
+
+`{got}` is not a browser field — expected {expected}
+
+## manifest-read-int-range
+
+`{field}` must be a non-negative integer in 0..=4294967295, got {got}
+
+## manifest-read-int-literal
+
+`{field}` must be a non-negative integer literal
+
+## manifest-read-unknown-wasm-setting
+
+`{got}` is not a wasm setting — use `Off` or `On { … }`
+
+## manifest-read-unknown-wasm-field
+
+`{got}` is not a wasm field — expected {expected}
+
+## manifest-read-wasm-mode-required
+
+an `On { … }` wasm bundle must set `mode = Render` or `mode = Hydrate`
+
+## manifest-read-wasm-mode-renamed
+
+`{retired}` was renamed `Render`: the client renders everything. Write `mode = Render`. There is no alias.
+
+## manifest-read-unknown-wasm-mode
+
+`{got}` is not a wasm mode — use `Render` or `Hydrate`
+
+## manifest-read-program-name-twice
+
+duplicate program name {name} — each program's `name` must be unique
+
+## manifest-read-unknown-program-field
+
+`{got}` is not a program field — expected {expected}
+
+## manifest-read-program-name-required
+
+a program must set `name = "<name>"`
+
+## manifest-read-unknown-shape
+
+`{got}` is not a shape — use `Web`, `WebView`, `Terminal`, or `Program`
+
+## manifest-read-invalid-module
+
+`exposedModules` entry {name} is not a valid module name (dotted segments each matching [A-Z][A-Za-z0-9_]*)
+
+## manifest-read-unknown-capability-name
+
+unknown capability: {error}
+
+## manifest-read-unknown-control-model
+
+`{got}` is not a control model — use one of Tea or Direct
+
+## manifest-read-nullary-capability
+
+`{ctor}` is a nullary capability and takes no argument
+
+## manifest-read-not-a-capability
+
+`{ctor}` is not a capability — use one of Network, Filesystem, Database, Env, Subprocess, Clock, Random, NativeFfi, FfiRaw, Unsafe, CustomElement, or `JsPort <WebAxis>`
+
+## manifest-read-js-port-axis-required
+
+`JsPort` needs a web-capability axis — write `JsPort Clipboard`, `JsPort Raw`, … (a bare `JsPort` cannot grant the whole browser surface)
+
+## manifest-read-unknown-web-capability
+
+`{got}` is not a web capability — use one of {valid}
+
+## manifest-read-list-either
+
+{first} or {second}
+
+## manifest-read-accepts-control-removed
+
+`acceptsControl` is not a capabilities field — a program's control model is the type of its `main`; remove this field
+
+## manifest-read-program-shape-removed
+
+`shape` is not a program field — a program's shape is the type of its `main`; remove this field
+
+## manifest-read-list-or-last
+
+{rest}, or {last}
+
+## manifest-server-entry-refused-unshown
+
+a `delivery.servers` entry is refused: {refusal}
+
+## manifest-server-entry-refused
+
+`delivery.servers` entry {raw} is refused: {refusal}
+
+## manifest-frame-entry-refused-unshown
+
+a `delivery.frameOrigins` entry is refused: {refusal}
+
+## manifest-frame-entry-refused
+
+`delivery.frameOrigins` entry {raw} is refused: {refusal}
+
+## manifest-public-env-ill-formed
+
+`publicEnv` lists {name}, which is not an environment variable name — a name is ASCII letters, digits and `_`, and does not start with a digit
+
+## manifest-public-env-secret
+
+`publicEnv` lists {name}, which matches the secret-name denylist (a SECRET / TOKEN / KEY / PASSWORD / PASSWD / CREDENTIAL / AUTH / APIKEY word, DATABASE_URL, or the internal IPE_* namespace) — a secret environment variable can never be allowlisted into the public wasm bundle
+
+## manifest-public-env-temp-root
+
+`publicEnv` lists {name}, which names the process temp root ({roots}, any case) — it steers where the runtime creates scratch directories, so it can never be allowlisted into the public wasm bundle; remove it from `publicEnv`
+
+## manifest-public-env-home
+
+`publicEnv` lists {name}, which names the user's home directory ({homes}, any case) — it steers where caches live and would publish a build-machine path, so it can never be allowlisted into the public wasm bundle; remove it from `publicEnv`
+
+## manifest-public-env-duplicate
+
+`publicEnv` lists {name}, which repeats {first} (names are compared ignoring ASCII case) — list each variable once
+
+## foreign-decl-unknown-field
+
+`{got}` is not a `Foreign` field — use `crate`, `kind`, `derives`, or `ctor`
+
+## foreign-decl-crate-required
+
+a `foreign` declaration needs a `crate = "<crate-name>"` field
+
+## foreign-decl-kind-required
+
+a `foreign` declaration needs a `kind = <Struct|Enum|Closure|Opaque>` field
+
+## foreign-decl-unknown-kind
+
+`{got}` is not a `kind` — use `Struct { … }`, `Enum [ … ]`, `Closure { … }`, or `Opaque "<Type>"`.
+
+## foreign-decl-opaque-argument-required
+
+`Opaque` requires a string type argument `Opaque "<Type>"`
+
+## foreign-decl-opaque-one-argument
+
+`Opaque` takes exactly one string type argument `Opaque "<Type>"`
+
+## foreign-decl-opaque-empty
+
+`Opaque` type name must not be empty — name the crate's reported type
+
+## foreign-decl-struct-argument-required
+
+`Struct` requires a record argument `{ field = Carrier }`
+
+## foreign-decl-struct-empty
+
+a `foreign` struct declaration must have at least one field
+
+## foreign-decl-enum-argument-required
+
+`Enum` requires a variant list `[ Variant "Name" [ … ], … ]`
+
+## foreign-decl-enum-empty
+
+a `foreign` enum declaration must have at least one variant
+
+## foreign-decl-closure-argument-required
+
+`Closure` requires a record argument `{ args = [ … ], returns = Carrier }`
+
+## foreign-decl-closure-unknown-field
+
+`{got}` is not a `Closure` field — use `args` or `returns`
+
+## foreign-decl-closure-args-required
+
+`Closure` requires an `args = [ … ]` field
+
+## foreign-decl-closure-returns-required
+
+`Closure` requires a `returns = Carrier` field
+
+## foreign-decl-expected-carrier-list
+
+expected a list of carriers `[ Int, … ]`
+
+## foreign-decl-invalid-carrier
+
+`{got}` is not a valid field carrier — use `Int`, `Float`, `Bool`, `Char`, `String`, `Bytes`, or an upper-case opaque handle name
+
+## foreign-decl-expected-carrier
+
+expected a field carrier (`Int`, `String`, …) as a bare upper-case name
+
+## foreign-decl-unknown-derive
+
+`{got}` is not a recognised derive — accepted: `Default`, `Clone`, `Debug`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`
+
+## foreign-decl-unknown-variant-ctor
+
+`{got}` is not a variant — use `Variant "Name" [ Carrier, … ]`
+
+## foreign-decl-variant-name-required
+
+`Variant` requires a string name argument
+
+## foreign-decl-variant-name-case
+
+a variant name must be a non-empty upper-case identifier
+
+## foreign-decl-expected-record
+
+expected a record literal `{ … }` — a `foreign` declaration is written as a record of literals, never computed
+
+## foreign-decl-expected-ctor
+
+expected {what} as a constructor, never a computed value or binding
+
+## foreign-decl-expected-string
+
+expected a string literal — a `foreign` declaration field may only be a literal
+
+## doc-lint-rule-page
+
+Reports: {summary}.
+
+Default severity: `{severity}`. A `lint.ipe` beside `package.ipe` may change it.
+
+{fix}
+
+Silence one site with `-- ipe-lint: allow {rule}` on its line, or in the comment block directly above its declaration. `ipe doc guide:lint` describes the linter.
+
+## doc-lint-rule-fixable
+
+`ipe lint --fix` rewrites what this rule reports, where it can prove the edit stays inside the flagged code.
+
+## doc-lint-rule-not-fixable
+
+`ipe lint --fix` does not rewrite this: {reason}.

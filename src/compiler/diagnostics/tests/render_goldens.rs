@@ -18,11 +18,11 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use ipe_diagnostics::{
-    AliasExpansionKind, BindingSite, Candidates, Construct, CustomElementRefusal,
-    CustomElementShape, Diagnostic, EditTarget, Expected, ExpectedSet, Feature,
-    InterpolationDefect, LookedIn, LowerError, ModuleFile, ModuleSpace, NameError, OpenerText,
-    ParseError, Refutation, SortedNames, Span, TokenKind, TripleStringDefect, TyDoc, TypeError,
-    WidgetFileRefusal, suggest,
+    AliasExpansionKind, AssertedCallRefusal, AssertedCallee, BindingSite, Candidates, Construct,
+    CustomElementRefusal, CustomElementShape, Diagnostic, EditTarget, Expected, ExpectedSet,
+    Feature, InterpolationDefect, LookedIn, LowerError, ModuleFile, ModuleSpace, NameError,
+    OpenerText, ParseError, Refutation, SortedNames, Span, TokenKind, TripleStringDefect, TyDoc,
+    TypeError, WidgetFileRefusal, suggest,
 };
 
 // ---------------------------------------------------------------------------
@@ -406,6 +406,7 @@ fn golden_name_value_not_found_single_suggestion() -> Result<(), Box<dyn std::er
     let d = Diagnostic::Name {
         span: Span::new(40, 46),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "lenght".into(),
             suggestions: Candidates::at(
                 EditTarget::whole(Span::new(40, 46), "lenght"),
@@ -634,6 +635,7 @@ fn golden_name_value_not_found_tab_indented() -> Result<(), Box<dyn std::error::
     let d = Diagnostic::Name {
         span: Span::new(37, 43),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "lenght".into(),
             suggestions: Candidates::at(
                 EditTarget::whole(Span::new(37, 43), "lenght"),
@@ -653,6 +655,7 @@ fn golden_name_value_not_found_wide_chars() -> Result<(), Box<dyn std::error::Er
     let d = Diagnostic::Name {
         span: Span::new(48, 49),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "x".into(),
             suggestions: Candidates::default(),
         },
@@ -739,7 +742,7 @@ fn golden_ffi_asserted_call_malformed() -> Result<(), Box<dyn std::error::Error>
     let d = Diagnostic::Name {
         span: Span::new(29, 65), // the whole `main = Rust.Ffi.call …` definition.
         msg: NameError::AssertedCallMalformed {
-            detail: "the body must be exactly `Rust.Ffi.call \"<crate>::<fn>\"`".into(),
+            cause: AssertedCallRefusal::PathArity(AssertedCallee::Call),
         },
     };
     check_golden("ffi_asserted_call_malformed", &d, "test.ipe", source)

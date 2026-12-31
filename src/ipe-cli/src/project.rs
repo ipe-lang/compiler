@@ -94,20 +94,10 @@ pub struct ProjectManifest {
     /// presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly
     /// built project never re-prompts and CI needs no flag. Empty when absent.
     pub capabilities_accept: BTreeSet<Capability>,
-    /// The `[capabilities] acceptsControl = […]` set: the elevated control models
-    /// (see [`crate::delivery::ControlModel`]) the consumer has reviewed and
-    /// accepted. The managed models (`tea`/`server`) run under the runtime's loop
-    /// and need no accept; only the self-driving `direct` model must appear here,
-    /// or the control-model consent gate refuses the build fail-closed. Empty when
-    /// the section is absent — the strict default that admits only managed models.
-    pub control_models_accept: BTreeSet<crate::delivery::ControlModel>,
     /// The `programs` list: named build targets, each with its entry module file
-    /// and an optional declared shape. Empty when the manifest declares no
-    /// `programs` field — the entry then defaults to `Main` and the shape
-    /// is entirely compiler-inferred (`resolved_entry` returns `["Main"]`).
-    ///
-    /// A declared shape is VALIDATED against the compiler's inferred shape, never
-    /// used to override it (see `misc/docs/package-programs-design.md`).
+    /// Empty when the manifest declares no `programs` field — the entry then
+    /// defaults to `Main` (`resolved_entry` returns `["Main"]`). Each
+    /// program's shape is the type of its entry's `main`.
     pub programs: Vec<Program>,
     /// The `exposedModules` list: a library package's public surface — the
     /// modules a downstream consumer may import. Empty for an application
@@ -805,14 +795,11 @@ impl ProjectManifest {
     }
 }
 
-/// One `programs` entry: a named build target with its entry module file and an
-/// optional declared shape.
+/// One `programs` entry: a named build target with its entry module file.
 ///
-/// Modelled so an invalid combination is unrepresentable at the type level: the
-/// `shape` is a closed [`EntryShape`] enum (never a free string), and the entry
-/// is always present (defaulting to `Main.ipe` at read time when the record
-/// omits it), so a program can never name a shape outside the vocabulary nor lack
-/// an entry.
+/// It holds no shape: a program's shape is the type of its entry's `main`. The
+/// entry is always present (defaulting to `Main.ipe` at read time when the
+/// record omits it), so a program can never lack one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     /// The program's target name (the program record's `name` field).
@@ -820,45 +807,6 @@ pub struct Program {
     /// The entry module's source file, relative to the source root
     /// (the program record's `entry` field; defaults to `Main.ipe`).
     pub entry: String,
-    /// The declared shape, when the author asserts one (the program record's
-    /// `shape` field). `None` means "trust the compiler's inference". A declared
-    /// shape is validated against inference, never used to override it.
-    pub shape: Option<EntryShape>,
-}
-
-/// The closed set of program shapes an author may declare in a `package.ipe`
-/// program record's `shape` field.
-///
-/// The four-shape model: a `Web` server, a `WebView` desktop app, a `Terminal`
-/// app, or a plain `Program`.
-///
-/// Declared syntactically as a closed-union constructor (`Web` / `WebView` /
-/// `Terminal` / `Program`), so a typo is not a writable manifest at all rather
-/// than a runtime rejection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryShape {
-    /// A `Web` server app (`Web.tea` / `Web.appWith`).
-    Web,
-    /// A `WebView` desktop app.
-    WebView,
-    /// A `Terminal` app (`Tui.tea` / `Console.app`).
-    Terminal,
-    /// A plain `Program` (a non-shape `main`).
-    Program,
-}
-
-impl EntryShape {
-    /// The stable lowercase wire spelling of this shape (used to compare a
-    /// declared shape against the compiler's inferred shape).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Web => "web",
-            Self::WebView => "webView",
-            Self::Terminal => "terminal",
-            Self::Program => "program",
-        }
-    }
 }
 
 /// Why a raw entry-file string is not an entry module path.
@@ -1142,34 +1090,23 @@ pub enum PublicEnvRefusal {
 impl PublicEnvRefusal {
     /// The author-facing reason: the offending entry, the rule, and the fix.
     #[must_use]
-    pub fn reason(&self) -> String {
+    pub fn reason(&self) -> text::Message {
         match self {
-            Self::IllFormed(name) => format!(
-                "`publicEnv` lists {name:?}, which is not an environment variable name \
-                 — a name is ASCII letters, digits and `_`, and does not start with a digit"
+            Self::IllFormed(name) => {
+                text::msg::manifest_public_env_ill_formed(&format!("{name:?}"))
+            }
+            Self::Secret(name) => text::msg::manifest_public_env_secret(&format!("{name:?}")),
+            Self::TempRoot(name) => text::msg::manifest_public_env_temp_root(
+                &format!("{name:?}"),
+                &ipe_env::TEMP_ROOT_NAMES.join(" / "),
             ),
-            Self::Secret(name) => format!(
-                "`publicEnv` lists {name:?}, which matches the secret-name denylist \
-                 (a SECRET / TOKEN / KEY / PASSWORD / PASSWD / CREDENTIAL / AUTH / APIKEY \
-                 word, DATABASE_URL, or the internal IPE_* namespace) — a secret \
-                 environment variable can never be allowlisted into the public wasm bundle"
+            Self::Home(name) => text::msg::manifest_public_env_home(
+                &format!("{name:?}"),
+                &ipe_env::HOME_NAMES.join(" / "),
             ),
-            Self::TempRoot(name) => format!(
-                "`publicEnv` lists {name:?}, which names the process temp root ({}, any case) \
-                 — it steers where the runtime creates scratch directories, so it can never \
-                 be allowlisted into the public wasm bundle; remove it from `publicEnv`",
-                ipe_env::TEMP_ROOT_NAMES.join(" / ")
-            ),
-            Self::Home(name) => format!(
-                "`publicEnv` lists {name:?}, which names the user's home directory ({}, any \
-                 case) — it steers where caches live and would publish a build-machine path, \
-                 so it can never be allowlisted into the public wasm bundle; remove it from \
-                 `publicEnv`",
-                ipe_env::HOME_NAMES.join(" / ")
-            ),
-            Self::Duplicate { name, first } => format!(
-                "`publicEnv` lists {name:?}, which repeats {first:?} (names are compared \
-                 ignoring ASCII case) — list each variable once"
+            Self::Duplicate { name, first } => text::msg::manifest_public_env_duplicate(
+                &format!("{name:?}"),
+                &format!("{first:?}"),
             ),
         }
     }
@@ -1819,8 +1756,8 @@ pub type ModuleSources = BTreeMap<Vec<String>, (PathBuf, String)>;
 
 /// One bounded read of a package directory: what a verdict judges and the digest that pins it.
 ///
-/// The manifest, the lockfile, every module's source and the tree digest all come
-/// from a single walk, so a verdict over a snapshot and the digest the package
+/// The manifest, the lockfile, every module's source, what the sidecar `ipe.toml`
+/// says and the tree digest all come from a single walk, so a verdict over a snapshot and the digest the package
 /// ships under describe the same bytes, never two reads of one path. The walk is
 /// held to the package-source ceilings; a symlink, a special file or a name that
 /// is not UTF-8 refuses it. Fields are private: a snapshot is minted only by
@@ -1831,7 +1768,7 @@ pub struct PackageSnapshot {
     modules: Vec<DiscoveredModule>,
     sources: ModuleSources,
     tree: crate::cache::TreeDigest,
-    files: BTreeSet<String>,
+    sidecar: crate::ffi::SidecarRustFfi,
 }
 
 impl PackageSnapshot {
@@ -1888,12 +1825,8 @@ impl PackageSnapshot {
 
         let manifest_path = root.join(PACKAGE_IPE);
         let lock_path = root.join(LOCKFILE_NAME);
-        // The walk asks for the cap of every file it hashes.
-        let files = std::cell::RefCell::new(BTreeSet::new());
-        let mut capture = crate::cache::capture_tree_from(held, root, ceiling, policy, |rel| {
-            files.borrow_mut().insert(rel.to_owned());
-            snapshot_keep_cap(rel)
-        })?;
+        let mut capture =
+            crate::cache::capture_tree_from(held, root, ceiling, policy, snapshot_keep_cap)?;
         // The walk lists files, so a directory in a file's place would read as absent.
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
@@ -1940,6 +1873,16 @@ impl PackageSnapshot {
             )?;
 
         let prefix = src_root_prefix(root, &spelled_src_root, &manifest.src_root, &capture)?;
+        // Judged by the verdict, not refused here: a capture also serves callers
+        // that pass no verdict on the sidecar.
+        let sidecar = if capture.has_dir(IPE_TOML) {
+            crate::ffi::SidecarRustFfi::NotRegularFile
+        } else {
+            capture.take(IPE_TOML).map_or(
+                crate::ffi::SidecarRustFfi::Silent,
+                crate::ffi::SidecarRustFfi::of_kept,
+            )
+        };
         let (tree, kept) = capture.into_parts();
         let (modules, sources) = snapshot_modules(&manifest.src_root, &prefix, kept)?;
         Ok(Self {
@@ -1948,7 +1891,7 @@ impl PackageSnapshot {
             modules,
             sources,
             tree,
-            files: files.into_inner(),
+            sidecar,
         })
     }
 
@@ -1987,22 +1930,21 @@ impl PackageSnapshot {
         &self.tree
     }
 
-    /// Every file [`PackageSnapshot::tree`] covers, as a `/`-separated path
-    /// relative to the package root.
+    /// What the captured `ipe.toml` says about Rust FFI.
     #[must_use]
-    pub const fn files(&self) -> &BTreeSet<String> {
-        &self.files
+    pub const fn sidecar_rust_ffi(&self) -> &crate::ffi::SidecarRustFfi {
+        &self.sidecar
     }
 }
 
 /// The byte cap the walk keeps the file at tree-relative `rel` under, or `None` for a file it only hashes.
 ///
-/// The manifest, the lockfile and every `.ipe` file whose name is a module
-/// segment are kept; the source root is known only once the manifest is parsed,
+/// The manifest, the lockfile, the sidecar `ipe.toml` and every `.ipe` file whose
+/// name is a module segment are kept; the source root is known only once the manifest is parsed,
 /// so which of those files are modules is decided afterwards.
 fn snapshot_keep_cap(rel: &str) -> Option<u64> {
     use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP, SOURCE_READ_CAP};
-    if rel == crate::package_manifest::PACKAGE_IPE {
+    if rel == crate::package_manifest::PACKAGE_IPE || rel == IPE_TOML {
         Some(MANIFEST_READ_CAP)
     } else if rel == crate::lockfile::LOCKFILE_NAME {
         Some(SMALL_FILE_READ_CAP)
@@ -3560,8 +3502,8 @@ import String
                  package =\n    \
                  { name = \"multi\"\n    \
                  , programs =\n        \
-                 [ { name = \"server\", entry = \"Main.ipe\", shape = Web }\n        \
-                 , { name = \"cli\", entry = \"Cli/Main.ipe\", shape = Terminal }\n        \
+                 [ { name = \"server\", entry = \"Main.ipe\" }\n        \
+                 , { name = \"cli\", entry = \"Cli/Main.ipe\" }\n        \
                  ]\n    \
                  }\n",
             ),

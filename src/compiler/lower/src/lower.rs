@@ -71,7 +71,7 @@ use ir_type_mentions::{
     ir_type_mentions_cache_handle, ir_type_mentions_csv, ir_type_mentions_decimal,
     ir_type_mentions_email, ir_type_mentions_http, ir_type_mentions_http_stream,
     ir_type_mentions_json, ir_type_mentions_locale, ir_type_mentions_secret,
-    ir_type_mentions_server, ir_type_mentions_sqlvalue, ir_type_mentions_url,
+    ir_type_mentions_server, ir_type_mentions_sqlvalue, ir_type_mentions_tea, ir_type_mentions_url,
     program_type_mentions,
 };
 use record_shapes::{
@@ -18658,10 +18658,12 @@ impl<'a> Lowerer<'a> {
             types_ir.extend(self.synthetic_prelude_enums().map(TypeDef::Enum));
         }
 
-        // detect whether any TEA kernel call is present. The backend uses
-        // this flag to append `pub mod tea; pub use tea::*;` to mod.rs and to
-        // add `IpeCmd<M>` / `IpeSub<M>` type aliases.
-        let uses_tea = kernel_usage.tea;
+        // detect whether any TEA kernel call is present, OR any emittable type
+        // position names a `tea` type (`Cmd` / `Sub` / a shape app). The
+        // backend uses this flag to append `pub mod tea; pub use tea::*;` to
+        // mod.rs and to add `IpeCmd<M>` / `IpeSub<M>` type aliases.
+        let uses_tea = kernel_usage.tea
+            || program_type_mentions(&funcs, &records, &types_ir, &ir_type_mentions_tea);
 
         // detect whether any Ipe.Http.Server kernel call is present, OR any
         // emittable type position references a server type (a `Response` record
@@ -18880,7 +18882,7 @@ impl<'a> Lowerer<'a> {
         let uses_url = kernel_usage.url
             || program_type_mentions(&funcs, &records, &types_ir, &ir_type_mentions_url);
 
-        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.WebView usage.
+        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / webview usage.
         // TUI runtime files (tui/app.rs, tui/layout.rs, tui/focus.rs) import
         // `super::super::ui` and `super::super::html` unconditionally, so
         // `uses_ui` must be true whenever `uses_tui_shape` is true — even when the

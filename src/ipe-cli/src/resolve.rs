@@ -297,11 +297,10 @@ pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
 /// hash is checked against the index pin, and the verified checkout directory is
 /// returned.
 ///
-/// The SP4 package gate's enforced-semver check calls this to materialise the
-/// previous published version's source as the semver baseline — the exact bytes
-/// the index registered, since nothing derived from an unverified fetch is
-/// returned (verify-before-trust, the same boundary [`resolve_and_add`] applies
-/// at install).
+/// Nothing derived from an unverified fetch is returned (verify-before-trust,
+/// the same boundary [`resolve_and_add`] applies at install). A gate, which
+/// must not write into the tree it judges, uses
+/// [`fetch_and_verify_index_version_into`] instead.
 ///
 /// # Errors
 /// [`CliError::Resolve`] on a `git` fetch failure;
@@ -2996,6 +2995,117 @@ mod tests {
             let _ = std::fs::remove_dir_all(&proj);
             let _ = std::fs::remove_dir_all(&top);
         }
+    }
+
+    /// A member module on the path of a `depPath` library's module refuses the
+    /// add before the manifest or the lock is written; the same add beside a
+    /// library holding another module is recorded.
+    #[cfg(unix)]
+    #[test]
+    fn add_refuses_a_member_module_a_path_library_holds_and_writes_nothing() {
+        let top = library_source("path-collision", "top", "Lib", "");
+        let (_server, url) = served(&top);
+        let mut catalog = catalog_of(vec![(
+            "top",
+            vec![library_version("top", &top, &url, "[]")],
+        )]);
+        for (module, collides) in [("Lib", true), ("Other", false)] {
+            let base = temp_dir(&format!("path-collision-{module}"));
+            let helper = base.join("helper");
+            std::fs::create_dir_all(helper.join("src")).expect("library src");
+            std::fs::write(
+                helper.join("package.ipe"),
+                format!(
+                    "module Package exposing (package)\n\npackage =\n    \
+                     {{ name = \"helper\", exposedModules = [ \"{module}\" ] }}\n"
+                ),
+            )
+            .expect("library manifest");
+            std::fs::write(
+                helper.join("src").join(format!("{module}.ipe")),
+                format!("module {module} exposing (x)\n\nx =\n    1\n"),
+            )
+            .expect("library module");
+            let proj = base.join("app");
+            std::fs::create_dir_all(&proj).expect("project dir");
+            scaffold_project(&proj);
+            std::fs::write(
+                proj.join("package.ipe"),
+                "module Package exposing (package)\n\nimport Ipe.Package exposing (..)\n\n\n\
+                 package : Package\npackage =\n    { name = \"app\"\n\
+                 \x20   , dependencies = [ depPath \"helper\" \"../helper\" ]\n    }\n",
+            )
+            .expect("manifest");
+            let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+            let req = "^1".parse().expect("valid req");
+            let result =
+                resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+            if collides {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(CliError::DependencyRefused(refused))
+                            if matches!(
+                                refused.kind(),
+                                DepRefusalKind::Collision { module, first, .. }
+                                    if module.join(".") == "Lib" && first.starts_with(&helper)
+                            )
+                    ),
+                    "{result:?}"
+                );
+                assert_records_untouched(&proj, &manifest_before);
+            } else {
+                result.expect("distinct modules add");
+                let lock = Lockfile::read(&proj).expect("lock");
+                assert!(lock.get("top").is_some(), "the member is pinned");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Two members of one closure exposing the same module path refuse the add
+    /// before the manifest or the lock is written.
+    #[test]
+    fn add_refuses_two_members_holding_one_module_and_writes_nothing() {
+        let leaf = library_source("twice-leaf", "leaf", "Shared", "");
+        let top = library_source(
+            "twice-top",
+            "top",
+            "Shared",
+            ", dependencies = [ dep \"leaf\" \"^1\" ]",
+        );
+        let (_server, urls) = served_many(&[&leaf, &top]);
+        let leaf_url = urls.first().expect("leaf served");
+        let top_url = urls.get(1).expect("top served");
+        let mut catalog = catalog_of(vec![
+            ("leaf", vec![library_version("leaf", &leaf, leaf_url, "[]")]),
+            (
+                "top",
+                vec![library_version("top", &top, top_url, "[\"leaf ^1\"]")],
+            ),
+        ]);
+        let proj = temp_dir("twice");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refused))
+                    if matches!(
+                        refused.kind(),
+                        DepRefusalKind::Collision { module, .. }
+                            if module.join(".") == "Shared"
+                    )
+            ),
+            "{result:?}"
+        );
+        assert_records_untouched(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&leaf);
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     /// A member holding a module in a reserved namespace, exposed or not,

@@ -85,6 +85,9 @@ import Ipe.Ffi.Kernel as Kernel
 -- | Run a web application from its record of functions.
 --
 -- Use it as `main`.
+--
+-- An `Html.iframe` in the page keeps its own origin only when
+-- `delivery.frameOrigins` in `package.ipe` lists it (see `Ipe.Package`).
 tea =
     Kernel.kernel "Web_tea"
 
@@ -98,6 +101,9 @@ appWith =
 --
 -- Give the result to `Ipe.Server.Http.mountApp` to serve it under a path, beside
 -- other routes.
+--
+-- As with `tea`, a frame in the page is trusted only when
+-- `delivery.frameOrigins` in `package.ipe` lists its origin.
 embed =
     Kernel.kernel "Web_embed"
 

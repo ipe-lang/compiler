@@ -273,8 +273,22 @@ WALKERS: dict[str, Declaration] = {
     # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
     # (TREES) and the workspace members' src/.
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # root: docs/guide/.
+    "src/ipe-cli/tests/source_scans/docs_single_source.rs": Bounded(("docs/guide/",)),
+    # root: the manifests and modules under examples/ffi/.
+    "src/ipe-cli/tests/source_scans/example_grants.rs": Bounded(("examples/ffi/",)),
     # roots: messages.md, examples/ffi/ READMEs, the explain pages.
     "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
+    # roots: the compiler sources and the same user-facing text as module_names.
+    "src/ipe-cli/tests/source_scans/ffi_snippets.rs": Bounded(
+        ("src/", "docs/guide/", "docs/topics/", "docs/idioms/", "README.md")
+    ),
+    # roots: the explain pages, CLI text, help and templates, stdlib sources,
+    # docs/{guide,topics,idioms}, README.md, and the compiler, CLI, runtime and
+    # LSP sources.
+    "src/ipe-cli/tests/source_scans/module_names.rs": Bounded(
+        ("src/", "docs/guide/", "docs/topics/", "docs/idioms/", "README.md")
+    ),
     # root: src/compiler/lower/src/.
     "src/ipe-cli/tests/source_scans/lower_span_homing.rs": Bounded(("src/compiler/lower/",)),
     # root: src/runtime/rust/src/.
@@ -285,6 +299,11 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/static_emit.rs": NO_PROSE_READ,
     # root: tests/golden/.
     "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
+    # roots: the installers, the pin, README.md and the served docs dirs.
+    "src/ipe-cli/tests/toolchain_floor.rs": Bounded(
+        ("install.sh", "install.bat", "rust-toolchain.toml", "README.md",
+         "docs/constructs/", "docs/idioms/", "docs/topics/", "docs/guide/")
+    ),
     # roots: src/ and tools/ (ROOTS), plus .gitignore.
     "src/ipe-cli/tests/tool_path_scan.rs": Bounded(("src/", "tools/", ".gitignore")),
     # root: the crate's src/.

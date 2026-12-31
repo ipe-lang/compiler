@@ -234,12 +234,8 @@ pub fn io_eprintln(msg: String) -> IpeTask<()> {
 }
 
 // ── Io secret kernels ──────────────────────────────────────────────────────
-// `Io.readSecret` returns the opaque `Secret`, so its wrapper hard-references
-// `ipe_runtime::secret::Secret`. That module is `secret`-gated in the dependency
-// model, so this wrapper is cut from the prelude for a program that reaches no
-// secret surface (`!reach.secret`) — the same drop the crypto/random/log
-// sections take. A program that reads a secret holds a `Secret`-typed value,
-// which turns the `secret` feature on and keeps this wrapper.
+// `Io.readSecret` returns the opaque `Secret`; the runtime's `secret` feature
+// provides it, so this wrapper is present only in a program that reads a secret.
 pub fn io_read_secret(prompt: String) -> IpeTask<ipe_runtime::secret::Secret> {
     ipe_runtime::io::io_read_secret(prompt)
 }
@@ -381,9 +377,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

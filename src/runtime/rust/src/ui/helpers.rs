@@ -1671,7 +1671,7 @@ pub fn ui_on_pseudo_<M: Clone>(pc: PseudoClass, attrs: Vec<Attribute<M>>) -> Att
 /// the dimension only) marker pair.  The markers land on the child's own
 /// attribute list so the breakpoint rule targets the styled node (letting a
 /// media rule re-lay-out that node's own contents); a non-attributed leaf
-/// child falls back to a marker-carrying wrapper.  The Ipe.Web / Ipe.WebView render
+/// child falls back to a marker-carrying wrapper.  The Web (served or webview) render
 /// pipelines consume the markers post-`assign_ipe_ids` via
 /// `web::style_inject::apply_style_injections` (`build_mq`), emitting a
 /// ipe-id-scoped `<style data-ipe-mq="<sid>">@media <q> {

@@ -213,23 +213,6 @@ pub fn bundle_delivery(
 // typed values already parsed from the manifest, so they are exercisable in
 // unit tests without a real project on disk.
 
-/// Classify an app's [`pack::desktop::AppShape`] from its manifest-declared
-/// shape (when present) or from `built`, the shape the built program's `main`
-/// pins (when absent).
-#[must_use]
-pub const fn classify_desktop_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> pack::desktop::AppShape {
-    match declared {
-        Some(project::EntryShape::Web) => pack::desktop::AppShape::Web,
-        Some(project::EntryShape::WebView) => pack::desktop::AppShape::WebView,
-        Some(project::EntryShape::Terminal) => pack::desktop::AppShape::Terminal,
-        Some(project::EntryShape::Program) => pack::desktop::AppShape::Program,
-        None => desktop_app_shape(built),
-    }
-}
-
 /// The desktop app shape a classified `main` shape packages as.
 pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShape {
     match shape {
@@ -243,8 +226,8 @@ pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShap
     }
 }
 
-/// Gate the desktop bundle's app shape: refuse any shape that is not a
-/// webview-capable `Web` or `WebView` app.
+/// Gate the desktop bundle's app shape: refuse any shape that is not a `Web`
+/// app.
 ///
 /// This is the principle-1 fail-closed gate that fires BEFORE any cargo build.
 /// It delegates to [`pack::desktop::require_webview`], which is the single
@@ -253,28 +236,18 @@ pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShap
 /// # Errors
 /// [`CliError::Usage`] wrapping [`pack::desktop::DesktopRefusal`] when the
 /// shape is not webview-capable.
-pub fn validate_desktop_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> Result<(), CliError> {
-    let shape = classify_desktop_shape(declared, built);
-    pack::desktop::require_webview(shape)
+pub fn validate_desktop_shape(built: delivery::Shape) -> Result<(), CliError> {
+    pack::desktop::require_webview(desktop_app_shape(built))
         .map_err(|r| CliError::Usage(crate::text::Message::relay(&r)))
 }
 
-/// Build the [`pack::mobile::WebSpaCapability`] from the manifest's declared
-/// shape (when present) or from `built`, the shape the built program's `main`
-/// pins (when absent).
+/// Build the [`pack::mobile::WebSpaCapability`] from `built`, the shape the
+/// built program's `main` pins.
 #[must_use]
-pub fn classify_mobile_spa_cap(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> pack::mobile::WebSpaCapability {
-    let shape_is_web = declared.map_or_else(
-        || built == delivery::Shape::Web,
-        |s| s == project::EntryShape::Web,
-    );
-    pack::mobile::WebSpaCapability { shape_is_web }
+pub fn classify_mobile_spa_cap(built: delivery::Shape) -> pack::mobile::WebSpaCapability {
+    pack::mobile::WebSpaCapability {
+        shape_is_web: built == delivery::Shape::Web,
+    }
 }
 
 /// Gate the mobile bundle's web-SPA capability: refuse any shape that is not a
@@ -290,11 +263,8 @@ pub fn classify_mobile_spa_cap(
 /// # Errors
 /// [`CliError::Usage`] wrapping [`pack::mobile::MobileRefusal`] when the
 /// shape is not a `Web` app.
-pub fn validate_mobile_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> Result<(), CliError> {
-    let cap = classify_mobile_spa_cap(declared, built);
+pub fn validate_mobile_shape(built: delivery::Shape) -> Result<(), CliError> {
+    let cap = classify_mobile_spa_cap(built);
     pack::mobile::require_web_spa(cap).map_err(|r| CliError::Usage(crate::text::Message::relay(&r)))
 }
 
@@ -311,7 +281,7 @@ pub fn validate_mobile_pack(
     manifest: &project::ProjectManifest,
     built: delivery::Shape,
 ) -> Result<(), CliError> {
-    validate_mobile_shape(manifest.default_program().and_then(|p| p.shape), built)?;
+    validate_mobile_shape(built)?;
     manifest
         .mobile_push()
         .map_err(|project::PushUnconfigured| {
@@ -380,7 +350,7 @@ pub fn validate_client_desktop_pack(
     manifest: &project::ProjectManifest,
     built: delivery::Shape,
 ) -> Result<ipe_runtime_rust::app_data::StorageKey, CliError> {
-    validate_mobile_shape(manifest.default_program().and_then(|p| p.shape), built)?;
+    validate_mobile_shape(built)?;
     // Read through the pin the pack later builds from, so the refusal and the
     // pack judge one reading of the manifest.
     let pin = pack::mobile::ManifestPin::of(manifest);
@@ -602,12 +572,7 @@ impl<'a> BundleAssembler<'a> {
         held: &'a HeldBuild,
         finish: BundleFinish<'a>,
     ) -> Result<GatedDesktop<'a>, CliError> {
-        let declared = held
-            .root()
-            .manifest()
-            .default_program()
-            .and_then(|p| p.shape);
-        validate_desktop_shape(declared, held.shape())?;
+        validate_desktop_shape(held.shape())?;
         // The desktop packager ships the `web desktop` delivery, so the gate
         // that admitted the shape mints its webview proof.
         let delivery::HostIntent::WebView(webview) =
@@ -3183,12 +3148,7 @@ fn run_upgrade_binary(
 
     // --dry-run: show the installer command and stop — no version check needed.
     if dry_run {
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!("would run: {}", installer_command()),
-            )
-            .emit();
+        render_upgrade_dry_run(fmt);
         return Ok(());
     }
 
@@ -3401,6 +3361,27 @@ fn render_upgrade_agents(
         }
         cli_args::OutputFormat::Json => {
             emit_machine(Stream::Stdout, &upgrade_agents_json(outcome));
+        }
+    }
+}
+
+/// Write what `ipe upgrade --dry-run` would run, in the asked format.
+fn render_upgrade_dry_run(format: cli_args::OutputFormat) {
+    use crate::screen::{Screen, Stream, Tone, emit_machine};
+    let command = installer_command();
+    match format {
+        cli_args::OutputFormat::Human => {
+            Screen::new(Stream::Stdout)
+                .line(Tone::Text, &format!("would run: {command}"))
+                .emit();
+        }
+        cli_args::OutputFormat::Plain => {
+            emit_machine(Stream::Stdout, &format!("{command}\n"));
+        }
+        cli_args::OutputFormat::Json => {
+            let payload = cli_args::json::object(&[("wouldRun", cli_args::json::string(&command))]);
+            let record = MachineOutput::ok("ipe.cli.upgrade-dry-run/1", "upgrade", payload);
+            emit_machine(Stream::Stdout, &record.render_json());
         }
     }
 }
@@ -3927,17 +3908,23 @@ impl PackageSourceSet {
 
     /// The source set of a captured package: its modules as the snapshot holds them, never re-read.
     ///
+    /// The FFI bindings are prepared over `catalog`, the caller's: no FFI cache
+    /// or sidecar file is read here.
+    ///
     /// # Errors
-    /// The FFI catalog errors of [`ffi::prepare_ffi`];
+    /// The FFI preparation errors of [`ffi::prepare`];
     /// [`CliError::DependencyNotCompiled`] when the captured manifest declares
     /// a dependency.
-    pub fn from_snapshot(snapshot: &project::PackageSnapshot) -> Result<Self, CliError> {
+    pub fn from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        catalog: &ffi::Catalog,
+    ) -> Result<Self, CliError> {
         let deps = snapshot.manifest().compiled_dependencies()?;
-        Ok(Self::assemble(
+        Ok(Self::assemble_over(
             snapshot.sources().clone(),
             snapshot.modules().to_vec(),
-            Some(snapshot.manifest()),
             deps,
+            |sources| ffi::prepare(sources, catalog),
         )?
         .searched_in(manifest_looked_in(snapshot.manifest())))
     }
@@ -4042,18 +4029,32 @@ impl PackageSourceSet {
     /// # Errors
     /// The FFI catalog errors of [`ffi::prepare_ffi`].
     pub fn assemble(
-        mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
-        mut entries: Vec<project::DiscoveredModule>,
+        sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+        entries: Vec<project::DiscoveredModule>,
         package: Option<&project::ProjectManifest>,
         deps: project::CompiledDeps,
+    ) -> Result<Self, CliError> {
+        Self::assemble_over(sources, entries, deps, |sources| {
+            ffi::prepare_ffi(sources, package)
+        })
+    }
+
+    /// The one assembly of a source set: the stdlib closure, then the FFI seam `prepare_ffi_seam` injects.
+    fn assemble_over(
+        mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+        mut entries: Vec<project::DiscoveredModule>,
+        deps: project::CompiledDeps,
+        prepare_ffi_seam: impl FnOnce(
+            &mut BTreeMap<Vec<String>, (PathBuf, String)>,
+        ) -> Result<ffi::FfiPrep, CliError>,
     ) -> Result<Self, CliError> {
         // `injected` is the driver's unforgeable record of which module paths
         // are trusted stdlib source, the only inputs that earn
         // `ModuleOrigin::EmbeddedStdlib`.
         let injected = project::inject_compiled_std_closure(&mut sources, &mut entries);
-        // The catalog-load, nominal-unification, interface-inject and
-        // emit-assemble sequence `watch` and `lsp` share.
-        let ffi = ffi::prepare_ffi(&mut sources, package)?;
+        // The nominal-unification, interface-inject and emit-assemble sequence
+        // `watch` and `lsp` share.
+        let ffi = prepare_ffi_seam(&mut sources)?;
         Ok(Self {
             sources,
             entries,
@@ -6357,163 +6358,68 @@ mod pack_gate_tests {
         }
     }
 
-    // ── Desktop gate refusals ─────────────────────────────────────────────────
+    // ── Desktop gate ──────────────────────────────────────────────────────────
 
-    /// A declared `Terminal` shape must be refused for desktop packaging — a
-    /// terminal app is not a webview-capable host.
+    /// Every built shape; [`is_web`]'s wildcard-free match forces a verdict on a
+    /// new one.
+    const BUILT_SHAPES: [delivery::Shape; 5] = [
+        delivery::Shape::Script,
+        delivery::Shape::Tui,
+        delivery::Shape::Cli,
+        delivery::Shape::Worker,
+        delivery::Shape::Web,
+    ];
+
+    /// Whether a bundle shell may pack `shape`.
+    const fn is_web(shape: delivery::Shape) -> bool {
+        match shape {
+            delivery::Shape::Web => true,
+            delivery::Shape::Script
+            | delivery::Shape::Tui
+            | delivery::Shape::Cli
+            | delivery::Shape::Worker => false,
+        }
+    }
+
+    /// A built `Web.tea` `main` packages as a desktop app.
     #[test]
-    fn desktop_gate_refuses_terminal_shape() {
-        let err =
-            validate_desktop_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script)
-                .expect_err("Terminal shape must be refused");
+    fn desktop_gate_admits_a_built_web_main() {
+        let verdict = validate_desktop_shape(delivery::Shape::Web);
         assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Terminal") || msg.contains("terminal"),
-            "refusal names the rejected shape: {msg}"
+            verdict.is_ok(),
+            "a `Web` main passes the desktop gate: {verdict:?}"
         );
     }
 
-    /// A declared `Program` shape must be refused for desktop packaging — a
-    /// plain program produces no desktop window.
+    /// Every other built shape has no window to wrap.
     #[test]
-    fn desktop_gate_refuses_program_shape() {
-        let err =
-            validate_desktop_shape(Some(project::EntryShape::Program), delivery::Shape::Script)
-                .expect_err("Program shape must be refused");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Program") || msg.contains("program"),
-            "refusal names the rejected shape: {msg}"
-        );
+    fn desktop_gate_refuses_every_non_web_built_shape() {
+        for shape in BUILT_SHAPES.into_iter().filter(|s| !is_web(*s)) {
+            let verdict = validate_desktop_shape(shape);
+            let named = desktop_app_shape(shape).as_str();
+            assert!(
+                matches!(&verdict, Err(CliError::Usage(msg)) if msg.contains(named)),
+                "{shape:?} is refused naming its shape: {verdict:?}"
+            );
+        }
     }
 
-    /// A declared `WebView` shape passes the desktop gate — the desktop
-    /// packager is the webview-native host.
+    // ── Mobile gate ───────────────────────────────────────────────────────────
+
+    /// A client bundle hosts a browser SPA, which only a `Web` `main` has.
     #[test]
-    fn desktop_gate_accepts_webview_shape() {
-        validate_desktop_shape(Some(project::EntryShape::WebView), delivery::Shape::Script)
-            .expect("WebView shape must pass the desktop gate");
-    }
-
-    /// A declared `Web` shape is refused for desktop packaging — `Web` is a
-    /// server/SPA shape, not a native-window shape; only `WebView` can be
-    /// desktop-bundled.
-    #[test]
-    fn desktop_gate_refuses_web_shape() {
-        let err = validate_desktop_shape(Some(project::EntryShape::Web), delivery::Shape::Script)
-            .expect_err("Web shape must be refused for desktop");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("web") || msg.contains("Web"),
-            "refusal names the rejected shape: {msg}"
-        );
-    }
-
-    // ── Desktop shape classification ──────────────────────────────────────────
-
-    /// `EntryShape::Terminal` classifies to `AppShape::Terminal`.
-    #[test]
-    fn classify_terminal_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Terminal);
-    }
-
-    /// `EntryShape::Program` classifies to `AppShape::Program`.
-    #[test]
-    fn classify_program_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::Program), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Program);
-    }
-
-    /// `EntryShape::WebView` classifies to `AppShape::WebView`.
-    #[test]
-    fn classify_webview_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::WebView), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::WebView);
-    }
-
-    /// With no declared shape, the shape the built program's `main` pins decides.
-    #[test]
-    fn classify_undeclared_shape_follows_the_built_program() {
-        assert_eq!(
-            classify_desktop_shape(None, delivery::Shape::Tui),
-            pack::desktop::AppShape::Terminal
-        );
-        assert_eq!(
-            classify_desktop_shape(None, delivery::Shape::Web),
-            pack::desktop::AppShape::WebView
-        );
-        assert!(classify_mobile_spa_cap(None, delivery::Shape::Web).shape_is_web);
-        assert!(!classify_mobile_spa_cap(None, delivery::Shape::Script).shape_is_web);
-    }
-
-    /// `EntryShape::Web` classifies to `AppShape::Web`.
-    #[test]
-    fn classify_web_declared_shape() {
-        let shape = classify_desktop_shape(Some(project::EntryShape::Web), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Web);
-    }
-
-    // ── Mobile gate refusals ──────────────────────────────────────────────────
-
-    /// A declared non-`Web` shape must be refused for mobile packaging — the
-    /// mobile SPA shell only hosts `Web` apps.
-    #[test]
-    fn mobile_gate_refuses_terminal_shape() {
-        let err =
-            validate_mobile_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script)
-                .expect_err("Terminal shape must be refused for mobile");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Terminal") || msg.contains("terminal") || msg.contains("Web"),
-            "refusal names the shape or the required type: {msg}"
-        );
-    }
-
-    /// A declared `Program` shape must be refused for mobile packaging.
-    #[test]
-    fn mobile_gate_refuses_program_shape() {
-        let err =
-            validate_mobile_shape(Some(project::EntryShape::Program), delivery::Shape::Script)
-                .expect_err("Program shape must be refused for mobile");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Program") || msg.contains("program") || msg.contains("Web"),
-            "refusal names the shape or the required type: {msg}"
-        );
+    fn mobile_gate_refuses_every_non_web_built_shape() {
+        for shape in BUILT_SHAPES {
+            let verdict = validate_mobile_shape(shape);
+            if is_web(shape) {
+                assert!(verdict.is_ok(), "{shape:?} passes: {verdict:?}");
+            } else {
+                assert!(
+                    matches!(&verdict, Err(CliError::Usage(msg)) if msg.contains("IPE-P0022")),
+                    "{shape:?} is refused: {verdict:?}"
+                );
+            }
+        }
     }
 
     // ── Mobile release note ─────────────────────────────────────────────────────
@@ -6538,26 +6444,6 @@ mod pack_gate_tests {
         let note = mobile_release_note(pack::mobile::MobileOs::Ios);
         assert!(!note.contains("gradlew"), "{note}");
         assert!(!note.contains("gradle wrapper"), "{note}");
-    }
-
-    // ── Mobile capability classification ──────────────────────────────────────
-
-    /// A declared `Web` shape classifies as a web SPA.
-    #[test]
-    fn classify_mobile_cap_web() {
-        let cap = classify_mobile_spa_cap(Some(project::EntryShape::Web), delivery::Shape::Script);
-        assert!(cap.shape_is_web, "Web shape must set shape_is_web");
-    }
-
-    /// A declared `Terminal` shape is not a web SPA.
-    #[test]
-    fn classify_mobile_cap_terminal() {
-        let cap =
-            classify_mobile_spa_cap(Some(project::EntryShape::Terminal), delivery::Shape::Script);
-        assert!(
-            !cap.shape_is_web,
-            "Terminal shape must set shape_is_web=false"
-        );
     }
 }
 

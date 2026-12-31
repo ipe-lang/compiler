@@ -1178,6 +1178,55 @@ fn help_upgrade_names_upgrade_hint() {
 
 // ---- refusals under a machine format ---------------------------------------
 
+/// `ipe upgrade --dry-run` under a machine format writes the record alone,
+/// never the human screen.
+#[test]
+fn upgrade_dry_run_under_a_machine_format_is_the_record_alone() {
+    let json = run(&["upgrade", "--dry-run", "--json"]);
+    assert!(json.ok, "stderr: {}", json.stderr);
+    assert_eq!(json.stdout.lines().count(), 1, "{}", json.stdout);
+    let record: serde_json::Value =
+        serde_json::from_str(json.stdout.trim()).expect("one JSON object");
+    assert_eq!(
+        record.get("schema"),
+        Some(&serde_json::Value::from("ipe.cli.upgrade-dry-run/1")),
+        "{}",
+        json.stdout
+    );
+    let would_run = record
+        .pointer("/payload/wouldRun")
+        .and_then(serde_json::Value::as_str)
+        .expect("payload.wouldRun is a string");
+
+    let plain = run(&["upgrade", "--dry-run", "--plain"]);
+    assert!(plain.ok, "stderr: {}", plain.stderr);
+    assert_eq!(plain.stdout, format!("{would_run}\n"));
+}
+
+/// `ipe dev build --fix` reports its fixes on stderr: under a machine format
+/// stdout carries the build record or nothing.
+#[test]
+fn dev_build_fix_under_json_keeps_stdout_for_the_record() {
+    let dir = support::scratch_root().join(format!("fix_stdout_{}", std::process::id()));
+    fs::create_dir_all(dir.join("src")).expect("the fixture tree is created");
+    fs::write(dir.join("package.ipe"), support::package_ipe("fixstdout"))
+        .expect("the manifest is written");
+    fs::write(
+        dir.join("src").join("Main.ipe"),
+        "module Main exposing (main)\n\nlength : Int\nlength = \"two\"\n\nmain = length\n",
+    )
+    .expect("the module is written");
+
+    let r = run_in(&dir, &["dev", "build", "--fix", "--json"]);
+    assert!(!r.ok, "a type error must be refused");
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("fix: "),
+        "the fix report goes to stderr:\n{}",
+        r.stderr
+    );
+}
+
 /// A refusal no command body reaches is still one `ipe.cli.error/1` record on
 /// stderr, never the help page or the human frame.
 #[test]
