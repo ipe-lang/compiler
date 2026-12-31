@@ -991,11 +991,6 @@ impl Backend for RustBackend<'_> {
     }
 }
 
-/// One enum's variants as `(variant name, payload field types)`, in
-/// declaration order — the value shape of [`EmitCtx::enum_variants`] (an
-/// [`ipe_ir::EnumPayloadTable`]).
-type VariantList = Vec<(Symbol, Vec<IrType>)>;
-
 /// A canonical record field list: `(Ipê field name, field type)` pairs sorted by
 /// field name. The order is the struct's declaration / `IpeStringify` read order.
 type RecordFields = Vec<(String, IrType)>;
@@ -1968,7 +1963,6 @@ impl<'a> EmitCtx<'a> {
         // rejected.
         let mut enum_rust_names: BTreeMap<String, String> = BTreeMap::new();
         let mut variant_fields: BTreeMap<(ModPath, Symbol, Symbol), Vec<IrType>> = BTreeMap::new();
-        let mut enum_variants: BTreeMap<(ModPath, Symbol), VariantList> = BTreeMap::new();
         let mut func_names = BTreeMap::new();
         // Generated Rust fn name -> the first Ipê function (dotted) that claimed
         // it, so the fold gate below can name BOTH colliding definitions in an
@@ -2054,16 +2048,13 @@ impl<'a> EmitCtx<'a> {
                     });
                 };
                 enum_rust_names.insert(rust_name.clone(), this_dotted);
-                enum_names.insert(key.clone(), rust_name.clone());
-                let mut all_fields = Vec::with_capacity(def.variants.len());
+                enum_names.insert(key, rust_name.clone());
                 for variant in &def.variants {
                     variant_fields.insert(
                         (def.home.clone(), def.name, variant.name),
                         variant.fields.clone(),
                     );
-                    all_fields.push((variant.name, variant.fields.clone()));
                 }
-                enum_variants.insert(key, all_fields);
             }
             for func in &module.funcs {
                 // Use the function's own home module path for naming so that two
@@ -2187,6 +2178,7 @@ impl<'a> EmitCtx<'a> {
                 unregistered_enum_facts(interner, home, name).is_ok_and(|f| trait_of(f.traits()))
             }
         };
+        let enum_variants = ipe_ir::program_enum_payloads(program);
         let enum_derivable = ipe_ir::enum_derivable_fixpoint(interner, &enum_variants);
         let enum_serde = ipe_ir::enum_trait_fixpoint(
             &enum_variants,
@@ -4491,7 +4483,7 @@ fn collect_record_shapes(
 fn type_reaches_enum(
     ty: &IrType,
     target: (&ModPath, Symbol),
-    enums: &BTreeMap<(ModPath, Symbol), VariantList>,
+    enums: &ipe_ir::EnumPayloadTable,
     visited: &mut BTreeSet<(ModPath, Symbol)>,
 ) -> bool {
     match ty {

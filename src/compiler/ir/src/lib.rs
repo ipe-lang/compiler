@@ -41,7 +41,7 @@ pub use enum_facts::{
 pub use enum_params::EnumParamUse;
 pub use held::{
     EnumPayloadTable, MAX_HELD_WALK_DEPTH, Reach, enum_payload_holds, enum_payload_table,
-    ir_type_holds, ir_type_reaches,
+    ir_type_holds, ir_type_reaches, program_enum_payloads,
 };
 pub use ir::{
     ArgumentErasure, Arm, BinOp, BoundSet, CallPin, Callee, Carried, CarrierLeaf, EnumDef,
