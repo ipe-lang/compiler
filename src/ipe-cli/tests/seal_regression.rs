@@ -1260,3 +1260,98 @@ fn a_union_generic_record_field_takes_an_ordinary_instance() {
         "2\n",
     );
 }
+
+/// A web app whose Model holds every serde leaf a program can name.
+const SERDE_LEAF_MODEL_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Decimal exposing (Decimal)
+import Ipe.Error exposing (Error, ErrorDetails, ErrorKind)
+import Ipe.Http exposing (HttpMethod)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+
+type Msg
+    = Ignored
+
+type alias Model =
+    { int : Maybe Int
+    , float : Maybe Float
+    , bool : Maybe Bool
+    , string : Maybe String
+    , char : Maybe Char
+    , unit : Maybe ()
+    , order : Maybe Order
+    , method : Maybe HttpMethod
+    , decimal : Maybe Decimal
+    , errorKind : Maybe ErrorKind
+    , error : Maybe Error
+    , errorDetails : Maybe ErrorDetails
+    , errorInfo : Maybe ErrorInfo
+    , panicInfo : Maybe PanicInfo
+    , typeInfo : Maybe TypeInfo
+    , json : Maybe Value
+    , bytes : Maybe Bytes
+    }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { int = Nothing
+      , float = Nothing
+      , bool = Nothing
+      , string = Nothing
+      , char = Nothing
+      , unit = Nothing
+      , order = Nothing
+      , method = Nothing
+      , decimal = Nothing
+      , errorKind = Nothing
+      , error = Nothing
+      , errorDetails = Nothing
+      , errorInfo = Nothing
+      , panicInfo = Nothing
+      , typeInfo = Nothing
+      , json = Nothing
+      , bytes = Nothing
+      }
+    , Cmd.none
+    )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Ignored ->
+            ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    Ui.column [] []
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+"#;
+
+/// Every leaf the compiler admits into a serialised Model has the serde impls
+/// the emitted session store needs.
+#[test]
+fn a_web_model_holding_every_serde_leaf_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "serde_leaf_model",
+        SERDE_LEAF_MODEL_MAIN,
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}

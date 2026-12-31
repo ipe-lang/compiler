@@ -437,6 +437,48 @@ const _: () = assert!(
     "a Redacted row states Reveal or Withhold, every other row Same"
 );
 
+/// Instantiable only for a type that round-trips through serde.
+#[cfg(feature = "serde")]
+const fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+/// One row per serde leaf: its name, and the type the compiler emits for it.
+///
+/// The names are cfg-independent; each type is pinned under its own feature.
+macro_rules! serde_types {
+    ($($(#[$cfg:meta])? $name:literal => $ty:ty;)*) => {
+        /// The show leaves whose type implements `Serialize` and
+        /// `DeserializeOwned` under the `serde` feature.
+        pub const SERDE_RUNTIME_TYPES: [&str; [$($name),*].len()] = [$($name),*];
+        $(
+            #[cfg(feature = "serde")]
+            $(#[$cfg])?
+            const _: () = round_trips::<$ty>();
+        )*
+    };
+}
+
+serde_types! {
+    "Int" => i64;
+    "Float" => f64;
+    "Bool" => bool;
+    "String" => String;
+    "Char" => char;
+    "Unit" => ();
+    "Order" => crate::basics::IpeOrder;
+    "HttpMethod" => crate::http_method::HttpMethod;
+    #[cfg(feature = "decimal")]
+    "Decimal" => crate::decimal::Decimal;
+    "ErrorKind" => crate::error::IpeErrorKind;
+    "Error" => crate::error::IpeError;
+    "ErrorDetails" => crate::error::IpeErrorDetails;
+    "ErrorInfo" => crate::error::IpeErrorInfo;
+    "PanicInfo" => crate::error::IpePanicInfo;
+    "TypeInfo" => crate::error::IpeTypeInfo;
+    #[cfg(feature = "json")]
+    "Json" => crate::json_val::JsonVal;
+    "Bytes" => Vec<u8>;
+}
+
 shown_leaves! {
     "Int" => Value;
     "Float" => Value;
