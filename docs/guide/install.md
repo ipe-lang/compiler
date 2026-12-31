@@ -29,7 +29,7 @@ for each target and host.
 
 ## 2. Rust
 
-Install Rust 1.85 or later with [rustup](https://rustup.rs), then open a new
+Install Rust 1.98.1 or later with [rustup](https://rustup.rs), then open a new
 terminal:
 
 ```sh
