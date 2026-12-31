@@ -399,6 +399,7 @@ pub struct HeldBuild {
     snapshot: SourceSnapshot,
     shape: delivery::Shape,
     manifest_path: PathBuf,
+    program: super::ProgramEntry,
 }
 
 impl HeldBuild {
@@ -411,12 +412,14 @@ impl HeldBuild {
     pub fn read(root: ProjectRoot) -> Result<Self, CliError> {
         let snapshot = SourceSnapshot::read(&root, Limits::DEFAULT)?;
         let shape = built_shape(&root, &snapshot)?;
+        let program = super::ProgramEntry::of(root.manifest())?;
         let manifest_path = root.path().join(package_manifest::PACKAGE_IPE);
         Ok(Self {
             root,
             snapshot,
             shape,
             manifest_path,
+            program,
         })
     }
 
@@ -479,7 +482,7 @@ impl HeldBuild {
     /// The source set the held modules compile and infer as.
     #[must_use]
     pub fn sources(&self) -> super::PackageSourceSet {
-        super::PackageSourceSet::from_build_snapshot(&self.snapshot)
+        super::PackageSourceSet::from_build_snapshot(&self.snapshot, self.program.clone())
     }
 
     /// Emit the held program into `target` for `host`, returning the claimed crate directory.

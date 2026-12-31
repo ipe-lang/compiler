@@ -387,8 +387,9 @@ fn logged_db() -> (ipe_db::IpeDatabase, ExecutionLog) {
 }
 
 /// Each module (package and stdlib alike) is parsed and canonicalized at most
-/// once for the whole package, each entry is lowered exactly once on the
-/// caller's database, and no query instance ever executes twice.
+/// once for the whole package, the program entry and one stand-in for every
+/// `main`-less module are the only lowerings, and no query instance ever
+/// executes twice.
 ///
 /// `expect_refusal` pins whether the package is accepted or refused, so the
 /// refusal path's error attribution is held to the same once-guard.
@@ -423,10 +424,21 @@ fn assert_each_module_analyzed_once(
         log.executions_of("canonicalize") <= modules,
         "canonicalize ran more often than there are modules ({modules})"
     );
+    assert!(
+        package.entry_module_paths().count() > 2,
+        "fixture `{tag}` holds several `main`-less entries"
+    );
     assert_eq!(
-        log.executions_of("lower_program") + log.executions_of("lower_package_api"),
-        package.entry_module_paths().count(),
-        "every entry is lowered exactly once, on the caller's database"
+        (
+            log.executions_of("lower_program"),
+            log.executions_of("lower_package_api")
+        ),
+        (1, 1),
+        "the program entry, then one lowering for every `main`-less module"
+    );
+    assert!(
+        log.executions_of("typecheck") <= 2,
+        "one joint solve per lowering"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -497,9 +509,10 @@ fn every_compiled_stdlib_module_lowers_as_its_own_entry() -> Result<(), Box<dyn 
             .any(|entry| entry == segments.as_slice())
         {
             failures.push(format!("{}: not injected as an inference entry", m.dotted));
-        } else if let Err(e) =
-            ipe::infer_package_capabilities_in(&ipe_db::IpeDatabase::new(), &package)
-        {
+        } else if let Err(e) = ipe::infer_package_capabilities_in(
+            &ipe_db::IpeDatabase::new(),
+            &package.restricted_to_entry(&segments),
+        ) {
             failures.push(format!("{}: {e}", m.dotted));
         }
         let _ = fs::remove_dir_all(&dir);
@@ -568,5 +581,60 @@ fn http_client_program_is_not_served() -> Result<(), Box<dyn Error>> {
         served_listener("client_served", &files)?,
         ipe_ir::ServedListener::NotServed
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The program entry is the one the manifest names
+// ---------------------------------------------------------------------------
+
+/// A manifest whose one program enters at `App`.
+const APP_PROGRAM_MANIFEST: &str = "module Package exposing (package)\n\n\npackage =\n    { name = \"apppkg\", version = \"0.1.0\", programs = [ { name = \"app\", entry = \"App.ipe\" } ] }\n";
+
+/// A program entry under a name other than `Main` serves the port it listens on.
+#[test]
+fn a_program_entry_not_named_main_discloses_its_listener() -> Result<(), Box<dyn Error>> {
+    let app = include_str!("../templates/Main.server.ipe").replace("module Main", "module App");
+    let dir = scratch_package("app_entry_served", &[("App.ipe", app.as_str())])?;
+    fs::write(dir.join("package.ipe"), APP_PROGRAM_MANIFEST)?;
+    let package = PackageSourceSet::read(&dir.join("package.ipe"))?;
+    let served = ipe::PackageFrontEnd::cold(package).infer_served(&["App".to_owned()])?;
+    assert_eq!(
+        served,
+        ipe_ir::ServedListener::NotServed.with(ipe_ir::ServedPort::ServerLiteral(
+            ipe_ir::SourcePortLiteral::new(8000)
+        ))
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A module named `Main` that no program enters at is public API: an export its
+/// own `main` never calls is still disclosed.
+#[test]
+fn a_main_module_that_is_not_the_program_entry_discloses_every_export() -> Result<(), Box<dyn Error>>
+{
+    let dir = scratch_package(
+        "stray_main",
+        &[
+            (
+                "App.ipe",
+                "module App exposing (main)\n\nimport Ipe.Io as Io\n\n\
+                 main : Task ()\nmain =\n\x20   Io.println \"ok\"\n",
+            ),
+            (
+                "Main.ipe",
+                "module Main exposing (main, stamp)\n\nimport Ipe.Error exposing (Error)\n\
+                 import Ipe.Io as Io\nimport Ipe.Time as Time\n\
+                 import Ipe.Time.Timestamp exposing (Timestamp)\n\n\
+                 stamp : Task Error Timestamp\nstamp =\n\x20   Time.now ()\n\n\
+                 main : Task ()\nmain =\n\x20   Io.println \"clock\"\n",
+            ),
+        ],
+    )?;
+    fs::write(dir.join("package.ipe"), APP_PROGRAM_MANIFEST)?;
+    let caps = ipe::infer_package_capabilities(&dir.join("package.ipe"))?;
+    assert!(caps.contains(&Capability::Clock), "got {caps:?}");
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

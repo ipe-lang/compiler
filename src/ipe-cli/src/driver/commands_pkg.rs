@@ -3887,6 +3887,44 @@ pub struct PackageSourceSet {
     ffi_emit: Option<ipe_backend_rust::FfiEmit>,
     deps: project::CompiledDeps,
     looked_in: ipe_diagnostics::LookedIn,
+    program: Option<ProgramEntry>,
+}
+
+/// The module a build of the package emits `fn main` for.
+///
+/// Its identity comes from the manifest (or a test view's entry), never from a
+/// module's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramEntry {
+    module_path: Vec<String>,
+    exposed: bool,
+}
+
+impl ProgramEntry {
+    /// The program entry `manifest` names.
+    ///
+    /// # Errors
+    /// As [`project::ProjectManifest::resolved_entry`].
+    pub fn of(manifest: &project::ProjectManifest) -> Result<Self, CliError> {
+        let module_path = manifest.resolved_entry()?;
+        let exposed = manifest.exposed_modules.contains(&module_path.join("."));
+        Ok(Self {
+            module_path,
+            exposed,
+        })
+    }
+
+    /// Whether `module_path` is this program entry.
+    fn is(&self, module_path: &[String]) -> bool {
+        self.module_path == module_path
+    }
+
+    /// Whether `module_path` is lowered as the program a build compiles.
+    ///
+    /// An entry the package also exposes is public API, lowered whole.
+    fn lowers_as_program(&self, module_path: &[String]) -> bool {
+        !self.exposed && self.is(module_path)
+    }
 }
 
 /// The parts of a [`PackageSourceSet`] the compile core reads.
@@ -3975,6 +4013,10 @@ impl PackageSourceSet {
             ffi_emit: view.ffi().emit.clone(),
             deps: view.compiled_deps().clone(),
             looked_in: TestView::DIR.looked_in(),
+            program: Some(ProgramEntry {
+                module_path: view.entry().to_vec(),
+                exposed: false,
+            }),
         }
     }
 
@@ -3989,7 +4031,7 @@ impl PackageSourceSet {
     /// preparation are the ones the snapshot was read with, so the build and
     /// capability inference bind the one catalog the snapshot read.
     #[must_use]
-    pub fn from_build_snapshot(snapshot: &SourceSnapshot) -> Self {
+    pub fn from_build_snapshot(snapshot: &SourceSnapshot, program: ProgramEntry) -> Self {
         let mut sources = BTreeMap::new();
         let mut injected = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
@@ -4029,6 +4071,7 @@ impl PackageSourceSet {
             ffi_emit: snapshot.ffi().emit.clone(),
             deps: snapshot.compiled_deps().clone(),
             looked_in: SourceDir::Src.looked_in(),
+            program: Some(program),
         }
     }
 
@@ -4047,6 +4090,7 @@ impl PackageSourceSet {
         package: Option<&project::ProjectManifest>,
         deps: project::CompiledDeps,
     ) -> Result<Self, CliError> {
+        let program = package.map(ProgramEntry::of).transpose()?;
         // `injected` is the driver's unforgeable record of which module paths
         // are trusted stdlib source, the only inputs that earn
         // `ModuleOrigin::EmbeddedStdlib`.
@@ -4062,6 +4106,7 @@ impl PackageSourceSet {
             ffi_emit: ffi.emit,
             deps,
             looked_in: ipe_diagnostics::LookedIn::Unrecorded,
+            program,
         })
     }
 
@@ -4138,6 +4183,7 @@ impl PackageSourceSet {
             ffi_emit: self.ffi_emit.clone(),
             deps: self.deps.clone(),
             looked_in: self.looked_in.clone(),
+            program: self.program.clone(),
         }
     }
 }
@@ -4253,14 +4299,59 @@ pub fn infer_on(
     }
     ipe_db::Db::interner(db).lock().set_fresh_avoid(fresh_avoid);
 
-    // The fold consumes every entry (never short-circuits), so each entry is
+    // The fold consumes every selected entry (never short-circuits), so each is
     // lowered exactly once and the surfaced refusal is the most actionable one.
     aggregate_entry_inferences(
-        package
-            .entries
-            .iter()
-            .map(|m| (m.provenance(), infer_entry(db, source_root, package, m))),
+        entries_to_lower(db, source_root, package)
+            .into_iter()
+            .map(|(rank, m)| (rank, infer_entry(db, source_root, package, m))),
     )
+}
+
+/// The entries inference must lower, each with its rank, in entry order.
+///
+/// A whole-API lowering links every module of the root, so the entries that
+/// declare no `main` all lower the same program: the best-ranked one stands for
+/// them. The program entry, a module declaring `main` (its `main` pins another
+/// shape), an unparsable module and a module with no source file are each
+/// lowered on their own.
+fn entries_to_lower<'a>(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    package: &'a PackageSourceSet,
+) -> Vec<(EntryRank, &'a project::DiscoveredModule)> {
+    let program = package.program.as_ref();
+    let files = source_root.files(db);
+    let lowers_alone = |module: &project::DiscoveredModule| {
+        if program.is_some_and(|p| p.lowers_as_program(module.module_path())) {
+            return true;
+        }
+        let Some(file) = files.get(module.module_path()).copied() else {
+            return true;
+        };
+        let Ok(ast) = ipe_db::parse(db, file).clone() else {
+            return true;
+        };
+        let main = ipe_db::Db::interner(db).lock().lookup("main");
+        main.is_some_and(|main| ast.values.iter().any(|v| v.value.name.value == main))
+    };
+    let ranked: Vec<(EntryRank, bool, &project::DiscoveredModule)> = package
+        .entries
+        .iter()
+        .map(|m| (EntryRank::of(m, program), lowers_alone(m), m))
+        .collect();
+    let representative = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, alone, _))| !alone)
+        .min_by_key(|(_, (rank, _, _))| *rank)
+        .map(|(index, _)| index);
+    ranked
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (_, alone, _))| *alone || Some(*index) == representative)
+        .map(|(_, (rank, _, module))| (rank, module))
+        .collect()
 }
 
 /// The listener the built program entry `entry` serves, read from its lowered program.
@@ -4278,12 +4369,9 @@ pub fn served_on(
     package: &PackageSourceSet,
     entry: &[String],
 ) -> Result<ipe_ir::ServedListener, CliError> {
+    let is_program = package.program.as_ref().is_some_and(|p| p.is(entry));
     let Some(module) = package.entries.iter().find(|m| {
-        m.module_path() == entry
-            && matches!(
-                m.provenance(),
-                project::ModuleProvenance::User(project::EntryRole::Main)
-            )
+        is_program && m.module_path() == entry && m.provenance() == project::ModuleProvenance::User
     }) else {
         return Ok(ipe_ir::ServedListener::NotServed);
     };
@@ -4319,25 +4407,39 @@ type EntryInference = Result<std::collections::BTreeSet<ipe_ir::Capability>, Cli
 
 /// How early an entry's refusal is surfaced when several entries fail.
 ///
-/// The user's `Main` first, then other user modules, then a dependency module,
+/// The program entry first, then other user modules, then a dependency module,
 /// then an injected stdlib module. A stdlib module failing to lower on its own
 /// is a compiler defect the author cannot act on, so a user diagnostic outranks
 /// it; it still refuses the package, because the stdlib is trusted to lower,
 /// not exempt from disclosure.
-const fn refusal_rank(provenance: project::ModuleProvenance) -> u8 {
-    match provenance {
-        project::ModuleProvenance::User(project::EntryRole::Main) => 0,
-        project::ModuleProvenance::User(project::EntryRole::Library) => 1,
-        project::ModuleProvenance::Dependency => 2,
-        project::ModuleProvenance::EmbeddedStdlib => 3,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryRank {
+    ProgramEntry,
+    UserModule,
+    Dependency,
+    Stdlib,
+}
+
+impl EntryRank {
+    fn of(module: &project::DiscoveredModule, program: Option<&ProgramEntry>) -> Self {
+        match module.provenance() {
+            project::ModuleProvenance::User
+                if program.is_some_and(|p| p.is(module.module_path())) =>
+            {
+                Self::ProgramEntry
+            }
+            project::ModuleProvenance::User => Self::UserModule,
+            project::ModuleProvenance::Dependency => Self::Dependency,
+            project::ModuleProvenance::EmbeddedStdlib => Self::Stdlib,
+        }
     }
 }
 
 /// Lower one package module and infer its capabilities.
 ///
-/// The program entry (`Main`) is lowered as the program a build compiles
-/// ([`ipe_db::lower_program`], the memo the build's emit reads); every other
-/// module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
+/// The program entry ([`ProgramEntry`]) is lowered as the program a build
+/// compiles ([`ipe_db::lower_program`], the memo the build's emit reads); every
+/// other module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
 /// exposed function its own `main`, if any, never calls still discloses its
 /// capabilities. A lowering failure is a refusal framed against the module that owns it; an
 /// entry with no source file in the root is a refusal too, never a skip.
@@ -4364,15 +4466,14 @@ fn infer_entry(
             }),
         });
     };
-    let lowered = match module.provenance() {
-        project::ModuleProvenance::User(project::EntryRole::Main) => {
-            ipe_db::lower_program(db, source_root, entry_file)
-        }
-        project::ModuleProvenance::User(project::EntryRole::Library)
-        | project::ModuleProvenance::Dependency
-        | project::ModuleProvenance::EmbeddedStdlib => {
-            ipe_db::lower_package_api(db, source_root, entry_file)
-        }
+    let as_program = package
+        .program
+        .as_ref()
+        .is_some_and(|p| p.lowers_as_program(module.module_path()));
+    let lowered = if as_program {
+        ipe_db::lower_program(db, source_root, entry_file)
+    } else {
+        ipe_db::lower_package_api(db, source_root, entry_file)
     };
     match lowered {
         Ok(program) => Ok(package_reached_capabilities(
@@ -4479,24 +4580,23 @@ fn package_reached_capabilities(
 /// Fails closed: any refused entry refuses the whole package, since a union
 /// over only the entries that lowered would under-disclose the consumer's
 /// consent surface. An injected stdlib entry is folded under the same rule as
-/// a user entry; its provenance only lowers the precedence of its refusal (see
-/// [`refusal_rank`]), ties going to the first in entry order.
+/// a user entry; its [`EntryRank`] only sets the precedence of its refusal,
+/// ties going to the first in entry order.
 ///
 /// # Errors
 /// The selected entry refusal; [`CliError::Usage`] when there is no entry.
 fn aggregate_entry_inferences(
-    outcomes: impl IntoIterator<Item = (project::ModuleProvenance, EntryInference)>,
+    outcomes: impl IntoIterator<Item = (EntryRank, EntryInference)>,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
     let mut union: std::collections::BTreeSet<ipe_ir::Capability> =
         std::collections::BTreeSet::new();
-    let mut refusal: Option<(u8, CliError)> = None;
+    let mut refusal: Option<(EntryRank, CliError)> = None;
     let mut any_entry = false;
-    for (provenance, outcome) in outcomes {
+    for (rank, outcome) in outcomes {
         any_entry = true;
         match outcome {
             Ok(capabilities) => union.extend(capabilities),
             Err(err) => {
-                let rank = refusal_rank(provenance);
                 if refusal.as_ref().is_none_or(|(held, _)| rank < *held) {
                     refusal = Some((rank, err));
                 }
@@ -6572,12 +6672,10 @@ mod capability_fold_tests {
     use ipe_ir::Capability;
     use std::collections::BTreeSet;
 
-    const MAIN: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Main);
-    const SIBLING: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Library);
-    const STDLIB: project::ModuleProvenance = project::ModuleProvenance::EmbeddedStdlib;
-    const DEPENDENCY: project::ModuleProvenance = project::ModuleProvenance::Dependency;
+    const MAIN: EntryRank = EntryRank::ProgramEntry;
+    const SIBLING: EntryRank = EntryRank::UserModule;
+    const STDLIB: EntryRank = EntryRank::Stdlib;
+    const DEPENDENCY: EntryRank = EntryRank::Dependency;
 
     fn set(capabilities: &[Capability]) -> BTreeSet<Capability> {
         capabilities.iter().copied().collect()
@@ -6621,7 +6719,7 @@ mod capability_fold_tests {
         );
     }
 
-    /// When several entries fail, the `Main` entry's refusal is surfaced.
+    /// When several entries fail, the program entry's refusal is surfaced.
     #[test]
     fn the_main_entry_refusal_is_preferred() {
         let verdict = aggregate_entry_inferences([

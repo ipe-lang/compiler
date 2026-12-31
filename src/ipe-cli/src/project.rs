@@ -1241,14 +1241,13 @@ pub struct DiscoveredModule {
 }
 
 impl DiscoveredModule {
-    /// A user-authored module; its [`EntryRole`] derives from `module_path`.
+    /// A user-authored module.
     #[must_use]
-    pub fn user(path: PathBuf, module_path: Vec<String>) -> Self {
-        let role = EntryRole::of_module_path(&module_path);
+    pub const fn user(path: PathBuf, module_path: Vec<String>) -> Self {
         Self {
             path,
             module_path,
-            provenance: ModuleProvenance::User(role),
+            provenance: ModuleProvenance::User,
         }
     }
 
@@ -1305,14 +1304,13 @@ impl DiscoveredModule {
 
 /// The provenance of a [`DiscoveredModule`] in the source graph.
 ///
-/// Only a user module carries an [`EntryRole`]: an injected stdlib module is
-/// never a package's `Main`, so that combination has no representation. The
-/// canonicaliser's trust tag (`ipe_db::ModuleOrigin`) for a stdlib module is
-/// derived from this record by [`embedded_stdlib_modules`].
+/// Which user module is the program entry is the manifest's fact, not the
+/// module's. The canonicaliser's trust tag (`ipe_db::ModuleOrigin`) for a
+/// stdlib module is derived from this record by [`embedded_stdlib_modules`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ModuleProvenance {
     /// A module the package author wrote, discovered under the source root.
-    User(EntryRole),
+    User,
     /// A compiled-source stdlib module taken from `ipe`'s embed table.
     ///
     /// Only [`inject_compiled_std_closure`] (and API extraction of a stdlib
@@ -1320,33 +1318,9 @@ pub enum ModuleProvenance {
     /// actually inserted, so a user file squatting on a stdlib path stays
     /// [`ModuleProvenance::User`].
     EmbeddedStdlib,
-    /// A module of a declared `depPath` library: never an entry role of the
-    /// package, and never trusted into the stdlib's reserved namespace.
+    /// A module of a declared `depPath` library: never the package's program
+    /// entry, and never trusted into the stdlib's reserved namespace.
     Dependency,
-}
-
-/// The role a user module plays when lowered as its own entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EntryRole {
-    /// The root module `Main` — the program entry, whose `main` the emitted
-    /// `fn main` runs. A nested `App.Main` is an ordinary module.
-    Main,
-    /// Any other user module.
-    Library,
-}
-
-impl EntryRole {
-    /// The role implied by a module path.
-    #[must_use]
-    pub fn of_module_path(module_path: &[String]) -> Self {
-        if let [only] = module_path
-            && only == "Main"
-        {
-            Self::Main
-        } else {
-            Self::Library
-        }
-    }
 }
 
 /// An import edge: the importing module's path and the imported module's path.
@@ -2331,7 +2305,7 @@ pub fn embedded_stdlib_modules(discovered: &[DiscoveredModule]) -> BTreeSet<Vec<
     let user_claimed: BTreeSet<&[String]> = discovered
         .iter()
         .filter(|m| match m.provenance {
-            ModuleProvenance::User(_) | ModuleProvenance::Dependency => true,
+            ModuleProvenance::User | ModuleProvenance::Dependency => true,
             ModuleProvenance::EmbeddedStdlib => false,
         })
         .map(DiscoveredModule::module_path)
@@ -3257,7 +3231,7 @@ import String
             .collect();
         assert_eq!(
             claims,
-            vec![ModuleProvenance::User(EntryRole::Library)],
+            vec![ModuleProvenance::User],
             "the squat keeps its single User record"
         );
     }
@@ -3283,26 +3257,6 @@ import String
         assert!(
             embedded_stdlib_modules(std::slice::from_ref(&embedded)).contains(&palette),
             "an unclaimed embedded record is trusted"
-        );
-    }
-
-    #[test]
-    fn user_module_role_derives_from_its_path() {
-        let main = DiscoveredModule::user(PathBuf::from("src/Main.ipe"), vec!["Main".to_owned()]);
-        let lib = DiscoveredModule::user(
-            PathBuf::from("src/Lib/Main2.ipe"),
-            vec!["Lib".to_owned(), "Main2".to_owned()],
-        );
-        assert_eq!(main.provenance(), ModuleProvenance::User(EntryRole::Main));
-        assert_eq!(lib.provenance(), ModuleProvenance::User(EntryRole::Library));
-        let nested = DiscoveredModule::user(
-            PathBuf::from("src/App/Main.ipe"),
-            vec!["App".to_owned(), "Main".to_owned()],
-        );
-        assert_eq!(
-            nested.provenance(),
-            ModuleProvenance::User(EntryRole::Library),
-            "only the root `Main` is the program entry"
         );
     }
 
