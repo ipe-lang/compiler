@@ -1923,7 +1923,7 @@ pub fn emit_tea_call(
         // The runtime symbol `sub_subscribe_stream` is defined in http_stream.rs.
         //
         // This arm passes the boxed handler through unchanged (`Ok(None)`).
-        // `to_msg` is moved exclusively into one detached `tokio::spawn` task,
+        // `to_msg` is moved exclusively into the subscription's one source task,
         // never shared behind an `Arc`, so `Sync` is not structurally required;
         // the runtime signature bounds the handler `Send`-only (matching
         // `sub_subscribe_topic` — see `sub_subscribe_stream`'s doc comment in
@@ -1988,7 +1988,7 @@ pub fn emit_tea_call(
         // error}`), passing only the socket id + toMsg (the `kind` arg is consumed
         // here, never emitted). Matches the
         // `ExprEmitter.hs` peephole. Each runtime fn moves `to_msg` into exactly
-        // one detached `tokio::spawn` task (never behind a shared `Arc`), so the
+        // one subscription source task (never behind a shared `Arc`), so the
         // generic `Box<dyn Fn(..) -> .. + Send + 'static>` codegen value passes
         // straight through — no re-wrap needed (unlike `StreamStream`).
         KernelFn::SubSubscribeWebSocket => {

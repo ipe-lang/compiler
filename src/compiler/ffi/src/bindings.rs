@@ -8,10 +8,10 @@
 //! Soundness posture: every SYNC foreign call runs inside
 //! `std::panic::catch_unwind` (a foreign panic becomes a typed `Err`, never a
 //! process abort observed by well-typed Ipê); every ASYNC call runs through the
-//! single `ffi_spawn_guarded` choke-point, which spawns the foreign future,
-//! arms the `AbortOnDrop` cancel guard, and funnels the `JoinError` panic
-//! boundary as one indivisible step — so no async binding shape can spawn a
-//! foreign task without arming the guard.
+//! single `ffi_spawn_guarded` choke-point, which starts the foreign future
+//! through the runtime task funnel (its handle cancels the task on drop) and
+//! funnels the panic boundary as one indivisible step — so no async binding
+//! shape can start a foreign task outside the funnel.
 //! `catch_unwind` is sound only under `panic = "unwind"`, so the module top
 //! carries a `#[cfg(panic = "abort")] compile_error!` fence that fails the
 //! build on the *effective* panic strategy — a manifest text-scan
@@ -1986,7 +1986,7 @@ fn closure_adapter_lines(
 /// boxed future that awaits it under a spawned task: the `Result` shape joins
 /// through `ffi_spawn_guarded` (typed `Err`), the `Option` shape through
 /// `ffi_spawn_guarded_unchanneled` (a trip ends typed, a foreign panic is
-/// `None`), and an `AbortOnDrop` guard cancels the
+/// `None`), and the funnel's task handle cancels the
 /// inner task if the outer one is dropped (no Ipê side effect after cancel). The
 /// captured `Arc` is consumed PRODUCING the future, before the await, so only
 /// `{JoinHandle, AbortHandle}` cross the await point and the returned future
@@ -2286,7 +2286,7 @@ fn plain_lines(cx: &WrapperCx<'_>) -> Vec<String> {
                 };
                 preludes = Vec::new(); // moved inside the async block
                 // The spawn + cancel-guard + join-error funnel is the single
-                // `ffi_spawn_guarded` choke-point: it arms `AbortOnDrop` and
+                // `ffi_spawn_guarded` choke-point: its task cancels on drop and it
                 // folds a poll-time panic to the redacted funnel as one
                 // indivisible step, so this shape cannot spawn unguarded. A
                 // non-panic `JoinError` is already the funnelled `Err`; only the

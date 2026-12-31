@@ -765,7 +765,7 @@ fn render_generic_wrapper(base_name: &str, g: &GenericFn) -> String {
         // `async move` captures the host `Option`, not the Ipê carrier.
         lines.extend(maybe_prelude.iter().map(|p| format!("        {p}")));
         // The spawn + cancel-guard + join-error funnel is `ffi_spawn_guarded` —
-        // arming the `AbortOnDrop` and folding a poll-time panic to the redacted
+        // cancelling the task on drop and folding a poll-time panic to the redacted
         // funnel are its indivisible job, so this shape cannot spawn unguarded.
         // A non-panic `JoinError` is already the funnelled `Err`; only the
         // success value needs the shape's own lift.
