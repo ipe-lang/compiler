@@ -25,7 +25,9 @@
 //! narrowing the wrapper), whereas a false negative would admit an unconstrained
 //! capability. Every ambiguous or unenumerable construct (`extern`, `#[link]`,
 //! `libc::`, `include!`, `#[path]`, a source that does not lex) is treated as an
-//! **opaque** refuse trigger, never as "no capability found". Aliasing the
+//! **opaque** refuse trigger, never as "no capability found". Those that can
+//! compile source the scan does not read (`include!`, `#[path]`, a macro-built
+//! attribute, a source that does not lex) refuse on every target. Aliasing the
 //! crate root itself (`use std as s`, `extern crate std`) is one of these: the
 //! alias carries the whole `std` surface no path rule can see, so it refuses.
 
@@ -425,10 +427,19 @@ pub enum Opacity {
         /// The 1-based line.
         line: usize,
     },
-    /// An `include!` or `#[path = "…"]` module — the scan cannot enumerate the
-    /// source it pulls in, so the file set is not closed and a capability could
-    /// hide in the unscanned text.
+    /// A crate-root alias, an unrecognised `std` surface, or `#[link]` — a
+    /// reach the path rules cannot enumerate.
     UnenumerableModule {
+        /// The file the construct was found in.
+        file: TerminalSafe,
+        /// The 1-based line.
+        line: usize,
+        /// A short label (`std-root-alias`, `#[link]`).
+        construct: &'static str,
+    },
+    /// A construct that can make cargo compile a file the scan did not read:
+    /// `include!`, `#[path]`, or an attribute a macro assembles.
+    UnreadSource {
         /// The file the construct was found in.
         file: TerminalSafe,
         /// The 1-based line.
@@ -436,6 +447,19 @@ pub enum Opacity {
         /// A short label (`include!`, `#[path]`).
         construct: &'static str,
     },
+}
+
+impl Opacity {
+    /// Whether the construct leaves compiled source unscanned. Such a wrapper
+    /// is refused on every target: a jail confines what code does, and does not
+    /// show what code is compiled.
+    #[must_use]
+    pub const fn hides_source(&self) -> bool {
+        match self {
+            Self::DoesNotLex { .. } | Self::UnreadSource { .. } => true,
+            Self::NativeFfi { .. } | Self::UnenumerableModule { .. } => false,
+        }
+    }
 }
 
 impl std::fmt::Display for Opacity {
@@ -458,8 +482,17 @@ impl std::fmt::Display for Opacity {
                 construct,
             } => write!(
                 f,
-                "{file}:{line}: `{construct}` pulls in source the scan cannot enumerate, so a \
+                "{file}:{line}: `{construct}` reaches a surface the scan cannot enumerate, so a \
                  hidden capability cannot be ruled out"
+            ),
+            Self::UnreadSource {
+                file,
+                line,
+                construct,
+            } => write!(
+                f,
+                "{file}:{line}: `{construct}` can compile source the scan does not read, so the \
+                 wrapper cannot be admitted"
             ),
         }
     }
@@ -569,8 +602,8 @@ fn scan_stream(file: &TerminalSafe, ts: TokenStream, out: &mut ScanOutcome) {
         let Some(tok) = toks.get(i) else { continue };
         match tok {
             TokenTree::Ident(id) => scan_ident(file, &toks, i, id, out),
-            // `#[path = "…"]` / `#[link(…)]` attribute — a module or native
-            // library whose source is elsewhere.
+            // Every attribute starts at a `#` written in source: a module or
+            // native library whose source is elsewhere is named by one.
             TokenTree::Punct(p) if p.as_char() == '#' => scan_attribute(file, &toks, i, p, out),
             _ => {}
         }
@@ -623,9 +656,10 @@ fn scan_ident(
             out.proposed.insert(Capability::NativeFfi);
             return;
         }
-        // `include!(…)` pulls in unscanned code.
-        "include" if next_is_bang(toks, i) => {
-            out.opacities.push(Opacity::UnenumerableModule {
+        // `include!(…)` pulls in unscanned code. The bare name is refused too:
+        // a `use … as` alias or a macro can invoke it under another spelling.
+        "include" => {
+            out.opacities.push(Opacity::UnreadSource {
                 file: file.clone(),
                 line,
                 construct: "include!",
@@ -710,8 +744,11 @@ fn scan_ident(
     }
 }
 
-/// Handle a `#` at index `i`: an `#[path = "…"]` (unenumerable module) or
-/// `#[link(…)]` (native library) attribute.
+/// Handle a `#` at index `i`: the attribute it opens.
+///
+/// A `#` that does not open a bracketed attribute is refused, as is an
+/// attribute a macro assembles from a metavariable: either can put a
+/// `#[path]` on a module without writing one.
 fn scan_attribute(
     file: &TerminalSafe,
     toks: &[TokenTree],
@@ -719,32 +756,72 @@ fn scan_attribute(
     p: &proc_macro2::Punct,
     out: &mut ScanOutcome,
 ) {
-    let Some(TokenTree::Group(g)) = toks.get(i + 1) else {
-        return;
-    };
-    if g.delimiter() != Delimiter::Bracket {
-        return;
+    let line = p.span().start().line;
+    let mut at = i + 1;
+    if next_is_bang(toks, i) {
+        at += 1;
     }
-    let inner: String = g
-        .stream()
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let construct = if inner.starts_with("link") {
+    let attribute = match toks.get(at) {
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => g.stream(),
+        _ => {
+            out.opacities.push(Opacity::UnreadSource {
+                file: file.clone(),
+                line,
+                construct: "# outside an attribute",
+            });
+            return;
+        }
+    };
+    let inner: Vec<TokenTree> = attribute.into_iter().collect();
+    let first = inner.first().map(ident_or_punct).unwrap_or_default();
+    let mut words = Vec::new();
+    collect_words(&inner, &mut words);
+    let names_path = first == "path"
+        || words
+            .windows(2)
+            .any(|w| matches!(w, [name, next] if name == "path" && (next == "=" || next == "$")));
+    let assembled =
+        first == "$" || (words.iter().any(|w| w == "cfg_attr") && words.iter().any(|w| w == "$"));
+    if names_path || assembled {
+        out.opacities.push(Opacity::UnreadSource {
+            file: file.clone(),
+            line,
+            construct: if names_path {
+                "#[path]"
+            } else {
+                "a macro-assembled attribute"
+            },
+        });
+    } else if first.starts_with("link") {
         // `#[link(...)]` links a native library.
         out.proposed.insert(Capability::NativeFfi);
-        "#[link]"
-    } else if inner.starts_with("path=") {
-        "#[path]"
-    } else {
-        return;
-    };
-    out.opacities.push(Opacity::UnenumerableModule {
-        file: file.clone(),
-        line: p.span().start().line,
-        construct,
-    });
+        out.opacities.push(Opacity::UnenumerableModule {
+            file: file.clone(),
+            line,
+            construct: "#[link]",
+        });
+    }
+}
+
+/// An identifier (without `r#`) or punct character as a word; empty otherwise.
+fn ident_or_punct(tok: &TokenTree) -> String {
+    match tok {
+        TokenTree::Ident(id) => id.to_string().trim_start_matches("r#").to_owned(),
+        TokenTree::Punct(p) => p.as_char().to_string(),
+        TokenTree::Group(_) | TokenTree::Literal(_) => String::new(),
+    }
+}
+
+/// Every identifier and punct in `toks`, groups flattened, in source order.
+fn collect_words(toks: &[TokenTree], out: &mut Vec<String>) {
+    for tok in toks {
+        if let TokenTree::Group(g) = tok {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            collect_words(&inner, out);
+        } else {
+            out.push(ident_or_punct(tok));
+        }
+    }
 }
 
 /// Whether the token after `i` is a `:` punct (the start of a `::` path).
@@ -905,16 +982,20 @@ pub fn reconcile_for(
         }
     }
 
-    // Opaque constructs and non-`std` dependencies hide WHICH axes are reached,
-    // so they are only contained where the jail confines EVERY runtime-enforced
-    // axis. On a partial or empty confined set the hidden effect could land on
-    // an unconfined axis, so refuse.
-    if !jail.confined().is_full() {
-        for opacity in &scan.opacities {
+    // Unread source is refused on every target. Other opaque constructs and
+    // non-`std` dependencies hide WHICH axes are reached, so they are only
+    // contained where the jail confines EVERY runtime-enforced axis. On a
+    // partial or empty confined set the hidden effect could land on an
+    // unconfined axis, so refuse.
+    let contained = jail.confined().is_full();
+    for opacity in &scan.opacities {
+        if !contained || opacity.hides_source() {
             reasons.push(RefuseReason::Opaque {
                 opacity: opacity.clone(),
             });
         }
+    }
+    if !contained {
         for name in non_std_deps {
             reasons.push(RefuseReason::NonStdDependency {
                 name: TerminalSafe::sanitize(name),
@@ -1047,40 +1128,72 @@ mod tests {
         assert!(o.must_refuse());
     }
 
-    #[test]
-    fn an_include_macro_is_an_unenumerable_module() {
-        let src = "include!(\"generated.rs\"); pub fn f() -> i32 { 1 }";
-        let o = scan_source("lib.rs", src);
-        assert!(
-            matches!(
-                o.opacities.first(),
-                Some(Opacity::UnenumerableModule {
-                    construct: "include!",
-                    ..
-                })
-            ),
-            "{:?}",
-            o.opacities
+    /// Whether `src` is refused as compiling unread source, under `construct`,
+    /// even where the jail confines every axis.
+    fn refused_as_unread(src: &str, construct: &str) -> bool {
+        let scan = scan_source("lib.rs", src);
+        let found = scan.opacities.iter().any(
+            |o| matches!(o, Opacity::UnreadSource { construct: found, .. } if *found == construct),
         );
-        assert!(o.must_refuse());
+        let verdict = reconcile_for(&BTreeSet::new(), &scan, &[], JailForTarget::FULLY_CONFINED);
+        found && matches!(verdict, Verdict::Refuse { .. })
     }
 
     #[test]
-    fn a_path_attribute_is_an_unenumerable_module() {
-        let src = "#[path = \"other.rs\"]\nmod other;\npub fn f() -> i32 { 1 }";
-        let o = scan_source("lib.rs", src);
-        assert!(
-            matches!(
-                o.opacities.first(),
-                Some(Opacity::UnenumerableModule {
-                    construct: "#[path]",
-                    ..
-                })
-            ),
-            "{:?}",
-            o.opacities
-        );
-        assert!(o.must_refuse());
+    fn an_include_macro_is_refused_on_every_target() {
+        for src in [
+            "include!(\"generated.rs\"); pub fn f() -> i32 { 1 }",
+            "r#include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));",
+            "use include as inc; inc!(\"x.rs\");",
+            "macro_rules! m { ($n:ident) => { $n!(\"x.rs\"); }; } m!(include);",
+        ] {
+            assert!(refused_as_unread(src, "include!"), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_path_attribute_is_refused_on_every_target() {
+        for src in [
+            "#[path = \"other.rs\"]\nmod other;",
+            "mod a { #![path = \"../x\"] mod b; }",
+            "#[r#path = \"x.rs\"] mod x;",
+            "#[cfg_attr(all(), path = \"x.rs\")] mod x;",
+            "macro_rules! m { ($p:literal) => { #[path = $p] mod x; }; }",
+        ] {
+            assert!(refused_as_unread(src, "#[path]"), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_macro_assembled_attribute_is_refused_on_every_target() {
+        for src in [
+            "macro_rules! m { ($a:meta) => { #[$a] mod x; }; }",
+            "macro_rules! m { ($($t:tt)*) => { #[cfg_attr(all(), $($t)*)] mod x; }; }",
+        ] {
+            assert!(
+                refused_as_unread(src, "a macro-assembled attribute"),
+                "{src}"
+            );
+        }
+        let lone = "macro_rules! m { ($h:tt) => { $h [a = 1] mod x; }; } m!(#);";
+        assert!(refused_as_unread(lone, "# outside an attribute"), "{lone}");
+    }
+
+    #[test]
+    fn a_source_that_does_not_lex_is_refused_on_every_target() {
+        let scan = scan_source("lib.rs", "fn f( {");
+        let verdict = reconcile_for(&BTreeSet::new(), &scan, &[], JailForTarget::FULLY_CONFINED);
+        assert!(matches!(verdict, Verdict::Refuse { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn ordinary_attributes_and_path_names_are_not_refused() {
+        let src = "#![allow(dead_code)]\n/// Doc.\n#[derive(Debug)]\n#[cfg(test)]\n\
+                   pub struct S;\n\
+                   macro_rules! d { ($d:literal) => { #[doc = $d] pub fn g() {} }; }\n\
+                   pub fn f() { let path = 1; let r#type = path; }";
+        let scan = scan_source("lib.rs", src);
+        assert!(scan.opacities.is_empty(), "{:?}", scan.opacities);
     }
 
     #[test]
