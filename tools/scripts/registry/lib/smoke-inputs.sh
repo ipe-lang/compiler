@@ -145,6 +145,34 @@ render_probe_manifest() {
   printf '%s\n' "$text"
 }
 
+# Replace the digest of the probe entry at path $1 with one that names no tree.
+# The entry must hold exactly one `sha256 = "<64 hex>"` line and no signature
+# (a signed entry would be refused for its signature, not its digest); anything
+# else is refused and the file is left as it was.
+spoof_entry_sha256() {
+  local text line digest first out="" seen=0
+  local re="^sha256 = \"([${_SMOKE_DIGIT}abcdef]{64})\"\$"
+  if ! [ -f "$1" ] || ! [ -r "$1" ]; then
+    smoke_refuse "probe entry" "$1" "not a readable file"
+  fi
+  text="$(<"$1")"
+  while IFS= read -r line; do
+    [[ $line != signature* ]] \
+      || smoke_refuse "probe entry" "$1" "the entry is signed"
+    if [[ $line =~ $re ]]; then
+      digest="${BASH_REMATCH[1]}"
+      first=0
+      [[ $digest != 0* ]] || first=1
+      line="sha256 = \"$first${digest:1}\""
+      seen=$((seen + 1))
+    fi
+    out+="$line"$'\n'
+  done <<<"$text"
+  [ "$seen" -eq 1 ] \
+    || smoke_refuse "probe entry" "$1" "expected exactly one sha256 line, found $seen"
+  printf '%s' "$out" >"$1"
+}
+
 # Write the git askpass helper to path $1 (mode 0700). Its text is fixed: the
 # user name and the token are read from the helper's own environment
 # (IPE_SMOKE_ASKPASS_USER, IPE_SMOKE_TOKEN) when git runs it, so no value is ever

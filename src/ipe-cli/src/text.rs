@@ -2133,10 +2133,10 @@ messages! {
     publish_source_userinfo = "publish-source-userinfo";
     /// The package directory is below its git repository's root.
     publish_not_repository_root(source_root) = "publish-not-repository-root";
-    /// The package directory is a linked worktree or submodule.
-    publish_linked_checkout(source_root) = "publish-linked-checkout";
-    /// The digested files differ from the pinned commit's files.
-    publish_tree_differs(total, paths) = "publish-tree-differs";
+    /// HEAD moved while `ipe package publish` ran.
+    publish_head_moved = "publish-head-moved";
+    /// git could not check out the commit `ipe package publish` pins.
+    publish_export_failed(detail) = "publish-export-failed";
     /// `ipe package publish` found no `package.ipe` in the directory.
     publish_no_manifest(path) = "publish-no-manifest";
     /// `ipe package publish` was given a path that is neither a project nor a manifest.

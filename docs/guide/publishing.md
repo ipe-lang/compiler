@@ -31,13 +31,20 @@ most 1024 versions.
 ## One-time setup
 
 Publishing signs a commit as *you*, so the index can attribute every version to
-a real, verified GitHub identity. Two one-time steps, none repeated per release:
+a real, verified GitHub identity. Three one-time steps, none repeated per release:
 
 1. **A GitHub account.** The index is hosted on GitHub; your account is your
    publisher identity. Nothing to configure — you already have one if you cloned
    this repo.
 
-2. **`ipe login`.** This authorizes `ipe` with GitHub over the device flow — it
+2. **`cargo-deny` 0.19.0 or newer.** `audit` and `publish` run it over your
+   package's dependency graph and refuse to pass without it:
+
+   ```sh
+   cargo install cargo-deny --locked
+   ```
+
+3. **`ipe login`.** This authorizes `ipe` with GitHub over the device flow — it
    prints a short code and a URL; you enter the code in your browser, and `ipe`
    stores a scoped token (`public_repo`, enough to fork the index and open the
    PR) at `~/.config/ipe/token` with `0600` permissions.
@@ -89,6 +96,11 @@ a real, verified GitHub identity. Two one-time steps, none repeated per release:
 > Without a registered signing key, `ipe package publish` **refuses** rather than
 > producing an unverifiable commit the index would reject downstream. A refusal
 > at your terminal, naming the fix, beats a rejected PR you have to debug.
+
+**Your source lives on GitHub.** A published version points at a public GitHub
+repository (`https://github.com/<owner>/<repo>`) with your package at its root.
+`publish` refuses any other source host, and a package in a subdirectory of its
+repository.
 
 ## Author a library
 
@@ -193,6 +205,7 @@ Its checks, in order:
    submission, or a first stable version (no stable predecessor), skips this
    check.
 5. **Supply chain** — `cargo-deny` over the emitted project's dependency graph.
+   A yanked crate is refused.
 
 A published library is pure Ipê. One that declares `rustDependencies`,
 `NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
@@ -223,10 +236,11 @@ publish for real:
 ipe package publish
 ```
 
-`publish` gates locally (it re-runs the audit and refuses on a failure), pins
-your source URL and the committed `HEAD` revision — refusing a dirty tree or an
-unpushed `HEAD`, so the index can never point at a revision nobody can fetch —
-computes the content hash, signs the commit with your key, pushes to your fork of
+`publish` checks your committed `HEAD` out into a private directory and works
+from that checkout alone: it re-runs the audit and refuses on a failure, pins
+your GitHub source URL and that revision — refusing a dirty tree or an unpushed
+`HEAD`, so the index can never point at a revision nobody can fetch — computes
+the content hash, so ignored build output in your working tree never matters, signs the commit with your key, pushes to your fork of
 the index, and opens the PR (through the GitHub API when a login token or
 `GITHUB_TOKEN` is present, otherwise printing a browser link). From there the
 index's admission CI takes over; when it merges, GitHub Pages serves your new
@@ -236,8 +250,9 @@ Useful flags:
 
 - `--fork <owner>` — the owner of *your* fork of the index to push to (defaults
   to the owner inferred from your source URL).
-- `--source <url>` / `--rev <sha>` — pin a source URL or revision explicitly,
-  overriding the git remote and committed `HEAD`.
+- `--source <url>` / `--rev <sha>` — pin a GitHub source URL or revision
+  explicitly, overriding the git remote. `--rev` must name the checked-out
+  `HEAD`.
 - `--index <dir|repo>` — target a different index (for a private or staging
   registry).
 
@@ -294,6 +309,10 @@ remaining dependencies need.
   `declares` list and `ipe capabilities` disagree; an enforced-semver reject
   means the version does not clear the bump `ipe diff` requires; a supply-chain
   reject comes from `cargo-deny` or a dependency hash mismatch.
+- **The supply-chain check says `cargo-deny` is missing or too old.** Install
+  0.19.0 or newer (`cargo install cargo-deny --locked`).
+- **`publish` refuses your source.** The source must be a GitHub repository; set
+  the git remote or pass `--source https://github.com/<owner>/<repo>`.
 - **`publish` refuses on a dirty tree or unpushed `HEAD`.** Commit and push your
   source first — the index pins a revision that must be fetchable, so an
   uncommitted or unpushed state fails closed by design.
