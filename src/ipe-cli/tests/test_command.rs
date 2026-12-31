@@ -1971,9 +1971,30 @@ fn rlibs_in_any_profile(target: &Path, lib: &str) -> Result<Vec<PathBuf>, Box<dy
     Ok(found)
 }
 
-/// Build `project` with `ipe dev build` into `out` against the override
-/// `runtime`, under the emit model `vendored` names, with `cache/home` as
-/// `IPE_HOME`.
+/// An `ipe dev build` of `project` into `out`, building in `target` with
+/// `cache/home` as `IPE_HOME`.
+fn dev_build_command(
+    project: &Path,
+    out: &Path,
+    cache: &Path,
+    target: &e2e_support::target::BuildTarget,
+) -> Command {
+    let mut cmd = e2e_support::target::ipe_command(&support::ipe_bin(), target);
+    cmd.arg("dev")
+        .arg("build")
+        .arg(project)
+        .arg("--out")
+        .arg(out)
+        .env("XDG_CACHE_HOME", cache)
+        .env("IPE_HOME", cache.join("home"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("RUSTC_WRAPPER", "")
+        .env("NO_COLOR", "1");
+    cmd
+}
+
+/// [`dev_build_command`] run against the override `runtime`, under the emit
+/// model `vendored` names.
 fn dev_build_with_override(
     project: &Path,
     out: &Path,
@@ -1982,18 +2003,8 @@ fn dev_build_with_override(
     target: &e2e_support::target::BuildTarget,
     vendored: bool,
 ) -> Result<(bool, String, String), Box<dyn Error>> {
-    let mut cmd = e2e_support::target::ipe_command(&support::ipe_bin(), target);
-    cmd.arg("dev")
-        .arg("build")
-        .arg(project)
-        .arg("--out")
-        .arg(out)
-        .env("IPE_RUNTIME_DIR", runtime)
-        .env("XDG_CACHE_HOME", cache)
-        .env("IPE_HOME", cache.join("home"))
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .env("RUSTC_WRAPPER", "")
-        .env("NO_COLOR", "1");
+    let mut cmd = dev_build_command(project, out, cache, target);
+    cmd.env("IPE_RUNTIME_DIR", runtime);
     if vendored {
         cmd.env("IPE_RUNTIME_VENDORED", "1");
     } else {
@@ -2134,4 +2145,83 @@ fn a_vendored_override_edited_under_a_pinned_mtime_is_revendored() -> TestResult
         return Ok(());
     }
     an_override_edit_is_rebuilt("ipe_override_vendored", true)
+}
+
+/// Build the project `base/name`, whose `main` prints `name`, against the
+/// embedded runtime, returning the `basics.rs` its crate links.
+#[cfg(unix)]
+fn dev_build_embedded(
+    base: &Path,
+    name: &str,
+    target: &e2e_support::target::BuildTarget,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let project = base.join(name);
+    write_project(&project)?;
+    let main = project.join("src").join("Main.ipe");
+    let source = std::fs::read_to_string(&main)?;
+    let edited = source.replacen("\"verified\"", &format!("\"{name}\""), 1);
+    assert_ne!(edited, source, "the fixture prints the greeting to replace");
+    std::fs::write(&main, edited)?;
+    let out = base.join(format!("{name}-out"));
+    let cache = base.join("cache");
+    std::fs::create_dir_all(&cache)?;
+
+    let mut cmd = dev_build_command(&project, &out, &cache, target);
+    cmd.env_remove("IPE_RUNTIME_DIR")
+        .env_remove("IPE_RUNTIME_VENDORED");
+    let (ok, _, stderr) = run_captured(cmd)?;
+    assert!(
+        ok,
+        "the build of {name} must succeed, got stderr:\n{stderr}"
+    );
+
+    let rust = out.join("rust");
+    assert!(
+        !rust.join("ipe_runtime_dep").exists(),
+        "a linked development build bundles no runtime beside its crate"
+    );
+    linked_basics(&rust, &cache.join("home"), false)
+}
+
+/// Two projects with the same features, built into one target, share one
+/// runtime unit: the second `ipe dev build` leaves the first's rlib alone.
+///
+/// Both link the embedded runtime from one shared directory under `IPE_HOME`.
+/// Off unix each crate bundles its own runtime, so no unit is shared there.
+#[cfg(unix)]
+#[test]
+fn a_second_project_reuses_the_runtime_unit_of_the_first() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the second-project reuse E2E");
+        return Ok(());
+    }
+    let base =
+        ipe_test_temp::temp_root().join(format!("ipe_second_project_{}", std::process::id()));
+    e2e_support::scratch::fresh(&base);
+    let target = e2e_support::target::BuildTarget::Isolated(e2e_support::target::isolated(
+        e2e_support::target::IsolationReason::FixedPackageName,
+    )?);
+
+    let first_linked = dev_build_embedded(&base, "first", &target)?;
+    let first = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;
+    let [unit] = first.as_slice() else {
+        return Err(format!("the first build compiles one runtime rlib, got {first:?}").into());
+    };
+    let built = std::fs::metadata(unit)?.modified()?;
+
+    let second_linked = dev_build_embedded(&base, "second", &target)?;
+    assert_eq!(
+        second_linked, first_linked,
+        "both projects link one shared runtime directory"
+    );
+    let second = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;
+    assert_eq!(second, first, "the second project reuses the runtime rlib");
+    assert_eq!(
+        std::fs::metadata(unit)?.modified()?,
+        built,
+        "the second project must not rebuild the runtime rlib"
+    );
+    drop(target);
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
 }
