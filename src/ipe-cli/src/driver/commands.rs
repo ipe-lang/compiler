@@ -558,6 +558,22 @@ pub fn build_label<'a>(
     entry.unwrap_or_else(|| name.as_str())
 }
 
+/// Print the version header and the `step` line for `label` to stderr.
+///
+/// A build, run or release calls it before its first slow step (dependency
+/// fetch, source read, capability inference), so the terminal answers at once.
+fn announce_step(step: &str, label: &str) {
+    style::print_command_header();
+    crate::screen::chatter(
+        crate::screen::Stream::Stderr,
+        crate::screen::Tone::Text,
+        &format!(
+            "{} {step} {label}",
+            style::outcome_glyph(style::Outcome::Step)
+        ),
+    );
+}
+
 /// `ipe dev watch [<dir>]` — rebuild and re-run on every source change
 /// (`crate::watch`). Never returns
 /// `Err` for a build failure (INV-3: a red build is logged, not fatal);
@@ -1280,6 +1296,22 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     // touches nothing.
     let static_plan = resolve_static_plan(cli_layer, root.manifest(), args.format)?;
 
+    // Human-friendly progress: the fetch, inference and compile+emit below are
+    // otherwise silent, so the banner and a start line come first and a done
+    // line closes the build. Shown only on an interactive terminal so piped /
+    // CI output stays clean; status goes to stderr (stdout carries data).
+    // Suppressed in quiet mode (only warnings/errors) and in JSON mode (machine
+    // output only — one JSON object to stdout at the end).
+    let show_progress = !args.quiet
+        && args.format != cli_args::OutputFormat::Json
+        && crate::progress::Door::Stderr.is_terminal();
+    if show_progress {
+        announce_step(
+            "building",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
+
     // `--fix` carries durable authorization: machine-applicable fixes are
     // applied non-interactively. They are written only for a build the
     // delivery refusals admit on the unfixed read, so a refused project is left
@@ -1309,28 +1341,6 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     };
     let DevAdmission { delivery, route } = admitted;
     let manifest = held.root().manifest();
-
-    // Human-friendly progress: the compile+emit below is otherwise silent, so
-    // the banner and a start line come first and a done line
-    // closes the build. Shown only on an interactive terminal so piped / CI output
-    // stays clean; status goes to stderr (stdout carries data). Suppressed in
-    // quiet mode (only warnings/errors) and in JSON mode (machine output only —
-    // one JSON object to stdout at the end).
-    let show_progress = !args.quiet
-        && args.format != cli_args::OutputFormat::Json
-        && crate::progress::Door::Stderr.is_terminal();
-    if show_progress {
-        style::print_command_header();
-        crate::screen::chatter(
-            crate::screen::Stream::Stderr,
-            crate::screen::Tone::Text,
-            &format!(
-                "{} building {}",
-                style::outcome_glyph(style::Outcome::Step),
-                build_label(args.entry.as_deref(), &manifest.name)
-            ),
-        );
-    }
 
     let compile_target = match route {
         DevRoute::Bundle(host) => {
@@ -2094,6 +2104,12 @@ pub fn release_pipeline(
     let verb = purpose.verb();
     let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
     let root = build_root(args.entry.as_deref(), verb)?;
+    if args.format != cli_args::OutputFormat::Json && crate::progress::Door::Stderr.is_terminal() {
+        announce_step(
+            "checking capabilities of",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
     super::fetch_locked(&root, purpose.fetching())?;
     let held = HeldBuild::read(root)?;
     let manifest = held.root().manifest();
@@ -3738,6 +3754,20 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
 
     // --- Step 1: ipe compile → emit the Rust project ---
     let root = build_root(args.entry.as_deref(), Verb::DEV_RUN)?;
+    // Human-friendly progress: the fetch, inference and compile+emit below are
+    // otherwise silent, so the banner and the running step come first. On a
+    // terminal only (piped / CI output stays clean); to stderr, so stdout
+    // carries only the program's own output. The cargo build that follows
+    // streams its own progress; the exec that ends `ipe dev run` leaves no room
+    // for a settled "done" line, so the run just starts producing the program's
+    // output. Suppressed when `--quiet` is set.
+    let show_progress = !args.quiet && crate::progress::Door::Stderr.is_terminal();
+    if show_progress {
+        announce_step(
+            "building",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
     super::fetch_locked(&root, super::FetchingCommand::DevRun)?;
 
     let wants_static = cli_layer.static_build == Some(true);
@@ -3769,27 +3799,6 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // any compile or cargo work — rather than building fully and only then
     // failing on the raw-mode syscall inside the built binary.
     gate_terminal(Verb::DEV_RUN.name(), delivery.shape())?;
-
-    // Human-friendly progress: the compile+emit below is otherwise silent, so
-    // the banner and the running step come first. On a
-    // terminal only (piped / CI output stays clean); to stderr, so stdout carries
-    // only the program's own output. The cargo build that follows streams its own
-    // progress; the exec that ends `ipe dev run` leaves no room for a settled "done"
-    // line, so the run just starts producing the program's output. Suppressed
-    // when `--quiet` is set.
-    let show_progress = !args.quiet && crate::progress::Door::Stderr.is_terminal();
-    if show_progress {
-        style::print_command_header();
-        crate::screen::chatter(
-            crate::screen::Stream::Stderr,
-            crate::screen::Tone::Text,
-            &format!(
-                "{} building {}",
-                style::outcome_glyph(style::Outcome::Step),
-                build_label(args.entry.as_deref(), &manifest.name)
-            ),
-        );
-    }
 
     // A `web client` delivery derives the browser target, and `ipe dev run`
     // then builds and bundles it (no native binary to exec). `--target wasi`

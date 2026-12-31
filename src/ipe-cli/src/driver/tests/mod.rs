@@ -1605,6 +1605,24 @@ fn find_manifest_stops_at_a_directory_it_cannot_identify() {
     );
 }
 
+/// Each build, run and release names its step before the first slow one.
+#[test]
+fn every_build_path_announces_before_its_first_slow_step() {
+    let source = include_str!("../commands.rs");
+    for name in ["run_build_body", "release_pipeline", "run_run_with_args"] {
+        let announced = source
+            .split_once(&format!("pub fn {name}("))
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .and_then(|(body, _)| body.split_once("HeldBuild::read("))
+            .and_then(|(before_read, _)| before_read.rsplit_once("fetch_locked("))
+            .is_some_and(|(before_fetch, _)| before_fetch.contains("announce_step("));
+        assert!(
+            announced,
+            "`{name}` fetches or reads before it says anything"
+        );
+    }
+}
+
 /// A parsed home over the absolute test path `path`.
 fn parsed_home(path: &Path) -> crate::env_dir::HomeDir {
     crate::env_dir::HomeDir::try_parse(Some(path.as_os_str().to_owned()))
