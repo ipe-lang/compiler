@@ -122,8 +122,8 @@ impl std::fmt::Display for SealRefusalText<'_> {
                 f,
                 "Ipe.Path: a relative path cannot start above the directory it is resolved \
                  against: {path:?} (cleaned: {cleaned:?}); to name a file outside that \
-                 directory, resolve an absolute directory with `Path.absolute` and join a \
-                 relative child beneath it with `Path.under`"
+                 directory, resolve it with `Path.absolute`, step to its parent with \
+                 `Path.dir`, and join a relative child beneath the parent with `Path.under`"
             ),
         }
     }

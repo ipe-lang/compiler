@@ -1790,8 +1790,8 @@ mod tests {
             Some(
                 "Ipe.Path: a relative path cannot start above the directory it is resolved \
                  against: \"../x\" (cleaned: \"../x\"); to name a file outside that \
-                 directory, resolve an absolute directory with `Path.absolute` and join a \
-                 relative child beneath it with `Path.under`"
+                 directory, resolve it with `Path.absolute`, step to its parent with \
+                 `Path.dir`, and join a relative child beneath the parent with `Path.under`"
             )
         );
     }
@@ -1812,12 +1812,28 @@ mod tests {
             "names the anchor: {text}"
         );
         assert!(
-            text.contains("`Path.absolute`") && text.contains("`Path.under`"),
+            ["`Path.absolute`", "`Path.dir`", "`Path.under`"]
+                .iter()
+                .all(|step| text.contains(step)),
             "names the fix: {text}"
         );
         assert!(
             !text.contains("root"),
             "a bare `Path` has no root to name: {text}"
+        );
+    }
+
+    /// The steps the refusal names reach a file beside the starting directory:
+    /// `under` alone stays beneath it, so the parent comes from `dir`.
+    #[test]
+    fn the_named_recipe_reaches_a_sibling_directory() {
+        let sibling = "cases/base/cpf.json";
+        let start = sealed(&host_abs("repo/pkg"));
+        assert!(start.is_some(), "an absolute path seals");
+        let Some(start) = start else { return };
+        assert_eq!(
+            join(&path_dir(start), sibling),
+            Some(host_abs("repo/cases/base/cpf.json"))
         );
     }
 
