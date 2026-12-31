@@ -273,6 +273,8 @@ WALKERS: dict[str, Declaration] = {
     # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
     # (TREES) and the workspace members' src/.
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # root: the manifests and modules under examples/ffi/.
+    "src/ipe-cli/tests/source_scans/example_grants.rs": Bounded(("examples/ffi/",)),
     # roots: messages.md, examples/ffi/ READMEs, the explain pages.
     "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
     # roots: the compiler sources and the same user-facing text as module_names.

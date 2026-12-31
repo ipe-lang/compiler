@@ -12,6 +12,7 @@ mod cfg_scan;
 mod source_tree;
 
 mod db_manifest_ctor_agreement;
+mod example_grants;
 mod examples_remedy;
 mod ffi_snippets;
 mod lower_span_homing;

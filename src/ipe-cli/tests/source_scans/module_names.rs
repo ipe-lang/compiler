@@ -164,7 +164,7 @@ fn source_offences(line: &str) -> Vec<&str> {
 
 /// Every file under `dir` with its contents.
 #[allow(clippy::expect_used)] // an unreadable page must fail the scan, never be skipped
-fn text_files(dir: &Path) -> Vec<(PathBuf, String)> {
+pub fn text_files(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut dirs = vec![dir.to_path_buf()];
     let mut files = Vec::new();
     let mut entries = 0usize;
