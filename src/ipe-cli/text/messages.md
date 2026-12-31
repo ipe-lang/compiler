@@ -1502,6 +1502,14 @@ the source root {path} cannot be resolved — ipe cannot prove the output stays 
 
 {path} is not empty — eject writes a new project, so point --out at an absent or empty directory
 
+## output-handover-unlocked
+
+{path} has no Cargo.lock, so ipe does not hand it over: its first build would resolve dependencies ipe never tested
+
+## output-handover-cache
+
+{path} holds {cache}, ipe's build cache, which is named by a per-user secret, so ipe does not hand it over
+
 ## output-unsafe-component
 
 {path} is not a plain relative path — refusing to write it

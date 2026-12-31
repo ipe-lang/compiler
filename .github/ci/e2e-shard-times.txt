@@ -281,7 +281,7 @@ ipe_backend_rust::tail_call 1
 ipe_backend_rust::template_exit_funnel_scan 1
 ipe_backend_rust::tuple_patterns 5
 ipe_backend_rust::user_local_escape_scan 1
-ipe_backend_rust::vendored_clippy_config 1
+ipe_backend_rust::vendored_root_files 1
 ipe_backend_rust::wasm_dep_floor 1
 ipe_backend_rust::wasm_featureset_closure 1
 ipe_backend_rust::wasm_hydration_gate 1

@@ -195,6 +195,62 @@ pins! {
     "ArithOp" => Internals: ipe_runtime_rust::db::ArithOp;
 }
 
+// Every leaf the backend admits into a serde Model (`ir_type_is_serde`) with
+// the runtime type that renders it. Under the `serde` feature each row is a
+// compile-time check that the type implements `Serialize` and
+// `DeserializeOwned`, so a row whose type loses its derive fails to compile
+// here. The backend's `every_serde_admitted_leaf_has_a_serialising_row` holds
+// the row set equal to the admitted leaf set and each row's type equal to a pin
+// of the same leaf above, so an admitted leaf has a serialising runtime type.
+macro_rules! serde_rows {
+    ($($(#[$cfg:meta])* serde $leaf:literal : $ty:ty;)*) => {
+        $(
+            #[cfg(feature = "serde")]
+            $(#[$cfg])*
+            const _: fn() = || {
+                fn serialises<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+                serialises::<$ty>();
+            };
+        )*
+        /// Every serde row's leaf, whatever the enabled features.
+        const SERDE_ROWS: [&str; [$($leaf),*].len()] = [$($leaf),*];
+    };
+}
+
+serde_rows! {
+    serde "Int": i64;
+    serde "Float": f64;
+    serde "Bool": bool;
+    serde "String": String;
+    serde "Char": char;
+    serde "Unit": ();
+    serde "Bytes": Vec<u8>;
+    #[cfg(feature = "json")]
+    serde "Json": ipe_runtime_rust::json::JsonVal;
+    serde "Order": ipe_runtime_rust::basics::IpeOrder;
+    serde "HttpMethod": ipe_runtime_rust::http_method::HttpMethod;
+    #[cfg(feature = "decimal")]
+    serde "Decimal": ipe_runtime_rust::decimal::Decimal;
+    serde "ErrorKind": ipe_runtime_rust::error::IpeErrorKind;
+    serde "Error": ipe_runtime_rust::error::IpeError;
+    serde "ErrorDetails": ipe_runtime_rust::error::IpeErrorDetails;
+    serde "ErrorInfo": ipe_runtime_rust::error::IpeErrorInfo;
+    serde "PanicInfo": ipe_runtime_rust::error::IpePanicInfo;
+    serde "TypeInfo": ipe_runtime_rust::error::IpeTypeInfo;
+}
+
+// A serde row names only pinned leaves, once each.
+#[test]
+fn every_serde_row_names_a_pinned_leaf_once() {
+    for (i, leaf) in SERDE_ROWS.iter().enumerate() {
+        assert!(pinned(leaf), "serde row {leaf} names no pinned leaf");
+        assert!(
+            !SERDE_ROWS.iter().skip(i + 1).any(|other| other == leaf),
+            "serde row {leaf} is listed twice"
+        );
+    }
+}
+
 const fn pinned(leaf: &str) -> bool {
     let mut rest: &[&str] = &PINNED;
     while let [first, tail @ ..] = rest {

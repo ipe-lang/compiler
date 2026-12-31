@@ -456,6 +456,12 @@ pub enum OutputRefusal {
     ///
     /// The result is handed to the user, so nothing already there may be replaced.
     NotFresh(PathBuf),
+    /// A tree about to be handed over holds no regular `Cargo.lock`.
+    ///
+    /// Without it, its first build resolves a dependency set ipe never tested.
+    HandoverUnlocked(PathBuf),
+    /// A tree about to be handed over holds ipe's build cache, named by a per-user secret.
+    HandoverCarriesCache(PathBuf),
     /// A product path held a component other than a plain name.
     UnsafeComponent(PathBuf),
     /// A file reached by a directory walk resolves outside the project.
@@ -554,6 +560,10 @@ impl std::fmt::Display for OutputRefusal {
             }
             Self::UnnameableEntry(p) => text::output_unnameable_entry(&p.display()),
             Self::NotFresh(p) => text::output_not_fresh(&p.display()),
+            Self::HandoverUnlocked(p) => text::output_handover_unlocked(&p.display()),
+            Self::HandoverCarriesCache(p) => {
+                text::output_handover_cache(&p.display(), &crate::cache::CACHE_DIR_NAME)
+            }
             Self::UnsafeComponent(p) => text::output_unsafe_component(&p.display()),
             Self::OutsideProject { path, root } => {
                 text::output_outside_project(&path.display(), &root.display())
@@ -2285,10 +2295,21 @@ impl HandoverDir {
     /// Hand the directory over to the user by removing its ownership marker.
     ///
     /// ipe never treats it as its own again (an ejected project becomes user code).
+    /// A refused directory keeps its marker, so it never looks delivered.
     ///
     /// # Errors
-    /// [`CliError::Io`] when the marker cannot be removed.
+    /// [`OutputRefusal::HandoverUnlocked`] without a regular `Cargo.lock`;
+    /// [`OutputRefusal::HandoverCarriesCache`] while it holds ipe's build
+    /// cache; [`CliError::OutputRefused`] for a link on the way; [`CliError::Io`]
+    /// when an entry cannot be read or the marker cannot be removed.
     pub fn release_to_user(self) -> Result<PathBuf, CliError> {
+        if self.0.path_to("Cargo.lock")?.entry_kind()? != held::EntryKind::Other {
+            return Err(OutputRefusal::HandoverUnlocked(self.0.path).into());
+        }
+        let cache = self.0.owned_path(Path::new(crate::cache::CACHE_DIR_NAME))?;
+        if cache.entry_kind()? != held::EntryKind::Absent {
+            return Err(OutputRefusal::HandoverCarriesCache(self.0.path).into());
+        }
         self.0.unlink(OWNERSHIP_MARKER)?;
         Ok(self.0.path)
     }
@@ -3693,14 +3714,68 @@ mod tests {
 
         let new = base.join("ejected");
         let fresh = OutputRoot::fresh(&new.to_string_lossy(), &proj).expect("fresh dir");
-        let handed = fresh
-            .claim()
-            .expect("claim")
-            .release_to_user()
-            .expect("release");
+        let claimed = fresh.claim().expect("claim");
+        std::fs::write(claimed.path().join("Cargo.lock"), "version = 4\n").expect("lock");
+        let handed = claimed.release_to_user().expect("release");
         assert!(
             !handed.join(OWNERSHIP_MARKER).exists(),
             "handed-over dir is user-owned"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A claimed handover destination inside a fresh scratch project.
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn claimed_handover(label: &str) -> (PathBuf, HandoverDir) {
+        let base = scratch(label);
+        let proj = project(&base);
+        let claimed = OutputRoot::fresh(&base.join("ejected").to_string_lossy(), &proj)
+            .expect("fresh dir")
+            .claim()
+            .expect("claim");
+        (base, claimed)
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn release_refuses_an_unlocked_tree() {
+        for plant_dir in [false, true] {
+            let (base, claimed) = claimed_handover("unlocked");
+            let dir = claimed.path().to_path_buf();
+            if plant_dir {
+                std::fs::create_dir(dir.join("Cargo.lock")).expect("plant a directory");
+            }
+            let released = claimed.release_to_user();
+            assert!(
+                matches!(refused(&released), Some(OutputRefusal::HandoverUnlocked(_))),
+                "no lock file, no handover: {released:?}"
+            );
+            assert!(
+                owned_at(&dir).expect("read marker"),
+                "a refused tree stays ipe's"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn release_refuses_a_tree_holding_the_build_cache() {
+        let (base, claimed) = claimed_handover("cached");
+        let dir = claimed.path().to_path_buf();
+        std::fs::write(dir.join("Cargo.lock"), "version = 4\n").expect("lock");
+        std::fs::create_dir(dir.join(crate::cache::CACHE_DIR_NAME)).expect("plant cache");
+        let released = claimed.release_to_user();
+        assert!(
+            matches!(
+                refused(&released),
+                Some(OutputRefusal::HandoverCarriesCache(_))
+            ),
+            "the build cache never leaves: {released:?}"
+        );
+        assert!(
+            owned_at(&dir).expect("read marker"),
+            "a refused tree stays ipe's"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4734,6 +4809,7 @@ mod tests {
             "the target is ipe's until release"
         );
         std::fs::write(claimed.path().join("main.rs"), "fn main() {}").expect("write product");
+        std::fs::write(claimed.path().join("Cargo.lock"), "version = 4\n").expect("lock");
         let handed = claimed.release_to_user().expect("release");
         assert!(
             !handed.join(OWNERSHIP_MARKER).exists(),

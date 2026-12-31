@@ -50,9 +50,9 @@ const BARE_CALL_ALLOWED: &[(&str, &str, usize)] = &[
 /// keywords and the attribute and `cfg` predicate words.
 const NOT_A_CALL: &[&str] = &[
     "allow", "all", "any", "as", "break", "cfg", "continue", "crate", "deny", "derive", "doc",
-    "dyn", "else", "expect", "fn", "for", "if", "impl", "in", "inline", "let", "loop", "match",
-    "mod", "move", "mut", "not", "pub", "ref", "repr", "return", "self", "super", "unsafe", "use",
-    "warn", "where", "while",
+    "dyn", "else", "expect", "feature", "fn", "for", "if", "impl", "in", "inline", "let", "loop",
+    "match", "mod", "move", "mut", "not", "pub", "ref", "repr", "return", "self", "super",
+    "unsafe", "use", "warn", "where", "while",
 ];
 
 /// How many bare calls with an `_`-free lowercase head `text` spells.

@@ -74,6 +74,8 @@ pub enum ToolIntent {
     Test,
     /// `ipe dev watch` — rebuild and re-run on every source change.
     Watch,
+    /// `ipe release eject` — lock the handed-over project's dependencies.
+    Eject,
 }
 
 impl ToolIntent {
@@ -85,6 +87,7 @@ impl ToolIntent {
             Self::BundleWasm => "compile this program to a WebAssembly bundle",
             Self::Test => "compile and run this project's tests",
             Self::Watch => "rebuild and re-run this program as it changes",
+            Self::Eject => "lock the tested dependency set into the ejected project",
         }
     }
 }
@@ -1281,6 +1284,7 @@ mod tests {
             ToolIntent::BundleWasm,
             ToolIntent::Test,
             ToolIntent::Watch,
+            ToolIntent::Eject,
         ] {
             assert!(!intent.task_phrase().is_empty());
         }
