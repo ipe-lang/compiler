@@ -660,9 +660,15 @@ fn leaving_the_page_sends_pending_edits_in_order() {
 fn a_refusal_notice_stands_for_a_connection_that_is_up() {
     let source = code();
     let mapping = body_of(&source, "__ipeConnectionStatus");
+    for notice in ["refused", "recompiling", "build-failed", "build-ok"] {
+        assert!(
+            mapping.contains(&format!("__ipeStatus === \"{notice}\"")),
+            "`__ipeConnectionStatus` must read a `{notice}` notice as a connection that is up"
+        );
+    }
     assert!(
-        mapping.contains("return __ipeStatus === \"refused\" ? \"connected\" : __ipeStatus;"),
-        "`__ipeConnectionStatus` must read a refusal notice as a connection that is up"
+        mapping.contains("return notice ? \"connected\" : __ipeStatus;"),
+        "`__ipeConnectionStatus` must answer \"connected\" for a notice"
     );
     assert!(
         !source.contains("__ipeStatus === \"connected\""),
@@ -690,6 +696,42 @@ fn a_refusal_notice_stands_for_a_connection_that_is_up() {
     assert!(
         source.contains("var __ipeLiveStatuses = [\"connected\", \"reconnecting\", \"offline\"];"),
         "the statuses tabs share are the connection's three; a refusal notice is one tab's own"
+    );
+}
+
+/// A dev build notice stands until a build result resolves it: a recovered
+/// connection draws it again, and only the stream's build result clears it
+/// (CI job `test`).
+#[test]
+fn a_build_notice_stands_until_a_good_build() {
+    let source = code();
+    let setter = body_of(&source, "__ipeSetStatus");
+    assert!(
+        setter.contains(
+            "if (build !== null && (state === \"connected\" || state === build.state)) { state = build.state; msg = build.msg; }"
+        ),
+        "`__ipeSetStatus` must draw a standing build notice over \"connected\""
+    );
+    let notice = body_of(&source, "__ipeSetBuildNotice");
+    assert!(
+        notice.contains("__ipeBuildStanding = { state: state, msg: msg };"),
+        "`__ipeSetBuildNotice` must record the notice as standing"
+    );
+    for drawn in [
+        "__ipeSetBuildNotice(\"recompiling\", \"Recompiling app\")",
+        "__ipeSetBuildNotice(\"build-failed\", \"Recompilation failed",
+        "data.ok === true && __ipeBuildStanding !== null",
+    ] {
+        assert!(source.contains(drawn), "client.js must contain `{drawn}`");
+    }
+    assert!(
+        !source.contains("__ipeSetStatus(\"build-failed\""),
+        "a failure drawn outside `__ipeSetBuildNotice` is wiped by the next \"connected\""
+    );
+    assert_eq!(
+        source.matches("__ipeBuildStanding = null").count(),
+        2,
+        "only the declaration and a good build result clear a standing notice"
     );
 }
 

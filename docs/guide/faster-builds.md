@@ -249,11 +249,13 @@ via a recompile rather than an in-place patch.
 For `Ipe.Tea.Web` apps, `ipe dev watch` surfaces build results directly in the
 browser via the existing status banner at the bottom of the page:
 
+- **Rebuilding** — an amber "Recompiling app" banner stands while cargo builds.
 - **Success** — a green "Updated!" toast appears briefly (auto-hides after
-  ~1.5 s) after the page reloads following a successful rebuild.
+  ~1.5 s) when a successful build replaces a "Recompiling app" or failure banner.
 - **Failure** — a red "Recompilation failed · &lt;first error line&gt;" banner
-  appears and stays pinned until the next successful build clears it. No reload
-  happens; the last-good binary keeps running.
+  appears and stays pinned until the next successful build clears it, a page
+  reload or reconnect included. No reload happens; the last-good binary keeps
+  running. When the reason is only in the terminal, the banner says so.
 
 The banner is **dev-only**: the endpoint that pushes build status is mounted only
 for a build proven to be for development, so a release never shows these states.

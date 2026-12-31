@@ -2815,19 +2815,25 @@ __ipeSyncRoute(__ipeBoot["route"], false, __ipeOwnEpoch(__ipeEpoch));
 //   "recompiling"    → amber bar, "Recompiling app", until the next result
 //   "build-ok"       → green transient toast, "Updated!", auto-hides
 //   "build-failed"   → red sticky bar, persists until next green build
-// The two build-* states are dev-only; they are only ever entered via
-// an `ipe-build-status` SSE event or the sessionStorage reload flag —
-// neither fires in production, so prod emit is byte-identical.
+// The "recompiling" and build-* states are dev-only; they are only ever
+// entered via an `ipe-build-status` SSE event or the sessionStorage reload
+// flag — neither fires in production. "recompiling" and "build-failed" stand
+// until a build result resolves them: a connection state may replace one, and
+// a recovered connection draws it again.
 var __ipeStatus = "connected";          // current state
+var __ipeBuildStanding = null;          // {state, msg} of an unresolved build
 var __ipeStatusEl = null;               // banner root, set on DOMContentLoaded
 var __ipeStatusMsgEl = null;            // text node child
 var __ipeStatusGraceTimer = null;       // 500ms anti-flicker timer
 var __ipeBuildOkTimer = null;           // auto-hide timer for build-ok toast
-// The connection state the banner stands for. A refusal notice is drawn over a
-// connection that is up, so it reads as "connected": a dropped connection
-// replaces it, and another tab mirrors the connection, never this tab's notice.
+// The connection state the banner stands for. A refusal or build notice is
+// drawn over a connection that is up, so it reads as "connected": a dropped
+// connection replaces it, and another tab mirrors the connection, never this
+// tab's notice.
 function __ipeConnectionStatus() {
-  return __ipeStatus === "refused" ? "connected" : __ipeStatus;
+  var notice = __ipeStatus === "refused" || __ipeStatus === "recompiling" ||
+    __ipeStatus === "build-failed" || __ipeStatus === "build-ok";
+  return notice ? "connected" : __ipeStatus;
 }
 function __ipeSetStatus(state, msg) {
   // A stale document keeps its banner: no later state replaces it.
@@ -2836,6 +2842,13 @@ function __ipeSetStatus(state, msg) {
   if (state === "connected" && __ipeRefusalStands()) {
     __ipeShowRefused(__ipeRefusedKind);
     return;
+  }
+  // An unresolved build keeps its notice over a recovered connection, and a
+  // replay of that state keeps its message.
+  var build = __ipeBuildStanding;
+  if (build !== null && (state === "connected" || state === build.state)) {
+    state = build.state;
+    msg = build.msg;
   }
   // Cancel any pending build-ok auto-hide when switching to a different state.
   if (__ipeBuildOkTimer !== null && state !== "build-ok") {
@@ -2854,6 +2867,12 @@ function __ipeSetStatus(state, msg) {
   if (__ipeStatusMsgEl && msg !== undefined) {
     __ipeStatusMsgEl.textContent = msg;
   }
+}
+
+// Draw a build notice that stands until a build result resolves it.
+function __ipeSetBuildNotice(state, msg) {
+  __ipeBuildStanding = { state: state, msg: msg };
+  __ipeSetStatus(state, msg);
 }
 
 // Show a transient green "Updated!" toast, then revert to connected.
@@ -3390,18 +3409,17 @@ var __ipeLiveFrames = {
   "ipe-build-status": function(text, relayed) {
     var data;
     try { data = JSON.parse(text); } catch(_) { return; }
-    if (!data) return;
+    if (!data || !__ipeBannerEnabled) return;
     if (data.phase === "recompiling") {
       // A rebuild is in flight — a multi-second silent window otherwise. Show a
       // soft-yellow "Recompiling app" banner until the ok/error result lands.
-      if (__ipeBannerEnabled) __ipeSetStatus("recompiling", "Recompiling app");
+      __ipeSetBuildNotice("recompiling", "Recompiling app");
     } else if (data.ok === false && typeof data.error === "string") {
-      __ipeSetStatus("build-failed", "Recompilation failed \xB7 " + data.error);
-    } else if (data.ok === true) {
-      // A successful rebuild or an appearance hot-swap that recovers from a prior
-      // failure: show the green "Updated!" toast to confirm the change landed. A
-      // full-rebuild reload may also use the sessionStorage path when the page
-      // reloads before this event lands.
+      __ipeSetBuildNotice("build-failed", "Recompilation failed \xB7 " + data.error);
+    } else if (data.ok === true && __ipeBuildStanding !== null) {
+      // The server replays its last result to every new stream, so only a
+      // result that resolves a standing notice is confirmed by the toast.
+      __ipeBuildStanding = null;
       __ipeShowBuildOk();
     }
   },
