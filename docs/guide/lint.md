@@ -26,6 +26,9 @@ A finding at or above the configured gate severity exits non-zero, so `ipe lint`
 drops straight into CI as a gate. `ipe lint --help` lists exactly the rules that
 ship — nothing it prints is unimplemented.
 
+Each finding ends with the page that describes its rule, such as
+`ipe doc lint/prefer-pipeline` (or `lint:prefer-pipeline`).
+
 ## Why a linter, not more compiler
 
 `connect : String -> Int -> Task Error Conn` is **sound** — the type checker
@@ -118,6 +121,15 @@ render loud shout =
     else
         "quiet"
 ```
+
+A reason may follow the rule list, introduced by ` -- `:
+
+```ipe ipe:skip a directive alone, not a module
+-- ipe-lint: allow prim-param -- a URL path, not a file path
+```
+
+Any other text after the list, or ` -- ` with nothing after it, makes the whole
+comment ignored and reported.
 
 Use `-- ipe-lint: allow all` to silence every rule for that site. Suppression is
 by rule name — there are no numeric codes to memorise.

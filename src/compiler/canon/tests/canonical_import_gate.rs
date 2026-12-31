@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use ipe_canon::asserted::AssertedPath;
 use ipe_canon::ast::{Def, Expr_, Module, Type};
 use ipe_canon::{ModuleCatalog, ModuleExports, ModuleOrigin, canonicalise_module_in_project};
-use ipe_diagnostics::{DResult, Diagnostic, NameError, Span};
+use ipe_diagnostics::{AssertedCallRefusal, DResult, Diagnostic, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 
 const LIB_UTIL: &str = "module Lib.Util exposing (..)\n\nf : Int -> Int\nf n =\n    n\n";
@@ -375,7 +375,9 @@ fn native_binding_never_resolves_through_a_foreign_ffi_spelling() {
         matches!(
             result,
             Err(Diagnostic::Name {
-                msg: NameError::AssertedCallMalformed { .. },
+                msg: NameError::AssertedCallMalformed {
+                    cause: AssertedCallRefusal::ForeignFfiQualifier { .. },
+                },
                 ..
             })
         ),

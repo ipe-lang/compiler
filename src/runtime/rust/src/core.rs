@@ -1292,6 +1292,21 @@ pub enum RuntimeTrip {
         /// The refused computation.
         op: DecimalOp,
     },
+    /// `Db.Unsafe.unsafeGetInt` met a field whose text reads as no `Int`.
+    #[non_exhaustive]
+    UnreadableIntField {
+        /// Why the text reads as no `Int`.
+        refusal: IntFieldRefusal,
+    },
+}
+
+/// Why a stored field reads as no `Int`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntFieldRefusal {
+    /// The text is not a whole number written in digits.
+    NotWhole,
+    /// A whole number outside the 64-bit `Int` range.
+    OutOfRange,
 }
 
 /// Declares [`DecimalOp`], [`DecimalOp::ALL`] and each refusal's message from
@@ -1606,6 +1621,7 @@ impl RuntimeTrip {
             Self::OutputCeiling { .. } => "OutputCeiling",
             Self::TimeDomain { .. } => "TimeDomain",
             Self::DecimalDomain { .. } => "DecimalDomain",
+            Self::UnreadableIntField { .. } => "UnreadableIntField",
         }
     }
 
@@ -1661,6 +1677,14 @@ impl RuntimeTrip {
             },
             Self::TimeDomain { op } => Self::time_domain_message(op),
             Self::DecimalDomain { op } => op.message(),
+            Self::UnreadableIntField { refusal } => match refusal {
+                IntFieldRefusal::NotWhole => {
+                    "`Db.Unsafe.unsafeGetInt`: the field is not a whole number written in digits"
+                }
+                IntFieldRefusal::OutOfRange => {
+                    "`Db.Unsafe.unsafeGetInt`: the field is outside the 64-bit Int range"
+                }
+            },
         }
     }
 
@@ -1691,8 +1715,9 @@ impl RuntimeTrip {
 
     /// The typed error a catch boundary hands the program for this trip.
     ///
-    /// An arithmetic, calendar or decimal trip is `InvalidInput`: the operands admit no
-    /// result at any bound, so no larger limit would accept them. A recursion
+    /// An arithmetic, calendar, decimal or unreadable-field trip is `InvalidInput`:
+    /// the operands admit no result at any bound, so no larger limit would accept
+    /// them. A recursion
     /// or output-ceiling trip is `LimitExceeded`: a larger declared bound would
     /// accept the same input.
     #[must_use]
@@ -1704,7 +1729,8 @@ impl RuntimeTrip {
             Self::IntOverflow { .. }
             | Self::NonFiniteToInt { .. }
             | Self::TimeDomain { .. }
-            | Self::DecimalDomain { .. } => {
+            | Self::DecimalDomain { .. }
+            | Self::UnreadableIntField { .. } => {
                 crate::IpeError::invalid_input(self.message().to_owned())
             }
         }

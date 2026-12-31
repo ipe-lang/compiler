@@ -7,6 +7,8 @@
 //! `Rust.Ffi.call "path"` into a reference to the generated definition). This
 //! module is their single source; neither derives a name any other way.
 
+use ipe_diagnostics::AssertedCallRefusal;
+pub use ipe_diagnostics::{AssertedCallee, AssertedPathDefect};
 use ipe_intern::is_rust_keyword;
 
 /// The dotted module every asserted binding lives in. Driver-generated with
@@ -213,80 +215,6 @@ impl AssertedPath {
     }
 }
 
-/// The closed set of rules an asserted-call path can break.
-///
-/// Its rendered text is the detail of the IPE-N0038 diagnostic at the call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssertedPathDefect {
-    /// The path is empty.
-    Empty,
-    /// The path has leading or trailing whitespace.
-    SurroundingWhitespace,
-    /// The path has no `::` separating the crate from the item.
-    NoCrateSeparator {
-        /// The path as written.
-        raw: String,
-    },
-    /// The path has an empty `::` segment.
-    EmptySegment {
-        /// The path as written.
-        raw: String,
-    },
-    /// A segment is not a plain Rust identifier.
-    NotAPlainSegment {
-        /// The offending segment.
-        segment: String,
-    },
-    /// A segment is the lone `_` wildcard token.
-    WildcardSegment,
-    /// A segment is spelled as a Rust keyword.
-    RustKeyword {
-        /// The offending segment.
-        segment: String,
-    },
-    /// The crate half of the two-literal form is itself a `::` path.
-    CrateNotSingleIdent {
-        /// The crate half as written.
-        krate: String,
-    },
-}
-
-impl std::fmt::Display for AssertedPathDefect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("the path is empty"),
-            Self::SurroundingWhitespace => {
-                f.write_str("the path has leading or trailing whitespace")
-            }
-            Self::NoCrateSeparator { raw } => write!(
-                f,
-                "`{raw}` has no `::` — the path must name both the crate and the function \
-                 (`<crate>::<function>`)"
-            ),
-            Self::EmptySegment { raw } => write!(f, "`{raw}` has an empty path segment"),
-            Self::NotAPlainSegment { segment } => write!(
-                f,
-                "`{segment}` is not a plain Rust path segment (letters, digits, `_`; \
-                 no generics or spaces)"
-            ),
-            Self::WildcardSegment => {
-                f.write_str("`_` is not an identifier and cannot be a path segment")
-            }
-            Self::RustKeyword { segment } => write!(
-                f,
-                "`{segment}` is a Rust keyword and cannot be a path segment"
-            ),
-            Self::CrateNotSingleIdent { krate } => write!(
-                f,
-                "the crate `{krate}` must be a single identifier, not a `::` path — \
-                 name the item beneath it in the second argument"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AssertedPathDefect {}
-
 /// Which kind of declaration a module-local type name is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalTypeKind {
@@ -402,31 +330,20 @@ pub fn scan_module(
         if let ipe_syntax::Expr_::Call(callee, args) = &v.body.value
             && let Some(which) = classify_asserted_callee(callee, interner)
         {
-            let malformed =
-                |span: ipe_diagnostics::Span, detail: String| ipe_diagnostics::Diagnostic::Name {
+            let malformed = |span: ipe_diagnostics::Span, cause: AssertedCallRefusal| {
+                ipe_diagnostics::Diagnostic::Name {
                     span,
-                    msg: ipe_diagnostics::NameError::AssertedCallMalformed {
-                        detail: detail.into_boxed_str(),
-                    },
-                };
+                    msg: ipe_diagnostics::NameError::AssertedCallMalformed { cause },
+                }
+            };
             if !v.patterns.is_empty() {
-                return Err(malformed(
-                    value.span,
-                    "the definition takes parameters on the left — the annotation \
-                     carries the whole arrow type and callers apply the value"
-                        .to_owned(),
-                ));
+                return Err(malformed(value.span, AssertedCallRefusal::TakesParameters));
             }
             let Some(annotation) = &v.type_annotation else {
-                return Err(malformed(
-                    value.span,
-                    "the definition has no type annotation — the annotation IS the \
-                     asserted foreign signature"
-                        .to_owned(),
-                ));
+                return Err(malformed(value.span, AssertedCallRefusal::NoAnnotation));
             };
             let path = read_asserted_path(which, callee.span, args)
-                .map_err(|(span, detail)| malformed(span, detail))?;
+                .map_err(|(span, cause)| malformed(span, cause))?;
             uses.push(AssertedUse {
                 callee: which,
                 path,
@@ -441,9 +358,7 @@ pub fn scan_module(
             return Err(ipe_diagnostics::Diagnostic::Name {
                 span,
                 msg: ipe_diagnostics::NameError::AssertedCallMalformed {
-                    detail: "an asserted call must be the ENTIRE body of a top-level \
-                             annotated definition, not part of a larger expression"
-                        .into(),
+                    cause: AssertedCallRefusal::NotWholeBody,
                 },
             });
         }
@@ -452,22 +367,6 @@ pub fn scan_module(
         uses,
         local_types: LocalTypeNames::of_module(module, interner)?,
     })
-}
-
-/// Which asserted-call surface a callee names.
-///
-/// Both spellings mint the SAME [`AssertedPath`] and the same generated
-/// forwarder; they differ only in how the path is written at the call site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssertedCallee {
-    /// The legacy single-literal spelling `Rust.Ffi.call "<crate>::<path>"`.
-    Call,
-    /// The taxonomy-native two-literal spelling
-    /// `Rust.fn "<crate>" "<path>"` (`import Ipe.Ffi.Rust as Rust`).
-    RustFn,
-    /// The native-constant two-literal spelling
-    /// `Rust.const "<crate>" "<path>"` — an infallible bare-scalar read.
-    RustConst,
 }
 
 /// Classify `callee`, or `None` when it names neither asserted surface.
@@ -513,59 +412,39 @@ pub const fn path_arg_count(which: AssertedCallee) -> usize {
 /// renders a located [`ipe_diagnostics::NameError::AssertedCallMalformed`].
 ///
 /// # Errors
-/// `(span, detail)` for a wrong argument count or a non-literal argument.
+/// `(span, cause)` for a wrong argument count, a non-literal argument, or a
+/// path that breaks a path rule.
 pub fn read_asserted_path(
     which: AssertedCallee,
     callee_span: ipe_diagnostics::Span,
     args: &[ipe_syntax::Expr],
-) -> Result<AssertedPath, (ipe_diagnostics::Span, String)> {
+) -> Result<AssertedPath, (ipe_diagnostics::Span, AssertedCallRefusal)> {
     let as_str = |e: &ipe_syntax::Expr| match &e.value {
         ipe_syntax::Expr_::Str(raw) => Ok(raw.clone()),
-        _ => Err((
-            e.span,
-            "the argument must be a string literal, never a computed value".to_owned(),
-        )),
+        _ => Err((e.span, AssertedCallRefusal::NonLiteralArgument)),
     };
-    match which {
+    let wrong_arity = || (callee_span, AssertedCallRefusal::PathArity(which));
+    let (path, path_span) = match which {
         AssertedCallee::Call => {
             let [path_expr] = args else {
-                return Err((
-                    callee_span,
-                    "it must be applied to exactly one string-literal path".to_owned(),
-                ));
+                return Err(wrong_arity());
             };
             let raw = as_str(path_expr)?;
-            AssertedPath::parse(&raw).map_err(|defect| (path_expr.span, defect.to_string()))
+            (AssertedPath::parse(&raw), path_expr.span)
         }
-        AssertedCallee::RustFn => {
+        AssertedCallee::RustFn | AssertedCallee::RustConst => {
             let [crate_expr, path_expr] = args else {
-                return Err((
-                    callee_span,
-                    "`Rust.fn` takes exactly two string literals: the crate and the item \
-                     path (`Rust.fn \"libm\" \"sqrt\"`)"
-                        .to_owned(),
-                ));
+                return Err(wrong_arity());
             };
             let krate = as_str(crate_expr)?;
             let path = as_str(path_expr)?;
-            AssertedPath::from_crate_and_path(&krate, &path)
-                .map_err(|defect| (path_expr.span, defect.to_string()))
+            (
+                AssertedPath::from_crate_and_path(&krate, &path),
+                path_expr.span,
+            )
         }
-        AssertedCallee::RustConst => {
-            let [crate_expr, path_expr] = args else {
-                return Err((
-                    callee_span,
-                    "`Rust.const` takes exactly two string literals: the crate and the item \
-                     path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
-                        .to_owned(),
-                ));
-            };
-            let krate = as_str(crate_expr)?;
-            let path = as_str(path_expr)?;
-            AssertedPath::from_crate_and_path(&krate, &path)
-                .map_err(|defect| (path_expr.span, defect.to_string()))
-        }
-    }
+    };
+    path.map_err(|defect| (path_span, AssertedCallRefusal::Path(defect)))
 }
 
 /// The span of the first `Rust.Ffi.call` reference anywhere in `expr`, if any.
@@ -635,7 +514,59 @@ fn fnv1a64(s: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssertedPath, AssertedPathDefect, LocalTypeKind, LocalTypeNames};
+    use super::{
+        AssertedCallRefusal, AssertedCallee, AssertedPath, AssertedPathDefect, LocalTypeKind,
+        LocalTypeNames,
+    };
+
+    /// The typed cause of the asserted-call refusal of `src`'s scan.
+    fn refused_cause(src: &str) -> Option<AssertedCallRefusal> {
+        let mut interner = ipe_intern::Interner::new();
+        let module = ipe_parse::parse_module(src, &mut interner).ok()?;
+        match super::scan_module(&module, &interner) {
+            Err(ipe_diagnostics::Diagnostic::Name {
+                msg: ipe_diagnostics::NameError::AssertedCallMalformed { cause },
+                ..
+            }) => Some(cause),
+            _ => None,
+        }
+    }
+
+    /// Each refused shape carries its own typed cause.
+    #[test]
+    fn each_refused_shape_names_its_cause() {
+        let module = |body: &str| format!("module Main exposing (main)\n\n{body}");
+        for (body, cause) in [
+            (
+                "main : Int -> Int\nmain n =\n    Rust.Ffi.call \"tm::shift\"\n",
+                AssertedCallRefusal::TakesParameters,
+            ),
+            (
+                "main =\n    Rust.Ffi.call \"tm::shift\"\n",
+                AssertedCallRefusal::NoAnnotation,
+            ),
+            (
+                "main : Int\nmain =\n    Rust.Ffi.call \"tm::shift\" 1\n",
+                AssertedCallRefusal::PathArity(AssertedCallee::Call),
+            ),
+            (
+                "main : Int\nmain =\n    Rust.fn \"tm\"\n",
+                AssertedCallRefusal::PathArity(AssertedCallee::RustFn),
+            ),
+            (
+                "main : Int\nmain =\n    Rust.Ffi.call path\n",
+                AssertedCallRefusal::NonLiteralArgument,
+            ),
+            (
+                "main : Int\nmain =\n    Rust.Ffi.call \"shift\"\n",
+                AssertedCallRefusal::Path(AssertedPathDefect::NoCrateSeparator {
+                    raw: "shift".to_owned(),
+                }),
+            ),
+        ] {
+            assert_eq!(refused_cause(&module(body)), Some(cause), "{body}");
+        }
+    }
 
     /// The asserted-call refusal of `src`'s scan, as the refused span's text.
     fn misplaced_asserted_call(src: &str) -> Option<String> {

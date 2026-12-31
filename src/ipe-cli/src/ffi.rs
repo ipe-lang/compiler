@@ -4200,7 +4200,10 @@ impl ForeignReader<'_> {
     }
 
     /// Emit a project-state refusal with a source location prefix.
-    fn reject(&self, span: ipe_diagnostics::Span, reason: &str) -> CliError {
+    ///
+    /// The reason is a [`text::Message`], so only a catalog entry or a sealed
+    /// typed refusal can spell one.
+    fn reject(&self, span: ipe_diagnostics::Span, reason: &text::Message) -> CliError {
         let (line, col) = line_col_from_span(self.src, span.lo);
         CliError::ProjectRefused(text::msg::located_refusal(
             &self.file.display(),
@@ -4242,27 +4245,16 @@ impl ForeignReader<'_> {
                 other => {
                     return Err(self.reject(
                         fname_loc.span,
-                        &format!(
-                            "`{other}` is not a `Foreign` field — use `crate`, `kind`, \
-                             `derives`, or `ctor`"
-                        ),
+                        &text::msg::foreign_decl_unknown_field(&other),
                     ));
                 }
             }
         }
 
-        let krate = krate.ok_or_else(|| {
-            self.reject(
-                foreign.span,
-                "a `foreign` declaration needs a `crate = \"<crate-name>\"` field",
-            )
-        })?;
-        let kind_expr = kind_expr.ok_or_else(|| {
-            self.reject(
-                foreign.span,
-                "a `foreign` declaration needs a `kind = <Struct|Enum|Closure|Opaque>` field",
-            )
-        })?;
+        let krate = krate
+            .ok_or_else(|| self.reject(foreign.span, &text::msg::foreign_decl_crate_required()))?;
+        let kind_expr = kind_expr
+            .ok_or_else(|| self.reject(foreign.span, &text::msg::foreign_decl_kind_required()))?;
 
         self.lift_kind(foreign, kind_expr, krate, name_text, derives, ctor)
     }
@@ -4286,10 +4278,7 @@ impl ForeignReader<'_> {
             "Opaque" => self.lift_opaque(foreign, args, krate, name),
             other => Err(self.reject(
                 kind_expr.span,
-                &format!(
-                    "`{other}` is not a `kind` — use `Struct {{ … }}`, `Enum [ … ]`, \
-                     `Closure {{ … }}`, or `Opaque \"<Type>\"`."
-                ),
+                &text::msg::foreign_decl_unknown_kind(&other),
             )),
         }
     }
@@ -4308,21 +4297,18 @@ impl ForeignReader<'_> {
         let type_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Opaque` requires a string type argument `Opaque \"<Type>\"`",
+                &text::msg::foreign_decl_opaque_argument_required(),
             )
         })?;
         if args.len() > 1 {
             return Err(self.reject(
                 type_arg.span,
-                "`Opaque` takes exactly one string type argument `Opaque \"<Type>\"`",
+                &text::msg::foreign_decl_opaque_one_argument(),
             ));
         }
         let rust_type = self.expect_string(type_arg)?;
         if rust_type.is_empty() {
-            return Err(self.reject(
-                type_arg.span,
-                "`Opaque` type name must not be empty — name the crate's reported type",
-            ));
+            return Err(self.reject(type_arg.span, &text::msg::foreign_decl_opaque_empty()));
         }
         Ok(ForeignDefine::Opaque(ManifestDefineOpaque {
             krate,
@@ -4345,15 +4331,12 @@ impl ForeignReader<'_> {
         let record_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Struct` requires a record argument `{ field = Carrier }`",
+                &text::msg::foreign_decl_struct_argument_required(),
             )
         })?;
         let fields = self.read_struct_fields(record_arg)?;
         if fields.is_empty() {
-            return Err(self.reject(
-                foreign.span,
-                "a `foreign` struct declaration must have at least one field",
-            ));
+            return Err(self.reject(foreign.span, &text::msg::foreign_decl_struct_empty()));
         }
 
         let ctor = ctor.unwrap_or_else(|| format!("{}_new", to_snake_case(&struct_name)));
@@ -4380,15 +4363,12 @@ impl ForeignReader<'_> {
         let list_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Enum` requires a variant list `[ Variant \"Name\" [ … ], … ]`",
+                &text::msg::foreign_decl_enum_argument_required(),
             )
         })?;
         let variants = self.read_enum_variants(list_arg)?;
         if variants.is_empty() {
-            return Err(self.reject(
-                foreign.span,
-                "a `foreign` enum declaration must have at least one variant",
-            ));
+            return Err(self.reject(foreign.span, &text::msg::foreign_decl_enum_empty()));
         }
 
         let ctor = ctor.unwrap_or_else(|| format!("{}_new", to_snake_case(&enum_name)));
@@ -4418,7 +4398,7 @@ impl ForeignReader<'_> {
         let record_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Closure` requires a record argument `{ args = [ … ], returns = Carrier }`",
+                &text::msg::foreign_decl_closure_argument_required(),
             )
         })?;
         let signature = self.read_closure_signature(record_arg)?;
@@ -4447,15 +4427,19 @@ impl ForeignReader<'_> {
                 other => {
                     return Err(self.reject(
                         fname_loc.span,
-                        &format!("`{other}` is not a `Closure` field — use `args` or `returns`"),
+                        &text::msg::foreign_decl_closure_unknown_field(&other),
                     ));
                 }
             }
         }
-        let args_expr = args_expr
-            .ok_or_else(|| self.reject(expr.span, "`Closure` requires an `args = [ … ]` field"))?;
+        let args_expr = args_expr.ok_or_else(|| {
+            self.reject(expr.span, &text::msg::foreign_decl_closure_args_required())
+        })?;
         let returns_expr = returns_expr.ok_or_else(|| {
-            self.reject(expr.span, "`Closure` requires a `returns = Carrier` field")
+            self.reject(
+                expr.span,
+                &text::msg::foreign_decl_closure_returns_required(),
+            )
         })?;
 
         let params = self.read_carrier_list(args_expr)?;
@@ -4473,7 +4457,7 @@ impl ForeignReader<'_> {
     fn read_carrier_list(&self, expr: &ipe_syntax::Expr) -> Result<Vec<String>, CliError> {
         use ipe_syntax::Expr_;
         let Expr_::List(items) = &expr.value else {
-            return Err(self.reject(expr.span, "expected a list of carriers `[ Int, … ]`"));
+            return Err(self.reject(expr.span, &text::msg::foreign_decl_expected_carrier_list()));
         };
         items
             .iter()
@@ -4523,19 +4507,13 @@ impl ForeignReader<'_> {
                         // Upper-case bare name → opaque handle.
                         Ok(other.to_owned())
                     }
-                    other => Err(self.reject(
-                        expr.span,
-                        &format!(
-                            "`{other}` is not a valid field carrier — use `Int`, `Float`, `Bool`, \
-                             `Char`, `String`, `Bytes`, or an upper-case opaque handle name"
-                        ),
-                    )),
+                    other => {
+                        Err(self
+                            .reject(expr.span, &text::msg::foreign_decl_invalid_carrier(&other)))
+                    }
                 }
             }
-            _ => Err(self.reject(
-                expr.span,
-                "expected a field carrier (`Int`, `String`, …) as a bare upper-case name",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_carrier())),
         }
     }
 
@@ -4549,14 +4527,7 @@ impl ForeignReader<'_> {
         for item in items {
             let name = self.expect_ctor(item, "a derive")?;
             let derive = ffi_derive_name(name).ok_or_else(|| {
-                self.reject(
-                    item.span,
-                    &format!(
-                        "`{name}` is not a recognised derive — accepted: \
-                         `Default`, `Clone`, `Debug`, `Copy`, `PartialEq`, `Eq`, \
-                         `PartialOrd`, `Ord`, `Hash`"
-                    ),
-                )
+                self.reject(item.span, &text::msg::foreign_decl_unknown_derive(&name))
             })?;
             out.push(derive.to_owned());
         }
@@ -4576,11 +4547,11 @@ impl ForeignReader<'_> {
             if ctor != "Variant" {
                 return Err(self.reject(
                     item.span,
-                    &format!("`{ctor}` is not a variant — use `Variant \"Name\" [ Carrier, … ]`"),
+                    &text::msg::foreign_decl_unknown_variant_ctor(&ctor),
                 ));
             }
             let name_arg = args.first().ok_or_else(|| {
-                self.reject(item.span, "`Variant` requires a string name argument")
+                self.reject(item.span, &text::msg::foreign_decl_variant_name_required())
             })?;
             let variant_name = self.expect_string(name_arg)?;
             if variant_name.is_empty()
@@ -4589,10 +4560,7 @@ impl ForeignReader<'_> {
                     .next()
                     .is_some_and(|c| c.is_ascii_uppercase())
             {
-                return Err(self.reject(
-                    item.span,
-                    "a variant name must be a non-empty upper-case identifier",
-                ));
+                return Err(self.reject(item.span, &text::msg::foreign_decl_variant_name_case()));
             }
             let payload = if let Some(payload_arg) = args.get(1) {
                 self.read_carrier_list(payload_arg)?
@@ -4620,11 +4588,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::Record(fields) => Ok(fields.as_slice()),
-            _ => Err(self.reject(
-                expr.span,
-                "expected a record literal `{ … }` — a `foreign` declaration is written as a \
-                 record of literals, never computed",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_record())),
         }
     }
 
@@ -4634,10 +4598,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::VarLocal(n) | Expr_::VarQual(_, n) => Ok(self.text(*n)),
-            _ => Err(self.reject(
-                expr.span,
-                &format!("expected {what} as a constructor, never a computed value or binding"),
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_ctor(&what))),
         }
     }
 
@@ -4657,17 +4618,17 @@ impl ForeignReader<'_> {
                     _ => {
                         return Err(self.reject(
                             callee.span,
-                            &format!(
-                                "expected {what} as a constructor applied to its argument, never \
-                                 a computed function"
-                            ),
+                            &text::msg::manifest_read_expected_ctor_app(&what),
                         ));
                     }
                 };
                 Ok((name, args.as_slice()))
             }
             Expr_::VarLocal(n) | Expr_::VarQual(_, n) => Ok((self.text(*n), &[])),
-            _ => Err(self.reject(expr.span, &format!("expected {what} as a constructor"))),
+            _ => Err(self.reject(
+                expr.span,
+                &text::msg::manifest_read_expected_bare_ctor(&what),
+            )),
         }
     }
 
@@ -4679,7 +4640,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::List(items) => Ok(items.as_slice()),
-            _ => Err(self.reject(expr.span, "expected a list literal `[ … ]`")),
+            _ => Err(self.reject(expr.span, &text::msg::manifest_read_expected_list())),
         }
     }
 
@@ -4688,10 +4649,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::Str(s) => Ok(s.clone()),
-            _ => Err(self.reject(
-                expr.span,
-                "expected a string literal — a `foreign` declaration field may only be a literal",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_string())),
         }
     }
 }

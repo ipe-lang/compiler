@@ -1090,34 +1090,23 @@ pub enum PublicEnvRefusal {
 impl PublicEnvRefusal {
     /// The author-facing reason: the offending entry, the rule, and the fix.
     #[must_use]
-    pub fn reason(&self) -> String {
+    pub fn reason(&self) -> text::Message {
         match self {
-            Self::IllFormed(name) => format!(
-                "`publicEnv` lists {name:?}, which is not an environment variable name \
-                 — a name is ASCII letters, digits and `_`, and does not start with a digit"
+            Self::IllFormed(name) => {
+                text::msg::manifest_public_env_ill_formed(&format!("{name:?}"))
+            }
+            Self::Secret(name) => text::msg::manifest_public_env_secret(&format!("{name:?}")),
+            Self::TempRoot(name) => text::msg::manifest_public_env_temp_root(
+                &format!("{name:?}"),
+                &ipe_env::TEMP_ROOT_NAMES.join(" / "),
             ),
-            Self::Secret(name) => format!(
-                "`publicEnv` lists {name:?}, which matches the secret-name denylist \
-                 (a SECRET / TOKEN / KEY / PASSWORD / PASSWD / CREDENTIAL / AUTH / APIKEY \
-                 word, DATABASE_URL, or the internal IPE_* namespace) — a secret \
-                 environment variable can never be allowlisted into the public wasm bundle"
+            Self::Home(name) => text::msg::manifest_public_env_home(
+                &format!("{name:?}"),
+                &ipe_env::HOME_NAMES.join(" / "),
             ),
-            Self::TempRoot(name) => format!(
-                "`publicEnv` lists {name:?}, which names the process temp root ({}, any case) \
-                 — it steers where the runtime creates scratch directories, so it can never \
-                 be allowlisted into the public wasm bundle; remove it from `publicEnv`",
-                ipe_env::TEMP_ROOT_NAMES.join(" / ")
-            ),
-            Self::Home(name) => format!(
-                "`publicEnv` lists {name:?}, which names the user's home directory ({}, any \
-                 case) — it steers where caches live and would publish a build-machine path, \
-                 so it can never be allowlisted into the public wasm bundle; remove it from \
-                 `publicEnv`",
-                ipe_env::HOME_NAMES.join(" / ")
-            ),
-            Self::Duplicate { name, first } => format!(
-                "`publicEnv` lists {name:?}, which repeats {first:?} (names are compared \
-                 ignoring ASCII case) — list each variable once"
+            Self::Duplicate { name, first } => text::msg::manifest_public_env_duplicate(
+                &format!("{name:?}"),
+                &format!("{first:?}"),
             ),
         }
     }

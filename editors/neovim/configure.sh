@@ -16,8 +16,8 @@
 #   3. Verifies headlessly that Neovim loads the parser, the highlight query
 #      and the LSP config; exits non-zero otherwise.
 #
-# Environment: IPE_EDITORS_REF (git ref a curl run fetches, default main),
-# XDG_DATA_HOME, XDG_CONFIG_HOME, CC.
+# Environment: IPE_EDITORS_REF (git ref of a curl run, default main; every file
+# comes from the one commit it names), XDG_DATA_HOME, XDG_CONFIG_HOME, CC.
 
 set -eu
 
@@ -34,13 +34,16 @@ if [ -n "$IPE_SRC_ROOT" ]; then
     . "$IPE_SRC_ROOT/editors/lib/ipe-editors.sh"
 else
     _lib="$(mktemp)" || exit 1
-    curl -fsSL "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
+    IPE_CURL_FLAGS="-fsSL --proto =https --tlsv1.2 --connect-timeout 30 --max-time 300 --max-filesize 16777216"
+    # shellcheck disable=SC2086
+    curl $IPE_CURL_FLAGS "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
         || { rm -f "$_lib"; printf 'error: cannot download editors/lib/ipe-editors.sh\n' >&2; exit 1; }
     # shellcheck source=/dev/null
     . "$_lib"
     rm -f "$_lib"
 fi
 IPE_TAG="Neovim"
+ipe_pin_run "editors/neovim/configure.sh"
 
 # --- preflight ---------------------------------------------------------------
 need ipe "install the Ipê toolchain first: https://github.com/ipe-lang/compiler"

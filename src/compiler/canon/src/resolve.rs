@@ -10,11 +10,11 @@ use ipe_diagnostics::suggest::{
     Cap, Distance, Hit, Policy, Query, Shape, Spelling, Threshold, rank,
 };
 use ipe_diagnostics::{
-    AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
-    CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic, EditTarget,
-    ExposedFault, ImportedAs, Located, LookedIn, ModuleFile, ModulePlacementReason,
-    ModulePlacementRejection, ModuleSpace, NameError, ParseError, SealRejection, SortedNames, Span,
-    StdlibReach, TypeError,
+    AliasExpansionKind, AliasRowFault, AssertedCallRefusal, Candidates, CmdSubShapeMismatch,
+    CodecAutoRejection, CtorWithheld, CustomElementRefusal, CustomElementShape, DResult,
+    Diagnostic, EditTarget, ExposedFault, ImportedAs, Located, LookedIn, ModuleFile,
+    ModulePlacementReason, ModulePlacementRejection, ModuleSpace, NameError, ParseError,
+    SealRejection, SortedNames, Span, StdlibReach, TypeError,
 };
 use ipe_intern::{Interner, STDLIB_ROOT, Symbol, SynthStem};
 use ipe_kernels::{
@@ -6741,9 +6741,7 @@ fn reject_bare_reserved_constructor(
         return Some(Diagnostic::Name {
             span,
             msg: NameError::AssertedCallMalformed {
-                detail: "`Rust.Ffi.call` is not a value — it must be applied directly \
-                         to a string-literal Rust path"
-                    .into(),
+                cause: AssertedCallRefusal::BareReference,
             },
         });
     }
@@ -8724,37 +8722,23 @@ fn canonicalise_asserted_call(
     let Some(which) = crate::asserted::classify_asserted_callee(callee, cx.interner) else {
         return Ok(None);
     };
-    let malformed = |detail: String| Diagnostic::Name {
+    let malformed = |cause: AssertedCallRefusal| Diagnostic::Name {
         span,
-        msg: NameError::AssertedCallMalformed {
-            detail: detail.into_boxed_str(),
-        },
+        msg: NameError::AssertedCallMalformed { cause },
     };
     // Each spelling consumes its own leading string literals as the path; any
     // remaining arguments are value arguments applied to the forwarder.
     let path_arity = crate::asserted::path_arg_count(which);
     if args.len() < path_arity {
         return Err(malformed(match which {
-            crate::asserted::AssertedCallee::Call => {
-                "it is applied to no arguments — the first argument must be the \
-                 string-literal Rust path"
-                    .to_owned()
-            }
-            crate::asserted::AssertedCallee::RustFn => {
-                "`Rust.fn` takes exactly two string literals: the crate and the item \
-                 path (`Rust.fn \"libm\" \"sqrt\"`)"
-                    .to_owned()
-            }
-            crate::asserted::AssertedCallee::RustConst => {
-                "`Rust.const` takes exactly two string literals: the crate and the item \
-                 path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
-                    .to_owned()
-            }
+            crate::asserted::AssertedCallee::Call => AssertedCallRefusal::NoArguments,
+            crate::asserted::AssertedCallee::RustFn
+            | crate::asserted::AssertedCallee::RustConst => AssertedCallRefusal::PathArity(which),
         }));
     }
     let (path_args, value_args) = args.split_at(path_arity);
     let path = crate::asserted::read_asserted_path(which, callee.span, path_args)
-        .map_err(|(_, detail)| malformed(detail))?;
+        .map_err(|(_, cause)| malformed(cause))?;
     // A native constant reads through its own generated definition (a bare
     // value), distinct from the `Rust.fn` forwarder even at an identical path.
     let def_name = match which {
@@ -8784,18 +8768,14 @@ fn canonicalise_asserted_call(
             (ModuleIdentity::Source(_) | ModuleIdentity::Kernel(_), _) => true,
         });
     if foreign_ffi {
-        return Err(malformed(format!(
-            "`Ffi` names another module here, so `{raw_path}` has no asserted \
-             binding — a native binding resolves through the generated `Rust.Ffi` \
-             module, which no other import may spell `Ffi`"
-        )));
+        return Err(malformed(AssertedCallRefusal::ForeignFfiQualifier {
+            path: raw_path.into(),
+        }));
     }
     let target = resolve_qual_var(ffi_qualifier, def_sym, span, env, cx).map_err(|_| {
-        malformed(format!(
-            "no asserted binding exists for `{raw_path}` — a native binding needs \
-             `import Rust.Ffi` (unaliased), the target crate installed via `ipe rust \
-             add`, and a top-level annotated definition whose whole body is this call"
-        ))
+        malformed(AssertedCallRefusal::NoBinding {
+            path: raw_path.into(),
+        })
     })?;
     if value_args.is_empty() {
         return Ok(Some(target));
@@ -8803,11 +8783,7 @@ fn canonicalise_asserted_call(
     // A native constant is a bare value read — it is never applied to
     // arguments, so any trailing value argument is a misuse, refused here.
     if matches!(which, crate::asserted::AssertedCallee::RustConst) {
-        return Err(malformed(
-            "`Rust.const` reads a bare native constant and takes no value arguments — \
-             it is applied to none"
-                .to_owned(),
-        ));
+        return Err(malformed(AssertedCallRefusal::ConstTakesArguments));
     }
     let mut can_args = Vec::with_capacity(value_args.len());
     for a in value_args {
