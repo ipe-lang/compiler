@@ -32,7 +32,7 @@ use crate::package_name::PackageName;
 use crate::published_version::PublishedVersion;
 
 /// The lockfile's filename at a project root.
-pub const LOCKFILE_NAME: &str = "ipe.lock";
+pub const LOCKFILE_NAME: &str = ipe_watch::scope::LOCK_FILE;
 
 /// Why `ipe.lock` cannot record or admit a dependency.
 ///
