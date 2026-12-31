@@ -30719,7 +30719,7 @@ impl<'a> Lowerer<'a> {
             Some(Ty::Fun(handle, _)) if ty_is_ground(handle) => handle,
             _ => return Err(refuse("CustomElement down up")),
         };
-        let IrType::CustomElement { down, up } = self.ir_type_from_ty_json(handle, span)? else {
+        let IrType::CustomElement { down, up } = self.ir_type_from_ty(handle, span)? else {
             return Err(refuse("CustomElement down up"));
         };
         let oracle = self.port_seal_enum_oracle();
@@ -30728,7 +30728,7 @@ impl<'a> Lowerer<'a> {
         };
         for (parameter, seal) in [("down", down), ("up", up)] {
             if !ir_type_is_port_seal_legal(&seal, &enum_legal) {
-                let named = match &seal {
+                let named = match seal.as_ref() {
                     IrType::Enum { name, .. } => self.interner.resolve(*name),
                     _ => None,
                 };
