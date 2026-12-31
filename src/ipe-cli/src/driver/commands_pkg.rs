@@ -3889,6 +3889,9 @@ impl std::fmt::Display for ApiValue {
 
 /// The values the `exposed` modules of `package` export that reach a foreign call.
 ///
+/// Each exposed module is linked as its own root: a link holds only the modules
+/// its root imports, so one root would miss an exposed module it does not import.
+///
 /// # Errors
 /// [`CliError::ThreadRefused`] when the OS refused the compile thread;
 /// [`CliError::Pipeline`] when a module does not canonicalise or link;
@@ -3897,14 +3900,12 @@ pub fn native_api(
     package: &PackageSourceSet,
     exposed: &[String],
 ) -> Result<std::collections::BTreeSet<ApiValue>, CliError> {
-    let segments = |module: &String| module.split('.').map(str::to_owned).collect::<Vec<_>>();
-    let Some(root_module) = exposed.first().map(&segments) else {
-        return Ok(std::collections::BTreeSet::new());
-    };
-    with_linked(package, &root_module, |db, root, linked| {
-        let mut exports = Vec::with_capacity(exposed.len());
+    with_sources(package, |db, root| {
+        let mut api = std::collections::BTreeSet::new();
         for module in exposed {
-            let Some(file) = root.files(db).get(&segments(module)).copied() else {
+            let path: Vec<String> = module.split('.').map(str::to_owned).collect();
+            let linked = link_from(db, root, package, &path)?;
+            let Some(file) = root.files(db).get(&path).copied() else {
                 return Err(CliError::Usage(
                     text::msg::internal_module_not_in_source_map(),
                 ));
@@ -3916,23 +3917,19 @@ pub fn native_api(
                     src: String::new(),
                     diag: Box::new(diag),
                 })?;
-            exports.push((module, interface));
-        }
-        let reaching = ipe_canon::reach::foreign_reaching(linked);
-        let interner = ipe_db::Db::interner(db).lock();
-        let mut api = std::collections::BTreeSet::new();
-        for (def, reaches) in linked.defs.iter().zip(reaching) {
-            if !reaches {
-                continue;
-            }
-            let name = def.name().value;
-            if let Some((module, _)) = exports.iter().find(|(_, interface)| {
-                interface.path.as_slice() == def.home() && interface.values.contains(&name)
-            }) {
-                api.insert(ApiValue {
-                    module: (*module).clone(),
-                    name: interner.resolve(name).unwrap_or("?").to_owned(),
-                });
+            let reaching = ipe_canon::reach::foreign_reaching(&linked.module);
+            let interner = ipe_db::Db::interner(db).lock();
+            for (def, reaches) in linked.module.defs.iter().zip(reaching) {
+                let name = def.name().value;
+                if reaches
+                    && interface.path.as_slice() == def.home()
+                    && interface.values.contains(&name)
+                {
+                    api.insert(ApiValue {
+                        module: module.clone(),
+                        name: interner.resolve(name).unwrap_or("?").to_owned(),
+                    });
+                }
             }
         }
         Ok(api)
@@ -3950,7 +3947,9 @@ pub fn unreached_api(
     harness: &PackageSourceSet,
     api: &std::collections::BTreeSet<ApiValue>,
 ) -> Result<Option<std::collections::BTreeSet<ApiValue>>, CliError> {
-    with_linked(harness, &["Main".to_owned()], |db, _, linked| {
+    with_sources(harness, |db, root| {
+        let program = link_from(db, root, harness, &["Main".to_owned()])?;
+        let linked = &program.module;
         let interner = ipe_db::Db::interner(db).lock();
         let roots = ipe_canon::reach::Roots::Entry;
         // With no entry the closure would hold every def, covering everything.
@@ -3974,16 +3973,10 @@ pub fn unreached_api(
     })
 }
 
-/// Link `package`'s program from the module `entry` on a compile thread and hand it to `read`.
-fn with_linked<T: Send>(
+/// Hand a database holding `package`'s sources to `read`, on a compile thread.
+fn with_sources<T: Send>(
     package: &PackageSourceSet,
-    entry: &[String],
-    read: impl FnOnce(
-        &ipe_db::IpeDatabase,
-        ipe_db::SourceRoot,
-        &ipe_canon::ast::Module,
-    ) -> Result<T, CliError>
-    + Send,
+    read: impl FnOnce(&ipe_db::IpeDatabase, ipe_db::SourceRoot) -> Result<T, CliError> + Send,
 ) -> Result<T, CliError> {
     crate::threads::run_compile(|| {
         let mut db = ipe_db::IpeDatabase::new();
@@ -3994,24 +3987,33 @@ fn with_linked<T: Send>(
             &package.injected,
             &package.ffi_injected,
         );
-        let (Some((path, src)), Some(file)) = (
-            package.sources.get(entry),
-            root.files(&db).get(entry).copied(),
-        ) else {
-            return Err(CliError::Usage(
-                text::msg::internal_entry_not_in_source_map(),
-            ));
-        };
-        attribute_canon_errors(&db, root, &package.sources, file, path, &package.looked_in)?;
-        let linked = ipe_db::linked_program(&db, root, file)
-            .clone()
-            .map_err(|diag| CliError::Pipeline {
-                file: path.clone(),
-                src: src.clone(),
-                diag: Box::new(diag),
-            })?;
-        read(&db, root, &linked.module)
+        read(&db, root)
     })?
+}
+
+/// Link `package`'s program from the module `entry`.
+fn link_from(
+    db: &ipe_db::IpeDatabase,
+    root: ipe_db::SourceRoot,
+    package: &PackageSourceSet,
+    entry: &[String],
+) -> Result<std::sync::Arc<ipe_db::LinkedProgram>, CliError> {
+    let (Some((path, src)), Some(file)) = (
+        package.sources.get(entry),
+        root.files(db).get(entry).copied(),
+    ) else {
+        return Err(CliError::Usage(
+            text::msg::internal_entry_not_in_source_map(),
+        ));
+    };
+    attribute_canon_errors(db, root, &package.sources, file, path, &package.looked_in)?;
+    ipe_db::linked_program(db, root, file)
+        .clone()
+        .map_err(|diag| CliError::Pipeline {
+            file: path.clone(),
+            src: src.clone(),
+            diag: Box::new(diag),
+        })
 }
 
 /// Every source a package's build and capability inference see, plus its entry modules.
@@ -7667,6 +7669,23 @@ mod native_api_tests {
             .iter()
             .map(ToString::to_string)
             .collect();
+        assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
+    }
+
+    /// An exposed module the first one does not import is still judged.
+    #[test]
+    fn native_api_covers_an_exposed_module_no_other_one_imports() {
+        let mut set = set(&test_program("double"));
+        set.sources.insert(
+            vec!["Alone".to_owned()],
+            (
+                PathBuf::from("Alone.ipe"),
+                "module Alone exposing (one)\n\n\none : Int\none =\n    1\n".to_owned(),
+            ),
+        );
+        let api = native_api(&set, &["Alone".to_owned(), "Lib".to_owned()])
+            .expect("read the exposed API");
+        let names: Vec<String> = api.iter().map(ToString::to_string).collect();
         assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
     }
 
