@@ -657,12 +657,15 @@ fn lint_refuses_an_absent_cached_tree_without_fetching() {
     assert!(!created, "lint must never fetch");
 }
 
+/// A tampering's scratch tag and the edit it makes to a cached tree.
+type Tamper = (&'static str, fn(&Path));
+
 /// A cached tree with a module edited, a file added under `src/`, or a file
 /// removed after locking no longer hashes to the lock and is refused.
 #[test]
 #[allow(clippy::expect_used)] // a failed fixture edit is the test failure
 fn a_tampered_cached_tree_is_refused() {
-    let edits: [(&str, fn(&Path)); 3] = [
+    let edits: [Tamper; 3] = [
         ("flipped", |entry| {
             std::fs::write(
                 entry.join("src/SLib/Inner.ipe"),

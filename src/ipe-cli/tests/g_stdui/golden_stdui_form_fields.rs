@@ -855,7 +855,7 @@ fn a_bound_field_that_is_not_a_form_is_reported_at_its_label() {
 /// The program each diagnostic's help advises.
 #[test]
 fn the_advised_remedy_compiles() {
-    let body = r#"type alias Contact =
+    let body = r"type alias Contact =
     { email : String }
 
 
@@ -870,7 +870,7 @@ bound =
         campos = { email = Form.field emailField }
     in
     Form.fields campos
-"#;
+";
     let (_, res) = build_main("advised_remedy", &program(body));
     assert!(res.is_ok(), "the advised program builds: {res:?}");
 }
@@ -904,7 +904,11 @@ fn assert_accepted(name: &str, body: &str, stdout: &str) {
 
     let mut sources = Vec::new();
     rust_sources(&emit, &mut sources);
-    assert!(!sources.is_empty(), "no emitted source under {emit:?}");
+    assert!(
+        !sources.is_empty(),
+        "no emitted source under {}",
+        emit.display()
+    );
     assert!(
         !sources
             .iter()
@@ -1004,13 +1008,13 @@ report =
 
 #[test]
 fn a_do_block_binding_is_a_let() {
-    let body = r#"main =
+    let body = r"main =
     do
         campos =
             { email = Form.field emailField }
 
         Io.println (shown (Form.map emailOf (Form.fields campos)))
-"#;
+";
     assert_accepted("bound_in_do", body, "v");
 }
 

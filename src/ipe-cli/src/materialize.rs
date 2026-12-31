@@ -386,14 +386,16 @@ fn approved_version(dep: &LockedIndex, entry: EntryReader<'_>) -> Result<EntryVe
     } else {
         None
     };
-    match field {
-        Some(field) => Err(refused(FetchRefusal::LockDisagreesWithRegistry {
-            name: dep.name.clone(),
-            version: dep.version.clone(),
-            field,
-        })),
-        None => Ok(version),
-    }
+    field.map_or_else(
+        || Ok(version),
+        |field| {
+            Err(refused(FetchRefusal::LockDisagreesWithRegistry {
+                name: dep.name.clone(),
+                version: dep.version.clone(),
+                field,
+            }))
+        },
+    )
 }
 
 /// A materialiser run through a test's registry reader and fetch step.

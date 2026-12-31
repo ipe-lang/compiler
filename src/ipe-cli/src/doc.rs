@@ -3496,6 +3496,7 @@ fn kernel_veneer(dotted: &str) -> Option<&'static str> {
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
+#[allow(clippy::too_many_lines)] // one declarative arm per listing target and format
 fn list_modules(
     target: &ListTarget,
     scope: &ProjectScope,
@@ -6424,6 +6425,7 @@ fn render_disclosure_json(out: &mut String, disclosure: &PackageDisclosure) {
 }
 
 /// Render one module object into the JSON buffer at a fixed two-space indent.
+#[allow(clippy::too_many_lines)] // one flat writer, one block per JSON member
 fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex) {
     out.push_str("    {\n");
     let _ = writeln!(out, "      \"name\": {},", json_string(&module.name));

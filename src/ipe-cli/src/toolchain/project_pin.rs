@@ -217,17 +217,15 @@ impl CrateToolchain {
             return Ok(());
         }
         let crate_dir = physical(crate_dir)?;
-        let seen = match crate_dir.parent() {
-            Some(parent) => nearest_toolchain_file(parent)?,
-            None => None,
-        };
-        match seen {
-            None => Ok(()),
-            Some(file) => Err(RustcUnresolved::ToolchainFileForeign {
+        let seen = crate_dir
+            .parent()
+            .map_or(Ok(None), nearest_toolchain_file)?;
+        seen.map_or(Ok(()), |file| {
+            Err(RustcUnresolved::ToolchainFileForeign {
                 file,
                 project: None,
-            }),
-        }
+            })
+        })
     }
 }
 
@@ -341,9 +339,9 @@ fn file_refusal(file: &Path, why: OpenRefusal) -> RustcUnresolved {
 /// hold a bare channel name instead of TOML.
 fn render(text: &str, legacy: bool, base: &Path) -> Result<String, PinFault> {
     let toolchain = match bare_channel(text).filter(|_| legacy) {
-        Some(bare) => {
+        Some(channel_name) => {
             let mut toolchain = toml::Table::new();
-            let name = channel(toml::Value::String(bare))?;
+            let name = channel(toml::Value::String(channel_name))?;
             toolchain.insert(String::from("channel"), toml::Value::String(name));
             toolchain
         }
@@ -366,9 +364,8 @@ fn bare_channel(text: &str) -> Option<String> {
 /// key, with a relative `path` made absolute against `base`.
 fn toolchain_table(text: &str, base: &Path) -> Result<toml::Table, PinFault> {
     let mut root: toml::Table = text.parse().map_err(|_| PinFault::NotToml)?;
-    let given = match root.remove("toolchain") {
-        Some(toml::Value::Table(given)) => given,
-        Some(_) | None => return Err(PinFault::NoToolchainTable),
+    let Some(toml::Value::Table(given)) = root.remove("toolchain") else {
+        return Err(PinFault::NoToolchainTable);
     };
     if !root.is_empty() {
         return Err(PinFault::UnknownKey);

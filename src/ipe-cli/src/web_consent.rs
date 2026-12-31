@@ -233,10 +233,8 @@ mod tests {
             module: "Main".to_owned(),
             owner: Owner::Project,
         };
-        let prov = WebAxisProvenance::from_sources([
-            (&app, raw_app),
-            (&dep("Dep.Widget"), CLIPBOARD_DEP),
-        ]);
+        let prov =
+            WebAxisProvenance::from_sources([(&app, raw_app), (&dep("Dep.Widget"), CLIPBOARD_DEP)]);
         let inferred = caps(&[
             Capability::JsPort(WebCapability::Raw),
             Capability::JsPort(WebCapability::Clipboard),

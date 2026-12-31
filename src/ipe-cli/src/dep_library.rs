@@ -254,6 +254,7 @@ impl DepRefusal {
 
     /// The refusal text.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one declarative arm per refusal kind
     pub fn message(&self) -> text::Message {
         let name = self.name.as_str();
         match &self.kind {
@@ -549,9 +550,10 @@ pub struct PlannedMember {
 }
 
 /// Admit the closure `ipe add` or `ipe remove` is about to lock, before
-/// anything is written: the walk [`index_closure`] runs, over `planned`
-/// instead of `ipe.lock`, from the index dependencies of the planned
-/// manifest's `declared`.
+/// anything is written.
+///
+/// The walk is [`index_closure`]'s, over `planned` instead of `ipe.lock`, from
+/// the index dependencies of the planned manifest's `declared`.
 ///
 /// Each member's tree must already be in the package cache under `held`.
 /// Every member is opened as a build opens it ([`open_index`]: hash,
@@ -1104,7 +1106,7 @@ struct Opened {
 pub fn resolve(root: &ProjectRoot) -> Result<Vec<DepLibrary>, CliError> {
     let declared = root.manifest().declared();
     let mut paths: Vec<(&PackageName, &DepPath)> = Vec::with_capacity(declared.len());
-    for (name, dep) in declared.iter() {
+    for (name, dep) in declared {
         match dep {
             IpeDep::Path(path) => paths.push((name, path)),
             // Pinned by `locked_index` and read from the package cache.
@@ -1217,7 +1219,7 @@ fn open(
         return Err(refused(
             name,
             DepRefusalKind::NameMismatch {
-                found: manifest.name.clone(),
+                found: manifest.name,
             },
         ));
     }
@@ -1334,6 +1336,7 @@ mod tests {
     }
 
     /// The written `tree` and the libraries its manifest resolves to.
+    #[allow(clippy::expect_used)] // a failed fixture tree is the test failure
     fn resolved(tree: &SourceTree) -> (ScratchRoot, Result<Vec<DepLibrary>, CliError>) {
         let scratch = tree.resolve().expect("resolve the tree");
         let libraries = resolve(scratch.root());

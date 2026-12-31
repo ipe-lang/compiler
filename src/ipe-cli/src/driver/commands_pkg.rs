@@ -900,7 +900,7 @@ impl<'a> BundleAssembler<'a> {
             &emitted,
             &crate::output_dir::EmitTarget::Claimed {
                 dir: shell_dir,
-                project: Some(project.clone()),
+                project: Some(project),
             },
             &runtime,
             None,
@@ -4092,7 +4092,6 @@ impl PackageSourceSet {
     }
 
     /// The proof the set's dependencies were honored, with the scope of every dependency module.
-    #[must_use]
     pub const fn compiled_deps(&self) -> &project::CompiledDeps {
         &self.deps
     }

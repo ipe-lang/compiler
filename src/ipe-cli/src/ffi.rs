@@ -2580,7 +2580,9 @@ fn enforce_wrapper_capabilities(
         .iter()
         .filter_map(|(file, _)| file.strip_prefix(wrapper_dir).ok().map(Path::to_path_buf))
         .collect();
-    manifest.require_read(&read).map_err(manifest_refused)?;
+    manifest
+        .require_read(&read)
+        .map_err(|refusal| manifest_refused(&refusal))?;
     let sources: Vec<(String, String)> = files
         .into_iter()
         .map(|(file, src)| (file.display().to_string(), src))
@@ -2673,13 +2675,13 @@ fn read_wrapper_manifest(
         "Cargo.toml",
         SMALL_FILE_CAP,
     )?
-    .ok_or_else(|| manifest_refused(ManifestRefusal::Missing))?;
-    WrapperManifest::parse(&text).map_err(manifest_refused)
+    .ok_or_else(|| manifest_refused(&ManifestRefusal::Missing))?;
+    WrapperManifest::parse(&text).map_err(|refusal| manifest_refused(&refusal))
 }
 
 /// The refusal of a wrapper whose manifest cannot be admitted.
-fn manifest_refused(refusal: ManifestRefusal) -> CliError {
-    CliError::ProjectRefused(text::Message::relay(&refusal))
+fn manifest_refused(refusal: &ManifestRefusal) -> CliError {
+    CliError::ProjectRefused(text::Message::relay(refusal))
 }
 
 /// Map an FFI driver diagnostic to a [`CliError`] that does NOT trigger the

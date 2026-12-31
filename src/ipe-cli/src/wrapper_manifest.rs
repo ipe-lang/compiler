@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use ipe_diagnostics::terminal::TerminalSafe;
 
 /// The build script cargo runs when `package.build` does not name another.
-pub(crate) const DEFAULT_BUILD_SCRIPT: &str = "build.rs";
+pub const DEFAULT_BUILD_SCRIPT: &str = "build.rs";
 
 /// Top-level manifest keys whose effect on the compiled source cannot be proven.
 const UNPROVABLE_KEYS: &[&str] = &["project", "cargo-features", "patch", "replace"];
@@ -27,7 +27,7 @@ const TARGET_ARRAYS: &[(&str, &str, &str)] = &[
 
 /// Why a manifest-named source path is not a source file of the wrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathFault {
+pub enum PathFault {
     /// Holds a `\` or `:`, which name different files on different hosts.
     NotPortable,
     /// Is absolute.
@@ -58,7 +58,7 @@ impl PathFault {
 
 /// Why a wrapper crate's manifest cannot be admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ManifestRefusal {
+pub enum ManifestRefusal {
     /// The wrapper has no `Cargo.toml`.
     Missing,
     /// The manifest is not a TOML document.
@@ -202,7 +202,7 @@ impl CrateSourcePath {
 
 /// The wrapper crate's parsed manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WrapperManifest {
+pub struct WrapperManifest {
     /// Every shipped dependency name, sorted.
     dependencies: Vec<String>,
     /// Every source file the manifest names, with the key naming it.

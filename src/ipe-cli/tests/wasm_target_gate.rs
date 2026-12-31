@@ -44,6 +44,7 @@ fn write_fixture(source: &str) -> ipe::RootFixture {
 const APP_BASE_FIELD: &str = r#"delivery = { browser = { basePath = "/app" } }"#;
 
 /// A project of `source` whose manifest serves the browser bundle at `/app`.
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
 fn write_fixture_at_app_base(source: &str) -> ipe::RootFixture {
     let tree = ipe::project_root::SourceTree::main(source).field(APP_BASE_FIELD);
     ipe::RootFixture::from_tree(&tree).expect("write the project fixture")

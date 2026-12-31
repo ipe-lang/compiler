@@ -3004,7 +3004,7 @@ mod tests {
         let opened = buf.text().lines().count();
         let beat = super::PLAIN_HEARTBEAT;
         let second = std::time::Duration::from_secs(1);
-        live.tick(beat - second);
+        live.tick(beat.saturating_sub(second));
         assert_eq!(buf.text().lines().count(), opened, "{}", buf.text());
         live.tick(beat);
         live.tick(beat + second);

@@ -990,10 +990,7 @@ main =
 
 /// Accept [`SECRET_LOGIN_MAIN`] built with `options` and, under `IPE_E2E`,
 /// `cargo build` the emitted server.
-fn assert_secret_login_builds(
-    name: &str,
-    options: &ipe::BuildOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn assert_secret_login_builds(name: &str, options: &ipe::BuildOptions) {
     let fixture = write_single(SECRET_LOGIN_MAIN);
     let out = out_dir(name);
     let runtime = e2e_support::require_runtime().into_path_buf();
@@ -1006,13 +1003,13 @@ fn assert_secret_login_builds(
             "{name}: ipe accepted (exit 0) but the emitted crate FAILED to build, a SEAL break: {cargo:?}"
         );
     }
-    Ok(())
 }
 
 /// A `Secret`-bearing web `Msg` builds.
 #[test]
 fn a_secret_bearing_web_msg_builds() -> Result<(), Box<dyn std::error::Error>> {
-    assert_secret_login_builds("secret_login", &ipe::BuildOptions::from_env()?)
+    assert_secret_login_builds("secret_login", &ipe::BuildOptions::from_env()?);
+    Ok(())
 }
 
 /// The `--debugger` build of a `Secret`-bearing web `Msg` builds.
@@ -1023,7 +1020,8 @@ fn a_secret_bearing_web_msg_builds_with_the_debugger() -> Result<(), Box<dyn std
         debugger: true,
         ..ipe::BuildOptions::from_env()?
     };
-    assert_secret_login_builds("secret_login_debugger", &options)
+    assert_secret_login_builds("secret_login_debugger", &options);
+    Ok(())
 }
 
 /// The hot-swap (`ipe dev watch`) emit of a `Secret`-bearing web `Msg` with a
@@ -1035,5 +1033,6 @@ fn a_secret_bearing_web_msg_builds_with_hot_logic() -> Result<(), Box<dyn std::e
         hot_appearance: true,
         ..ipe::BuildOptions::from_env()?
     };
-    assert_secret_login_builds("secret_login_hot", &options)
+    assert_secret_login_builds("secret_login_hot", &options);
+    Ok(())
 }

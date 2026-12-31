@@ -45,8 +45,9 @@ use crate::remote_ingest::{
 /// used.
 const INDEX_DIR_ENV: &str = ipe_env::registry::INDEX_DIR.name();
 
-/// Resolve an index dependency and record it with its whole closure: solve,
-/// fetch every chosen version at its pinned revision, verify each content
+/// Resolve an index dependency and record it with its whole closure.
+///
+/// Solve, fetch every chosen version at its pinned revision, verify each content
 /// hash, admit the closure, then write the lockfile and manifest.
 ///
 /// `index_root` is the index checkout to read from (a fixture in tests, the
@@ -142,10 +143,11 @@ where
     Ok(())
 }
 
-/// Remove a dependency: drop it from `package.ipe`'s `dependencies` block, and
-/// prune `ipe.lock` to the closure the remaining index requirements solve to,
-/// preferring the versions it already pins. A clean add→remove cycle leaves
-/// both files as they began.
+/// Remove a dependency from `package.ipe` and prune `ipe.lock`.
+///
+/// The `dependencies` block drops it, and `ipe.lock` is pruned to the closure the
+/// remaining index requirements solve to, preferring the versions it already
+/// pins. A clean add→remove cycle leaves both files as they began.
 ///
 /// # Errors
 /// [`CliError::Io`] if the manifest or lockfile cannot be read or written;
@@ -288,10 +290,12 @@ pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
     Sha256Hex::of_tree_within(root, remote_ingest::PACKAGE_SOURCE.tree()).map_err(CliError::from)
 }
 
-/// Fetch a specific published index version's source at its pinned revision into
-/// `project_root`'s package cache (`.ipe/packages`, reached without following a
-/// link) and verify its content hash equals the index pin, returning
-/// the verified checkout directory.
+/// Fetch a published index version's source and verify it against its pin.
+///
+/// The source at the pinned revision is materialised into `project_root`'s
+/// package cache (`.ipe/packages`, reached without following a link), its content
+/// hash is checked against the index pin, and the verified checkout directory is
+/// returned.
 ///
 /// The SP4 package gate's enforced-semver check calls this to materialise the
 /// previous published version's source as the semver baseline — the exact bytes
@@ -641,7 +645,7 @@ impl FetchRefused {
     }
 
     /// Classify an error the fetch's git steps raised.
-    fn of_fetch(error: CliError) -> Self {
+    const fn of_fetch(error: CliError) -> Self {
         match error {
             CliError::Resolve(_) | CliError::ChildPipeHeld(_) | CliError::ChildPipeUnread(..) => {
                 Self::Failed(FetchCause::Unreachable, error)

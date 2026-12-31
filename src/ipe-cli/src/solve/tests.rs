@@ -265,12 +265,12 @@ fn a_prerelease_is_chosen_only_when_a_requirement_names_it() {
 
 #[test]
 fn the_step_ceiling_admits_exactly_the_steps_a_solve_needs() {
-    let (fixture, root) = backtracking();
+    let (mut fixture, root) = backtracking();
     let used = run(&fixture, &root).expect("a solution").used;
     let terms = PACKAGE_SOLVE.terms.get();
     let at = solve(&mut fixture.clone(), &root, budget(used.steps, terms));
     assert_eq!(at.map(|solved| solved.used), Ok(used));
-    let under = solve(&mut fixture.clone(), &root, budget(used.steps - 1, terms));
+    let under = solve(&mut fixture, &root, budget(used.steps - 1, terms));
     assert!(
         matches!(
             under,
@@ -286,12 +286,12 @@ fn the_step_ceiling_admits_exactly_the_steps_a_solve_needs() {
 
 #[test]
 fn the_term_ceiling_admits_exactly_the_terms_a_solve_stores() {
-    let (fixture, root) = backtracking();
+    let (mut fixture, root) = backtracking();
     let used = run(&fixture, &root).expect("a solution").used;
     let steps = PACKAGE_SOLVE.steps.get();
     let at = solve(&mut fixture.clone(), &root, budget(steps, used.terms));
     assert_eq!(at.map(|solved| solved.used), Ok(used));
-    let under = solve(&mut fixture.clone(), &root, budget(steps, used.terms - 1));
+    let under = solve(&mut fixture, &root, budget(steps, used.terms - 1));
     assert!(
         matches!(
             under,

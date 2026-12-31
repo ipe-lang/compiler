@@ -3204,7 +3204,7 @@ pub fn build_emit_manifest(
 ///
 /// # Errors
 /// The runtime's bundling errors and the refusals of [`placement_under`].
-pub(crate) fn linked_runtime_dep(
+pub fn linked_runtime_dep(
     runtime: &RuntimeSource,
     role: runtime_embed::BundleRole,
     intent: ipe_backend_rust::BuildIntent,
@@ -3219,7 +3219,7 @@ pub(crate) fn linked_runtime_dep(
 ///
 /// # Errors
 /// As [`linked_runtime_dep`].
-pub(crate) fn linked_runtime_dep_under(
+pub fn linked_runtime_dep_under(
     runtime: &RuntimeSource,
     role: runtime_embed::BundleRole,
     intent: ipe_backend_rust::BuildIntent,
@@ -3237,7 +3237,7 @@ pub(crate) fn linked_runtime_dep_under(
 
 /// The placement the writer is handed for the emit whose settings carried
 /// `dep`: a vendored emit names no runtime crate, so nothing is shared.
-pub(crate) fn written_placement(
+pub fn written_placement(
     dep: Option<&ipe_backend_rust::RuntimeDep>,
 ) -> ipe_backend_rust::RuntimeDepPlacement {
     dep.map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
@@ -3247,7 +3247,7 @@ pub(crate) fn written_placement(
 
 /// Whether the emit whose settings carried `dep` links a runtime crate other
 /// builds share.
-pub(crate) const fn links_shared_runtime(dep: Option<&ipe_backend_rust::RuntimeDep>) -> bool {
+pub const fn links_shared_runtime(dep: Option<&ipe_backend_rust::RuntimeDep>) -> bool {
     matches!(
         dep,
         Some(ipe_backend_rust::RuntimeDep {

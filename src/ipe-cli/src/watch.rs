@@ -1162,7 +1162,7 @@ fn run_inner(
         );
     }
 
-    let mut scope_spec = initial.scope.clone();
+    let mut scope_spec = initial.scope;
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let recursive_mode = scope.recursive_mode();
     let initial_roots = watched_roots(&scope);

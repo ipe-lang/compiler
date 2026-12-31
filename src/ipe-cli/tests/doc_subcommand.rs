@@ -2100,9 +2100,13 @@ fn template_type_names() -> io::Result<std::collections::BTreeSet<String>> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if !(file.ends_with(".ipe") || file.ends_with(".ipe.in")) {
+        if ![".ipe", ".ipe.in"]
+            .iter()
+            .any(|suffix| file.ends_with(suffix))
+        {
             continue;
         }
+        #[allow(clippy::literal_string_with_formatting_args)] // template placeholders
         let source = fs::read_to_string(&path)?
             .replace("{module}", "Lib")
             .replace("{name}", "demo")

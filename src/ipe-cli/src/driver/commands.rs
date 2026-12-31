@@ -3054,6 +3054,7 @@ fn bundle_wasm_pkg(
 }
 
 /// [`bundle_wasm_pkg`], publishing the finished `www/` through `publish`.
+#[allow(clippy::too_many_lines)] // one linear bundle pipeline, each step consuming the last
 fn bundle_wasm_pkg_with<T>(
     crate_dir: &OwnedDir,
     wasm_path: &Path,

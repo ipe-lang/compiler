@@ -15,7 +15,7 @@ use crate::{CliError, PathRole};
 ///
 /// `Err(None)` is the deadline passing; `Err(Some(_))` a lock failure reported
 /// against `role`, what the locked path is to the caller.
-pub(crate) fn lock_until(
+pub fn lock_until(
     file: &std::fs::File,
     path: &Path,
     role: PathRole,
@@ -39,7 +39,7 @@ pub(crate) fn lock_until(
 
 /// Whether an open of a lock file may create it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LockOpen {
+pub enum LockOpen {
     /// Open the file, creating it owner-only when absent.
     OpenOrCreate,
     /// Open the file only when it exists.
@@ -56,7 +56,7 @@ pub(crate) enum LockOpen {
 /// The open's I/O error (`NotFound` when `path`'s directory or, for
 /// [`LockOpen::Existing`], the file is absent); `InvalidInput` for a
 /// non-regular or hard-linked file; `PermissionDenied` for another user's.
-pub(crate) fn open_lock_file(path: &Path, how: LockOpen) -> std::io::Result<std::fs::File> {
+pub fn open_lock_file(path: &Path, how: LockOpen) -> std::io::Result<std::fs::File> {
     let file = open_no_follow(path, how)?;
     let kind = ipe_fs_open::kind_of_file(&file).map_err(ipe_fs_open::OpenRefusal::into_io)?;
     let links = ipe_fs_open::link_count(&file).map_err(ipe_fs_open::OpenRefusal::into_io)?;

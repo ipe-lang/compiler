@@ -15,4 +15,4 @@ pub use commands::*;
 pub use commands_pkg::*;
 pub use driver_error::*;
 pub use fetch::{FetchPermit, FetchingCommand};
-pub(crate) use fetch::{fetch_locked, fetch_locked_at};
+pub use fetch::{fetch_locked, fetch_locked_at};

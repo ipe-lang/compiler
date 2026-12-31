@@ -42,10 +42,10 @@ pub fn refusal(error: SolveError<CliError>) -> CliError {
             &subject(&package),
         )),
         SolveError::VersionConflict(report) => CliError::Resolve(conflict(&report)),
-        SolveError::DependencyCycle { path } => match path.first().cloned() {
-            Some(first) => dep_library::refused(&first, DepRefusalKind::DependencyCycle { path }),
-            None => CliError::Resolve(text::msg::solve_internal()),
-        },
+        SolveError::DependencyCycle { path } => path.first().cloned().map_or_else(
+            || CliError::Resolve(text::msg::solve_internal()),
+            |first| dep_library::refused(&first, DepRefusalKind::DependencyCycle { path }),
+        ),
         SolveError::Internal => CliError::Resolve(text::msg::solve_internal()),
     }
 }

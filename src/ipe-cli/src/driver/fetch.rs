@@ -56,7 +56,7 @@ impl FetchPermit {
 ///
 /// # Errors
 /// Every refusal of [`crate::materialize::materialize_locked`].
-pub(crate) fn fetch_locked(root: &ProjectRoot, command: FetchingCommand) -> Result<(), CliError> {
+pub fn fetch_locked(root: &ProjectRoot, command: FetchingCommand) -> Result<(), CliError> {
     let done = crate::materialize::materialize_locked(root, FetchPermit::new(command))?;
     if done.fetched > 0 {
         screen::chatter(
@@ -72,7 +72,7 @@ pub(crate) fn fetch_locked(root: &ProjectRoot, command: FetchingCommand) -> Resu
 ///
 /// # Errors
 /// Every refusal of [`analysis_root`] and [`fetch_locked`].
-pub(crate) fn fetch_locked_at(
+pub fn fetch_locked_at(
     cwd: &Path,
     arg: Option<&str>,
     command: FetchingCommand,

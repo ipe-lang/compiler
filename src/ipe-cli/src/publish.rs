@@ -1793,7 +1793,7 @@ impl GithubRepo {
         let well_formed = !name.is_empty()
             && name.len() <= MAX_REPO_NAME_LEN
             && !matches!(name, "." | "..")
-            && !name.ends_with(".git")
+            && !name.to_ascii_lowercase().ends_with(".git")
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));

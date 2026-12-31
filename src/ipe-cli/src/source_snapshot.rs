@@ -173,7 +173,7 @@ impl SnapshotModule {
     }
 
     /// The declared library a dependency module belongs to; `None` for every other module.
-    fn dep_package(&self) -> Option<&PackageName> {
+    const fn dep_package(&self) -> Option<&PackageName> {
         match &self.placed {
             Placed::Dependency { package, .. } => Some(package),
             Placed::Own(_) | Placed::Stdlib | Placed::FfiInterface => None,
@@ -1563,13 +1563,13 @@ mod tests {
         let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
         let lib = snapshot
             .module(&path("Lib"))
-            .and_then(|module| module.dep_scope())
+            .and_then(super::SnapshotModule::dep_scope)
             .expect("Lib is a dependency module");
         assert_eq!(lib.reach, ipe_db::Reach::Direct);
         assert!(lib.imports.contains(&ipe_db::DepPackage::new("v-lib")));
         let vlib = snapshot
             .module(&path("Vlib"))
-            .and_then(|module| module.dep_scope())
+            .and_then(super::SnapshotModule::dep_scope)
             .expect("Vlib is a dependency module");
         assert_eq!(vlib.package.name(), "v-lib");
         assert_eq!(vlib.reach, ipe_db::Reach::Transitive);

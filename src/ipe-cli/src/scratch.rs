@@ -108,12 +108,9 @@ fn prove_gate_chain(
     mut facts_of: impl FnMut(&std::path::Path) -> io::Result<ChainEntry>,
 ) -> Result<(), GateChainRefusal> {
     for dir in canonical.ancestors() {
-        let verdict = match facts_of(dir) {
-            Ok(entry) => {
-                holding_verdict(entry.facts, who, GroupWritePosture::PrivateGroup).map_err(Some)
-            }
-            Err(_) => Err(None),
-        };
+        let verdict = facts_of(dir).map_or(Err(None), |entry| {
+            holding_verdict(entry.facts, who, GroupWritePosture::PrivateGroup).map_err(Some)
+        });
         verdict.map_err(|cause| GateChainRefusal {
             dir: dir.to_path_buf(),
             cause,
