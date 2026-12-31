@@ -188,10 +188,10 @@ fn record_refusal<E: FromIpeError>(error: &::csv::Error) -> E {
 /// Spreadsheet formula-injection guard (CWE-1236 / OWASP). A cell beginning with
 /// `=`, `+`, `-`, `@`, TAB, or CR is interpreted as a FORMULA by Excel/Sheets when
 /// the CSV is opened — an injection vector for attacker-controlled cell data.
-/// OPT-IN via `IPE_CSV_SANITIZE_FORMULAS` because the only mitigation (prefix the
-/// cell with `'`) is LOSSY: it alters exported data (e.g. `-5` → `'-5`) and breaks
-/// the lossless parse↔encode round-trip. Default OFF preserves round-trip; the
-/// caller opts in when serving CSV to spreadsheet users, accepting the tradeoff.
+/// On by default (fail closed); `IPE_CSV_SANITIZE_FORMULAS=off` turns it off. The
+/// mitigation (prefix the cell with `'`) is lossy: it alters exported data (e.g.
+/// `-5` → `'-5`) and breaks the parse↔encode round trip, so an app whose CSV never
+/// reaches a spreadsheet opts out explicitly.
 /// Read from the process's security posture, fixed before the program's first
 /// line.
 fn csv_formula_guard() -> EnvFlag {
@@ -396,13 +396,13 @@ mod tests {
         assert!(
             encode_delim_guarded(&doc, AsciiDelimiter::COMMA, EnvFlag::On).contains("'=SUM(A1)")
         );
-        // Default off, and a value written after the posture is fixed is not read.
+        // Default on, and a value written after the posture is fixed is not read.
         crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
         crate::env_registry::security::fix_posture();
-        crate::system::locked_set_var("IPE_CSV_SANITIZE_FORMULAS", "1");
+        crate::system::locked_set_var("IPE_CSV_SANITIZE_FORMULAS", "0");
         let after = encode_delim(&doc, AsciiDelimiter::COMMA);
         crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
-        assert!(!after.contains("'=SUM(A1)"), "{after}");
+        assert!(after.contains("'=SUM(A1)"), "{after}");
     }
 
     /// Bounded by construction (PRINCIPLES §3): a CSV whose decoded field bytes
