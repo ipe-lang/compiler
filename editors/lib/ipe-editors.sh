@@ -9,11 +9,21 @@
 #     `<file>.ipe-backup-<timestamp>` name before it is changed, and an
 #     unchanged file is never rewritten;
 #   * one source for the grammar, queries and editor files — the local
-#     checkout this script lives in, or the `IPE_EDITORS_REF` ref on GitHub.
+#     checkout this script lives in, or one commit on GitHub: a curl run
+#     resolves `IPE_EDITORS_REF` once (`ipe_pin_run`) and reads the installer,
+#     this library and every installed file from that commit;
+#   * every network read is bounded and HTTPS-only.
 
 IPE_REPO_SLUG="ipe-lang/compiler"
 IPE_EDITORS_REF="${IPE_EDITORS_REF:-main}"
-IPE_RAW_BASE="https://raw.githubusercontent.com/$IPE_REPO_SLUG/$IPE_EDITORS_REF"
+# Set only by ipe_pin_run, so no download can name a moving ref.
+IPE_EDITORS_COMMIT=""
+IPE_RAW_BASE=""
+# Never taken from the caller's environment: ipe_workdir creates it.
+IPE_WORK=""
+# The bounds of every download. Each configure.sh bootstrap carries the same
+# string, because this library is not loaded there yet.
+IPE_CURL_FLAGS="-fsSL --proto =https --tlsv1.2 --connect-timeout 30 --max-time 300 --max-filesize 16777216"
 
 # Grammar sources a C compiler needs, relative to the repository root.
 IPE_GRAMMAR_DIR="editors/tree-sitter-ipe"
@@ -42,7 +52,7 @@ need() {
 
 # ipe_workdir — a private scratch directory removed on exit.
 ipe_workdir() {
-    if [ -z "${IPE_WORK:-}" ]; then
+    if [ -z "$IPE_WORK" ]; then
         IPE_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ipe-editors.XXXXXX")" || die "cannot create a temporary directory"
         # shellcheck disable=SC2064
         trap "rm -rf '$IPE_WORK'" EXIT
@@ -50,15 +60,54 @@ ipe_workdir() {
     fi
 }
 
+# ipe_is_commit STR — STR is a full 40-character lowercase-hex commit id.
+ipe_is_commit() {
+    case "$1" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 40 ]
+}
+
+# ipe_curl URL DEST — the one download: bounded and HTTPS-only.
+ipe_curl() {
+    # shellcheck disable=SC2086
+    curl $IPE_CURL_FLAGS "$1" -o "$2"
+}
+
+# ipe_pin_run SCRIPT — make a curl run install from one commit. The piped script
+# resolves IPE_EDITORS_REF once, downloads SCRIPT (its own repository path) at
+# that commit, hands the run to it and never returns. That second stage has the
+# commit as its ref, so it fixes the download base and returns. A checkout run
+# installs the working tree and returns at once.
+ipe_pin_run() {
+    [ -z "${IPE_SRC_ROOT:-}" ] || return 0
+    if [ "${IPE_EDITORS_PINNED:-}" = "$IPE_EDITORS_REF" ] && ipe_is_commit "$IPE_EDITORS_REF"; then
+        IPE_EDITORS_COMMIT="$IPE_EDITORS_REF"
+        IPE_RAW_BASE="https://raw.githubusercontent.com/$IPE_REPO_SLUG/$IPE_EDITORS_COMMIT"
+        return 0
+    fi
+    _commit="$(ipe_resolve_ref "$IPE_EDITORS_REF")" || exit 1
+    ipe_workdir
+    # Never named configure.sh: the stage must not take a neighbouring
+    # editors/lib for its own checkout.
+    _stage="$IPE_WORK/pinned-stage.sh"
+    ipe_curl "https://raw.githubusercontent.com/$IPE_REPO_SLUG/$_commit/$1" "$_stage" \
+        || die "download failed: $1 at commit $_commit"
+    _status=0
+    IPE_EDITORS_REF="$_commit" IPE_EDITORS_PINNED="$_commit" sh "$_stage" < /dev/null || _status=$?
+    exit "$_status"
+}
+
 # ipe_fetch REL DEST — copy REL (a repository-relative path) to DEST, from the
-# local checkout when this script runs from one, else from IPE_EDITORS_REF.
+# local checkout when this script runs from one, else from the pinned commit.
 ipe_fetch() {
     mkdir -p "$(dirname "$2")"
     if [ -n "${IPE_SRC_ROOT:-}" ]; then
         [ -f "$IPE_SRC_ROOT/$1" ] || die "missing $IPE_SRC_ROOT/$1 in the local checkout"
         cp "$IPE_SRC_ROOT/$1" "$2"
     else
-        curl -fsSL "$IPE_RAW_BASE/$1" -o "$2" || die "download failed: $IPE_RAW_BASE/$1"
+        ipe_is_commit "$IPE_EDITORS_COMMIT" || die "internal: fetch before the commit is pinned"
+        ipe_curl "$IPE_RAW_BASE/$1" "$2" || die "download failed: $IPE_RAW_BASE/$1"
     fi
 }
 
@@ -71,11 +120,12 @@ ipe_resolve_ref() {
     case "$1" in
         "" | -* | *[!A-Za-z0-9._/-]*) die "IPE_EDITORS_REF '$1' is not a branch, tag or commit name" ;;
     esac
-    case "$1" in
-        *[!0-9a-f]*) ;;
-        *) if [ "${#1}" -eq 40 ]; then printf '%s\n' "$1"; return 0; fi ;;
-    esac
-    _refs="$(git ls-remote "https://github.com/$IPE_REPO_SLUG" "refs/heads/$1" "refs/tags/$1" "refs/tags/$1^{}")" \
+    if ipe_is_commit "$1"; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    ipe_have git || die "'git' not found — install git to resolve IPE_EDITORS_REF '$1', or set IPE_EDITORS_REF to a full 40-character commit id"
+    _refs="$(git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 ls-remote "https://github.com/$IPE_REPO_SLUG" "refs/heads/$1" "refs/tags/$1" "refs/tags/$1^{}")" \
         || die "cannot list the refs of https://github.com/$IPE_REPO_SLUG"
     _sha="$(printf '%s\n' "$_refs" | awk -v r="$1" '
         $2 == "refs/heads/" r { head = $1; n++ }
@@ -87,10 +137,7 @@ ipe_resolve_ref() {
             else if (peeled != "") print peeled
             else print tag
         }')" || die "IPE_EDITORS_REF '$1' names no single branch or tag of https://github.com/$IPE_REPO_SLUG"
-    case "$_sha" in
-        "" | *[!0-9a-f]*) die "git ls-remote returned no commit for '$1'" ;;
-    esac
-    [ "${#_sha}" -eq 40 ] || die "git ls-remote returned no commit for '$1'"
+    ipe_is_commit "$_sha" || die "git ls-remote returned no commit for '$1'"
     printf '%s\n' "$_sha"
 }
 

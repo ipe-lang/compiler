@@ -5,7 +5,8 @@
 # never touches the real configuration. Covers the refusals (too-old editors,
 # Doom without a private config, a config Helix rejects) as well as the
 # happy-path guarantees (backups, managed-block idempotency, untouched user
-# content), plus two drift checks: the Zed grammar pin and ipe-mode's keywords.
+# content), the one-commit guarantee of a piped (curl) install, plus two drift
+# checks: the Zed grammar pin and ipe-mode's keywords.
 #
 # Usage: bash editors/tests/configure-test.sh   (from anywhere; needs cc, git)
 #
@@ -371,6 +372,231 @@ check "lib: refuses a ref outside the ref-name alphabet" '! resolve "main;rm" > 
 stub git 'exit 128'
 hash -r
 check "lib: refuses when the refs cannot be listed" '! resolve main > /dev/null'
+
+# --- curl installs, from one commit -----------------------------------------------------
+# The piped installer (`curl ... | sh`) against a repository of this tree's
+# editors/ behind both GitHub URLs: git reads it through insteadOf, and a stub
+# curl serves its blobs.
+PATH="$ORIG_PATH"
+unset IPE_EDITORS_REF IPE_EDITORS_PINNED IPE_WORK ADVANCE
+REAL_GIT="$(command -v git)"
+CURL_BOUNDS="--proto =https --tlsv1.2 --connect-timeout 30 --max-time 300 --max-filesize 16777216"
+PIN="$WORK/pin-remote"
+copy_editors "$PIN"
+pgit() { "$REAL_GIT" -C "$PIN" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+pgit init -q
+pgit commit -q --allow-empty -m empty
+NO_EDITORS="$(pgit rev-parse HEAD)"
+pgit add -A
+pgit commit -q -m editors
+pgit branch -M main
+pgit checkout -q -b no-installer
+pgit rm -q editors/helix/configure.sh
+pgit commit -q -m no-installer
+NO_INSTALLER="$(pgit rev-parse HEAD)"
+pgit checkout -q main
+
+# Serves <ref>:<path> of the remote; refuses an unbounded call and, past 60
+# calls, every call, so a re-exec loop fails instead of hanging. With ADVANCE=1
+# every read through a moving name is followed by a push to main.
+cat > "$WORK/curl-stub" << 'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CURL_LOG"
+[ "$(wc -l < "$CURL_LOG")" -le 60 ] || exit 22
+all=" $* "
+for flag in ' --proto =https ' ' --tlsv1.2 ' ' --connect-timeout ' ' --max-time ' ' --max-filesize '; do
+    case "$all" in
+        *"$flag"*) ;;
+        *) echo "curl stub: missing$flag" >&2; exit 2 ;;
+    esac
+done
+url=""
+dest=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) dest="$2"; shift ;;
+        https://raw.githubusercontent.com/ipe-lang/compiler/*) url="$1" ;;
+    esac
+    shift
+done
+[ -n "$url" ] && [ -n "$dest" ] || exit 2
+rest="${url#https://raw.githubusercontent.com/ipe-lang/compiler/}"
+ref="${rest%%/*}"
+"$PIN_GIT" -C "$PIN_REMOTE" cat-file blob "$ref:${rest#*/}" > "$dest" 2> /dev/null || exit 22
+if [ "${ADVANCE:-0}" = 1 ]; then
+    case "$ref" in
+        *[!0-9a-f]*) sh "$PIN_ADVANCE" ;;
+    esac
+fi
+SH
+# One commit on main that changes every file an installer reads.
+cat > "$WORK/advance.sh" << 'SH'
+set -e
+cd "$PIN_REMOTE"
+n="$("$PIN_GIT" rev-list --count HEAD)"
+for f in $("$PIN_GIT" ls-files editors); do
+    case "$f" in
+        *.sh | *.toml | *.lock) printf '# adv %s\n' "$n" >> "$f" ;;
+        *.scm) printf '; adv %s\n' "$n" >> "$f" ;;
+        *.c | *.h) printf '/* adv %s */\n' "$n" >> "$f" ;;
+        *.rs) printf '// adv %s\n' "$n" >> "$f" ;;
+        *.lua) printf -- '-- adv %s\n' "$n" >> "$f" ;;
+        *.el) printf ';; adv %s\n' "$n" >> "$f" ;;
+    esac
+done
+"$PIN_GIT" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -am "advance $n"
+SH
+
+pinned_sandbox() { # NAME — a sandbox whose curl reads the remote
+    sandbox "$1"
+    cp "$WORK/curl-stub" "$SB/bin/curl"
+    chmod +x "$SB/bin/curl"
+    stub hx 'case "$1" in --version) echo "helix 24.7 (abc)";; --health) printf "Highlight queries: ✓\n";; esac'
+    stub nvim 'case "$1" in --version) echo "NVIM v0.11.4";; esac'
+    stub emacs 'echo 30'
+    stub zed 'exit 0'
+    stub rustup 'exit 0'
+    stub cargo 'exit 0'
+    export CURL_LOG="$SB/curl.log"
+    : > "$CURL_LOG"
+}
+# piped EDITOR [VAR=VALUE...] — run main's installer as `curl ... | sh` does.
+piped() {
+    local editor="$1"
+    shift
+    cp "$PIN/editors/$editor/configure.sh" "$SB/piped.sh"
+    env PIN_GIT="$REAL_GIT" PIN_REMOTE="$PIN" PIN_ADVANCE="$WORK/advance.sh" \
+        GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.file://$PIN.insteadOf" \
+        "GIT_CONFIG_VALUE_0=https://github.com/ipe-lang/compiler" "$@" \
+        sh < "$SB/piped.sh" > "$SB/out" 2>&1
+}
+# urls — "<ref> <path>" of every download, in order.
+urls() { sed -n 's|.*https://raw.githubusercontent.com/ipe-lang/compiler/\([^/]*\)/\([^ ]*\).*|\1 \2|p' "$CURL_LOG"; }
+all_from() { [ -n "$(urls)" ] && [ -z "$(urls | awk -v c="$1" '$1 != c')" ]; }
+same_as_commit() { "$REAL_GIT" -C "$PIN" cat-file blob "$PC:$1" | cmp -s - "$2"; }
+installed_from_commit() { # EDITOR — every installed file is the pinned commit's
+    local q f
+    case "$1" in
+        helix)
+            for q in highlights injections locals tags textobjects indents; do
+                same_as_commit "$GRAMMAR_REL/queries/$q.scm" "$XDG_CONFIG_HOME/helix/runtime/queries/ipe/$q.scm" || return 1
+            done
+            awk 'index($0, ">>> ipe (managed by") { f = 1; next } index($0, "<<< ipe <<<") { f = 0 } f' \
+                "$XDG_CONFIG_HOME/helix/languages.toml" > "$SB/block"
+            same_as_commit editors/helix/languages.toml "$SB/block"
+            ;;
+        neovim)
+            for q in highlights injections locals tags textobjects indents; do
+                same_as_commit "$GRAMMAR_REL/queries/$q.scm" "$XDG_DATA_HOME/nvim/site/queries/ipe/$q.scm" || return 1
+            done
+            same_as_commit editors/neovim/ipe.lua "$XDG_DATA_HOME/nvim/site/plugin/ipe.lua"
+            ;;
+        emacs) same_as_commit editors/emacs/ipe-mode.el "$XDG_DATA_HOME/ipe/emacs/ipe-mode.el" ;;
+        zed)
+            for f in Cargo.toml Cargo.lock .cargo/config.toml src/lib.rs languages/ipe/config.toml; do
+                same_as_commit "editors/zed-ipe/$f" "$XDG_DATA_HOME/ipe/zed-ipe/$f" || return 1
+            done
+            same_as_commit "$GRAMMAR_REL/queries/highlights.scm" "$XDG_DATA_HOME/ipe/zed-ipe/languages/ipe/highlights.scm" \
+                && grep -qx "rev = \"$PC\"" "$XDG_DATA_HOME/ipe/zed-ipe/extension.toml"
+            ;;
+    esac
+}
+
+# main moves after every read through its name; the install is one commit's.
+for editor in helix neovim emacs zed; do
+    pinned_sandbox "pin-$editor"
+    piped "$editor" ADVANCE=1 && ok "curl $editor: installs while main moves" || { bad "curl $editor: installs while main moves"; cat "$SB/out"; }
+    PC="$(urls | sed -n '2s/ .*//p')"
+    check "curl $editor: only the library is read through the moving name" \
+        '[ "$(urls | sed -n 1p)" = "main editors/lib/ipe-editors.sh" ] && [[ "$PC" =~ ^[0-9a-f]{40}$ ]] && [ -z "$(urls | sed 1d | awk -v c="$PC" '\''$1 != c'\'')" ]'
+    check "curl $editor: its installer is fetched once, at that commit" \
+        '[ "$(urls | grep -c " editors/$editor/configure.sh$")" = 1 ] && urls | grep -qx "$PC editors/$editor/configure.sh"'
+    check "curl $editor: every installed file is that commit's" 'installed_from_commit "$editor"'
+done
+
+# A full commit id needs no git and every download stays on it.
+pinned_sandbox pin-sha
+SHA="$(pgit rev-parse main)"
+stub git 'exit 128'
+piped helix "IPE_EDITORS_REF=$SHA" && ok "curl: a full commit id installs without git" || { bad "curl: a full commit id installs without git"; cat "$SB/out"; }
+check "curl: every download of a commit id install is that commit's" 'all_from "$SHA"'
+
+# A handshake the caller forges never skips the pin.
+pinned_sandbox pin-forged-name
+SHA="$(pgit rev-parse main)"
+piped helix IPE_EDITORS_PINNED=main IPE_EDITORS_REF=main || true
+check "curl: a forged handshake on a name still pins" 'urls | grep -qx "$SHA editors/helix/configure.sh"'
+pinned_sandbox pin-forged-sha
+piped helix "IPE_EDITORS_PINNED=$NO_EDITORS" "IPE_EDITORS_REF=$SHA" || true
+check "curl: a handshake naming another commit still pins" 'urls | grep -qx "$SHA editors/helix/configure.sh"'
+
+# Refusals: nothing is written.
+refused() { # LABEL [VAR=VALUE...] — a piped Helix run that fails and writes nothing
+    local label="$1"
+    shift
+    if piped helix "$@"; then bad "$label"; else ok "$label"; fi
+    check "$label: nothing written" '[ -z "$(find "$HOME" -type f)" ]'
+}
+pinned_sandbox pin-unknown-ref
+refused "curl: refuses an unknown ref" IPE_EDITORS_REF=nope
+pinned_sandbox pin-short-id
+refused "curl: refuses an abbreviated commit id" "IPE_EDITORS_REF=$(pgit rev-parse --short=7 main)"
+check "curl: the refusal names the ref rule" 'grep -q "names no single branch or tag" "$SB/out"'
+check "curl: an unresolved ref fetches no installer" '! urls | grep -q "configure.sh$"'
+pinned_sandbox pin-no-git
+# Only what runs before the refusal is on PATH, and git is not.
+mkdir -p "$SB/nogit"
+for tool in sh mktemp rm wc; do ln -s "$(command -v "$tool")" "$SB/nogit/$tool"; done
+refused "curl: refuses a ref name without git" IPE_EDITORS_REF=main "PATH=$SB/bin:$SB/nogit"
+check "curl: the no-git refusal names the commit id remedy" 'grep -q "full 40-character commit id" "$SB/out"'
+pinned_sandbox pin-no-editors
+refused "curl: refuses a commit without editors/" "IPE_EDITORS_REF=$NO_EDITORS"
+pinned_sandbox pin-no-installer
+refused "curl: refuses a commit without the installer" "IPE_EDITORS_REF=$NO_INSTALLER"
+check "curl: the refusal names the missing installer" 'grep -q "download failed: editors/helix/configure.sh" "$SB/out"'
+
+check "curl: every download was bounded and HTTPS-only" \
+    '[ -z "$(cat "$WORK"/pin-*/curl.log | grep -vF -- "$CURL_BOUNDS")" ]'
+
+# The library is not loaded during a bootstrap, so each installer carries the
+# block and the flags; all five copies must agree.
+boot() { sed -n '/^# --- bootstrap/,/^fi$/p' "$ROOT/editors/$1/configure.sh"; }
+flags_of() { sed -n 's/^ *IPE_CURL_FLAGS="\(.*\)"$/\1/p' "$1"; }
+lib_flags="$(flags_of "$ROOT/editors/lib/ipe-editors.sh")"
+check "curl: the library's flags are the bounded set" '[ "$lib_flags" = "-fsSL $CURL_BOUNDS" ]'
+for editor in helix neovim emacs zed; do
+    check "curl $editor: bootstrap block and flags match, and it pins itself" \
+        '[ -n "$(boot "$editor")" ] && [ "$(boot "$editor")" = "$(boot helix)" ] && [ "$(flags_of "$ROOT/editors/$editor/configure.sh")" = "$lib_flags" ] && [ "$(grep "^ipe_pin_run " "$ROOT/editors/$editor/configure.sh")" = "ipe_pin_run \"editors/$editor/configure.sh\"" ]'
+done
+
+# The scratch directory is never taken from the caller's environment.
+for editor in helix emacs; do
+    pinned_sandbox "pin-work-$editor"
+    mkdir -p "$SB/victim"
+    printf 'mine\n' > "$SB/victim/block"
+    printf 'mine\n' > "$SB/victim/check.el"
+    IPE_WORK="$SB/victim" sh "$ROOT/editors/$editor/configure.sh" > "$SB/out" 2>&1 || true
+    check "$editor: a caller's IPE_WORK is left untouched" \
+        '[ "$(cat "$SB/victim/block" "$SB/victim/check.el")" = "$(printf "mine\nmine")" ] && [ "$(ls -A "$SB/victim" | wc -l)" -eq 2 ]'
+done
+
+# The second stage runs from a temporary directory: a library planted above it
+# is never sourced.
+pinned_sandbox pin-neighbour
+mkdir -p "$SB/tmp" "$SB/editors/lib"
+printf ': > "%s/hijacked"\n' "$SB" > "$SB/editors/lib/ipe-editors.sh"
+piped helix "TMPDIR=$SB/tmp" && ok "curl: installs with a custom TMPDIR" || { bad "curl: installs with a custom TMPDIR"; cat "$SB/out"; }
+check "curl: the second stage takes no library from a neighbour" '[ ! -e "$SB/hijacked" ]'
+
+# Without a pinned commit the library downloads nothing.
+pinned_sandbox pin-unpinned
+if (IPE_SRC_ROOT=""; . "$ROOT/editors/lib/ipe-editors.sh"
+    ipe_fetch editors/helix/languages.toml "$SB/fetched") > "$SB/out" 2>&1; then
+    bad "lib: refuses a download before the commit is pinned"
+else
+    ok "lib: refuses a download before the commit is pinned"
+fi
+check "lib: the unpinned refusal reaches no network" '[ ! -s "$CURL_LOG" ] && [ ! -e "$SB/fetched" ]'
 
 # --- drift checks ---------------------------------------------------------------------------
 PATH="$ORIG_PATH"
