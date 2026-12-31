@@ -83,7 +83,7 @@ Read a package's license, then add it by name, optionally with a version
 requirement:
 
 ```sh
-ipe add greeting@^1.0
+ipe add mypackage@^0.1
 ```
 
 `ipe add` writes a `dep` line into `package.ipe`, pins the exact revision and
@@ -92,11 +92,11 @@ library's API from the fetched tree, using the version `ipe add` printed, then
 `import` one of its exposed modules:
 
 ```sh
-ipe doc list .ipe/packages/greeting-1.0.0         # its modules, after the stdlib
-ipe doc Greeting .ipe/packages/greeting-1.0.0     # one module's signatures
+ipe doc list .ipe/packages/mypackage-0.1.0         # its modules, after the stdlib
+ipe doc Mypackage .ipe/packages/mypackage-0.1.0    # one module's signatures
 ```
 
-Run `ipe add` again to change the requirement, and `ipe remove greeting` to drop
+Run `ipe add` again to change the requirement, and `ipe remove mypackage` to drop
 it. [Consume a package](publishing.md#consume-a-package) says what `ipe release`
 asks you to grant, and [The package manifest](package.md) which commands fetch a
 missing tree.
