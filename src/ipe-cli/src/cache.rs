@@ -300,6 +300,18 @@ impl TreeDigest {
         tree_hasher_within(root, ceiling).map(Self)
     }
 
+    /// Walk and hash the tree `held` holds, shown as `shown` in an error, under `ceiling`.
+    ///
+    /// # Errors
+    /// As [`hash_tree`].
+    pub fn of_held_within(
+        held: &HeldDir,
+        shown: &Path,
+        ceiling: &TreeCeiling,
+    ) -> Result<Self, TreeHashError> {
+        walk_from(held, shown, ceiling, |_| None).map(|walked| Self(walked.hasher))
+    }
+
     /// A copy of the un-finalized hasher, for an API that finalizes it itself —
     /// sigstore's `verify_digest(input_digest: Sha256, …)` compares
     /// `hex(input_digest.finalize())` against a DSSE bundle's signed subject

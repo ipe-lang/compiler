@@ -22,7 +22,7 @@
 //! reads against the lock, whoever wrote it.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::CliError;
@@ -194,9 +194,13 @@ fn refused(refusal: FetchRefusal) -> CliError {
 
 /// Read the registry entry of one package.
 type EntryReader<'a> = &'a dyn Fn(&PackageName) -> Result<Option<IndexEntry>, CliError>;
-/// Fetch and verify one registry-approved version into a staging directory.
-type Fetcher<'a> =
-    &'a dyn Fn(&PackageName, &EntryVersion, &Path) -> Result<VerifiedPackage, FetchRefused>;
+/// Fetch and verify one registry-approved version into a staging entry of the held cache.
+type Fetcher<'a> = &'a dyn Fn(
+    &PackageName,
+    &EntryVersion,
+    &HeldDir,
+    &str,
+) -> Result<VerifiedPackage, FetchRefused>;
 
 /// What a materialiser run reads the world through.
 struct Seams<'a> {
@@ -231,9 +235,17 @@ pub fn materialize_locked(
     };
     let fetch = |name: &PackageName,
                  version: &EntryVersion,
-                 dest: &Path|
+                 packages: &HeldDir,
+                 staging: &str|
      -> Result<VerifiedPackage, FetchRefused> {
-        fetch_verified(root.path(), name, version, dest, &PACKAGE_SOURCE)
+        fetch_verified(
+            root.path(),
+            name,
+            version,
+            packages,
+            staging,
+            &PACKAGE_SOURCE,
+        )
     };
     materialize_with(
         root,
@@ -278,7 +290,7 @@ fn materialize_with(root: &ProjectRoot, seams: &Seams<'_>) -> Result<Materialize
 }
 
 /// Open or create `.ipe/packages` beneath the held project root, no link followed.
-fn open_packages(project: &HeldDir) -> Result<HeldDir, CliError> {
+pub(crate) fn open_packages(project: &HeldDir) -> Result<HeldDir, CliError> {
     let (cache, _) = create_dir(project, CACHE_DIR)?;
     let (packages, _) = create_dir(&cache, PACKAGES_DIR)?;
     Ok(packages)
@@ -314,17 +326,20 @@ fn fetch_one(packages: &HeldDir, dep: &LockedIndex, seams: &Seams<'_>) -> Result
     let approved = approved_version(dep, seams.entry)?;
     let key = cache_entry_name(&dep.name, CacheSlot::Index(&dep.version));
     let staging = format!("{STAGING_PREFIX}{key}");
-    let staged = (seams.fetch)(&dep.name, &approved, &packages.path().join(&staging)).map_err(
-        |refusal| match refusal {
-            FetchRefused::Failed(cause, error) => refused(FetchRefusal::DependencyFetchFailed {
-                name: dep.name.clone(),
-                version: dep.version.clone(),
-                cause,
-                error,
-            }),
-            FetchRefused::Local(error) => error,
-        },
-    )?;
+    let staged =
+        (seams.fetch)(&dep.name, &approved, packages, &staging).map_err(
+            |refusal| match refusal {
+                FetchRefused::Failed(cause, error) => {
+                    refused(FetchRefusal::DependencyFetchFailed {
+                        name: dep.name.clone(),
+                        version: dep.version.clone(),
+                        cause,
+                        error,
+                    })
+                }
+                FetchRefused::Local(error) => error,
+            },
+        )?;
     (seams.before_move)(packages, OsStr::new(&key));
     if packages.move_new(OsStr::new(&staging), OsStr::new(&key))? {
         let _ = staged.keep();
@@ -384,6 +399,7 @@ fn approved_version(dep: &LockedIndex, entry: EntryReader<'_>) -> Result<EntryVe
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::path::Path;
 
     use super::*;
     use crate::project_root::{ScratchRoot, SourceTree};
@@ -446,15 +462,18 @@ mod tests {
     /// A fetch that stages one module and counts its calls.
     fn staging_fetch(
         calls: &Cell<usize>,
-    ) -> impl Fn(&PackageName, &EntryVersion, &Path) -> Result<VerifiedPackage, FetchRefused> + '_
+    ) -> impl Fn(&PackageName, &EntryVersion, &HeldDir, &str) -> Result<VerifiedPackage, FetchRefused> + '_
     {
-        move |_: &PackageName, _: &EntryVersion, dest: &Path| {
+        move |_: &PackageName, _: &EntryVersion, packages: &HeldDir, staging: &str| {
             calls.set(calls.get() + 1);
-            std::fs::create_dir_all(dest.join("src"))
-                .map_err(|e| FetchRefused::Local(crate::CliError::io(crate::PathRole::Cache, dest, e)))?;
-            std::fs::write(dest.join("src").join("Lib.ipe"), "module Lib\n")
-                .map_err(|e| FetchRefused::Local(crate::CliError::io(crate::PathRole::Cache, dest, e)))?;
-            Ok(VerifiedPackage::staged_for_test(dest.to_path_buf()))
+            let dest = &packages.path().join(staging);
+            std::fs::create_dir_all(dest.join("src")).map_err(|e| {
+                FetchRefused::Local(crate::CliError::io(crate::PathRole::Cache, dest, e))
+            })?;
+            std::fs::write(dest.join("src").join("Lib.ipe"), "module Lib\n").map_err(|e| {
+                FetchRefused::Local(crate::CliError::io(crate::PathRole::Cache, dest, e))
+            })?;
+            Ok(VerifiedPackage::staged_for_test(packages, staging))
         }
     }
 
@@ -652,10 +671,11 @@ mod tests {
             let reader = publishing(SOURCE, REV, SHA);
             let fetch = |_: &PackageName,
                          _: &EntryVersion,
-                         dest: &Path|
+                         packages: &HeldDir,
+                         staging: &str|
              -> Result<VerifiedPackage, FetchRefused> {
-                std::fs::create_dir_all(dest).expect("stage");
-                let _staged = VerifiedPackage::staged_for_test(dest.to_path_buf());
+                std::fs::create_dir_all(packages.path().join(staging)).expect("stage");
+                let _staged = VerifiedPackage::staged_for_test(packages, staging);
                 Err(FetchRefused::Failed(cause, seam_error()))
             };
             let result = run(&scratch, &reader, &fetch);
