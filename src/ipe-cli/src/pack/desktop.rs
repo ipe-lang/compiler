@@ -1,5 +1,5 @@
-//! Desktop packaging: turning a built `Ipe.WebView` app into a distributable
-//! per-OS application bundle.
+//! Desktop packaging: turning a built `web desktop` app (a `Web.tea` app) into
+//! a distributable per-OS application bundle.
 //!
 //! The webview shell (wry/tao) already runs the app in a native window; this
 //! module produces the shippable bundle *around* that binary — a macOS `.app`, a
@@ -177,7 +177,7 @@ pub fn resolve_os(explicit: Option<&str>) -> Result<DesktopOs, DesktopRefusal> {
 /// is and why it cannot be packaged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppShape {
-    /// An `Ipe.WebView` desktop app — the one packageable shape.
+    /// A `Web.tea` app in a native webview window — the one packageable shape.
     WebView,
     /// A `Terminal` app.
     Terminal,
@@ -217,7 +217,7 @@ pub const fn require_webview(shape: AppShape) -> Result<(), DesktopRefusal> {
 /// produces a bundle it should have refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopRefusal {
-    /// The app is not an `Ipe.WebView` app, so it has no native window to wrap
+    /// The app is not a `Web` app, so it has no native window to wrap
     /// into a desktop bundle. Carries the actual shape.
     NotWebView {
         /// The app's actual shape (`terminal` / `program`).

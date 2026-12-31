@@ -423,7 +423,7 @@ the talc allocator is not wired yet: a hosted talc #[global_allocator] needs a s
 
 ## webview-static
 
-an Ipe.WebView app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
+a `web desktop` app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
 
 ## target-not-installed
 

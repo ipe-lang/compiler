@@ -2194,14 +2194,14 @@ pub enum Feature {
 /// required-trait wording rendered for [`LowerError::InadmissibleAppModel`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppShape {
-    /// `Ipe.Web` — the Model is persisted to the session store, so
+    /// `Ipe.Tea.Web` — the Model is persisted to the session store, so
     /// it must be `serde`-serialisable (as well as `Clone` + `PartialEq`).
     Web,
     /// `Ipe.Tea.Tui` — the full-screen terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
     Tui,
-    /// `Ipe.WebView` — the Model is kept in memory, so it must
-    /// be `Clone`.
+    /// A `web desktop` app (a `Web.tea` app in a native webview window). The
+    /// Model is kept in memory, so it must be `Clone`.
     WebView,
     /// `Ipe.Tea.Cli` — the line-oriented terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
@@ -4506,11 +4506,12 @@ fn arity_note(count: ArgCount) -> String {
 pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let (shape, requirement) = match app {
         AppShape::Web => (
-            "Ipe.Web",
+            "Ipe.Tea.Web",
             "serialisable (it is persisted to the session store)",
         ),
-        AppShape::Tui | AppShape::Cli => ("Ipe.Terminal", "clonable"),
-        AppShape::WebView => ("Ipe.WebView", "clonable"),
+        AppShape::Tui => ("Ipe.Tea.Tui", "clonable"),
+        AppShape::Cli => ("Ipe.Tea.Cli", "clonable"),
+        AppShape::WebView => ("`web desktop`", "clonable"),
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4541,9 +4542,10 @@ pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -
 #[must_use]
 pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let shape = match app {
-        AppShape::Web => "Ipe.Web",
-        AppShape::Tui | AppShape::Cli => "Ipe.Terminal",
-        AppShape::WebView => "Ipe.WebView",
+        AppShape::Web => "Ipe.Tea.Web",
+        AppShape::Tui => "Ipe.Tea.Tui",
+        AppShape::Cli => "Ipe.Tea.Cli",
+        AppShape::WebView => "`web desktop`",
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4807,7 +4809,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         LowerError::UiCellsInWebShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a raw character grid onto the terminal, which a browser \
              cannot render. Use it only under `Tui.tea`; \
-             for the same content in a Web/WebView view, render it with `Ui.text` (or a \
+             for the same content in a Web view, render it with `Ui.text` (or a \
              `Ui.column` of rows) instead."
                 .into(),
         )],
@@ -5935,5 +5937,25 @@ mod fix_note_tests {
         assert!(returns_task(&task));
         assert!(!returns_task(&con("", "Int")));
         assert!(!returns_task(&con("Main", "Task")));
+    }
+}
+
+#[cfg(test)]
+mod app_shape_wording_tests {
+    use super::{AppShape, ModelLeaf, inadmissible_model_message, inadmissible_msg_message};
+
+    #[test]
+    fn inadmissible_app_messages_name_each_shape_as_written() {
+        for (app, lead) in [
+            (AppShape::Web, "a Ipe.Tea.Web "),
+            (AppShape::Tui, "a Ipe.Tea.Tui "),
+            (AppShape::Cli, "a Ipe.Tea.Cli "),
+            (AppShape::WebView, "a `web desktop` "),
+        ] {
+            let model = inadmissible_model_message(app, "", ModelLeaf::Function);
+            assert!(model.starts_with(lead), "{model}");
+            let msg = inadmissible_msg_message(app, "", ModelLeaf::Function);
+            assert!(msg.starts_with(lead), "{msg}");
+        }
     }
 }

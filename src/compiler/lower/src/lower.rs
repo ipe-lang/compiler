@@ -18760,7 +18760,7 @@ impl<'a> Lowerer<'a> {
         let uses_url = kernel_usage.url
             || program_type_mentions(&funcs, &records, &types_ir, &ir_type_mentions_url);
 
-        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.WebView usage.
+        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / webview usage.
         // TUI runtime files (tui/app.rs, tui/layout.rs, tui/focus.rs) import
         // `super::super::ui` and `super::super::html` unconditionally, so
         // `uses_ui` must be true whenever `uses_tui_shape` is true — even when the
