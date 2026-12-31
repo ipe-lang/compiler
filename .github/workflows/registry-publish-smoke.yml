@@ -5,10 +5,10 @@
 # LOCAL fixture index — no real registry. This workflow closes that gap by driving
 # the actual network push-path in BOTH directions: a clean probe `ipe package
 # publish`es, the registry's admission workflow ACCEPTS it, and the entry resolves
-# back through the Pages read API; then a deliberately-bad probe (a hidden
-# `network` capability) is published the same way and the same admission workflow
-# REJECTS it (its PR check goes RED / the PR is closed, never merged). Both legs
-# then clean up idempotently so the real index is never polluted. See
+# back through the Pages read API; then a deliberately-bad probe (an entry whose
+# `sha256` does not match the source it pins) reaches the same admission
+# workflow, which REJECTS it (its PR check goes RED / the PR is closed, never
+# merged). Both legs then clean up idempotently so the real index is never polluted. See
 # tools/scripts/registry/publish-smoke.sh for the mechanism.
 #
 # Cadence: NIGHTLY (cron) + manual `workflow_dispatch` ONLY. Never per-PR, never a
@@ -46,13 +46,8 @@
 #                                       that same account — see the commit-identity
 #                                       note below.
 #
-# Commit-identity note: `ipe package publish` currently commits the index PR with a
-# fixed identity (`ipe <ipe@localhost>`). GitHub marks an SSH-signed commit
-# "Verified" only when the committer email is a verified email on the account that
-# owns the registered signing key; `ipe@localhost` never is. Resolving that — making
-# the publish committer identity match the signing account — is a design decision
-# tracked in the deferred issue and is NOT wired here; provisioning the key alone
-# does not by itself make the commit Verified.
+# Commit identity: `ipe package publish` commits the index PR as the publishing
+# account under its GitHub noreply address, so the signed commit is "Verified".
 #   var     IPE_SMOKE_INDEX_REPO        <owner>/<name> the PR targets
 #                                       (default ipe-lang/registry).
 #   var     IPE_SMOKE_FORK              fork owner the publish branch is pushed to
@@ -103,9 +98,8 @@ jobs:
         run: cargo build -p ipe --bin ipe
 
       # `ipe package publish` previews the Tier-1 supply-chain scan (RUSTSEC
-      # advisories + bans over the Rust dependency graph) via cargo-deny; absent
-      # it that scan is skipped with a warning. Install it so the smoke's publish
-      # preview is byte-faithful to the authoritative gate, which also runs it.
+      # advisories + bans over the Rust dependency graph) via cargo-deny and
+      # refuses without it, as the authoritative gate does.
       - name: Install cargo-deny (supply-chain advisory + bans enforcement)
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:

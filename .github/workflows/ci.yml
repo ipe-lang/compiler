@@ -578,6 +578,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
       # The fixtures shell out to `git init/commit/push`; give the runner an
       # identity so those commands do not fail on a fresh machine.
       - name: Configure git identity for fixtures
@@ -1056,6 +1060,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
@@ -1117,6 +1125,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
       - name: Lint ipe with the optional features on
         run: cargo clippy --locked -p ipe --features wasi_run,signing --all-targets -- -D warnings
       - name: Test ipe with the optional features on
@@ -1768,6 +1780,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
       - name: Read this job's disk floor
         id: floor
         run: echo "gib=$(python3 tools/scripts/e2e-disk.py --floor-gib e2e)" >> "$GITHUB_OUTPUT"
@@ -2038,6 +2054,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
 
       # musl-tools: `ipe release run` builds the static musl binary, and a
       # Database app links C crates (`ring`, the bundled SQLite) that need the
@@ -2141,6 +2161,10 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
+      - name: Install cargo-deny (the package audit refuses without it)
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-deny@0.20.2
 
       # Assert we really are on aarch64 — the whole point is proving the UNWIRED
       # arch's fail-closed path, so a silent runner-arch drift to x86_64 (where a
