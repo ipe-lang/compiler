@@ -28725,7 +28725,7 @@ impl<'a> Lowerer<'a> {
     /// declared type ([`LocalFnCarrier::DirectParam`]), so a join it is a
     /// branch of converts a stored read onto its carrier rather than leaving
     /// the two branches on different carriers. A handler-shaped function,
-    /// which renders on `Arc` ([`ipe_ir::carrier::wants_arc_ctor`]), is left
+    /// which renders on `Arc` ([`ipe_ir::wants_arc_ctor`]), is left
     /// unrecorded.
     fn with_def_param_binders<'p, T>(
         &self,
@@ -28735,7 +28735,7 @@ impl<'a> Lowerer<'a> {
     ) -> T {
         self.with_param_binders(params, patterns, || {
             for (sym, ty) in params {
-                if matches!(ty, IrType::Fun(..)) && !ipe_ir::carrier::wants_arc_ctor(ty) {
+                if matches!(ty, IrType::Fun(..)) && !ipe_ir::wants_arc_ctor(ty) {
                     self.local_fn_carriers
                         .borrow_mut()
                         .insert(*sym, LocalFnCarrier::DirectParam(ty.clone()));
