@@ -643,12 +643,6 @@ enum Stack {
 /// how it bounds its stack, why).
 const ALLOWED_SITES: &[(&str, &str, Stack, &str)] = &[
     (
-        "config_decode.rs",
-        "config_dict",
-        Stack::OneLevel,
-        "reads one decoded object's entries",
-    ),
-    (
         "db.rs",
         "db_decode_nullable",
         Stack::OneLevel,
@@ -749,6 +743,12 @@ const ALLOWED_SITES: &[(&str, &str, Stack, &str)] = &[
         "decode_list",
         Stack::OneLevel,
         "reads one array's items; nesting is the decoder's, which the program bounds",
+    ),
+    (
+        "json.rs",
+        "decode_dict",
+        Stack::OneLevel,
+        "reads one decoded object's entries",
     ),
     (
         "json.rs",

@@ -11503,15 +11503,15 @@ h x =
             "module Ipe.Config exposing (Decoder, string, int, field, succeed, map, andThen, map3)\n\n\
              import Ipe.Ffi.Kernel as Kernel\n\n\
              type Decoder a\n    = Decoder\n\n\
-             string : Decoder String\nstring = Kernel.kernel \"Config_string\"\n\n\
-             int : Decoder Int\nint = Kernel.kernel \"Config_int\"\n\n\
-             field : String -> Decoder a -> Decoder a\nfield = Kernel.kernel \"Config_field\"\n\n\
-             succeed : a -> Decoder a\nsucceed = Kernel.kernel \"Config_succeed\"\n\n\
-             map : (a -> b) -> Decoder a -> Decoder b\nmap = Kernel.kernel \"Config_map\"\n\n\
+             string : Decoder String\nstring = Kernel.kernel \"JsonDec_string\"\n\n\
+             int : Decoder Int\nint = Kernel.kernel \"JsonDec_int\"\n\n\
+             field : String -> Decoder a -> Decoder a\nfield = Kernel.kernel \"JsonDec_field\"\n\n\
+             succeed : a -> Decoder a\nsucceed = Kernel.kernel \"JsonDec_succeed\"\n\n\
+             map : (a -> b) -> Decoder a -> Decoder b\nmap = Kernel.kernel \"JsonDec_map\"\n\n\
              andThen : (a -> Decoder b) -> Decoder a -> Decoder b\n\
-             andThen = Kernel.kernel \"Config_andThen\"\n\n\
+             andThen = Kernel.kernel \"JsonDec_andThen\"\n\n\
              map3 : (a -> b -> c -> d) -> Decoder a -> Decoder b -> Decoder c -> Decoder d\n\
-             map3 = Kernel.kernel \"Config_map3\"\n",
+             map3 = Kernel.kernel \"JsonDec_map3\"\n",
         ),
         (
             "Ipe.Task",

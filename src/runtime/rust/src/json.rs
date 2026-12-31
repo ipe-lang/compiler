@@ -959,6 +959,51 @@ pub fn decode_key_value_pairs<E: crate::DecodeErrorSink + 'static, T: 'static + 
         vec![],
     )
 }
+/// `maybe : Decoder a -> Decoder (Maybe a)` — `Just` on success, `Nothing` on any decode error.
+///
+/// Never fails, unlike [`decode_nullable`], which turns only `null` into
+/// `Nothing`.
+pub fn decode_maybe<E: crate::DecodeErrorSink + 'static, T: 'static + Send>(
+    decoder: Decoder<E, T>,
+) -> Decoder<E, IpeMaybe<T>> {
+    let inner_fields = decoder.fields.clone();
+    Decoder::new(
+        Box::new(move |v| match (decoder.run)(v) {
+            IpeResult::Ok(t) => decode_ok(IpeMaybe::Just(t)),
+            IpeResult::Err(_) => decode_ok(IpeMaybe::Nothing),
+        }),
+        inner_fields,
+    )
+}
+
+/// `dict : Decoder a -> Decoder (Dict String a)` — decode every entry of a JSON object into a `Dict`.
+///
+/// Non-object input is `Err`; the first entry whose value fails to decode
+/// short-circuits with its real error.
+pub fn decode_dict<E: crate::DecodeErrorSink + 'static, T: 'static + Send>(
+    decoder: Decoder<E, T>,
+) -> Decoder<E, IpeDict<T>> {
+    Decoder::new(
+        Box::new(move |v| match v.as_object() {
+            Some(obj) => {
+                let d = &decoder;
+                let mut out: IpeDict<T> = IpeDict::new();
+                for (key, val) in obj {
+                    match (d.run)(val) {
+                        IpeResult::Ok(t) => {
+                            out.insert(key.clone(), t);
+                        }
+                        IpeResult::Err(e) => return IpeResult::Err(e),
+                    }
+                }
+                decode_ok(out)
+            }
+            None => decode_err_str("expected object".into()),
+        }),
+        vec![],
+    )
+}
+
 pub fn decode_from_json_string<E: crate::DecodeErrorSink + 'static, T>(
     decoder: Decoder<E, T>,
     json: String,
@@ -2033,6 +2078,84 @@ mod key_value_pairs_tests {
         let v: JsonVal = json_val!({});
         assert!(matches!((dec.run)(&v), IpeResult::Ok(ref p) if p.is_empty()));
     }
+
+    const UNSORTED: &str = r#"{"b":1,"a":2,"10":3,"2":4}"#;
+
+    /// The error text of `r`, empty when `r` is `Ok`.
+    fn err_text<T>(r: IpeResult<String, T>) -> String {
+        match r {
+            IpeResult::Ok(_) => String::new(),
+            IpeResult::Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn key_value_pairs_keeps_document_order() {
+        let dec = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let keys: Vec<String> = match decode_from_json_string(dec, UNSORTED.to_owned()) {
+            IpeResult::Ok(pairs) => pairs.into_iter().map(|(k, _)| k).collect(),
+            IpeResult::Err(_) => Vec::new(),
+        };
+        assert_eq!(keys, vec!["b", "a", "10", "2"]);
+    }
+
+    #[test]
+    fn dict_traverses_sorted() {
+        let dec = decode_dict::<String, i64>(json_decode_int());
+        let keys: Vec<String> = match decode_from_json_string(dec, UNSORTED.to_owned()) {
+            IpeResult::Ok(d) => dict_to_list(d).into_iter().map(|(k, _)| k).collect(),
+            IpeResult::Err(_) => Vec::new(),
+        };
+        assert_eq!(keys, vec!["10", "2", "a", "b"]);
+    }
+
+    #[test]
+    fn dict_of_empty_object_is_empty() {
+        let dec = decode_dict::<String, i64>(json_decode_int());
+        assert!(matches!((dec.run)(&json_val!({})), IpeResult::Ok(ref d) if d.is_empty()));
+    }
+
+    #[test]
+    fn key_value_pairs_and_dict_refuse_a_non_object() {
+        let kvp = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let dict = decode_dict::<String, i64>(json_decode_int());
+        for v in [
+            json_val!([]),
+            json_val!("s"),
+            json_val!(1),
+            json_val!(null),
+            json_val!(true),
+        ] {
+            assert_eq!(err_text((kvp.run)(&v)), "expected object", "{v:?}");
+            assert_eq!(err_text((dict.run)(&v)), "expected object", "{v:?}");
+        }
+    }
+
+    #[test]
+    fn first_failing_entry_error_never_names_the_key() {
+        let kvp = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let dict = decode_dict::<String, i64>(json_decode_int());
+        let v: JsonVal = json_val!({ "attacker\u{1b}[31m": "x" });
+        for e in [err_text((kvp.run)(&v)), err_text((dict.run)(&v))] {
+            assert!(!e.is_empty(), "a failing entry must be an error");
+            assert!(!e.contains("attacker") && !e.contains('\u{1b}'), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn maybe_turns_any_failure_into_nothing() {
+        let dec = decode_maybe::<String, i64>(json_decode_int());
+        assert!(matches!(
+            (dec.run)(&json_val!(5)),
+            IpeResult::Ok(IpeMaybe::Just(5))
+        ));
+        for v in [json_val!(null), json_val!("x"), json_val!({})] {
+            assert!(
+                matches!((dec.run)(&v), IpeResult::Ok(IpeMaybe::Nothing)),
+                "{v:?}"
+            );
+        }
+    }
 }
 
 // Behaviour verdicts audited against Elm's documented `elm/json` semantics.
@@ -2246,28 +2369,25 @@ mod elm_behaviour_verdicts {
     // Verdict: keep-Elm (already matches). `nullable` yields `Nothing` on JSON
     // null, `Just x` on a value the inner decoder accepts, and propagates the
     // inner decoder's error otherwise — Elm's `Json.Decode.nullable` contract.
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_null_is_nothing() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!(
             (dec.run)(&json_val!(null)),
             IpeResult::Ok(IpeMaybe::Nothing)
         ));
     }
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_value_is_just() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!(
             (dec.run)(&json_val!(5)),
             IpeResult::Ok(IpeMaybe::Just(5))
         ));
     }
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_non_null_inner_failure_propagates() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!((dec.run)(&json_val!("nope")), IpeResult::Err(_)));
     }
 

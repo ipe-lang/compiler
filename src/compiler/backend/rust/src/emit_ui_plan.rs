@@ -769,6 +769,13 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::JsonDecMap2
         | KernelFn::JsonDecMap3
         | KernelFn::JsonDecMap4
+        | KernelFn::JsonDecMap5
+        | KernelFn::JsonDecMap6
+        | KernelFn::JsonDecMap7
+        | KernelFn::JsonDecMap8
+        | KernelFn::JsonDecKeyValuePairs
+        | KernelFn::JsonDecMaybe
+        | KernelFn::JsonDecDict
         | KernelFn::JsonDecPRequired
         | KernelFn::JsonDecPOptional
         | KernelFn::JsonDecPCustom
@@ -1493,30 +1500,6 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CacheSize
         | KernelFn::CacheStats
         | KernelFn::CacheDestroyRaw
-        | KernelFn::ConfigString
-        | KernelFn::ConfigInt
-        | KernelFn::ConfigFloat
-        | KernelFn::ConfigBool
-        | KernelFn::ConfigNullable
-        | KernelFn::ConfigField
-        | KernelFn::ConfigAt
-        | KernelFn::ConfigList
-        | KernelFn::ConfigSucceed
-        | KernelFn::ConfigFail
-        | KernelFn::ConfigMap
-        | KernelFn::ConfigAndThen
-        | KernelFn::ConfigMap2
-        | KernelFn::ConfigMap3
-        | KernelFn::ConfigMap4
-        | KernelFn::ConfigMap5
-        | KernelFn::ConfigMap6
-        | KernelFn::ConfigMap7
-        | KernelFn::ConfigMap8
-        | KernelFn::ConfigOneOf
-        | KernelFn::ConfigIndex
-        | KernelFn::ConfigKeyValuePairs
-        | KernelFn::ConfigMaybe
-        | KernelFn::ConfigDict
         | KernelFn::ConfigDecodeToml
         | KernelFn::ConfigDecodeYaml
         | KernelFn::ConfigDecodeJson
