@@ -41,6 +41,7 @@ use crate::bundle_www::{
 use crate::driver::BundleProfile;
 use crate::output_dir::OwnedDir;
 use crate::project::{BundleId, MobileDelivery, ProjectManifest, PushDelivery, ScreenOrientation};
+use crate::pwa_icon::PackIcon;
 use crate::text;
 
 use super::permissions::{self, ApiLevel, Platform, RequestGroup, RuntimeRequestGroup};
@@ -4165,7 +4166,7 @@ impl std::fmt::Display for SwiftStringLiteral {
 /// Materialise `layout` as the shell `dist/<root_name>` inside the owned `dist`.
 ///
 /// Generated files are written verbatim, bundled SPA assets are read through
-/// the held `www/` and written, and the source icon is copied into place. The
+/// the held `www/` and written, and the already-read icon is written into place. The
 /// shell is built whole in a staging directory beside `dist/<root_name>` and
 /// put there in one rename ([`OwnedDir::stage_dir`]): a fresh, deterministic
 /// tree that replaces the previous shell only once complete, so a refusal at
@@ -4190,7 +4191,7 @@ impl std::fmt::Display for SwiftStringLiteral {
 /// [`CliError::Io`] naming the exact path on any filesystem failure.
 pub fn materialise(
     layout: &ShellLayout,
-    icon: Option<&Path>,
+    icon: Option<&PackIcon>,
     dist: &OwnedDir,
 ) -> Result<PathBuf, CliError> {
     let refused = |e: BundleError| CliError::Usage(crate::text::Message::relay(&e));
@@ -4227,8 +4228,8 @@ pub fn materialise(
                 out_file.write(&copied)?;
             }
             Laid::Icon => {
-                if let Some(src) = icon {
-                    out_file.copy_from(src)?;
+                if let Some(icon) = icon {
+                    out_file.write(icon.bytes())?;
                 }
             }
         }
@@ -4244,7 +4245,7 @@ enum Laid<'layout> {
     Copy(&'layout AssetPath),
     /// A policed `index.html`, already read and proven.
     Policed(String),
-    /// The source icon, copied when given.
+    /// The source icon, written when given.
     Icon,
 }
 
@@ -4327,6 +4328,20 @@ mod tests {
     fn bundle() -> SpaBundle {
         let (_base, www) = www_with("bundle", &["boot.js", "pkg/ipe_app_bg.wasm"]);
         SpaBundle::from_www_dir(&www).expect("collect the bundle")
+    }
+
+    #[test]
+    fn an_icon_past_the_cap_is_refused() {
+        let base = scratch("icon-cap");
+        let icon = base.join("icon.png");
+        let past = usize::try_from(crate::pwa_icon::ICON_READ_CAP).expect("cap fits") + 1;
+        std::fs::write(&icon, vec![0_u8; past]).expect("icon past the cap");
+        let read = PackIcon::read(&base, &icon);
+        assert!(
+            matches!(read, Err(CliError::FileTooLarge { .. })),
+            "{read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // ── OS resolution ─────────────────────────────────────────────────────────

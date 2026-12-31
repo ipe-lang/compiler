@@ -438,6 +438,25 @@ impl HeldDir {
             .map(|(text, _)| text)
     }
 
+    /// The entry `name` opened through the held handle, proven a regular file.
+    ///
+    /// The open follows no link and never blocks on a FIFO. `Ok(None)` when
+    /// absent.
+    ///
+    /// # Errors
+    /// [`OutputRefusal::Symlink`] for a link; [`CliError::Io`] for a
+    /// non-regular entry or another failure.
+    pub fn open_regular_entry(&self, name: &OsStr) -> Result<Option<RegularFile>, CliError> {
+        let entry = self.entry(name)?;
+        let path = self.path.join(name);
+        match self.dir.open_regular(&entry) {
+            Ok(file) => Ok(Some(file)),
+            Err(OpenRefusal::Absent) => Ok(None),
+            Err(OpenRefusal::Link) => Err(OutputRefusal::Symlink(path).into()),
+            Err(refusal) => Err(refused(self.role, &path, refusal)),
+        }
+    }
+
     /// Open the subdirectory `name`, refusing a link or a non-directory.
     ///
     /// `Ok(None)` when absent.
