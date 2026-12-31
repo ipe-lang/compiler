@@ -769,7 +769,6 @@ messages! {
     /// The FFI cache holds a crate `package.ipe` does not declare.
     ffi_cache_crate_undeclared(slug, cache) = "ffi-cache-crate-undeclared";
     /// `ipe add`/`ipe remove` outside a package.
-    pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
     publish_single_path = "publish-single-path";
     /// `ipe dev watch`/`ipe dev build` given a directory with no manifest inside it.
@@ -1466,7 +1465,6 @@ messages! {
     /// An index entry moves a package's source repository.
     index_entry_source_moved(name: &crate::package_name::PackageName, version, source, expected) = "index-entry-source-moved";
     /// `ipe clean` ran outside a project root.
-    clean_no_manifest = "clean-no-manifest";
     /// `ipe diff` was given a version the package index would refuse.
     diff_invalid_version(refusal) = "diff-invalid-version";
     /// `ipe fmt` found no `.ipe` files.

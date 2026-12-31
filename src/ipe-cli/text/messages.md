@@ -216,10 +216,6 @@ ipe rust add/remove: no `package.ipe` in the current directory; Rust crates are 
 
 the FFI cache {cache} holds crate `{slug}`, which package.ipe declares in neither `rustDependencies` nor `wrapper`; declare it and run `ipe rust install`, or run `ipe rust remove {slug}`
 
-## pkg-no-manifest
-
-ipe add/remove: no `package.ipe` in the current directory (run inside an Ipê project)
-
 ## publish-single-path
 
 ipe package publish: expected a single <path> argument
@@ -1655,10 +1651,6 @@ ipe package audit-entry: `{name}` drops the published version {version}, but the
 ipe package audit-entry: `{name}` version {version} declares source `{source}`, but this package's established source is `{expected}`. A package name is bound to one source repository; a version pointing elsewhere is a name-squat and is refused.
 
 # Tooling commands
-
-## clean-no-manifest
-
-clean: no package.ipe here — run it from an Ipê project root
 
 ## diff-invalid-version
 

@@ -46,17 +46,24 @@ fn run_ipe(args: &[&str]) -> Result<(bool, String, String), Box<dyn Error>> {
     ))
 }
 
-/// Outside a project, `verify` and `test` refuse with the missing-manifest
-/// error alone, never as a failed stage.
+/// Outside a project, every command that needs one refuses with the one
+/// missing-manifest error, never as a failed stage.
 #[test]
 fn outside_a_project_no_stage_is_narrated() -> TestResult {
     let dir =
         crate::support::scratch_root().join(format!("ipe_verify_empty_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir)?;
-    for command in ["verify", "test"] {
+    for args in [
+        &["verify"] as &[&str],
+        &["test"],
+        &["clean"],
+        &["add", "example"],
+        &["remove", "example"],
+    ] {
+        let command = args.join(" ");
         let out = Command::new(support::ipe_bin())
-            .arg(command)
+            .args(args)
             .current_dir(&dir)
             .output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);

@@ -47,8 +47,9 @@ pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
 ///
 /// # Errors
 /// [`CliError::Io`] if the current directory cannot be read;
-/// [`CliError::ProjectRefused`] when there is no `package.ipe` here (with the legacy-toml hint when only a
-/// legacy `ipe.toml` is present).
+/// [`CliError::NoManifest`] when there is no `package.ipe` here;
+/// [`CliError::ProjectRefused`] with the legacy-toml hint when only a legacy
+/// `ipe.toml` is present.
 fn project_root() -> Result<PathBuf, CliError> {
     let cwd = std::env::current_dir().map_err(|e| CliError::Io {
         role: crate::PathRole::WorkingDir,
@@ -61,7 +62,7 @@ fn project_root() -> Result<PathBuf, CliError> {
     if crate::project::has_only_legacy_toml(&cwd) {
         return Err(CliError::ProjectRefused(text::msg::legacy_toml_hint()));
     }
-    Err(CliError::ProjectRefused(text::msg::pkg_no_manifest()))
+    Err(CliError::no_manifest(cwd))
 }
 
 /// Parse `ipe add`'s single argument into a package name and a version
