@@ -1571,6 +1571,40 @@ fn a_refused_home_never_widens_the_manifest_walk() {
     );
 }
 
+/// A home whose identity cannot be read, for a reason other than its absence,
+/// is unreadable, never absent.
+#[cfg(unix)] // the over-long name is a POSIX `ENAMETOOLONG`
+#[test]
+fn a_home_that_cannot_be_inspected_is_unreadable() {
+    let long = ipe_test_temp::temp_root().join("h".repeat(300));
+    assert_eq!(
+        HomeCeiling::of(Ok(&parsed_home(&long))),
+        HomeCeiling::Unreadable
+    );
+}
+
+/// A directory the walk cannot identify may be the home, so it ends the walk.
+#[cfg(unix)] // the over-long name is a POSIX `ENAMETOOLONG`
+#[test]
+fn find_manifest_stops_at_a_directory_it_cannot_identify() {
+    let (tmp, _) = manifest_walk_tree("unprobeable", "proj");
+    fs::create_dir_all(tmp.join("home")).expect("create home/");
+    let above = tmp.join("proj").join("package.ipe");
+    fs::write(&above, "module Package exposing (package)\n").expect("write package.ipe");
+    let unprobeable = tmp.join("proj").join("d".repeat(300)).join("Main.ipe");
+    let home = HomeCeiling::of(Ok(&parsed_home(&tmp.join("home"))));
+    let found = find_manifest_bounded(&unprobeable, &home, MAX_MANIFEST_WALK_DEPTH);
+    let climbed =
+        find_manifest_bounded(&unprobeable, &HomeCeiling::Absent, MAX_MANIFEST_WALK_DEPTH);
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(matches!(&home, HomeCeiling::At(_)), "{home:?}");
+    assert!(matches!(found, Ok(None)), "{found:?}");
+    assert!(
+        matches!(&climbed, Ok(Some(path)) if *path == above),
+        "{climbed:?}"
+    );
+}
+
 /// A parsed home over the absolute test path `path`.
 fn parsed_home(path: &Path) -> crate::env_dir::HomeDir {
     crate::env_dir::HomeDir::try_parse(Some(path.as_os_str().to_owned()))

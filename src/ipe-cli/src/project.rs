@@ -1620,7 +1620,7 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<ProjectManifest, CliError>
 /// Past it the walk returns a typed [`CliError::DiscoveryLimitReached`]. A legitimate
 /// Ipê source tree is never this deep; an adversarial or accidentally unbounded
 /// tree is refused rather than spinning indefinitely.
-pub const MAX_DISCOVERY_DEPTH: usize = 64;
+pub(crate) const MAX_DISCOVERY_DEPTH: usize = 64;
 
 /// The most `.ipe` modules the module-discovery walk collects.
 ///
@@ -1660,7 +1660,7 @@ pub const MAX_DISCOVERY_ENTRIES: usize = 1_000_000;
 /// device or socket.
 /// [`CliError::Io`] if a directory cannot otherwise be read.
 /// [`CliError::DiscoveryLimitReached`] on a symlink cycle, a tree deeper
-/// than [`MAX_DISCOVERY_DEPTH`], more than [`MAX_DISCOVERED_MODULES`]
+/// than `MAX_DISCOVERY_DEPTH`, more than [`MAX_DISCOVERED_MODULES`]
 /// modules or more than [`MAX_DISCOVERY_ENTRIES`] entries.
 /// [`CliError::DeviceNamedModule`] when a module path uses a device name.
 ///
