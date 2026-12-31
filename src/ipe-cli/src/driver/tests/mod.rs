@@ -2525,6 +2525,157 @@ fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Build `source` as `Main` in `dir`, linked to the runtime, against the cache
+/// under `dir`.
+#[cfg(unix)] // a cache hit needs a file identity check
+fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, CacheOutcome) {
+    let entry_path = vec!["Main".to_owned()];
+    let path = dir.join("Main.ipe");
+    let mut sources: BTreeMap<Vec<String>, (PathBuf, String)> = BTreeMap::new();
+    sources.insert(entry_path.clone(), (path.clone(), source.to_owned()));
+    let discovered = vec![project::DiscoveredModule::user(
+        path.clone(),
+        entry_path.clone(),
+    )];
+    let cache_site = crate::cache::CacheSite::Explicit(dir.join("cache"));
+    let (result, outcome) = compile_modules_observed(
+        sources,
+        discovered,
+        crate::project::CompiledDeps::none(),
+        &entry_path,
+        &emit_target(&dir.join("out")),
+        &RuntimeSource::Embedded,
+        &path,
+        &SettingsSource::Loose,
+        Some(&cache_site),
+        BuildOptions {
+            runtime_emit: RuntimeEmit::Linked,
+            ..BuildOptions::default()
+        },
+    );
+    (result.map(|_| ()), outcome)
+}
+
+/// A build linking the runtime as a dependency is served from the cache.
+#[cfg(unix)] // a cache hit needs a file identity check
+#[test]
+fn a_linked_runtime_build_hits_the_cache() {
+    const SOURCE: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\
+        main : Task Error ()\nmain =\n    Io.println \"linked\"\n";
+    let tmp = ipe_test_temp::temp_root().join(format!("ipe-cache-linked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("scratch dir");
+
+    let (first, first_outcome) = linked_cached_build(&tmp, SOURCE);
+    let (second, second_outcome) = linked_cached_build(&tmp, SOURCE);
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert!(first.is_ok(), "cold build: {:?}", first.err());
+    assert!(second.is_ok(), "warm build: {:?}", second.err());
+    assert_eq!(
+        (first_outcome, second_outcome),
+        (CacheOutcome::Miss, CacheOutcome::Hit)
+    );
+}
+
+/// A program with a warning is never stored, so every build reports it.
+#[cfg(unix)] // a cache hit needs a file identity check
+#[test]
+fn a_warned_program_is_never_cached() {
+    const SOURCE: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\
+        type Side\n    = Near\n    | Far\n\n\
+        label : Side -> String\nlabel side =\n    case side of\n        \
+        Near ->\n            \"near\"\n\n        Far ->\n            \"far\"\n\n        \
+        _ ->\n            \"other\"\n\n\
+        main : Task Error ()\nmain =\n    Io.println (label Near)\n";
+    let tmp = ipe_test_temp::temp_root().join(format!("ipe-cache-warned-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("scratch dir");
+
+    let (first, first_outcome) = linked_cached_build(&tmp, SOURCE);
+    let (second, second_outcome) = linked_cached_build(&tmp, SOURCE);
+    let stored = find_single_cache_entry(&tmp.join("cache"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert!(first.is_ok(), "cold build: {:?}", first.err());
+    assert!(second.is_ok(), "warm build: {:?}", second.err());
+    assert_eq!(
+        (first_outcome, second_outcome),
+        (CacheOutcome::Miss, CacheOutcome::Miss)
+    );
+    assert_eq!(stored, None, "a warned program is stored");
+}
+
+/// A widget hook file is read from disk after emit, so its program is never
+/// stored and an edit of the hook reaches the next build.
+#[cfg(unix)] // a cache hit needs a file identity check
+#[test]
+fn a_widget_program_is_never_cached() {
+    const SOURCE: &str = r#"module Main exposing (main)
+
+import Ipe.Ffi.Js.CustomElement as CustomElement
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+
+type alias WidgetState = { count : Int }
+
+type WidgetUp = Bumped Int
+
+counter : CustomElement WidgetState WidgetUp
+counter = CustomElement.fromFile "js/counter.js"
+
+type Msg = Noop
+
+type alias Model = { count : Int }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Noop ->
+            ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Ui.column [] [ Ui.text "widget" ]
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Noop
+        }
+"#;
+    let tmp = ipe_test_temp::temp_root().join(format!("ipe-cache-widget-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("js")).expect("scratch dir");
+    let hook = tmp.join("js").join("counter.js");
+    let body = "export default function () {}\n";
+    fs::write(&hook, body).expect("write hook");
+
+    let (first, first_outcome) = linked_cached_build(&tmp, SOURCE);
+    fs::write(&hook, format!("// edited\n{body}")).expect("edit hook");
+    let (second, second_outcome) = linked_cached_build(&tmp, SOURCE);
+    let stored = find_single_cache_entry(&tmp.join("cache"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert!(first.is_ok(), "cold build: {:?}", first.err());
+    assert!(second.is_ok(), "rebuild: {:?}", second.err());
+    assert_eq!(
+        (first_outcome, second_outcome),
+        (CacheOutcome::Miss, CacheOutcome::Miss)
+    );
+    assert_eq!(stored, None, "a widget program is stored");
+}
+
 /// A cold build into a fresh output dir whose cache sits inside it — the
 /// default `<out>/.ipe-cache/<salt>` layout — succeeds and leaves the dir
 /// ipe-owned: the cache is stored only after the emit has claimed the dir,

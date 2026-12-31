@@ -275,11 +275,14 @@ fn split_name_is_identity() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Two copies of one project, ejected through one shared build cache, each
+/// Two copies of one project, built through one shared build cache, each
 /// emit their own crate identity: the second is a cache miss, never the first
 /// copy's entry under the wrong name.
 #[test]
 fn shared_cache_keeps_identity() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return Ok(());
+    }
     let first = ipe::RootFixture::from_tree(&split_tree())?;
     let second = ipe::RootFixture::from_tree(&split_tree())?;
     let base = scratch("shared_cache_keeps_identity");
@@ -291,18 +294,21 @@ fn shared_cache_keeps_identity() -> Result<(), BoxError> {
     ];
     let mut names = Vec::new();
     for (index, fixture) in [&first, &second].into_iter().enumerate() {
-        let out = base.join(format!("eject{index}"));
+        let out = base.join(format!("build{index}"));
         run_ipe(
             &[
-                OsStr::new("release"),
-                OsStr::new("eject"),
+                OsStr::new("dev"),
+                OsStr::new("build"),
                 fixture.path().as_os_str(),
                 OsStr::new("--out"),
                 out.as_os_str(),
             ],
             &envs,
         )?;
-        names.push((package_name_line(&out)?, identity_of(fixture.path())?));
+        names.push((
+            package_name_line(&out.join("rust"))?,
+            identity_of(fixture.path())?,
+        ));
     }
     let entries = cache_entries(&cache);
     let _ = std::fs::remove_dir_all(&base);
