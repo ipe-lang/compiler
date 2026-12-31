@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 
 use ipe_diagnostics::terminal::TerminalSafe;
 pub use ipe_kernels::Capability;
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use std::str::FromStr;
 
 /// A capability-bearing standard-library path root and the [`Capability`] it
@@ -577,7 +577,7 @@ pub fn scan_source(file: &str, src: &str) -> ScanOutcome {
         };
     };
     let mut outcome = ScanOutcome::default();
-    scan_stream(&file, ts, &mut outcome);
+    scan_stream(&file, ts, false, &mut outcome);
     outcome
 }
 
@@ -595,20 +595,26 @@ pub fn scan_sources<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -
 
 /// Walk a token stream, recording capability paths, bare idents, and opacity
 /// triggers. Recurses into every delimited group (fn bodies, `impl` blocks) so
-/// a construct nowhere near the top level is still seen.
-fn scan_stream(file: &TerminalSafe, ts: TokenStream, out: &mut ScanOutcome) {
+/// a construct nowhere near the top level is still seen. `in_macro` says the
+/// tokens belong to a macro, which may rearrange them.
+fn scan_stream(file: &TerminalSafe, ts: TokenStream, in_macro: bool, out: &mut ScanOutcome) {
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     for i in 0..toks.len() {
         let Some(tok) = toks.get(i) else { continue };
         match tok {
-            TokenTree::Ident(id) => scan_ident(file, &toks, i, id, out),
+            TokenTree::Ident(id) => scan_ident(file, &toks, i, id, in_macro, out),
             // Every attribute starts at a `#` written in source: a module or
             // native library whose source is elsewhere is named by one.
             TokenTree::Punct(p) if p.as_char() == '#' => scan_attribute(file, &toks, i, p, out),
             _ => {}
         }
         if let Some(TokenTree::Group(g)) = toks.get(i) {
-            scan_stream(file, g.stream(), out);
+            scan_stream(
+                file,
+                g.stream(),
+                in_macro || holds_macro_tokens(&toks, i),
+                out,
+            );
         }
     }
 }
@@ -621,6 +627,7 @@ fn scan_ident(
     toks: &[TokenTree],
     i: usize,
     id: &proc_macro2::Ident,
+    in_macro: bool,
     out: &mut ScanOutcome,
 ) {
     // Compare on the UN-RAW spelling: a raw identifier `r#std` is the crate root
@@ -658,7 +665,8 @@ fn scan_ident(
         }
         // `include!(…)` pulls in unscanned code. The bare name is refused too:
         // a `use … as` alias or a macro can invoke it under another spelling.
-        "include" => {
+        // A method or field name can be neither, unless a macro rearranges it.
+        "include" if in_macro || !is_member_name(toks, i) => {
             out.opacities.push(Opacity::UnreadSource {
                 file: file.clone(),
                 line,
@@ -827,6 +835,27 @@ fn collect_words(toks: &[TokenTree], out: &mut Vec<String>) {
 /// Whether the token after `i` is a `:` punct (the start of a `::` path).
 fn next_is_colon(toks: &[TokenTree], i: usize) -> bool {
     matches!(toks.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+}
+
+/// Whether the token at `i` follows a lone `.`: a method or field name. The
+/// second `.` of a `..` range does not count.
+fn is_member_name(toks: &[TokenTree], i: usize) -> bool {
+    let punct = |back: usize| match i.checked_sub(back).and_then(|at| toks.get(at)) {
+        Some(TokenTree::Punct(p)) => Some(p),
+        _ => None,
+    };
+    punct(1).is_some_and(|p| p.as_char() == '.')
+        && !punct(2).is_some_and(|p| p.as_char() == '.' && p.spacing() == Spacing::Joint)
+}
+
+/// Whether the group at `i` holds a macro's tokens: `name!(…)` or
+/// `macro_rules! name {…}`.
+fn holds_macro_tokens(toks: &[TokenTree], i: usize) -> bool {
+    let at = |back: usize| i.checked_sub(back).and_then(|at| toks.get(at));
+    let bang = |back: usize| matches!(at(back), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+    let invocation = bang(1) && matches!(at(2), Some(TokenTree::Ident(_)));
+    let definition = bang(2) && matches!(at(3), Some(TokenTree::Ident(n)) if *n == "macro_rules");
+    invocation || definition
 }
 
 /// Whether the token after `i` is a `!` punct (a macro invocation).
@@ -1146,6 +1175,27 @@ mod tests {
             "r#include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));",
             "use include as inc; inc!(\"x.rs\");",
             "macro_rules! m { ($n:ident) => { $n!(\"x.rs\"); }; } m!(include);",
+        ] {
+            assert!(refused_as_unread(src, "include!"), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_method_or_field_named_include_is_admitted() {
+        let src = "fn main() { let mut b = cc::Build::new(); \
+                   if !quiet { b.include(\"vendor\"); } let d = cfg.include; }";
+        let scan = scan_source("build.rs", src);
+        assert!(scan.opacities.is_empty(), "{:?}", scan.opacities);
+    }
+
+    #[test]
+    fn include_outside_a_method_position_is_refused_on_every_target() {
+        for src in [
+            "use std::include as inc;",
+            "fn f() { cc::Build::include(&mut b, \"v\"); }",
+            "fn f() { let r = a..include; }",
+            "macro_rules! m { ($d:tt $n:ident) => { $n!(\"x.rs\"); }; } m!(.include);",
+            "macro_rules! m { ($c:ident) => { $c! $( { .include } )* }; }",
         ] {
             assert!(refused_as_unread(src, "include!"), "{src}");
         }
