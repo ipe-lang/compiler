@@ -1189,6 +1189,7 @@ pub const LIST_TUPLE_STRING_VALUE: TyShape = TyShape::Con(BuiltinTag::List, &[TU
 pub const JSON_ENC_OBJECT: TyShape = TyShape::Fun(&LIST_TUPLE_STRING_VALUE, &JSON_VALUE);
 pub const VALUE_TO_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &STRING);
 pub const JSON_ENC_ENCODE: TyShape = TyShape::Fun(&INT, &VALUE_TO_STRING);
+pub const VALUE_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &RESULT_ERR_STRING);
 
 // ── Error ADT family. ──
 pub const STRING_TO_ERROR: TyShape = TyShape::Fun(&STRING, &ERROR);

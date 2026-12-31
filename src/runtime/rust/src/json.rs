@@ -214,8 +214,22 @@ pub fn json_enc_object(pairs: Vec<(String, JsonVal)>) -> JsonVal {
 /// from a global encoder-ordering setting. Internal use only — called from
 /// `jwt.rs` and from `seal_codec::seal_encode` (which the browser `js_port`
 /// wire calls in turn for its seal-encoded messages).
-pub fn json_enc_canonical(val: &JsonVal) -> String {
+pub fn json_enc_sorted(val: &JsonVal) -> String {
     json_enc_encode(0, crate::json_val::sorted_keys(val))
+}
+
+/// `Json.Encode.canonical`: the RFC 8785 (JCS) text of `val`, or a refusal when
+/// it holds an integer beyond `2^53`. The error text never carries the value.
+pub fn json_enc_canonical_jcs(val: JsonVal) -> IpeResult<crate::error::IpeError, String> {
+    use crate::json_val::{Jcs, JcsRefusal, write_jcs};
+    match Jcs::parse(&val) {
+        Ok(jcs) => IpeResult::Ok(write_jcs(&jcs)),
+        Err(JcsRefusal::IntegerBeyondDouble) => {
+            IpeResult::Err(crate::error::IpeError::invalid_input(
+                "Json.Encode.canonical: an integer beyond 2^53 has no exact JSON number".to_owned(),
+            ))
+        }
+    }
 }
 
 // --- Decode primitives ---
@@ -2878,5 +2892,132 @@ mod index_tests {
         );
         assert_eq!(integral_i64(-0.0), Some(0));
         assert_eq!(integral_i64(-3.0), Some(-3));
+    }
+}
+
+#[cfg(test)]
+mod canonical_jcs_tests {
+    use super::*;
+
+    fn jcs(value: JsonVal) -> Option<String> {
+        match json_enc_canonical_jcs(value) {
+            IpeResult::Ok(text) => Some(text),
+            IpeResult::Err(_) => None,
+        }
+    }
+
+    /// RFC 8785 Appendix B, "Number Serialization Samples".
+    #[test]
+    fn rfc8785_appendix_b_numbers() {
+        const SAMPLES: [(u64, &str); 24] = [
+            (0x0000_0000_0000_0000, "0"),
+            (0x8000_0000_0000_0000, "0"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x8000_0000_0000_0001, "-5e-324"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+            (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+            (0x4340_0000_0000_0000, "9007199254740992"),
+            (0xc340_0000_0000_0000, "-9007199254740992"),
+            (0x4430_0000_0000_0000, "295147905179352830000"),
+            (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+            (0x44b5_2d02_c7e1_4af6, "1e+23"),
+            (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+            (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+            (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+            (0x444b_1ae4_d6e2_ef50, "1e+21"),
+            (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+            (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+            (0x41b3_de43_5555_5553, "333333333.3333332"),
+            (0x41b3_de43_5555_5554, "333333333.33333325"),
+            (0x41b3_de43_5555_5555, "333333333.3333333"),
+            (0x41b3_de43_5555_5556, "333333333.3333334"),
+            (0x41b3_de43_5555_5557, "333333333.33333343"),
+            (0xbecb_f647_612f_3696, "-0.0000033333333333333333"),
+            (0x4314_3ff3_c1cb_0959, "1424953923781206.2"),
+        ];
+        for (bits, expected) in SAMPLES {
+            let value = json_enc_float(f64::from_bits(bits));
+            assert_eq!(jcs(value).as_deref(), Some(expected), "bits {bits:#018x}");
+        }
+    }
+
+    /// RFC 8785 section 3.2.3: keys sort by UTF-16 code unit.
+    #[test]
+    fn rfc8785_key_sorting_sample() {
+        let value = json_enc_object(
+            [
+                ("\u{20ac}", "Euro Sign"),
+                ("\r", "Carriage Return"),
+                ("\u{fb33}", "Hebrew Letter Dalet With Dagesh"),
+                ("1", "One"),
+                ("\u{1f600}", "Emoji: Grinning Face"),
+                ("\u{80}", "Control"),
+                ("\u{f6}", "Latin Small Letter O With Diaeresis"),
+            ]
+            .into_iter()
+            .map(|(key, text)| (key.to_owned(), json_enc_string(text.to_owned())))
+            .collect(),
+        );
+        let expected = concat!(
+            "{\"\\r\":\"Carriage Return\",",
+            "\"1\":\"One\",",
+            "\"\u{80}\":\"Control\",",
+            "\"\u{f6}\":\"Latin Small Letter O With Diaeresis\",",
+            "\"\u{20ac}\":\"Euro Sign\",",
+            "\"\u{1f600}\":\"Emoji: Grinning Face\",",
+            "\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+        );
+        assert_eq!(jcs(value).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn canonical_escapes_only_quote_backslash_and_c0() {
+        let value = json_enc_string("\u{1}\n<>&\u{2028}\u{2029}\u{7f}\"\\".to_owned());
+        assert_eq!(
+            jcs(value).as_deref(),
+            Some("\"\\u0001\\n<>&\u{2028}\u{2029}\u{7f}\\\"\\\\\"")
+        );
+    }
+
+    #[test]
+    fn canonical_refuses_an_integer_a_double_cannot_hold() {
+        const BOUND: i64 = 1 << 53;
+        assert_eq!(
+            jcs(json_enc_int(BOUND)).as_deref(),
+            Some("9007199254740992")
+        );
+        assert_eq!(
+            jcs(json_enc_int(-BOUND)).as_deref(),
+            Some("-9007199254740992")
+        );
+        for refused in [BOUND + 1, -BOUND - 1, i64::MAX, i64::MIN] {
+            assert_eq!(jcs(json_enc_int(refused)), None, "{refused}");
+        }
+        assert_eq!(jcs(JsonVal::Number(u64::MAX.into())), None);
+        let nested = json_enc_object(vec![(
+            "a".to_owned(),
+            JsonVal::Array(vec![json_enc_int(BOUND + 1)]),
+        )]);
+        assert!(matches!(json_enc_canonical_jcs(nested), IpeResult::Err(_)));
+    }
+
+    #[test]
+    fn canonical_writes_containers_without_whitespace() {
+        let value = json_enc_object(vec![
+            ("b".to_owned(), JsonVal::Array(vec![])),
+            (
+                "a".to_owned(),
+                JsonVal::Array(vec![
+                    json_enc_null(),
+                    json_enc_bool(true),
+                    json_enc_float(1.0),
+                ]),
+            ),
+            ("".to_owned(), json_enc_object(vec![])),
+        ]);
+        assert_eq!(
+            jcs(value).as_deref(),
+            Some("{\"\":{},\"a\":[null,true,1],\"b\":[]}")
+        );
     }
 }

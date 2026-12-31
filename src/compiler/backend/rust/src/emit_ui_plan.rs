@@ -749,6 +749,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::JsonEncList
         | KernelFn::JsonEncObject
         | KernelFn::JsonEncEncode
+        | KernelFn::JsonEncCanonical
         | KernelFn::JsonDecString
         | KernelFn::JsonDecInt
         | KernelFn::JsonDecFloat

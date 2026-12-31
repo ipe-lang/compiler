@@ -3015,6 +3015,8 @@ pub enum StdlibKernel {
     JsonEncList,
     JsonEncObject,
     JsonEncEncode,
+    /// `Json.Encode.canonical : Value -> Result Error String` — RFC 8785 text.
+    JsonEncCanonical,
     // ── Json.Decode ─────────────────────────────────────────────────────────
     JsonDecString,
     JsonDecInt,
@@ -5350,6 +5352,7 @@ impl StdlibKernel {
         Self::JsonEncList,
         Self::JsonEncObject,
         Self::JsonEncEncode,
+        Self::JsonEncCanonical,
         // Json.Decode
         Self::JsonDecString,
         Self::JsonDecInt,
@@ -7198,6 +7201,7 @@ impl StdlibKernel {
                 | Self::JsonEncList
                 | Self::JsonEncObject
                 | Self::JsonEncEncode
+                | Self::JsonEncCanonical
                 | Self::JsonDecString
                 | Self::JsonDecInt
                 | Self::JsonDecFloat

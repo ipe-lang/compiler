@@ -14,8 +14,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use ipe_runtime_rust::IpeResult;
 use ipe_runtime_rust::RetainedBytes;
-use ipe_runtime_rust::json::{json_enc_canonical, json_enc_encode, json_enc_int, json_enc_object};
+use ipe_runtime_rust::json::{
+    json_enc_canonical_jcs, json_enc_encode, json_enc_int, json_enc_object, json_enc_sorted,
+};
 use ipe_runtime_rust::json_val::{
     BACKSTOP_REFUSAL, JSON_SERDE_NESTING_BACKSTOP, JsonMap, JsonVal, SERDE_CONTAINER_FLOOR,
     json_depth,
@@ -146,17 +149,24 @@ fn deep_value_pretty_display_and_encode() {
 }
 
 #[test]
-fn deep_value_canonical() {
+fn deep_value_sorted_and_canonical() {
     const DEPTH: usize = 100_000;
     on_stack(SMALL_STACK, || {
-        let canonical = json_enc_canonical(&deep_object(DEPTH));
+        let canonical = json_enc_sorted(&deep_object(DEPTH));
         let mut expected: String = (0..DEPTH)
             .rev()
             .map(|at| format!("{{\"k{}\":", at % 3))
             .collect();
         expected.push_str("null");
         expected.push_str(&"}".repeat(DEPTH));
-        assert!(canonical == expected, "canonical text differs");
+        assert!(canonical == expected, "sorted text differs");
+        assert!(
+            matches!(
+                json_enc_canonical_jcs(deep_object(DEPTH)),
+                IpeResult::Ok(jcs) if jcs == expected
+            ),
+            "RFC 8785 text differs"
+        );
     });
 }
 
@@ -915,6 +925,18 @@ const ALLOWED_SITES: &[(&str, &str, Stack, &str)] = &[
     (
         "json_val.rs",
         "write_json",
+        Stack::Worklist,
+        "writes from a heap stack of open containers",
+    ),
+    (
+        "json_val.rs",
+        "Jcs::parse",
+        Stack::Worklist,
+        "checks every number from a heap stack",
+    ),
+    (
+        "json_val.rs",
+        "write_jcs",
         Stack::Worklist,
         "writes from a heap stack of open containers",
     ),

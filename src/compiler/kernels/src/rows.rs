@@ -2746,6 +2746,21 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::JSON_ENC_ENCODE),
             ),
+            Self::JsonEncCanonical => row!(
+                d(
+                    "JsonEnc",
+                    "canonical",
+                    1,
+                    Pure,
+                    "json_enc_canonical_jcs",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::VALUE_TO_RESULT_ERR_STRING),
+            ),
             Self::JsonDecString => row!(
                 d("JsonDec", "string", 0, Pure, "json_decode_string", IpeOrder),
                 PURE,

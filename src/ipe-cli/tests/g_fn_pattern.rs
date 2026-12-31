@@ -65,6 +65,8 @@ mod golden_json_decode_nullable;
 mod golden_json_decode_object_keys;
 #[path = "g_fn_pattern/golden_json_decode_pipeline.rs"]
 mod golden_json_decode_pipeline;
+#[path = "g_fn_pattern/golden_json_enc_canonical.rs"]
+mod golden_json_enc_canonical;
 #[path = "g_fn_pattern/golden_lambdas.rs"]
 mod golden_lambdas;
 #[path = "g_fn_pattern/golden_let_destructure.rs"]

@@ -66,7 +66,7 @@ fn header_json(alg: &str) -> String {
 /// would read differently.
 fn payload_json(claims_json: &str) -> Result<String, String> {
     let value = crate::json_text::parse_str(claims_json).map_err(|e| e.render())?;
-    Ok(super::json_enc_canonical(&value))
+    Ok(super::json_enc_sorted(&value))
 }
 
 /// Why a token's claims set was refused before any claim in it was trusted.
