@@ -532,15 +532,6 @@ fn parse_prose(msg: &ParseError) -> String {
              pure code dressed as a `do`. Use `let … in` for pure bindings instead."
                 .to_string()
         }
-        ParseError::DocOnUnexported { name } => {
-            format!(
-                "This doc-string is on `{name}`, which is not exported — \
-                 it can never appear in generated documentation."
-            )
-        }
-        ParseError::MissingDocString { name } => {
-            format!("`{name}` is exported but has no doc-string.")
-        }
         ParseError::AnnotationWithoutBinding { name } => {
             format!(
                 "This `{name} : …` type annotation has no matching `{name} = …` \
@@ -864,8 +855,6 @@ fn lexical_prose(msg: &ParseError) -> String {
         | ParseError::MalformedIf(_)
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::MissingDocString { .. }
         | ParseError::AnnotationWithoutBinding { .. }
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::QualifiedCtorInPattern { .. }
@@ -2277,9 +2266,7 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         ParseError::Unexpected
         | ParseError::TooDeep
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::SourceTooLarge { .. }
-        | ParseError::MissingDocString { .. } => None,
+        | ParseError::SourceTooLarge { .. } => None,
     }
 }
 

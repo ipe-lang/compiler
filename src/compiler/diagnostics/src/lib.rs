@@ -747,9 +747,7 @@ mod tests {
     fn code_reexport_covers_all_codes() {
         // Codes an enumerated re-export list had skipped — nameable here only
         // through the crate-root glob.
-        let previously_unreachable = [
-            IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069, IPE_L0153,
-        ];
+        let previously_unreachable = [IPE_P0065, IPE_P0068, IPE_P0069, IPE_L0153];
         for code in previously_unreachable {
             assert!(
                 ALL_CODES.contains(&code),
