@@ -1014,6 +1014,57 @@ fn a12_missing_build_prerequisites_are_named_after_install() -> io::Result<()> {
     Ok(())
 }
 
+/// The release one patch below `floor`, or one minor below when its patch is
+/// zero.
+fn just_below(floor: &str) -> io::Result<String> {
+    let parts: Vec<u32> = floor.split('.').filter_map(|p| p.parse().ok()).collect();
+    let [major, minor, patch] = parts[..] else {
+        return Err(io::Error::other(format!("not a release: {floor}")));
+    };
+    match (patch.checked_sub(1), minor.checked_sub(1)) {
+        (Some(patch), _) => Ok(format!("{major}.{minor}.{patch}")),
+        (None, Some(minor)) => Ok(format!("{major}.{minor}.99")),
+        (None, None) => Err(io::Error::other(format!("nothing below {floor}"))),
+    }
+}
+
+/// A12b: a cargo one release below the pinned toolchain is reported too old,
+/// and the pinned release itself is accepted.
+#[test]
+fn a12b_cargo_below_the_pinned_toolchain_is_refused() -> io::Result<()> {
+    let floor = ipe::toolchain::PINNED_RELEASE.to_string();
+    let below = just_below(&floor)?;
+    for (label, version, want) in [
+        (
+            "below",
+            below.as_str(),
+            format!("Found cargo {below} (< required {floor})."),
+        ),
+        (
+            "floor",
+            floor.as_str(),
+            format!("Found cargo {floor} (>= {floor})."),
+        ),
+    ] {
+        let r = root(&format!("install-fetch-a12b-{label}"))?;
+        let cargo = format!("#!/bin/sh\necho 'cargo {version} (0000000 2000-01-01)'\n");
+        let run = run_host(
+            &r,
+            &Host {
+                stubs: &[("curl", CURL), ("cargo", cargo.as_str())],
+                ..Host::default()
+            },
+        )?;
+        assert_code(&run, 0, label);
+        assert!(
+            run.stderr.contains(&want),
+            "cargo {version} must report `{want}`: {}",
+            run.stderr
+        );
+    }
+    Ok(())
+}
+
 /// A13: when the rustup fetch fails after consent, the run reports that
 /// rustup failed and never that Rust is available.
 #[cfg(target_os = "linux")]

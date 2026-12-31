@@ -24,12 +24,12 @@ GNU Wget, such as the BusyBox wget on Alpine, is not used: install curl.
 
 A static build (`--static`) also needs the target's Rust standard library and a
 C compiler that targets musl; [Target
-toolchains](../reference/requirements.md#target-toolchains) lists the commands
+toolchains](https://github.com/ipe-lang/compiler/blob/main/docs/reference/requirements.md#target-toolchains) lists the commands
 for each target and host.
 
 ## 2. Rust
 
-Install Rust 1.85 or later with [rustup](https://rustup.rs), then open a new
+Install Rust 1.98.1 or later with [rustup](https://rustup.rs), then open a new
 terminal:
 
 ```sh

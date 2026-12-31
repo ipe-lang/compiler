@@ -368,7 +368,7 @@ A line with no active `onLine` subscription is ignored. Passing `onLine` as a
 
 How a render reaches the terminal (prompt vs. plain-line output, styling,
 and the documented divergences) is the `Ipe.Ui.Cli` module doc's contract —
-see [`ipe doc Ipe.Ui.Cli`](../reference/stdlib/Ui.Cli.md).
+see [`ipe doc Ipe.Ui.Cli`](https://github.com/ipe-lang/compiler/blob/main/docs/reference/stdlib/Ui.Cli.md).
 
 The scaffolded echo REPL (type text, `q` quits):
 
