@@ -14,7 +14,7 @@ use crate::output_dir::{
     EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths, ReleaseMember,
 };
 use crate::project_root::{
-    AnalysisTarget, EntrySet, FileArg, ProjectRoot, SourceDir, WholeProject,
+    AnalysisTarget, EntrySet, FileArg, ProjectRoot, RootArg, SourceDir, WholeProject,
 };
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
@@ -2263,6 +2263,20 @@ pub fn run_test(rest: &[String]) -> Result<(), CliError> {
     }
 }
 
+/// Refuse a command run outside a project before it narrates any stage, so the
+/// missing `package.ipe` is not reported as a stage's failure. A file argument
+/// is left to the stages to judge.
+///
+/// # Errors
+/// Every refusal of [`ProjectRoot::resolve`], [`CliError::NoManifest`] first.
+fn require_project(path: Option<&str>) -> Result<(), CliError> {
+    let (root, file) = RootArg::of(&working_dir()?, path.map(Path::new));
+    if file.is_none() {
+        ProjectRoot::resolve(root)?;
+    }
+    Ok(())
+}
+
 /// The settled line of a test stage that ended in `err`.
 ///
 /// Only [`CliError::TestFailed`] (the runner ran and a case failed) reads as
@@ -2333,6 +2347,7 @@ pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
 /// the non-zero exit; a clean run exits 0.
 pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
     let (path, format) = cli_args::single_positional_with_format(rest, "verify")?;
+    require_project(path)?;
 
     if format == cli_args::OutputFormat::Json {
         return run_verify_json(path);
