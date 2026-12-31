@@ -67,14 +67,20 @@ pub fn string_to_int(s: String) -> IpeMaybe<i64> {
 /// `White_Space` property), so `String.toFloat " 1.5 " == Just 1.5`, consistent
 /// with `String.toInt`.
 ///
-/// `f64::from_str` accepts only the standard decimal / scientific grammar,
-/// rejecting hex-float (`0x1p-2`) and underscore-digit-separator forms — these
-/// never round-trip from `String.fromFloat`, so they are deliberately refused.
+/// `f64::from_str` accepts the standard decimal / scientific grammar plus the
+/// non-finite words (`inf`, `infinity`, `nan`, any case) that
+/// `String.fromFloat` writes, and rejects hex-float (`0x1p-2`) and
+/// underscore-digit-separator forms. A finite number too large for `f64` would
+/// parse as infinity, so it is refused, as `string_to_int` refuses an integer
+/// that overflows.
 #[must_use]
 pub fn string_to_float(s: String) -> IpeMaybe<f64> {
-    match s.trim().parse::<f64>() {
-        Ok(v) => IpeMaybe::Just(v),
-        Err(_) => IpeMaybe::Nothing,
+    let text = s.trim();
+    match text.parse::<f64>() {
+        // A digit means a finite number was written; the non-finite words have
+        // none.
+        Ok(v) if v.is_finite() || !text.bytes().any(|b| b.is_ascii_digit()) => IpeMaybe::Just(v),
+        Ok(_) | Err(_) => IpeMaybe::Nothing,
     }
 }
 /// `String.fromBool : Bool -> String` — the one canonical `Bool` rendering.
@@ -3408,6 +3414,48 @@ mod tests {
     #[test]
     fn test_to_float_garbage() {
         assert!(matches!(string_to_float("1.2.3".into()), IpeMaybe::Nothing));
+    }
+
+    /// The accepted spellings `ipe doc String.toInt` states, and the refused
+    /// ones.
+    #[test]
+    fn test_to_int_documented_spellings() {
+        assert!(matches!(string_to_int("+7".into()), IpeMaybe::Just(7)));
+        for bad in [
+            "",
+            "-",
+            "- 7",
+            "0x1F",
+            "1_000",
+            "1.0",
+            "\u{661}",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert!(
+                matches!(string_to_int(bad.into()), IpeMaybe::Nothing),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A finite number too large for a `Float` is refused, not read as
+    /// infinity; the non-finite words `String.fromFloat` writes still read back.
+    #[test]
+    fn test_to_float_overflow_is_nothing() {
+        for bad in ["1e400", "-1e400", "0x1p-2", "1_000.0", ""] {
+            assert!(
+                matches!(string_to_float(bad.into()), IpeMaybe::Nothing),
+                "{bad:?}"
+            );
+        }
+        for word in ["+Inf", "-Inf", "infinity", "NaN"] {
+            assert!(
+                matches!(string_to_float(word.into()), IpeMaybe::Just(v) if !v.is_finite()),
+                "{word:?}"
+            );
+        }
+        assert!(matches!(string_to_float(".5".into()), IpeMaybe::Just(v) if v > 0.0));
     }
 
     // round-trip toList / fromList

@@ -1,13 +1,15 @@
-//! The documented `-->` examples of `String.casefold` and the two-string `String` predicates hold at runtime.
+//! The documented `-->` examples of `String.casefold`, the two-string `String`
+//! predicates, and the number parsers hold at runtime.
 //!
 //! Every `-->` line inside an `ipe` fence of a pinned symbol's doc must parse as
 //! one of the shapes below and agree with the runtime kernel; a line of any
 //! other shape fails the test, so an example cannot escape the check.
 
 use ipe_docs::stdlib_docs::{ExportDoc, all_module_docs};
+use ipe_runtime_rust::IpeMaybe;
 use ipe_runtime_rust::string::{
     string_casefold, string_contains_in, string_ends_with_in, string_equal_fold,
-    string_starts_with_in,
+    string_starts_with_in, string_to_float, string_to_int,
 };
 
 /// A two-string `Ipe.String` predicate whose doc examples this test pins.
@@ -238,6 +240,64 @@ fn string_doc_examples_refuse_unknown_shape() {
             expected: true
         })
     );
+}
+
+/// Whether a `toInt`/`toFloat` claim agrees with the runtime parser; `None` for
+/// a shape this test cannot check.
+fn number_claim_holds(line: &str) -> Option<bool> {
+    let (lhs, rhs) = line.split_once(" --> ")?;
+    let (name, arg) = lhs.strip_prefix("String.").unwrap_or(lhs).split_once(' ')?;
+    let input = only_literal(arg)?.to_owned();
+    let expected = if rhs == "Nothing" {
+        None
+    } else {
+        let value = rhs.strip_prefix("Just ")?;
+        Some(value.trim_start_matches('(').trim_end_matches(')'))
+    };
+    match name {
+        "toInt" => {
+            let expected = expected.map(str::parse::<i64>).transpose().ok()?;
+            Some(match string_to_int(input) {
+                IpeMaybe::Just(v) => expected == Some(v),
+                IpeMaybe::Nothing => expected.is_none(),
+            })
+        }
+        "toFloat" => {
+            let expected = expected.map(str::parse::<f64>).transpose().ok()?;
+            Some(match string_to_float(input) {
+                IpeMaybe::Just(v) => expected.map(f64::to_bits) == Some(v.to_bits()),
+                IpeMaybe::Nothing => expected.is_none(),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn number_parser_doc_examples_hold() {
+    let exports: Vec<ExportDoc> = all_module_docs()
+        .into_iter()
+        .filter(|m| m.dotted == "Ipe.String")
+        .flat_map(|m| m.exports)
+        .filter(|e| e.name == "toInt" || e.name == "toFloat")
+        .collect();
+    assert_eq!(
+        exports.len(),
+        2,
+        "Ipe.String documents toInt and toFloat once"
+    );
+    for export in &exports {
+        let lines = example_lines(export.doc.as_deref().unwrap_or_default());
+        assert!(lines.len() >= 3, "`{}` keeps its examples", export.name);
+        for line in lines {
+            assert_eq!(
+                number_claim_holds(line),
+                Some(true),
+                "`{}` doc example disagrees with the runtime or cannot be checked: {line}",
+                export.name
+            );
+        }
+    }
 }
 
 #[test]

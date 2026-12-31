@@ -240,11 +240,20 @@ equalFold = Kernel.kernel "String_equalFold"
 -- ─── Parsing ───────────────────────────────────────────────────────
 
 
-{-| `toInt s` — parse `s` as a decimal integer; `Nothing` if not valid.
+{-| `toInt s` — parse `s` as a decimal `Int`, or `Nothing`.
+
+Whitespace around the number is ignored. One leading `+` or `-` is allowed,
+then the digits `0` to `9`. Anything else is `Nothing`: empty text, a space
+inside, a `0x` prefix, a `_` separator, a decimal point, or a number outside the
+`Int` range. It never wraps.
 
 ```ipe
 toInt "42" --> Just 42
 toInt "-7" --> Just (-7)
+toInt " +7 " --> Just 7
+toInt "4 2" --> Nothing
+toInt "0x1F" --> Nothing
+toInt "9223372036854775808" --> Nothing
 toInt "abc" --> Nothing
 ```
 -}
@@ -252,11 +261,19 @@ toInt : String -> Maybe Int
 toInt = Kernel.kernel "String_toInt"
 
 
-{-| `toFloat s` — parse `s` as a floating-point number; `Nothing` if not valid.
+{-| `toFloat s` — parse `s` as a `Float`, or `Nothing`.
+
+Whitespace around the number is ignored. It reads an optional sign, decimal
+digits with an optional point and exponent (`.5`, `1e3`), and the words `inf`,
+`infinity`, and `nan` in any case, so text `fromFloat` wrote reads back. A
+number too large for a `Float` is `Nothing`; one too small reads as zero. A
+`0x` prefix or a `_` separator is `Nothing`.
 
 ```ipe
 String.toFloat "3.14" --> Just 3.14
 String.toFloat "-0.5" --> Just (-0.5)
+String.toFloat " 1e3 " --> Just 1000.0
+String.toFloat "1e400" --> Nothing
 String.toFloat "abc" --> Nothing
 ```
 -}
