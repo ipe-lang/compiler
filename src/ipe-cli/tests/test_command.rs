@@ -36,14 +36,25 @@ fn write_project(dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Run the built `ipe` binary and capture `(success, stdout, stderr)`.
+/// The built `ipe` with `cache` as its per-user cache base, `cache/ipe-home` as
+/// `IPE_HOME`, and no ambient build-directory pin, so no user or cargo config
+/// reaches the run.
+fn hermetic_ipe(cache: &Path) -> Command {
+    let mut cmd = Command::new(support::ipe_bin());
+    cmd.env("XDG_CACHE_HOME", cache)
+        .env("IPE_HOME", cache.join("ipe-home"));
+    e2e_support::target::clear_target_dir_env(&mut cmd);
+    cmd
+}
+
+/// Run the built `ipe` binary, hermetic under one cache this binary's tests
+/// share, and capture `(success, stdout, stderr)`.
 fn run_ipe(args: &[&str]) -> Result<(bool, String, String), Box<dyn Error>> {
-    let out = Command::new(support::ipe_bin()).args(args).output()?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let cache = crate::support::scratch_root().join("ipe_test_command_cache");
+    std::fs::create_dir_all(&cache)?;
+    let mut cmd = hermetic_ipe(&cache);
+    cmd.args(args);
+    run_captured(cmd)
 }
 
 /// An unexpected flag is a misuse: `ipe test` names the bad option and shows its
@@ -544,9 +555,8 @@ fn fixture_project(name: &str, tests_fixture: &str) -> Result<PathBuf, Box<dyn E
 
 /// An `ipe test` of `project` with no build-directory pin and `cache` as the per-user cache base.
 fn ipe_test_command(project: &Path, cache: &Path) -> Command {
-    let mut cmd = Command::new(support::ipe_bin());
-    cmd.arg("test").arg(project).env("XDG_CACHE_HOME", cache);
-    e2e_support::target::clear_target_dir_env(&mut cmd);
+    let mut cmd = hermetic_ipe(cache);
+    cmd.arg("test").arg(project);
     cmd
 }
 
