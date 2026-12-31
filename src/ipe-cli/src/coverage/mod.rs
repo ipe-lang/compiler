@@ -16,6 +16,7 @@ pub mod columns_runtime;
 pub mod columns_static;
 pub mod compiler_surface;
 pub mod contract;
+pub mod diagnostic_producers;
 pub mod diagnostic_surface;
 pub mod env_surface;
 pub mod error;

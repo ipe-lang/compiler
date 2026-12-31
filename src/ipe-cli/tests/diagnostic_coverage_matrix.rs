@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! The diagnostic coverage-matrix gate: the diagnostic surface enumerates every
 //! code in [`ipe_diagnostics::ALL_CODES`] and the aspect columns judge each
-//! on `has-conforming-explain-page`, `documented`, and `refusal-tested`.
+//! on `has-conforming-explain-page`, `documented`, `refusal-tested`, and
+//! `produced`.
 //!
 //! This surface mechanises the "prove the refusals" principle: every rejection
 //! path the compiler can take must have a standing test that drives it. A code
