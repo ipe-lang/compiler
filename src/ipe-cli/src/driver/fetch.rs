@@ -88,6 +88,37 @@ mod tests {
 
     use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 
+    use super::FetchingCommand;
+
+    /// How `command` is typed, and the command after it in declaration order.
+    const fn spelled(command: FetchingCommand) -> (&'static str, Option<FetchingCommand>) {
+        use FetchingCommand as C;
+        match command {
+            C::DevBuild => ("ipe dev build", Some(C::DevRun)),
+            C::DevRun => ("ipe dev run", Some(C::DevWatch)),
+            C::DevWatch => ("ipe dev watch", Some(C::ReleaseBuild)),
+            C::ReleaseBuild => ("ipe release build", Some(C::ReleaseRun)),
+            C::ReleaseRun => ("ipe release run", Some(C::Test)),
+            C::Test => ("ipe test", Some(C::TypeCheck)),
+            C::TypeCheck => ("ipe type-check", None),
+        }
+    }
+
+    /// The `ipe doc` help names every command that fetches a missing package.
+    #[test]
+    fn the_doc_help_names_every_fetching_command() {
+        let help = include_str!("../../help/doc.md");
+        let mut next = Some(FetchingCommand::DevBuild);
+        while let Some(command) = next {
+            let (spelling, after) = spelled(command);
+            assert!(
+                help.contains(&format!("`{spelling}`")),
+                "help/doc.md does not name `{spelling}`"
+            );
+            next = after;
+        }
+    }
+
     /// The only files that may call the materialiser.
     const MATERIALIZER_CALLERS: [&str; 2] = ["materialize.rs", "driver/fetch.rs"];
 
