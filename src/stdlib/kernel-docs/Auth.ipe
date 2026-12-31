@@ -1,0 +1,154 @@
+-- | Passwords, accounts, session tokens, and what a signed-in caller may do.
+--
+-- A password is a `Secret`: seal it with `Secret.fromString` where it enters the
+-- program. A password that is being set has 15 to 1024 characters and is not on
+-- the built-in list of common passwords (letter case ignored); there are no digit
+-- or symbol rules. New hashes are Argon2id, and bcrypt hashes still verify.
+--
+-- A process runs at most four current-strength password derivations at once; a
+-- further call fails at once with an `Unavailable` error instead of queueing.
+-- No error message contains the password. The Passwords guide walks through
+-- hashing, accounts and moving from bcrypt.
+module Auth exposing
+    ( hashPassword
+    , hashPasswordBcrypt
+    , verifyPassword
+    , checkPassword
+    , signToken
+    , verifyToken
+    , register
+    , login
+    , setRole
+    , subject
+    , claim
+    , hasRole
+    , memberOf
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Hash a new password with Argon2id, giving the string to store.
+--
+-- `Auth.hashPassword password` refuses a password that the policy of
+-- `checkPassword` refuses. The string names its scheme and parameters, so
+-- `verifyPassword` needs nothing else.
+hashPassword =
+    Kernel.kernel "Auth_hashPassword"
+
+
+-- | Hash a new password with bcrypt, for a system that reads only bcrypt.
+--
+-- `Auth.hashPasswordBcrypt password cost` holds `cost` within 10 to 15. It
+-- applies the policy of `checkPassword` and refuses a password over 72 bytes,
+-- which bcrypt would otherwise cut short. Prefer `hashPassword` for everything
+-- else.
+hashPasswordBcrypt =
+    Kernel.kernel "Auth_hashPasswordBcrypt"
+
+
+-- | Whether a password matches a stored Argon2id or bcrypt hash.
+--
+-- `Auth.verifyPassword password stored` gives `Ok True` or `Ok False`. A string
+-- that is not an accepted hash is an `Err`, not a mismatch: Argon2id is accepted
+-- up to 64 MiB of memory, 8 passes and 4 lanes (memory times passes at most
+-- 155648 KiB), and bcrypt up to cost 15. Checking a password over 72 bytes
+-- against a bcrypt hash is an `Err`. The policy for new passwords does not
+-- apply here.
+verifyPassword =
+    Kernel.kernel "Auth_verifyPassword"
+
+
+-- | Whether a password may be set, without hashing it.
+--
+-- `Err` says why: under 15 characters, over 1024, or on the list of common
+-- passwords. Use it to refuse a password early, as in a sign-up form.
+checkPassword =
+    Kernel.kernel "Auth_checkPassword"
+
+
+-- | Sign a set of claims into an HS256 token.
+--
+-- `Auth.signToken secret claims expirySeconds`: `secret` is at least 32 bytes,
+-- `claims` is a `Dict String String`, and `expirySeconds` is not negative. The
+-- runtime sets `exp` and `iat`. It also sets `cap`, the absolute end of the
+-- token's life (8 hours after issue unless `IPE_AUTH_MAX_LIFETIME` or
+-- `Web.authMaxLifetime` says otherwise), and a random session id `jti`. When
+-- `claims` already holds a `cap` or `jti`, as when a token is issued again, the
+-- session keeps its id and the cap never moves later. An `nbf` claim is whole
+-- Unix seconds.
+signToken =
+    Kernel.kernel "Auth_signToken"
+
+
+-- | Check a token and give back its claims.
+--
+-- `Auth.verifyToken secret token` checks the signature, `exp`, `nbf` and `cap`.
+-- A refusal is an `AuthError`, one of `Auth.Malformed`, `Auth.BadSignature`,
+-- `Auth.Expired`, `Auth.NotYetValid`, `Auth.MissingClaim`, `Auth.Revoked`,
+-- `Auth.RevocationUnavailable`, `Auth.TooManyCredentials` or
+-- `Auth.SecretTooShort`. When revocation checking is on, a revoked token and a
+-- token without `sub` or `jti` are refused too.
+verifyToken =
+    Kernel.kernel "Auth_verifyToken"
+
+
+-- | Create an account and give back its user id.
+--
+-- `Auth.register db email password` applies the policy of `checkPassword`,
+-- trims and lowercases the email, and stores an Argon2id hash in a `users`
+-- table that it creates when missing. An email that is already registered is
+-- refused. The email's shape is not checked.
+register =
+    Kernel.kernel "Auth_register"
+
+
+-- | Check an email and password and give back the user id.
+--
+-- An unknown email, a wrong password and an unusable row all give the same
+-- "invalid credentials" error. A bcrypt row that admits the password is
+-- rewritten with an Argon2id hash. An Argon2id row is admitted only at the
+-- parameters that `register` writes.
+login =
+    Kernel.kernel "Auth_login"
+
+
+-- | Store a user's role in the `users` table.
+--
+-- `Auth.setRole db userId role` does nothing when no user has that id. It does
+-- not change tokens: `hasRole` reads the token's `roles` claim, so read the
+-- stored role and put it there when you sign one.
+setRole =
+    Kernel.kernel "Auth_setRole"
+
+
+-- | The verified subject of a `Principal`: who is calling.
+--
+-- An authed server route (`Server.getAuthed`, `Server.postAuthed`) hands its
+-- handler a `Principal` only after the token checks out.
+subject =
+    Kernel.kernel "Auth_subject"
+
+
+-- | The verified value of one claim, or `Nothing` when the token has none.
+--
+-- `Auth.claim "email" principal`.
+claim =
+    Kernel.kernel "Auth_claim"
+
+
+-- | Whether the caller holds a role.
+--
+-- `Auth.hasRole "admin" principal` looks for `admin` in the space-separated
+-- `roles` claim. No claim means `False`.
+hasRole =
+    Kernel.kernel "Auth_hasRole"
+
+
+-- | Whether the caller belongs to a group.
+--
+-- `Auth.memberOf "staff" principal` looks for `staff` in the space-separated
+-- `groups` claim. No claim means `False`.
+memberOf =
+    Kernel.kernel "Auth_memberOf"
