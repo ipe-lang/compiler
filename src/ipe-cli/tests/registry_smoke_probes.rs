@@ -261,6 +261,26 @@ fn spoof_refuses_an_entry_it_cannot_target() -> TestResult {
     Ok(())
 }
 
+/// The negative leg's unreachable index is an `<owner>/<name>` slug built from
+/// variables the script sets: the script's own assignment line runs under
+/// `set -u`, as the script does.
+#[test]
+fn negative_leg_index_is_a_slug_of_set_variables() -> TestResult {
+    let script = fs::read_to_string(repo_root().join("tools/scripts/registry/publish-smoke.sh"))?;
+    let assignment = script
+        .lines()
+        .find(|line| line.starts_with("ABSENT_INDEX="))
+        .ok_or("publish-smoke.sh must assign ABSENT_INDEX")?;
+    let out = lib(
+        "set -euo pipefail\nSTAMP=20261231000000\nINDEX_REPO=ipe-lang/registry\n\
+         eval \"$1\"\nprintf '%s' \"$ABSENT_INDEX\"",
+        &[assignment],
+    )?;
+    assert!(out.status.success(), "assignment: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "ipe-smoke-absent-20261231000000/registry");
+    Ok(())
+}
+
 #[test]
 fn render_refuses_injected_name() -> TestResult {
     for name in ["a\"b", "A", "a&b", "a\\b", ""] {
