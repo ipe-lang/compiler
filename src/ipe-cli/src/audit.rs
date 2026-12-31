@@ -10,9 +10,9 @@
 //! The four Tier-1 checks (see
 //! `docs/adr/0007-build-incrementality-and-release-infra.md`), each wired to existing machinery:
 //!
-//! 1. **Provenance panic-scan** — author-supplied FFI wrapper Rust
-//!    (`*_bindings.rs` in the project's FFI cache) is scanned with the SAME token
-//!    scanner the repo's abrupt-failure hook runs ([`panic_scan`]); an authored
+//! 1. **Provenance panic-scan** — author-supplied FFI wrapper Rust (the bindings
+//!    text the build captured and emitted as `src/ffi.rs`) is scanned with the
+//!    SAME token scanner the repo's abrupt-failure hook runs ([`panic_scan`]); an authored
 //!    abrupt-failure construct there is a user error the package is rejected for,
 //!    because that Rust compiles unsandboxed into the shipped artifact. Our
 //!    EMITTED Rust is NOT the author's concern (plan §1a routes emitted-Rust hits
@@ -22,8 +22,8 @@
 //!    author gate scans ONLY author Rust, keeping the provenance boundary exact
 //!    by construction.
 //! 2. **Capability consistency** — the inferred capability set (the call-graph
-//!    union that backs `ipe capabilities`) must EQUAL the manifest's declared
-//!    `[capabilities]`. A used-but-undeclared capability is a hidden effect; a
+//!    union that backs `ipe capabilities`) must EQUAL the `declares` list of the
+//!    manifest's `capabilities` record. A used-but-undeclared capability is a hidden effect; a
 //!    declared-but-unused one is an over-broad, misleading claim. Either rejects.
 //! 3. **Enforced semver** — `ipe diff` / [`crate::diff::check_semver_bump`]
 //!    between this version's public API and the previous published STABLE
@@ -1446,8 +1446,6 @@ fn capability_consistency(
     manifest: &ProjectManifest,
     inferred: &BTreeSet<Capability>,
 ) -> Result<(), CliError> {
-    use std::fmt::Write as _;
-
     let declared: BTreeSet<Capability> = manifest.capabilities.clone();
 
     if declared == *inferred {
@@ -1469,11 +1467,21 @@ fn capability_consistency(
         return Ok(());
     }
 
+    Err(reject(
+        Check::Capability,
+        capability_mismatch(&declared, inferred),
+    ))
+}
+
+/// Why `declared` is not the `inferred` set, and the `declares` list that fixes it.
+fn capability_mismatch(declared: &BTreeSet<Capability>, inferred: &BTreeSet<Capability>) -> String {
+    use std::fmt::Write as _;
+
     let mut message = String::from(
-        "the declared `[capabilities]` set does not match the package's inferred effects \
-         — the declared set must be exactly the truth the user consents to.",
+        "the `declares` list of `capabilities` in package.ipe does not match the package's \
+         inferred effects — it must be exactly the set the user consents to.",
     );
-    let missing: Vec<&'static str> = inferred.difference(&declared).map(|c| c.as_str()).collect();
+    let missing: Vec<&'static str> = inferred.difference(declared).map(|c| c.as_str()).collect();
     let extra: Vec<&'static str> = declared.difference(inferred).map(|c| c.as_str()).collect();
     if !missing.is_empty() {
         let _ = write!(
@@ -1489,7 +1497,20 @@ fn capability_consistency(
             extra.join(", ")
         );
     }
-    Err(reject(Check::Capability, message))
+    let spelled: Vec<String> = inferred
+        .iter()
+        .map(|c| crate::package_manifest::capability_ctor_expr(c.as_str()))
+        .collect();
+    let list = if spelled.is_empty() {
+        "[]".to_owned()
+    } else {
+        format!("[ {} ]", spelled.join(", "))
+    };
+    let _ = write!(
+        message,
+        "\n  fix: write `declares = {list}` in the `capabilities` record of package.ipe."
+    );
+    message
 }
 
 /// Infer the capability set of exactly the assembled `sources` and reconcile it with `manifest`.
@@ -4345,6 +4366,19 @@ mod tests {
             "a tree changed after capture is refused: {:?}",
             changed.as_ref().ok()
         );
+    }
+
+    /// A mismatch speaks `package.ipe` and names the list that fixes it.
+    #[test]
+    fn a_capability_mismatch_names_the_manifest_list_that_fixes_it() {
+        let message = capability_mismatch(
+            &BTreeSet::from([Capability::Filesystem]),
+            &BTreeSet::from([Capability::NativeFfi]),
+        );
+        assert!(message.contains("declares = [ NativeFfi ]"), "{message}");
+        assert!(!message.contains("[capabilities]"), "{message}");
+        let none = capability_mismatch(&BTreeSet::from([Capability::Clock]), &BTreeSet::new());
+        assert!(none.contains("declares = []"), "{none}");
     }
 
     /// An entry recording other capabilities than the audited set is refused.
