@@ -1,11 +1,15 @@
 # Installing on Linux, macOS and FreeBSD
 
 `ipe` compiles your project to Rust, so a build needs a Rust toolchain and the
-C toolchain Rust links through, besides `ipe` itself. The installer needs only a
-downloader and a SHA-256 tool; it names anything else your host lacks, with the
-command that installs it. For Windows, see [Installing on Windows](windows.md).
+C toolchain Rust links through, besides `ipe` itself. For Windows, see
+[Installing on Windows](windows.md).
 
 ## 1. Prerequisites
+
+<!-- region:prerequisites -->
+- curl or GNU Wget, and a SHA-256 tool (`sha256sum`, `shasum`, `sha256` or `openssl`) — to install;
+- Rust 1.98.1 or later and a C toolchain — to build. The installer names any you lack, with the command that installs it.
+<!-- endregion -->
 
 | Host | Downloader | C toolchain |
 |------|------------|-------------|
@@ -17,10 +21,9 @@ command that installs it. For Windows, see [Installing on Windows](windows.md).
 | macOS | ships with curl | `xcode-select --install` |
 | FreeBSD | ships with `fetch`; `sudo pkg install curl` for `ipe upgrade` | ships with `cc` |
 
-The installer downloads with curl, or with GNU Wget when curl is absent, or
-with `fetch` on FreeBSD. It verifies the download with `sha256sum`, `shasum`,
-`sha256` or `openssl`, one of which every host above ships. A wget that is not
-GNU Wget, such as the BusyBox wget on Alpine, is not used: install curl.
+FreeBSD can also download with its own `fetch`. Every host above ships one of
+the SHA-256 tools. A wget that is not GNU Wget, such as the BusyBox wget on
+Alpine, is not used: install curl.
 
 A static build (`--static`) also needs the target's Rust standard library and a
 C compiler that targets musl; [Target
@@ -41,6 +44,7 @@ script, it never installs Rust; it prints the command above instead.
 
 ## 3. `ipe`
 
+<!-- region:install -->
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ipe-lang/compiler/main/install.sh -o ipe-install.sh && sh ipe-install.sh
 ```
@@ -50,6 +54,7 @@ Or, with GNU Wget:
 ```sh
 wget -qO ipe-install.sh https://raw.githubusercontent.com/ipe-lang/compiler/main/install.sh && sh ipe-install.sh
 ```
+<!-- endregion -->
 
 The script is saved whole before it runs, so a cut-off download runs nothing.
 It installs `ipe` into `~/.local/bin` (set `IPE_INSTALL_DIR` to choose another
@@ -68,13 +73,8 @@ its install command.
 
 ## 4. First run
 
-```sh
-ipe init counter
-cd counter
-ipe dev run
-```
-
-`ipe dev run` serves the app at <http://localhost:8000>.
+[Getting started](getting-started.md#quickstart) scaffolds a first project and
+serves it at <http://localhost:8000>.
 
 ## Troubleshooting
 

@@ -13,6 +13,7 @@ The code below is Ipê source, not shell. Every program has one `main`; the
 **head of `main`** pins the shape — the compiler reads it, never a config field.
 `ipe init` offers these shapes:
 
+<!-- region:shapes -->
 | Shape | Entry | `view` renders | Scaffold |
 |-------|-------|----------------|----------|
 | **Web** *(default)* | `Web.tea` | Browser DOM (`Element`) — served SSR+SSE, or a `client` wasm client | `ipe init app web` |
@@ -21,10 +22,27 @@ The code below is Ipê source, not shell. Every program has one `main`; the
 | **Worker** | `Worker.tea` | *nothing* — a view-less TEA loop | `ipe init app worker` |
 | **Server** | bare `main : Task Error ()` running `Server.listen` | *nothing* — an HTTP server | `ipe init app server` |
 | **Script** | bare `main : Task Error ()` | *nothing* — a plain effect | `ipe init app script` |
+<!-- endregion -->
 
 **Server** scaffolds a convenience template, not a distinct compiler shape: the
 generated project is a **Script** program whose starter `main` runs
 `Server.listen`, so it compiles and runs exactly as a Script.
+
+A `Server` can host many endpoints and mount a full `Web` app on one port:
+
+```ipe ipe:skip fragment of a server program; health and the app's TEA functions are the app's
+main =
+    Server.listen 8080
+        [ Server.get "/api/health" health
+        , Server.mountApp "/app"
+            (Web.embed
+                -- the same fields as `Web.tea`, written inline
+                { init = init, update = update, view = view
+                , subscriptions = subscriptions, routes = [], notFound = Home
+                }
+            )
+        ]
+```
 
 Web / Tui / Cli / Worker follow [The Elm Architecture](https://guide.elm-lang.org/architecture/):
 `init` · `update` · `subscriptions`, plus a `view` for the three that render —
