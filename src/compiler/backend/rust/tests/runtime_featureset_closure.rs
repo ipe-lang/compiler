@@ -358,12 +358,6 @@ fn referenced_runtime_modules(emitted: &str) -> BTreeSet<String> {
 
 // ── liveness: every declared feature and optional dependency is used ────────
 
-/// Optional dependencies no runtime code names, on purpose.
-///
-/// `tinyvec` is declared only to force its `std` feature on through Cargo's
-/// feature unification (a transitive dependency of `url`).
-const FEATURE_UNIFICATION_PINS: &[&str] = &["tinyvec"];
-
 /// Whether `text` balances its opening and closing brackets and braces.
 fn balanced(text: &str) -> bool {
     text.matches(['{', '[']).count() == text.matches(['}', ']']).count()
@@ -1491,8 +1485,6 @@ fn a_ci_feature_list_is_read_in_both_spellings() {
 }
 
 /// Every optional runtime dependency is named by runtime code.
-///
-/// The declared feature-unification pins are the only exemption.
 #[test]
 fn no_optional_runtime_dependency_is_unused() {
     let (cargo_toml, code) = runtime_manifest_and_code();
@@ -1500,10 +1492,7 @@ fn no_optional_runtime_dependency_is_unused() {
         optional_deps(&cargo_toml).contains("chrono"),
         "precondition: the optional dependency scan sees `chrono`"
     );
-    let unused: Vec<String> = unused_optional_deps(&cargo_toml, &code)
-        .into_iter()
-        .filter(|dep| !FEATURE_UNIFICATION_PINS.contains(&dep.as_str()))
-        .collect();
+    let unused = unused_optional_deps(&cargo_toml, &code);
     assert!(
         unused.is_empty(),
         "optional runtime dependencies no runtime code names: {unused:?}"

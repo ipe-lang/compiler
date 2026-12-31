@@ -3072,7 +3072,6 @@ dependencies = [
  "subtle",
  "syn 3.0.9",
  "tao",
- "tinyvec",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
