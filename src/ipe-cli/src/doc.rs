@@ -129,7 +129,7 @@ use crate::cli_args::OutputFormat;
 use crate::doc_bundle::{
     BundleError, BundleSource, DocBundle, DocEntry, DocKind, DocsOverlay, is_qualified,
 };
-use crate::doc_index::{DocIndex, Resolved as MemberHit, Row};
+use crate::doc_index::{DocIndex, Resolved as MemberHit, Row, module_suffixes};
 use crate::doc_pick::Pick;
 use crate::doc_search::{Closeness, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked};
 use crate::doc_signature::{ShownSignature, WrittenSignatures};
@@ -3876,8 +3876,35 @@ pub(crate) fn resolve_module_query(
         StdlibModuleLookup::Miss => match resolve_member(module_name, scope)? {
             MemberResolution::Found(owner, member) => ModuleQuery::Member(owner, member),
             MemberResolution::Ambiguous(candidates) => ModuleQuery::Ambiguous(candidates),
-            MemberResolution::Miss => ModuleQuery::Miss,
+            MemberResolution::Miss => resolve_module_alias(module_name)?,
         },
+    })
+}
+
+/// Resolve a partial module path past its short name (`Input` for
+/// `Ipe.Ui.Input`), by [`module_suffixes`].
+///
+/// Consulted only past every exact reading: a full or short module name, a
+/// member, and a type or constructor of the same spelling each keep the term.
+/// A path more than one module ends with opens none and lists them all.
+///
+/// # Errors
+/// [`CliError`] when the member index or the matched module cannot be built.
+fn resolve_module_alias(term: &str) -> Result<ModuleQuery, CliError> {
+    let aliased: Vec<String> = stdlib_module_names()
+        .into_iter()
+        .filter(|dotted| module_suffixes(dotted).any(|suffix| suffix == term))
+        .collect();
+    if aliased.is_empty() || build_doc_index()?.0.resolve(term).is_some() {
+        return Ok(ModuleQuery::Miss);
+    }
+    let [dotted] = aliased.as_slice() else {
+        return Ok(ModuleQuery::Ambiguous(aliased));
+    };
+    Ok(match query_single_stdlib_module(dotted)? {
+        StdlibModuleLookup::Found(module) => ModuleQuery::Module(module),
+        StdlibModuleLookup::Ambiguous(candidates) => ModuleQuery::Ambiguous(candidates),
+        StdlibModuleLookup::Miss => ModuleQuery::Miss,
     })
 }
 
