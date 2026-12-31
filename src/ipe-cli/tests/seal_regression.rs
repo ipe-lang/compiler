@@ -473,6 +473,37 @@ fn single_use_destructure_param_moves_without_clone() {
     assert_accepted("single_use_destructure_param_run", src, "HI\n");
 }
 
+/// A field read that leaves the field in place borrows its record and clones
+/// the field alone, through a nested record too: neither the whole record nor
+/// an intermediate one is cloned to reach it.
+#[test]
+fn field_read_borrows_its_record_instead_of_cloning_it() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        type alias Inner =\n\
+        \x20   { name : String }\n\
+        type alias Outer =\n\
+        \x20   { inner : Inner, tag : String }\n\
+        describe : Outer -> String\n\
+        describe outer =\n\
+        \x20   outer.inner.name ++ outer.tag\n\
+        render : Outer -> String\n\
+        render outer =\n\
+        \x20   describe outer ++ outer.inner.name ++ describe outer\n\
+        main = Io.println (render { inner = { name = \"a\" }, tag = \"b\" })\n";
+    let emitted = emit_main_rs("field_read_borrows_record", src);
+    assert!(
+        emitted.contains("(&outer).inner"),
+        "a field read of a reused record must borrow it. Emitted:\n{emitted}"
+    );
+    assert!(
+        !emitted.contains("clone()).inner") && !emitted.contains(".inner.clone()"),
+        "a field read cloned the record or the intermediate record to reach the \
+         field. Emitted:\n{emitted}"
+    );
+    assert_accepted("field_read_borrows_record_run", src, "abaab\n");
+}
+
 // ===========================================================================
 // Signature wildcard `any` — a parameter wildcard lowers to a generic bounded
 // by exactly its solved obligations, or to the one ground type the body pinned
