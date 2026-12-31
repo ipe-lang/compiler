@@ -78,8 +78,10 @@ main =
 
 ## Idiom: no functions in record fields
 
-A record field may not hold a function value (IPE-L0107). This is a design
-decision, not a limitation to work around. The reason: if behaviour can differ
+A record may hold a function only while it stays local to the code that builds
+it; returning it, storing it elsewhere or passing it through a generic function
+is refused at build time (IPE-L0107). A `Model` therefore never holds one. The
+reason: if behaviour can differ
 because a function stored in a field differs, you need to track which function
 is there — and that tracking is exactly what a union type does, more safely:
 
