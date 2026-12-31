@@ -1697,6 +1697,9 @@ pub fn compile_and_finalize_native_build(
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
+    if !quiet {
+        announce_first_build(&artifacts, &target_dir, crate_dir);
+    }
     build.run()?;
 
     // Copy the just-built binary into a stable per-project location. With the
@@ -1714,6 +1717,23 @@ pub fn compile_and_finalize_native_build(
         manifest,
     )?;
     Ok(artifact)
+}
+
+/// Say a build is a slow first one, when no dependency is compiled in
+/// `artifacts` yet.
+fn announce_first_build(
+    artifacts: &Path,
+    target_dir: &crate::target_dir::LinkableTargetDir,
+    crate_dir: &EmittedCrate,
+) {
+    let reuse = target_dir.is_dev_cache() && crate_dir.links_shared_runtime();
+    if let Some(notice) = crate::cargo_step::first_build_notice(artifacts, reuse) {
+        crate::screen::chatter(
+            crate::screen::Stream::Stderr,
+            crate::screen::Tone::Text,
+            notice,
+        );
+    }
 }
 
 /// Copy the freshly built native debug binary out of the (possibly shared)
@@ -3942,6 +3962,9 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
+    if !args.quiet {
+        announce_first_build(&artifacts, &target_dir, &crate_dir);
+    }
     build.run()?;
 
     // --- Step 3: exec the emitted binary, forwarding args and exit code ---

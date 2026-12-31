@@ -2770,6 +2770,7 @@ pub fn write_emitted_project(
     Ok(EmittedCrate {
         dir: crate_dir,
         floor,
+        shared_runtime: matches!(placement, ipe_backend_rust::RuntimeDepPlacement::Shared(_)),
     })
 }
 
@@ -2783,6 +2784,7 @@ pub fn write_emitted_project(
 pub struct EmittedCrate {
     dir: OwnedDir,
     floor: crate::run_sandbox::EmitFloor,
+    shared_runtime: bool,
 }
 
 impl EmittedCrate {
@@ -2802,6 +2804,12 @@ impl EmittedCrate {
     #[must_use]
     pub const fn floor(&self) -> crate::run_sandbox::EmitFloor {
         self.floor
+    }
+
+    /// Whether the crate links a runtime crate other builds share.
+    #[must_use]
+    pub const fn links_shared_runtime(&self) -> bool {
+        self.shared_runtime
     }
 
     /// Give up the floor witness, keeping only the claimed directory.
@@ -3050,6 +3058,18 @@ pub(crate) fn written_placement(
     dep.map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
         dep.placement.clone()
     })
+}
+
+/// Whether the emit whose settings carried `dep` links a runtime crate other
+/// builds share.
+pub(crate) const fn links_shared_runtime(dep: Option<&ipe_backend_rust::RuntimeDep>) -> bool {
+    matches!(
+        dep,
+        Some(ipe_backend_rust::RuntimeDep {
+            placement: ipe_backend_rust::RuntimeDepPlacement::Shared(_),
+            ..
+        })
+    )
 }
 
 /// Where the runtime crate of a linked emit lives, the user's `IPE_HOME` read

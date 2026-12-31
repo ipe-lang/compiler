@@ -1839,31 +1839,6 @@ fn run_inner(
                         }
                         pending_surface =
                             Some(ChildSurface::of(shape, emitted_binds_http(&emitted)));
-                        // Design doc "First-run vs warm-run UX": the cold
-                        // (first) build pays the full dependency-compile
-                        // cost and can take minutes; every subsequent
-                        // rebuild is warm (seconds). Distinguishing them
-                        // here means "watch is slow" is never misattributed
-                        // to the salsa layer, which already ran in
-                        // milliseconds by the time this line prints.
-                        if !opts.quiet {
-                            if generation == 1 {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(
-                                        "[ipe dev watch] building (first run — compiling \
-                                         dependencies, this is the slow one)…",
-                                    ),
-                                    WatchRole::Info,
-                                );
-                            } else {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(
-                                        "[ipe dev watch] change detected — rebuilding…",
-                                    ),
-                                    WatchRole::Info,
-                                );
-                            }
-                        }
                         // A cargo rebuild is a multi-second silent window — tell
                         // the running app to raise its "Recompiling app" banner so
                         // the browser is never left guessing. Only meaningful when
@@ -1904,6 +1879,25 @@ fn run_inner(
                         let Some(target_dir) = session_target.as_ref() else {
                             continue;
                         };
+                        // A build with no compiled dependency takes minutes,
+                        // and says so: "watch is slow" is then never read as
+                        // the type check, which has already finished.
+                        if !opts.quiet {
+                            let notice = crate::cargo_step::first_build_notice(
+                                &crate::cargo_step::WatchBuild::artifact_dir_in(target_dir.path()),
+                                target_dir.is_dev_cache()
+                                    && crate::driver::links_shared_runtime(cycle_dep.as_ref()),
+                            );
+                            let line = match notice {
+                                Some(notice) => format!("[ipe dev watch] building ({notice})…"),
+                                None if generation == 1 => "[ipe dev watch] building…".to_owned(),
+                                None => "[ipe dev watch] change detected — rebuilding…".to_owned(),
+                            };
+                            emit_watch_line(
+                                &crate::style::TerminalSafe::sanitize(&line),
+                                WatchRole::Info,
+                            );
+                        }
                         match spawn_cargo_build(
                             &opts.cargo_path,
                             marked,
@@ -3618,13 +3612,9 @@ pub(crate) enum BuildAccel {
 /// the directory is the session's resolved [`LinkableTargetDir`], the one the
 /// build itself is handed.
 fn dir_has_dep_rlib(target_dir: &Path) -> bool {
-    let deps = crate::cargo_step::WatchBuild::artifact_dir_in(target_dir).join("deps");
-    let Ok(entries) = std::fs::read_dir(&deps) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+    crate::cargo_step::holds_compiled_deps(&crate::cargo_step::WatchBuild::artifact_dir_in(
+        target_dir,
+    ))
 }
 
 /// Locate an `sccache` executable on `PATH`, if the machine has one. sccache is
@@ -3774,7 +3764,9 @@ fn spawn_cargo_build(
                 report(CargoOutcome::Killed);
                 return;
             }
-            request.lock()
+            request.lock(crate::cargo_step::Verbosity::of_quiet(
+                quiet || surface::output_is_held(),
+            ))
         };
         let build = match proven {
             Ok(locked) => locked,

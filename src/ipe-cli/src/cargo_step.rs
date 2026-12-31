@@ -35,6 +35,7 @@ use std::ffi::OsStr;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -85,10 +86,27 @@ const LIVE_LINE_CAP: usize = crate::driver::RELAY_CHUNK_CAP;
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the live line cap leaves the kept stream's bound [ledger #boundary]
 const _: () = assert!(LIVE_LINE_CAP > 0 && LIVE_LINE_CAP <= ARTIFACT_STREAM_CAP);
 
-/// The relabels a plain-mode build stage prints at most: one at each power of
-/// two crates built, until this many. With the opening and the closing line a
-/// plain build log carries at most this plus two progress lines.
+/// The crate-count relabels a plain-mode build stage prints at most: one at
+/// each power of two crates built, until this many. A plain build log carries
+/// at most this many, one line per [`PLAIN_HEARTBEAT`], and the opening and
+/// closing lines.
 const PLAIN_PROGRESS_LINES: u32 = 9;
+
+/// The longest a running step stays silent in a plain log: its label is
+/// printed again, with the elapsed time, this often.
+const PLAIN_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// How often a running step's clock wakes.
+const CLOCK_TICK: Duration = Duration::from_millis(250);
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the clock would spin without waiting or the heartbeat would never advance [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(!CLOCK_TICK.is_zero() && !PLAIN_HEARTBEAT.is_zero());
+
+/// The label of the dependency-resolve stage.
+const RESOLVING: &str = "resolving the emitted crate's dependencies…";
+
+/// The label of the dependency-download stage.
+const FETCHING: &str = "fetching dependencies…";
 
 /// The characters of a crate name a progress label shows.
 const CRATE_NAME_SHOWN: usize = 64;
@@ -590,6 +608,9 @@ impl CargoBuild<'_> {
             }
             LockPolicy::Committed(source) => committed_lock_agrees(source)?,
         };
+        if self.output.verbosity() == Verbosity::Progress {
+            fetch_dependencies(&cmd, LOCK_FETCH_LIMITS);
+        }
         let program = PathBuf::from(cmd.get_program());
         let cmd = locked.replay(cmd);
         let (stderr, mode) = stage_stream();
@@ -755,7 +776,9 @@ pub struct WatchRequest {
 
 impl WatchRequest {
     /// Prove the rebuild's lock exactly as a one-shot build does
-    /// ([`establish_lock`]), once the crate directory and the toolchain floor hold.
+    /// ([`establish_lock`]), once the crate directory and the toolchain floor
+    /// hold; a [`Verbosity::Progress`] proof shows its stages and downloads the
+    /// locked dependencies.
     ///
     /// It blocks, and may reach the registry once, so the watch runs it on the
     /// rebuild's waiter thread, never on its event loop.
@@ -763,10 +786,13 @@ impl WatchRequest {
     /// # Errors
     /// [`CliError::OutputRefused`] when the crate directory was replaced; the
     /// refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
-    pub fn lock(self) -> Result<LockedWatchBuild, CliError> {
+    pub fn lock(self, verbosity: Verbosity) -> Result<LockedWatchBuild, CliError> {
         self.krate.verify()?;
         crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&self.build)?)?;
-        let locked = establish_lock(&self.build, &self.krate, Verbosity::Quiet)?;
+        let locked = establish_lock(&self.build, &self.krate, verbosity)?;
+        if verbosity == Verbosity::Progress {
+            fetch_dependencies(&self.build, LOCK_FETCH_LIMITS);
+        }
         Ok(LockedWatchBuild {
             build: locked.replay(self.build),
         })
@@ -997,20 +1023,188 @@ fn establish_lock(
     crate_dir: &OwnedDir,
     verbosity: Verbosity,
 ) -> Result<Locked, CliError> {
-    let stage = (verbosity == Verbosity::Progress).then(|| {
-        crate::progress::Stage::start(
-            std::io::stderr(),
-            "resolving the emitted crate's dependencies…",
-        )
+    if verbosity == Verbosity::Quiet {
+        return derive_lock(build, crate_dir);
+    }
+    let stderr = std::io::stderr();
+    let mode = Mode::for_stream(&stderr);
+    let mut stage = Stage::with_mode(stderr, mode, RESOLVING);
+    let locked = timed(&mut stage, mode, RESOLVING, || {
+        derive_lock(build, crate_dir)
     });
-    let locked = derive_lock(build, crate_dir);
-    if let Some(stage) = stage {
-        match &locked {
-            Ok(locked) => stage.success(locked.settled()),
-            Err(_) => stage.failure(crate::screen::Fault::User, "dependency resolution failed"),
-        }
+    match &locked {
+        Ok(locked) => stage.success(locked.settled()),
+        Err(_) => stage.failure(crate::screen::Fault::User, "dependency resolution failed"),
     }
     locked
+}
+
+/// Download the crates the proven lock names before the build, under a stage of
+/// their own, so a slow download does not read as a slow compile.
+///
+/// A failed download is not the build's outcome: cargo fetches what is still
+/// missing while it builds, and reports its own failure.
+fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
+    let Some(dir) = build.get_current_dir() else {
+        return;
+    };
+    let mut fetch = Command::new(build.get_program());
+    fetch
+        .args(["fetch", "--locked", "--quiet", "--target"])
+        .arg(build_target(build))
+        .current_dir(dir);
+    forward_build_env(build, &mut fetch);
+    let stderr = std::io::stderr();
+    let mode = Mode::for_stream(&stderr);
+    let mut stage = Stage::with_mode(stderr, mode, FETCHING);
+    let fetched = timed(&mut stage, mode, FETCHING, || {
+        run_local(fetch, ceiling, LocalSource::LockFetch)
+    });
+    if fetched.is_ok_and(|captured| captured.status.success()) {
+        stage.success("dependencies ready");
+    } else {
+        stage.failure(
+            crate::screen::Fault::User,
+            "dependency download failed; the build retries it",
+        );
+    }
+}
+
+/// The triple `build` names with `--target`, else cargo's name for the host.
+fn build_target(build: &Command) -> &OsStr {
+    let mut args = build.get_args();
+    while let Some(arg) = args.next() {
+        if arg == "--target"
+            && let Some(triple) = args.next()
+        {
+            return triple;
+        }
+    }
+    OsStr::new("host-tuple")
+}
+
+/// Run `work` under `stage`, printing `label` again with the elapsed time at
+/// each [`Beat`].
+fn timed<T>(
+    stage: &mut Stage<std::io::Stderr>,
+    mode: Mode,
+    label: &str,
+    work: impl FnOnce() -> T,
+) -> T {
+    let mut beat = Beat::new(mode);
+    with_clock(
+        move |elapsed| {
+            if beat.due(elapsed) {
+                stage.relabel(format!("{label} {}", elapsed_text(elapsed)));
+            }
+        },
+        work,
+    )
+}
+
+/// Run `work` on this thread while `tick` is called, every [`CLOCK_TICK`], with
+/// the time since `work` started.
+///
+/// A clock thread the OS refuses leaves `work` running with no tick.
+fn with_clock<T>(mut tick: impl FnMut(Duration) + Send, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let _clock = std::thread::Builder::new().spawn_scoped(scope, move || {
+            while matches!(
+                stopped.recv_timeout(CLOCK_TICK),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                tick(started.elapsed());
+            }
+        });
+        let out = work();
+        drop(stop);
+        out
+    })
+}
+
+/// When a running step's label is printed again.
+struct Beat {
+    mode: Mode,
+    /// The whole seconds a terminal label shows.
+    shown_secs: u64,
+    /// The elapsed time of the next plain line.
+    next_plain: Duration,
+}
+
+impl Beat {
+    /// The beat of a step drawn in `mode`, not yet printed again.
+    const fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            shown_secs: 0,
+            next_plain: PLAIN_HEARTBEAT,
+        }
+    }
+
+    /// Whether the label is printed again at `elapsed`: on a terminal at each
+    /// new whole second, in a plain log once per [`PLAIN_HEARTBEAT`], and in
+    /// neither past [`CARGO_BUILD_WALL`].
+    fn due(&mut self, elapsed: Duration) -> bool {
+        if elapsed > CARGO_BUILD_WALL.limit().get() {
+            return false;
+        }
+        match self.mode {
+            Mode::Terminal => {
+                let secs = elapsed.as_secs();
+                let new = secs != self.shown_secs;
+                self.shown_secs = secs;
+                new
+            }
+            Mode::Plain => {
+                if elapsed < self.next_plain {
+                    return false;
+                }
+                while self.next_plain <= elapsed {
+                    self.next_plain = self.next_plain.saturating_add(PLAIN_HEARTBEAT);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// `elapsed` in whole seconds, as `45s` or `1m 05s`.
+fn elapsed_text(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Whether `artifact_dir` holds a compiled dependency (`deps/*.rlib`).
+#[must_use]
+pub fn holds_compiled_deps(artifact_dir: &Path) -> bool {
+    std::fs::read_dir(artifact_dir.join("deps")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rlib"))
+    })
+}
+
+/// What a build into `artifact_dir` says before it starts when no dependency is
+/// compiled there yet; `None` once one is.
+///
+/// `later_builds_reuse` adds that later builds reuse them, so it is true only
+/// when the build directory and the runtime are both shared between builds.
+#[must_use]
+pub fn first_build_notice(artifact_dir: &Path, later_builds_reuse: bool) -> Option<&'static str> {
+    if holds_compiled_deps(artifact_dir) {
+        return None;
+    }
+    Some(if later_builds_reuse {
+        "first build here: compiling its dependencies, so this one is slow; later builds reuse them"
+    } else {
+        "first build here: compiling its dependencies, so this one is slow"
+    })
 }
 
 /// The verdict of [`establish_lock`], without its stage.
@@ -1561,7 +1755,7 @@ impl CargoPipes {
                     .map(|pipe| relay_stderr(pipe, STDERR_KEEP_CAP, live))
                     .unwrap_or_default()
             });
-            let waited = wait();
+            let waited = with_clock(|elapsed| lock(live).tick(elapsed), wait);
             Drained {
                 waited,
                 stdout: joined(stdout, "stdout"),
@@ -1838,8 +2032,14 @@ struct BuildStage<W: Write + Send + 'static> {
     what: &'static str,
     /// The `compiler-artifact` records counted so far.
     built: u32,
-    /// The relabels a plain stage has printed.
+    /// The crate-count relabels a plain stage has printed.
     plain_lines: u32,
+    /// The last crate cargo finished, clipped to [`CRATE_NAME_SHOWN`].
+    last: Option<String>,
+    /// When the stage started.
+    started: Instant,
+    /// When the clock prints the label again.
+    beat: Beat,
 }
 
 impl<W: Write + Send + 'static> BuildStage<W> {
@@ -1851,7 +2051,26 @@ impl<W: Write + Send + 'static> BuildStage<W> {
             what,
             built: 0,
             plain_lines: 0,
+            last: None,
+            started: Instant::now(),
+            beat: Beat::new(mode),
         }
+    }
+
+    /// The running label at `elapsed`: what is built, how many crates cargo
+    /// finished and the last of them, and the time spent.
+    fn label(&self, elapsed: Duration) -> String {
+        let what = self.what;
+        let time = elapsed_text(elapsed);
+        self.last.as_ref().map_or_else(
+            || format!("compiling {what}… {time}"),
+            |last| {
+                format!(
+                    "compiling {what} ({} built, last: {last}) {time}",
+                    self.built
+                )
+            },
+        )
     }
 }
 
@@ -1871,7 +2090,7 @@ impl<W: Write + Send + 'static> Live<W> {
         Self::Watch(show.then(|| BuildStage::start(writer, mode, what)))
     }
 
-    /// Count one crate cargo built, named `crate_name`.
+    /// Count one crate cargo finished building, named `crate_name`.
     ///
     /// A terminal stage redraws at every crate. A plain stage prints at each
     /// power of two only, at most [`PLAIN_PROGRESS_LINES`] times, so a log
@@ -1881,6 +2100,7 @@ impl<W: Write + Send + 'static> Live<W> {
             return;
         };
         build.built = build.built.saturating_add(1);
+        build.last = Some(crate_name.chars().take(CRATE_NAME_SHOWN).collect());
         let shown = match build.mode {
             Mode::Terminal => true,
             Mode::Plain => {
@@ -1893,10 +2113,19 @@ impl<W: Write + Send + 'static> Live<W> {
         if build.mode == Mode::Plain {
             build.plain_lines = build.plain_lines.saturating_add(1);
         }
-        let name: String = crate_name.chars().take(CRATE_NAME_SHOWN).collect();
-        build
-            .stage
-            .relabel(format!("compiling {name} ({})", crates_built(build.built)));
+        let label = build.label(build.started.elapsed());
+        build.stage.relabel(label);
+    }
+
+    /// Print the stage's label again with `elapsed`, when its beat is due.
+    fn tick(&mut self, elapsed: Duration) {
+        let (Self::Progress(build) | Self::Watch(Some(build))) = self else {
+            return;
+        };
+        if build.beat.due(elapsed) {
+            let label = build.label(elapsed);
+            build.stage.relabel(label);
+        }
     }
 
     /// Show `raw`, a diagnostic or a stderr chunk of cargo's, as a sanitised block.
@@ -1914,22 +2143,27 @@ impl<W: Write + Send + 'static> Live<W> {
         }
     }
 
-    /// Settle the stage: a success naming the crates built, or saying nothing
-    /// needed building, or a failure tinted by `outcome`'s blame.
+    /// Settle the stage with its duration: a success naming the crates built,
+    /// or saying nothing needed building, or a failure tinted by `outcome`'s
+    /// blame.
     fn finish(self, outcome: Result<(), crate::screen::Fault>) {
         if let Self::Progress(build) | Self::Watch(Some(build)) = self {
+            let took = elapsed_text(build.started.elapsed());
             match outcome {
                 Ok(()) if build.built == 0 => {
-                    build.stage.success(format!("{} is up to date", build.what));
+                    build
+                        .stage
+                        .success(format!("{} is up to date ({took})", build.what));
                 }
                 Ok(()) => build.stage.success(format!(
-                    "compiled {} ({})",
+                    "compiled {} ({}) in {took}",
                     build.what,
                     crates_built(build.built)
                 )),
-                Err(fault) => build
-                    .stage
-                    .failure(fault, format!("compiling {} failed", build.what)),
+                Err(fault) => build.stage.failure(
+                    fault,
+                    format!("compiling {} failed after {took}", build.what),
+                ),
             }
         }
     }
@@ -2363,6 +2597,9 @@ mod tests {
             what: "the app",
             built: 0,
             plain_lines: 0,
+            last: None,
+            started: std::time::Instant::now(),
+            beat: super::Beat::new(mode),
         })
     }
 
@@ -2466,6 +2703,7 @@ mod tests {
                 let live = progress_live(&buf, mode);
                 feed_stdout(HOSTILE.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
                 assert_eq!(counted(&live), 1, "{mode:?}");
+                super::lock(&live).tick(super::PLAIN_HEARTBEAT);
                 live.into_inner().expect("unpoisoned").finish(Ok(()));
             }
             let out = buf.text();
@@ -2601,11 +2839,83 @@ mod tests {
         let out = buf.text();
         let shown = "n".repeat(super::CRATE_NAME_SHOWN);
         assert!(
-            out.contains(&format!("compiling {shown} (1 crate built)")),
+            out.contains(&format!("compiling the app (1 built, last: {shown})")),
             "{out}"
         );
         assert!(!out.contains(&format!("{shown}n")), "{out}");
         assert!(out.contains("compiling the app failed"), "{out}");
+    }
+
+    /// A `compiler-artifact` record arrives after its crate finished, so no
+    /// line says that crate is compiling.
+    #[test]
+    fn a_finished_crate_is_named_as_done_never_as_compiling() {
+        let buf = Capture::default();
+        {
+            let live = progress_live(&buf, Mode::Plain);
+            let record = concat!(
+                r#"{"reason":"compiler-artifact","target":{"name":"serde"}}"#,
+                "\n"
+            );
+            feed_stdout(record.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
+            super::lock(&live).tick(super::PLAIN_HEARTBEAT);
+            live.into_inner().expect("unpoisoned").finish(Ok(()));
+        }
+        let out = buf.text();
+        assert!(!out.contains("compiling serde"), "{out}");
+        assert!(out.contains("(1 built, last: serde)"), "{out}");
+        assert!(out.contains("(1 built, last: serde) 30s"), "{out}");
+    }
+
+    /// A silent plain stage prints one line per heartbeat, and none once the
+    /// build's wall has passed.
+    #[test]
+    fn a_plain_stage_prints_one_line_per_heartbeat_and_none_past_the_wall() {
+        let buf = Capture::default();
+        let mut live = timed_live(&buf, Mode::Plain, FROZEN);
+        let opened = buf.text().lines().count();
+        let beat = super::PLAIN_HEARTBEAT;
+        let second = std::time::Duration::from_secs(1);
+        live.tick(beat - second);
+        assert_eq!(buf.text().lines().count(), opened, "{}", buf.text());
+        live.tick(beat);
+        live.tick(beat + second);
+        assert_eq!(buf.text().lines().count(), opened + 1, "{}", buf.text());
+        live.tick(beat * 3);
+        assert_eq!(buf.text().lines().count(), opened + 2, "{}", buf.text());
+        live.tick(super::CARGO_BUILD_WALL.limit().get() + beat);
+        assert_eq!(buf.text().lines().count(), opened + 2, "{}", buf.text());
+        assert!(
+            buf.text().contains("compiling the app… 1m 30s"),
+            "{}",
+            buf.text()
+        );
+    }
+
+    #[test]
+    fn an_elapsed_time_reads_in_seconds_then_minutes() {
+        let text = |secs| super::elapsed_text(std::time::Duration::from_secs(secs));
+        assert_eq!(text(0), "0s");
+        assert_eq!(text(59), "59s");
+        assert_eq!(text(65), "1m 05s");
+        assert_eq!(text(600), "10m 00s");
+    }
+
+    /// The first-build line shows only while no dependency is compiled, and
+    /// promises reuse only when asked to.
+    #[test]
+    fn a_first_build_says_so_until_a_dependency_is_compiled() {
+        let scratch = crate::scratch::ScratchDir::new("ipe-first-build").expect("scratch");
+        let dir = scratch.path().join("debug");
+        let shared = super::first_build_notice(&dir, true).expect("a cold directory");
+        let private = super::first_build_notice(&dir, false).expect("a cold directory");
+        assert!(shared.contains("later builds reuse them"), "{shared}");
+        assert!(!private.contains("later builds reuse"), "{private}");
+        std::fs::create_dir_all(dir.join("deps")).expect("deps");
+        std::fs::write(dir.join("deps").join("libx.d"), "").expect("dep-info");
+        assert!(super::first_build_notice(&dir, true).is_some());
+        std::fs::write(dir.join("deps").join("libx.rlib"), "").expect("rlib");
+        assert_eq!(super::first_build_notice(&dir, true), None);
     }
 
     #[test]
@@ -2960,6 +3270,65 @@ mod tests {
                 .collect()
         }
 
+        /// A failed download is not the build's outcome: the build still runs
+        /// and reports its own failure.
+        #[test]
+        fn a_failed_dependency_download_still_runs_the_build() {
+            let base = scratch("fetch-fails");
+            let cargo = stub(
+                &base,
+                r#"case "$1" in fetch) exit 1 ;; build) exit 101 ;; esac"#,
+            );
+            let crate_dir = emitted_crate(&base, true);
+            let built = CargoBuild {
+                cargo: &cargo,
+                krate: CargoCrate::Emitted(&crate_dir),
+                posture: BuildPosture::Dev,
+                target: CargoTarget::Host,
+                target_dir: &TARGET,
+                output: CargoOutput::JsonStream(Verbosity::Progress),
+                what: "the stub build",
+                runtime: None,
+            }
+            .run();
+            let ran = subcommands(&base);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(built.is_err(), "the failed build is reported: {built:?}");
+            assert!(
+                ran.ends_with(&["fetch".to_owned(), "build".to_owned()]),
+                "the download precedes the build, which runs anyway: {ran:?}"
+            );
+        }
+
+        /// A quiet watch lock proof downloads nothing and draws no stage; a
+        /// shown one downloads what its lock names.
+        #[test]
+        fn only_a_shown_watch_lock_proof_downloads_dependencies() {
+            for (verbosity, downloads) in [(Verbosity::Quiet, false), (Verbosity::Progress, true)] {
+                let base = scratch("watch-fetch");
+                let cargo = stub(&base, "true");
+                let crate_dir = emitted_crate(&base, true);
+                let accel = crate::watch::BuildAccel::MachineDefault;
+                let locked = WatchBuild {
+                    cargo: cargo.path(),
+                    krate: crate::DevMarkedCrate::assume(&crate_dir),
+                    target_dir: &TARGET,
+                    accel: &accel,
+                }
+                .request()
+                .lock(verbosity);
+                let ran = invocations(&base);
+                let _ = std::fs::remove_dir_all(&base);
+                assert!(locked.is_ok(), "{verbosity:?}: {:?}", locked.err());
+                assert_eq!(
+                    ran.iter()
+                        .any(|call| call.starts_with("fetch --locked --quiet --target ")),
+                    downloads,
+                    "{verbosity:?}: {ran:?}"
+                );
+            }
+        }
+
         /// The probe's exact command line, as the stub logs it.
         const PROBE: &str = "update --workspace --locked --offline";
 
@@ -3272,7 +3641,7 @@ mod tests {
                 accel: &accel,
             }
             .request()
-            .lock()
+            .lock(Verbosity::Quiet)
             .expect("prove the watch build's lock");
             let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
             let drained = pipes.drain_watched(
@@ -3334,7 +3703,7 @@ mod tests {
                 accel: &accel,
             }
             .request()
-            .lock();
+            .lock(Verbosity::Quiet);
             assert!(
                 matches!(
                     &locked,
@@ -3582,7 +3951,7 @@ mod tests {
                 accel: &accel,
             }
             .request()
-            .lock()
+            .lock(Verbosity::Quiet)
             .expect("prove the watch build's lock");
             let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
             let drained = pipes.drain_watched(
@@ -3726,7 +4095,7 @@ mod tests {
                 accel: &accel,
             }
             .request()
-            .lock();
+            .lock(Verbosity::Quiet);
             assert!(
                 matches!(&locked, Err(CliError::ToolchainBelowFloor(refusal)) if refused_configured(refusal)),
                 "{locked:?}"
