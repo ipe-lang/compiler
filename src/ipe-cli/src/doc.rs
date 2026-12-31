@@ -4761,19 +4761,29 @@ fn link_fate(page_key: &str, href: &str, anchors: &SiteAnchors<'_>) -> LinkFate 
 }
 
 /// The generated page a Markdown source link means: `x.md` is the page
-/// `x.html`, and a bare key is the curated entry of that name.
+/// `x.html`, a `docs/<dir>/x.md` source is the page of that directory's kind,
+/// and a bare key is the curated entry of that name.
 fn curated_page_href(page_key: &str, path: &str, anchors: &SiteAnchors<'_>) -> Option<String> {
-    use crate::doc_bundle::DocKind;
+    use crate::doc_bundle::{DocKind, OVERLAY_KINDS};
+    let up = if page_key.contains('/') { "../" } else { "" };
     if let Some(stem) = path.strip_suffix(".md") {
         let page_href = format!("{stem}.html");
+        let target = resolve_site_href(page_key, &page_href);
+        if anchors.contains_key(target.as_str()) {
+            return Some(page_href);
+        }
+        // A curated source lives in `docs/<dir>/` and is served under its
+        // kind's prefix.
+        let (dir, file) = target.split_once('/')?;
+        let (_, kind) = OVERLAY_KINDS.iter().find(|(name, _)| *name == dir)?;
+        let page = format!("{}/{file}", kind.prefix());
         return anchors
-            .contains_key(resolve_site_href(page_key, &page_href).as_str())
-            .then_some(page_href);
+            .contains_key(page.as_str())
+            .then(|| format!("{up}{page}"));
     }
     if path.contains(['/', '.']) {
         return None;
     }
-    let up = if page_key.contains('/') { "../" } else { "" };
     [
         DocKind::Guide,
         DocKind::Topic,
@@ -12620,12 +12630,39 @@ serve app
         );
     }
 
+    /// Every link on a curated page reaches a generated page or an absolute URL.
+    #[test]
+    fn no_curated_page_has_a_dead_link() {
+        use crate::doc_bundle::OVERLAY_KINDS;
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let site = render_site_for_serve(&docs, &bundle);
+
+        let mut dead = Vec::new();
+        for (dir, kind) in OVERLAY_KINDS {
+            assert!(
+                bundle.entries_for_kind(kind).next().is_some(),
+                "docs/{dir} has pages"
+            );
+            for entry in bundle.entries_for_kind(kind) {
+                let key = entry_page_key(kind, &entry.key).expect("a curated page");
+                let html = site.get(&key).expect("the page is generated");
+                for rest in html.split("<span class=\"dead-link\">").skip(1) {
+                    let text = rest.split("</span>").next().unwrap_or(rest);
+                    dead.push(format!("{key}: {text}"));
+                }
+            }
+        }
+        assert!(dead.is_empty(), "dead links:\n{}", dead.join("\n"));
+    }
+
     #[test]
     fn a_link_the_site_cannot_honour_is_rewritten_or_dropped() {
         let site: BTreeMap<String, String> = [
             ("guide/a.html", "<h2 id=\"top\">Top</h2>"),
             ("guide/b.html", "<h2 id=\"here\">Here</h2>"),
             ("topic/effects.html", ""),
+            ("idiom/do.html", ""),
         ]
         .into_iter()
         .map(|(key, html)| (key.to_owned(), html.to_owned()))
@@ -12642,6 +12679,17 @@ serve app
             fate("effects"),
             LinkFate::Rewrite("../topic/effects.html".to_owned())
         );
+        // A link written against the source tree reaches the served page.
+        assert_eq!(
+            fate("../idioms/do.md"),
+            LinkFate::Rewrite("../idiom/do.html".to_owned())
+        );
+        assert_eq!(
+            fate("../topics/effects.md"),
+            LinkFate::Rewrite("../topic/effects.html".to_owned())
+        );
+        assert_eq!(fate("../idioms/nothing.md"), LinkFate::MissingPage);
+        assert_eq!(fate("../examples/do.md"), LinkFate::MissingPage);
         assert_eq!(fate("#gone"), LinkFate::MissingAnchor { page_href: None });
         assert_eq!(
             fate("b.md#gone"),
