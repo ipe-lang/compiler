@@ -36,7 +36,7 @@
 //! install runs a fixed `argv`; a package-manager command (which needs
 //! elevation the command deliberately does not take) is shown, never run.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::io::Write as _;
@@ -1305,37 +1305,164 @@ fn linker_edit(flag_name: &'static str) -> ConfigEdit {
     }
 }
 
-/// `sccache` present → offer to set `build.rustc-wrapper` in the user Cargo
-/// config so repeated builds reuse cached compilations.
-// A `match` reads clearer than a `map_or_else` over two full `Check` literals.
-#[allow(clippy::option_if_let_else)]
+/// `sccache` present and nothing wrapping `rustc` yet → offer to set
+/// `build.rustc-wrapper` in the user Cargo config so repeated builds reuse
+/// cached compilations. A wrapper already named, or turned off, is left as is.
 fn check_cache() -> Check {
-    match which_on_path("sccache") {
-        Some(path) => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Ok,
-            detail: format!("sccache found at {}", path.display()),
-            suggestion: Some("set it as the rustc wrapper to cache compilations".to_owned()),
-            fix: Some(Fix::ConfigEdit(ConfigEdit {
-                target: ConfigTarget::Cargo,
-                key: vec!["build", "rustc-wrapper"],
-                value: ConfigValue::Str("sccache".to_owned()),
-                rationale: "cache Rust compilations across builds with sccache",
-            })),
-        },
-        None => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Warn,
-            detail: "sccache not found — compilations are not cached across builds".to_owned(),
-            suggestion: Some(installer_hint(
+    cache_check(which_on_path("sccache").as_deref(), &rustc_wrapper())
+}
+
+/// What cargo's user settings already run `rustc` through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustcWrapper {
+    /// No variable or user config key names one.
+    Unset,
+    /// `source` names `program`; an empty `program` turns wrapping off.
+    Set {
+        program: OsString,
+        source: WrapperSource,
+    },
+    /// The user config is there but could not be read, is not TOML, or holds no
+    /// string at the key.
+    Unreadable,
+}
+
+/// Where a [`RustcWrapper::Set`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperSource {
+    RustcWrapperVar,
+    CargoBuildVar,
+    Config,
+}
+
+impl WrapperSource {
+    const fn phrase(self) -> &'static str {
+        match self {
+            Self::RustcWrapperVar => "RUSTC_WRAPPER",
+            Self::CargoBuildVar => "CARGO_BUILD_RUSTC_WRAPPER",
+            Self::Config => "the Cargo user config",
+        }
+    }
+}
+
+/// The wrapper cargo would use, in its precedence: `RUSTC_WRAPPER`, then
+/// `CARGO_BUILD_RUSTC_WRAPPER`, then the user config.
+fn rustc_wrapper() -> RustcWrapper {
+    let variables = [
+        (
+            ipe_env::registry::RUSTC_WRAPPER,
+            WrapperSource::RustcWrapperVar,
+        ),
+        (
+            ipe_env::registry::CARGO_BUILD_RUSTC_WRAPPER,
+            WrapperSource::CargoBuildVar,
+        ),
+    ];
+    for (key, source) in variables {
+        if let Some(program) = key.var_os() {
+            return RustcWrapper::Set { program, source };
+        }
+    }
+    let Ok(config) = cargo_config_path() else {
+        return RustcWrapper::Unreadable;
+    };
+    // Cargo reads an extensionless `config` in preference to `config.toml`.
+    match config_wrapper(&config.with_file_name("config")) {
+        RustcWrapper::Unset => config_wrapper(&config),
+        found => found,
+    }
+}
+
+/// The wrapper the config file at `path` names; an absent file names none.
+fn config_wrapper(path: &Path) -> RustcWrapper {
+    match crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    ) {
+        Ok(text) => wrapper_in_config(&text),
+        Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            RustcWrapper::Unset
+        }
+        Err(_) => RustcWrapper::Unreadable,
+    }
+}
+
+/// The wrapper the Cargo config `text` names at `build.rustc-wrapper`.
+fn wrapper_in_config(text: &str) -> RustcWrapper {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return RustcWrapper::Unreadable;
+    };
+    let Some(item) = doc
+        .get("build")
+        .and_then(|build| build.get("rustc-wrapper"))
+    else {
+        return RustcWrapper::Unset;
+    };
+    item.as_str()
+        .map_or(RustcWrapper::Unreadable, |program| RustcWrapper::Set {
+            program: program.into(),
+            source: WrapperSource::Config,
+        })
+}
+
+/// The cache row for the `sccache` found on `PATH` (if any) and the wrapper
+/// already in force. Only an [`Unset`](RustcWrapper::Unset) wrapper is offered
+/// a fix.
+fn cache_check(sccache: Option<&Path>, wrapper: &RustcWrapper) -> Check {
+    let row = |status, detail: String, suggestion, fix| Check {
+        group: Group::Cache,
+        id: "sccache",
+        status,
+        detail,
+        suggestion,
+        fix,
+    };
+    if let RustcWrapper::Set { program, source } = wrapper {
+        let named = Path::new(program);
+        let by = source.phrase();
+        if program.is_empty() {
+            if sccache.is_some() {
+                let detail = format!("rustc wrapping is turned off by {by} — left as is");
+                return row(Status::Ok, detail, None, None);
+            }
+        } else if named.file_stem() != Some(OsStr::new("sccache")) {
+            let detail = format!("another rustc wrapper is set by {by} — left as is");
+            return row(Status::Ok, detail, None, None);
+        } else if sccache.is_some() || (named.is_absolute() && is_executable_file(named)) {
+            let detail = format!("sccache is the rustc wrapper, set by {by}");
+            return row(Status::Ok, detail, None, None);
+        }
+    }
+    let Some(path) = sccache else {
+        return row(
+            Status::Warn,
+            "sccache not found — compilations are not cached across builds".to_owned(),
+            Some(installer_hint(
                 "sccache",
                 "a compilation cache that speeds repeated builds",
             )),
-            fix: None,
-        },
+            None,
+        );
+    };
+    let found = format!("sccache found at {}", path.display());
+    if *wrapper != RustcWrapper::Unset {
+        let detail = format!(
+            "{found} — the Cargo user config could not be read, so the rustc wrapper was not checked"
+        );
+        return row(Status::Warn, detail, None, None);
     }
+    row(
+        Status::Ok,
+        found,
+        Some("set it as the rustc wrapper to cache compilations".to_owned()),
+        Some(Fix::ConfigEdit(ConfigEdit {
+            target: ConfigTarget::Cargo,
+            key: vec!["build", "rustc-wrapper"],
+            value: ConfigValue::Str("sccache".to_owned()),
+            rationale: "cache Rust compilations across builds with sccache",
+        })),
+    )
 }
 
 /// Whether the ipe-managed shared build target is configured, and — when it is
@@ -2898,6 +3025,61 @@ mod tests {
             assert!(
                 elems.iter().any(|e| e.contains("-fuse-ld=mold")),
                 "rustflags array must contain -fuse-ld=mold, got: {elems:?}"
+            );
+        }
+    }
+
+    /// A wrapper already in force, or one that could not be read, is never
+    /// offered a replacement.
+    #[test]
+    fn cache_check_offers_the_wrapper_fix_only_when_none_is_set() {
+        let sccache = Path::new("/opt/tools/sccache");
+        let set = |program: &str, source| RustcWrapper::Set {
+            program: program.into(),
+            source,
+        };
+        let offered = cache_check(Some(sccache), &RustcWrapper::Unset);
+        assert!(offered.fix.is_some(), "an unset wrapper is offered sccache");
+        for wrapper in [
+            set("sccache", WrapperSource::Config),
+            set("/opt/tools/sccache", WrapperSource::RustcWrapperVar),
+            set("ccache", WrapperSource::Config),
+            set("/usr/local/bin/my-wrapper", WrapperSource::CargoBuildVar),
+            set("", WrapperSource::RustcWrapperVar),
+            RustcWrapper::Unreadable,
+        ] {
+            let found = cache_check(Some(sccache), &wrapper);
+            assert!(found.fix.is_none(), "{wrapper:?} must not be replaced");
+            let missing = cache_check(None, &wrapper);
+            assert!(missing.fix.is_none(), "{wrapper:?} with no sccache on PATH");
+        }
+    }
+
+    #[test]
+    fn wrapper_in_config_reads_the_key_or_refuses() {
+        assert_eq!(wrapper_in_config(""), RustcWrapper::Unset);
+        assert_eq!(
+            wrapper_in_config("[build]\njobs = 2\n"),
+            RustcWrapper::Unset
+        );
+        for text in [
+            "[build]\nrustc-wrapper = \"ccache\"\n",
+            "build = { rustc-wrapper = \"ccache\" }\n",
+        ] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Set {
+                    program: "ccache".into(),
+                    source: WrapperSource::Config,
+                },
+                "{text:?}"
+            );
+        }
+        for text in ["[build\n", "[build]\nrustc-wrapper = 3\n"] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Unreadable,
+                "{text:?}"
             );
         }
     }
