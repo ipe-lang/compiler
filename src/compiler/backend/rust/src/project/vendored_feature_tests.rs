@@ -9,8 +9,8 @@
 //! refuses any feature name the BASE vendored manifest leaves undeclared. The
 //! augmenters never declare a name, only promote or upgrade one the base
 //! declares inert, so the base table is the declared set of every augmenter
-//! combination. Custom cfg names (`ipe_asan`) are held to the manifest's
-//! `check-cfg` list, itself held equal to the runtime build script's. The
+//! combination. Custom cfg names (`ipe_asan`) are held to the runtime build
+//! script, vendored as the emit's `build.rs`; no manifest declares one. The
 //! emitted `main.rs` text tests only features every native app manifest
 //! declares. The converse holds too: every feature an app manifest declares is
 //! read by some compiled gate, so none is selected for nothing.
@@ -788,10 +788,6 @@ fn base_manifest_declares_gates_inert() {
         );
     }
     assert_eq!(default_features(CARGO_TOML), ["json"]);
-    assert!(
-        check_cfg_names(CARGO_TOML).contains("ipe_asan"),
-        "templates/Cargo.toml must declare the `ipe_asan` check-cfg"
-    );
     let jwt = jwt_cargo_toml(CARGO_TOML).expect("jwt manifest must build");
     assert!(
         !default_features(&jwt).contains(&"server".to_owned()),
@@ -956,8 +952,8 @@ fn undeclared_custom_cfgs(
         .collect()
 }
 
-/// Every custom cfg name a vendored source tests is in the vendored manifests'
-/// `check-cfg` list, and that list is the runtime build script's.
+/// Every custom cfg name a vendored source tests is one the runtime build script
+/// declares, and no vendored manifest declares a second one beside it.
 #[test]
 fn vendored_custom_cfgs_are_declared() {
     let from_build = runtime_build_check_cfg_names();
@@ -977,11 +973,11 @@ fn vendored_custom_cfgs_are_declared() {
     {
         assert_eq!(
             check_cfg_names(&manifest),
-            from_build,
-            "{name}: the check-cfg list must equal the runtime build script's"
+            BTreeSet::new(),
+            "{name}: the vendored `build.rs` is the one custom-cfg declarer"
         );
     }
-    let declared = check_cfg_names(CARGO_TOML);
+    let declared = from_build;
     let root = runtime_src();
     let mut drift = Vec::new();
     let mut custom = 0usize;
@@ -1017,9 +1013,8 @@ fn vendored_custom_cfgs_are_declared() {
     );
     assert!(
         drift.is_empty(),
-        "vendored sources test cfg names the vendored manifests never declare; add \
-         each to the runtime build script's check-cfg and to the vendored \
-         manifests' `[lints.rust]` check-cfg list:\n{}",
+        "vendored sources test cfg names the vendored build script never declares; \
+         add each to the runtime build script's check-cfg:\n{}",
         drift.join("\n")
     );
 }
@@ -1061,7 +1056,7 @@ fn custom_cfg_scan_reads_predicates() {
     let none = undeclared_custom_cfgs(&cfg_names(src), &BTreeSet::new());
     assert!(
         none.iter().any(|(_, n)| n == "ipe_asan"),
-        "a manifest without the check-cfg leaves `ipe_asan` undeclared"
+        "an empty declaration leaves `ipe_asan` undeclared"
     );
 }
 
@@ -1979,8 +1974,7 @@ fn wasm_vendored_on_set_is_the_runtime_wasm_closure() {
 #[test]
 fn wasm_vendored_render_refuses_an_undeclared_projection() {
     const WHERE: &str = "ipe_backend_rust::project::wasm_vendored_cargo_toml";
-    const CHECK_CFG_ANCHOR: &str =
-        r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+    const CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn" }"#;
     let wasm: RuntimeFeatureSet = std::iter::once(RuntimeFeature::WasmClient).collect();
     let refused = |result: &DResult<String>| matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == WHERE);
     let rendered = wasm_vendored_cargo_toml(WASM_CARGO_TOML, CARGO_TOML, &wasm);

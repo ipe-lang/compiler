@@ -224,13 +224,55 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Insert [`RUNTIME_CLIPPY_TOML`] at the project root of a vendored-runtime emit.
+/// The runtime crate's own build script, vendored as the emitted `build.rs`.
+///
+/// It declares and sets the custom cfgs the vendored runtime reads, so it is
+/// their one declarer in a vendored emit.
+const RUNTIME_BUILD_RS: &str = include_str!("../../../../../src/runtime/rust/build.rs");
+
+/// The runtime crate-root attributes that read a cfg its build script sets.
+///
+/// An inner attribute takes effect only at a crate root, which the vendored
+/// `ipe_runtime/mod.rs` is not, so the app's `src/main.rs` carries them.
+const RUNTIME_CRATE_ROOT_ATTRS: &[&str] = &["#![cfg_attr(ipe_asan, feature(sanitize))]"];
+
+/// Carry the runtime crate's root-level facts into a vendored-runtime emit.
+///
+/// [`RUNTIME_CLIPPY_TOML`] and [`RUNTIME_BUILD_RS`] go at the project root, and
+/// [`RUNTIME_CRATE_ROOT_ATTRS`] after the inner attributes of `src/main.rs`.
 ///
 /// # Errors
 ///
-/// Propagates a [`Diagnostic`] from building the fixed relative path.
-fn insert_vendored_runtime_clippy_config(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
+/// [`Diagnostic::CompilerBug`] when `files` holds no `src/main.rs` with an inner
+/// attribute to follow; otherwise a [`Diagnostic`] from building a fixed path.
+fn insert_vendored_runtime_root_files(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
     files.insert(RelPath::new("clippy.toml")?, RUNTIME_CLIPPY_TOML.to_owned());
+    files.insert(RelPath::new("build.rs")?, RUNTIME_BUILD_RS.to_owned());
+    let bug = |detail: &str| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::project::insert_vendored_runtime_root_files",
+        detail: detail.to_owned(),
+    };
+    let main = files
+        .get_mut("src/main.rs")
+        .ok_or_else(|| bug("no src/main.rs in the assembled file set"))?;
+    let mut end = 0_usize;
+    let mut after_attrs = None;
+    for line in main.split_inclusive('\n') {
+        end = end.saturating_add(line.len());
+        let text = line.trim();
+        if text.starts_with("#![") {
+            after_attrs = Some(end);
+        } else if !(text.is_empty() || text.starts_with("//")) {
+            break;
+        }
+    }
+    let at = after_attrs.ok_or_else(|| bug("src/main.rs opens with no inner attribute"))?;
+    let mut block = String::new();
+    for attr in RUNTIME_CRATE_ROOT_ATTRS {
+        block.push_str(attr);
+        block.push('\n');
+    }
+    main.insert_str(at, &block);
     Ok(())
 }
 
@@ -331,13 +373,11 @@ lto = true
 panic = "abort"
 strip = true
 
-# The custom cfg names the vendored sources test, mirroring the
-# `cargo::rustc-check-cfg` lines of the runtime crate's `build.rs`. This crate
-# has no build script, so each stays unset (off) and is only declared here.
-# `wasm_vendored_cargo_toml` adds the runtime feature names this crate leaves
-# off, known to rustc but not selectable.
+# `wasm_vendored_cargo_toml` declares the runtime feature names this crate
+# leaves off, known to rustc but not selectable. The vendored `build.rs`
+# declares the custom cfg names the vendored sources test.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }
+unexpected_cfgs = { level = "warn" }
 
 # Detach this generated crate from any ancestor cargo workspace so it builds
 # hermetically even when emitted inside another workspace tree.
@@ -3463,7 +3503,7 @@ fn assemble_project_text(
             WASM_RUNTIME_MOD_RS.to_owned()
         };
         files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, wasm_mod_rs);
-        insert_vendored_runtime_clippy_config(&mut files)?;
+        insert_vendored_runtime_root_files(&mut files)?;
         files.insert(
             RelPath::new("src/ipe_runtime/config.rs")?,
             RUNTIME_CONFIG_RS.to_owned(),
@@ -3812,7 +3852,7 @@ fn assemble_project_text(
         files.insert(path, text);
     }
     files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, runtime_mod_rs);
-    insert_vendored_runtime_clippy_config(&mut files)?;
+    insert_vendored_runtime_root_files(&mut files)?;
     files.insert(
         RelPath::new("src/ipe_runtime/config.rs")?,
         runtime_config_rs,
@@ -4545,10 +4585,9 @@ fn runtime_projection_cargo_toml(
 /// table carries before rendering.
 const WASM_FEATURES_ANCHOR: &str = "default = []";
 
-/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`]: its custom-cfg
-/// declarations, before the feature names the crate leaves off join them.
-const WASM_CHECK_CFG_ANCHOR: &str =
-    r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`], before the feature
+/// names the crate leaves off join it as check-cfg values.
+const WASM_CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn" }"#;
 
 /// A feature name in cargo's grammar, `[A-Za-z0-9_][A-Za-z0-9_+-]*`.
 ///
@@ -4641,14 +4680,14 @@ fn wasm_vendored_cargo_toml(
         WASM_CHECK_CFG_ANCHOR.to_owned()
     } else {
         let head = WASM_CHECK_CFG_ANCHOR
-            .strip_suffix("] }")
-            .ok_or_else(|| bug("the check-cfg anchor does not close its list".to_owned()))?;
+            .strip_suffix(" }")
+            .ok_or_else(|| bug("the check-cfg anchor does not close its table".to_owned()))?;
         let values = off_names
             .iter()
             .map(|name| json_string(name.0))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{head}, 'cfg(feature, values({values}))'] }}")
+        format!("{head}, check-cfg = ['cfg(feature, values({values}))'] }}")
     };
     let mut rendered = String::with_capacity(template.len() + check_cfg_line.len() * 2);
     let mut table = "";

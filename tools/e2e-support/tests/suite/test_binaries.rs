@@ -686,7 +686,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ),
     (
         "ipe_backend_rust",
-        "vendored_clippy_config",
+        "vendored_root_files",
         Reason::Unconsolidated,
     ),
     ("ipe_backend_rust", "wasm_dep_floor", Reason::Unconsolidated),

@@ -37,11 +37,13 @@ type SiteCounts = Vec<(Site, usize)>;
 /// The one sanctioned site: the escape prefix const in `naming.rs`.
 const ALLOWED: &[(&str, &str, usize)] = &[("naming.rs", "USER_LOCAL_ESCAPE", 1)];
 
-/// The sanctioned bare calls, none of them Rust: the wasm boot module's
-/// `init(` is JavaScript, a tuple-arm diagnostic counts `column(s)`, and the
-/// wasm manifest's check-cfg entry is TOML (`values(`).
+/// The sanctioned bare calls, none of them a value-namespace call: the wasm boot
+/// module's `init(` is JavaScript, a tuple-arm diagnostic counts `column(s)`,
+/// the wasm manifest's check-cfg entry is TOML (`values(`), and a vendored
+/// crate-root attribute names the nightly `feature(..)` gate.
 const BARE_CALL_ALLOWED: &[(&str, &str, usize)] = &[
     ("emit_expr/patterns.rs", "emit_tuple_arm_head", 1),
+    ("project.rs", "RUNTIME_CRATE_ROOT_ATTRS", 1),
     ("project.rs", "shell_boot_js", 1),
     ("project.rs", "wasm_vendored_cargo_toml", 1),
 ];
