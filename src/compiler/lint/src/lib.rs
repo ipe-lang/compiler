@@ -702,6 +702,15 @@ mod tests {
         );
     }
 
+    /// A ` -- ` reason leaves the suppression in force and reports nothing.
+    #[test]
+    fn a_marked_reason_suppresses_the_listed_rule() {
+        let src = adjacent_bools_under("-- ipe-lint: allow adjacent-bools -- a URL path");
+        for rule in ["adjacent-bools", "unknown-suppression"] {
+            assert!(findings_of(&src, rule).is_empty(), "{rule}");
+        }
+    }
+
     /// A directive spelled inside a `{- -}` block comment is commented-out text.
     #[test]
     fn a_directive_in_a_block_comment_is_inert() {

@@ -122,6 +122,15 @@ render loud shout =
         "quiet"
 ```
 
+A reason may follow the rule list, introduced by ` -- `:
+
+```ipe ipe:skip a directive alone, not a module
+-- ipe-lint: allow prim-param -- a URL path, not a file path
+```
+
+Any other text after the list, or ` -- ` with nothing after it, makes the whole
+comment ignored and reported.
+
 Use `-- ipe-lint: allow all` to silence every rule for that site. Suppression is
 by rule name — there are no numeric codes to memorise.
 
