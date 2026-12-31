@@ -369,11 +369,10 @@ impl DeclaredFfi {
                     .and_then(|pkg| ipe_ffi::driver::FfiSlug::of(&pkg).ok())
             })
             .collect();
-        let wrapper = rust_ffi.wrapper.as_ref().and_then(|wrapper| {
-            ipe_ffi::pkginfo::WrapperCratePath::parse(wrapper.path().as_str())
-                .and_then(|path| path.jail(project_root))
-                .ok()
-        });
+        let wrapper = rust_ffi
+            .wrapper
+            .as_ref()
+            .and_then(|wrapper| wrapper.path().crate_path().jail(project_root).ok());
         Self { slugs, wrapper }
     }
 
@@ -2365,8 +2364,10 @@ fn prepare_wrapper(
     let relay =
         |diag: &ipe_ffi::diag::Diagnostic| CliError::Usage(crate::text::Message::relay(diag));
     let project_root = cache.project_root().map_err(|diag| relay(&diag))?;
-    let jailed = ipe_ffi::pkginfo::WrapperCratePath::parse(rel)
-        .and_then(|path| path.jail(project_root))
+    let jailed = manifest
+        .path()
+        .crate_path()
+        .jail(project_root)
         .map_err(|defect| {
             relay(&ipe_ffi::diag::Diagnostic::WireMalformed {
                 context: format!("wrapper crate `{rel}`"),

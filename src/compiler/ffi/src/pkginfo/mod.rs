@@ -600,6 +600,9 @@ const WRAPPER_MANIFEST_FILE: &str = "Cargo.toml";
 impl WrapperCratePath {
     /// Validate and wrap a wrapper-crate path.
     ///
+    /// This is the one acceptance rule for wrapper crate paths;
+    /// [`crate::wrapper::WrapperPath`] builds on it for declarations.
+    ///
     /// # Errors
     ///
     /// [`WireDefect::InvalidPkgPath`] when the path is empty or carries a
