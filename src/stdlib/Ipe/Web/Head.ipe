@@ -1,4 +1,24 @@
--- | Ipe.Web.Head — typed `<head>` helpers for Ipe.Web per-page injection.
+-- | `Ipe.Web.Head` — typed `<head>` tags for an `Ipe.Web` app.
+--
+-- Give `Web.tea` a `head : Model -> List (Html msg)` field and build the list
+-- with these helpers. The tags are rendered on a full page load and on in-app
+-- navigation; a live view update patches `<body>` only.
+--
+-- ```ipe
+-- import Ipe.Web.Head as Head
+--
+-- headFor : String -> List (Html msg)
+-- headFor pageTitle =
+--     [ Head.title pageTitle
+--     , Head.meta "description" "A small notes app"
+--     , Head.metaProperty "og:title" pageTitle
+--     , Head.themeColor "#1a1a2e"
+--     ]
+-- ```
+--
+-- A tag these helpers do not cover is built with `Ipe.Html` and
+-- `Ipe.Html.Attributes`. The verbatim JSON-LD `<script>` helper is in
+-- `Ipe.Web.Head.Unsafe`, which discloses the `unsafe` capability.
 module Ipe.Web.Head exposing
     ( title
     , meta
@@ -9,69 +29,8 @@ module Ipe.Web.Head exposing
     , rss
     )
 
--- | Ipe.Web.Head — typed helpers for emitting per-page <head>
--- content from a Ipe.Web app via the optional `head : Model ->
--- List (Html msg)` field on `Web.tea`.
---
--- The runtime calls the user-supplied `head` callback once per
--- full GET (initial page load / ipe-nav navigation) and splices
--- the rendered string into <head> AFTER the runtime's required
--- charset + viewport tags and BEFORE the inline <style> reset.
--- SSE patches scope to <body>, so head updates require a full
--- reload (which ipe-nav already does for in-app navigation —
--- the typical case where head changes between pages).
---
--- Every helper here returns `Html msg` so the list type lines up
--- with the rest of the Ipe.Html ecosystem. Attribute is the
--- same type used in view bodies, but head elements should never
--- carry event handlers (the JS driver never binds them).
---
--- Pair with Ipe.Html / Ipe.Html.Attributes for cases not covered
--- here — e.g. preload hints, custom `<link>` shapes:
---
---     import Ipe.Html as Html
---     import Ipe.Html.Attributes as Attr
---
---     extra =
---         [ Html.node "link" [ Attr.rel "preload", Attr.href "/font.woff2"
---                            , Attr.attribute "as" "font", Attr.attribute "crossorigin" "" ] []
---         ]
---
--- Typical usage:
---
---     import Ipe.Web.Head as Head
---
---     headFor : Model -> List (Html Msg)
---     headFor model =
---         let
---             base =
---                 [ Head.title (titleFor model.page)
---                 , Head.meta "description" (descriptionFor model.page)
---                 , Head.metaProperty "og:title" (titleFor model.page)
---                 , Head.metaProperty "og:image" "https://example.com/og.png"
---                 , Head.metaProperty "og:type" "website"
---                 , Head.themeColor "#1a1a2e"
---                 ]
---         in
---         -- `canonical` / `rss` scheme-narrow the `Url` and return a
---         -- `Result Error (Html msg)`: a `javascript:`/`data:`/`file:` `Url` is a
---         -- typed `Err`, so the tag is emitted only on `Ok`.
---         case Head.canonical (canonicalUrlFor model.page) of
---             Ok tag ->
---                 base ++ [ tag ]
---
---             Err _ ->
---                 base
---
--- The verbatim JSON-LD `<script>` hatch lives in `Ipe.Web.Head.Unsafe`
--- (`import Ipe.Web.Head.Unsafe exposing (unsafeJsonLd)`), which discloses the
--- `unsafe` capability.
---
--- All Html.* / Attr.* calls delegate to existing kernel qualifiers, so this
--- module needs no kernel variants of its own. `exposing (Html)` / `exposing
--- (Attribute)` in the imports are Type exposures of kernel-implicit builtin
--- types; the compiled-source canonicaliser silently skips them, so `Html msg`
--- and `Attribute msg` resolve as builtins.
+-- Every helper returns `Html msg` and delegates to the `Ipe.Html` and
+-- `Ipe.Html.Attributes` kernels, so this module needs no kernel of its own.
 
 
 import Ipe.List as List
@@ -85,9 +44,12 @@ import Ipe.Result as Result exposing (Result)
 -- ─── Title ──────────────────────────────────────────────────────
 
 
--- title text — emits `<title>text</title>`. The runtime renders
--- the string with HTML-escape, so titles containing `&`/`<`/`>`
--- are safe.
+{-| `title text` — the page's `<title>`. The text is HTML-escaped.
+
+```ipe
+title "Notes" --> Html.title [] [ Html.text "Notes" ]
+```
+-}
 title : String -> Html msg
 title s =
     Html.title [] [ Html.text s ]
@@ -96,9 +58,13 @@ title s =
 -- ─── Generic meta + link ────────────────────────────────────────
 
 
--- meta name content — emits `<meta name="…" content="…">`. The
--- documented name attribute is used for SEO meta tags:
--- description, keywords, author, robots, viewport overrides, etc.
+{-| `meta name content` — a `<meta name="…" content="…">` tag, such as
+`description`, `author` or `robots`.
+
+```ipe
+meta "description" "A small notes app"
+```
+-}
 meta : String -> String -> Html msg
 meta name content =
     Html.meta
@@ -107,13 +73,13 @@ meta name content =
         ]
 
 
--- metaProperty property content — emits `<meta property="…"
--- content="…">`. Used for Open Graph tags (`og:title`,
--- `og:image`, `og:type`, …) and Facebook-specific tags.
--- HTML doesn't actually validate the distinction between
--- `name=` and `property=` — both work for OG in practice — but
--- the OG spec recommends `property=` so we keep the surface
--- typed against the convention.
+{-| `metaProperty property content` — a `<meta property="…" content="…">` tag,
+the form Open Graph uses (`og:title`, `og:image`, `og:type`).
+
+```ipe
+metaProperty "og:type" "website"
+```
+-}
 metaProperty : String -> String -> Html msg
 metaProperty property content =
     Html.meta
@@ -122,12 +88,13 @@ metaProperty property content =
         ]
 
 
--- link [(key, val), …] — emits `<link …>` with arbitrary attrs.
--- Use for favicons, alternate stylesheets, preload hints, etc.
--- The key/value pairs go through HTML-attribute escaping.
---
--- Example:
---     Head.link [("rel", "icon"), ("type", "image/svg+xml"), ("href", "/favicon.svg")]
+{-| `link attributes` — a `<link>` tag with the given name and value pairs, for
+favicons, stylesheets or preload hints. Values are HTML-escaped.
+
+```ipe
+link [ ( "rel", "icon" ), ( "href", "/favicon.svg" ) ]
+```
+-}
 link : List (String, String) -> Html msg
 link attrs =
     Html.link (List.map pairToAttr attrs)
@@ -151,13 +118,14 @@ headSchemes =
     [ "http", "https" ]
 
 
--- canonical url — emits `<link rel="canonical" href="…">`. Tell
--- search engines which URL is authoritative for this page (when
--- the same content is reachable via multiple URLs).
---
--- Fail-closed: `Ok` only when `url` carries an `http`/`https` scheme
--- (`headSchemes`), otherwise a typed `Err` — a `javascript:` / `data:` / `file:`
--- `Url` is turned away, never rendered into the canonical `href`.
+{-| `canonical url` — `<link rel="canonical">`, naming the authoritative address
+of a page. Only an `http` or `https` `Url` is accepted; any other scheme (such
+as `javascript:`, `data:` or `file:`) is an `Err` and renders nothing.
+
+```ipe
+Result.andThen canonical (Url.fromString "https://example.com/notes")
+```
+-}
 canonical : Url -> Result Error (Html msg)
 canonical url =
     Result.map
@@ -170,22 +138,26 @@ canonical url =
         (Url.checkScheme headSchemes url)
 
 
--- themeColor color — emits `<meta name="theme-color" content="…">`.
--- Browsers (mobile address bar, PWA splash screen) honour this for
--- chrome tinting. Use a CSS hex / rgb / named colour string.
+{-| `themeColor color` — `<meta name="theme-color">`, which browsers use to tint
+their own chrome. `color` is a CSS color.
+
+```ipe
+themeColor "#1a1a2e" --> meta "theme-color" "#1a1a2e"
+```
+-}
 themeColor : String -> Html msg
 themeColor color =
     meta "theme-color" color
 
 
--- rss feedUrl feedTitle — emits `<link rel="alternate"
--- type="application/rss+xml" href="…" title="…">`. Feed readers + browsers
--- discover a site's RSS feed via this link. Pair with an actual feed
--- endpoint (Ipe.Http.Server `Server.get "/rss.xml" rssHandler`).
---
--- Fail-closed: `Ok` only when `feedUrl` carries an `http`/`https` scheme
--- (`headSchemes`), otherwise a typed `Err` — a `javascript:` / `data:` / `file:`
--- `Url` is turned away, never rendered into the feed `href`.
+{-| `rss feedUrl feedTitle` — the `<link rel="alternate">` that lets feed readers
+find a site's RSS feed. As with `canonical`, only an `http` or `https` `Url` is
+accepted; any other scheme is an `Err`.
+
+```ipe
+Result.andThen (\url -> rss url "Notes") (Url.fromString "https://example.com/rss.xml")
+```
+-}
 rss : Url -> String -> Result Error (Html msg)
 rss feedUrl feedTitle =
     Result.map
