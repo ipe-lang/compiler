@@ -12,14 +12,15 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 ## Subcommands
 
-- `list` — list all stdlib + project modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias)
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 ## Notes
 
-- Without a subcommand: generate docs.json + renderings for the project and stdlib.
-- `<key>`, `<Module.Name>` and `list` without a `<path>` read project modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
+- `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe dev build` fetches a locked package that is missing.
 
 ## Options
 
