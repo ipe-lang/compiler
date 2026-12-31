@@ -8,8 +8,8 @@
 
 use std::path::Path;
 
-use crate::{CliError, PathRole};
 use crate::target_dir::Access;
+use crate::{CliError, PathRole};
 
 /// Poll `file`'s exclusive lock until it is held or `deadline` passes.
 ///
