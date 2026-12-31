@@ -12,7 +12,7 @@
 //! disclosed exposure.
 //!
 //! Consent has two forms, in precedence order:
-//! - the durable `[capabilities] accept = ["unsafe"]` manifest token,
+//! - the durable `capabilities = { accepts = [ Unsafe ] }` manifest field,
 //! - an interactive `y` at a real terminal prompt.
 //!
 //! Non-interactive is the security-critical case: a CI build MUST NEVER hang on a
@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use ipe_diagnostics::{ConsentError, Diagnostic as SharedDiag};
+use ipe_diagnostics::{ConsentError, Diagnostic as SharedDiag, UNSAFE_ACK_REMEDY};
 use std::io::{IsTerminal, Write};
 
 use ipe_ir::Capability;
@@ -120,10 +120,9 @@ fn risk_of(module: &str) -> &'static str {
     }
 }
 
-/// The remedy line every refusal / prompt shares.
-const fn remedy_line() -> &'static str {
-    "  = add `accept = [\"unsafe\"]` under [capabilities] in package.ipe to take \n\
-     \x20   responsibility and proceed."
+/// The remedy line the interactive prompt shows.
+fn remedy_line() -> String {
+    format!("  = {UNSAFE_ACK_REMEDY}.")
 }
 
 /// Whether consent is already recorded, without any prompt: the durable
@@ -305,10 +304,12 @@ mod tests {
             msg.contains("cross-site scripting"),
             "names the risk: {msg}"
         );
+        // The remedy is spelled as `package.ipe` reads it, not as TOML.
         assert!(
-            msg.contains("accept = [\"unsafe\"]"),
+            msg.contains("`Unsafe` to `accepts = [ … ]`"),
             "names the manifest remedy: {msg}"
         );
+        assert!(!msg.contains("[capabilities]"), "no TOML table: {msg}");
         assert!(!msg.contains("--accept-risks"), "names no flag: {msg}");
         assert!(
             msg.contains("will not prompt"),

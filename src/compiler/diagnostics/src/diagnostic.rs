@@ -5229,12 +5229,13 @@ fn sandbox_help(msg: &SandboxError) -> Vec<HelpLine> {
     }
 }
 
+/// The manifest edit that acknowledges an `Ipe.<M>.Unsafe` import, shared by the
+/// refusal (`IPE-S0001`) and the interactive prompt.
+pub const UNSAFE_ACK_REMEDY: &str = "add `Unsafe` to `accepts = [ … ]` in the \
+     `capabilities` record of package.ipe to take responsibility and proceed";
+
 fn consent_help(msg: &ConsentError) -> Vec<HelpLine> {
-    let unsafe_remedy = HelpLine::Note(
-        "add `accept = [\"unsafe\"]` under [capabilities] in package.ipe to take \
-         responsibility and proceed"
-            .into(),
-    );
+    let unsafe_remedy = HelpLine::Note(UNSAFE_ACK_REMEDY.into());
     match msg {
         ConsentError::NonInteractive { .. } => vec![
             unsafe_remedy,

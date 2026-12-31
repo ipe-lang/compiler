@@ -4767,7 +4767,7 @@ pub fn consent_on(
 ///
 /// Judges the program's resolved capabilities, and — only when the disclosed
 /// `unsafe` capability is present — surfaces the risk and requires consent
-/// (a `[capabilities] accept = ["unsafe"]` manifest token, or an interactive
+/// (the `accepts = [ Unsafe ]` manifest field, or an interactive
 /// `y`). A non-interactive build without pre-acceptance fails closed
 /// (`IPE-S0001`); it never blocks on a prompt. A program with no `.Unsafe` import is untouched.
 ///

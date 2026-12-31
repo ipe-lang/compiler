@@ -34,8 +34,8 @@ pub use diagnostic::{
     RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
     StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect,
     Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,
-    TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
-    WildcardDependence,
+    TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape,
+    WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
