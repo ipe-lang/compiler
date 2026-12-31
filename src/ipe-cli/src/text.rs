@@ -1766,6 +1766,218 @@ messages! {
         "manifest-bundle-id-reserved-google-play";
     /// `delivery.browser.installable = True` with no top-level `icon`.
     manifest_installable_without_icon = "manifest-installable-without-icon";
+    /// A `foreign` declaration refusal: unknown field.
+    foreign_decl_unknown_field(got) = "foreign-decl-unknown-field";
+    /// A `foreign` declaration refusal: crate required.
+    foreign_decl_crate_required = "foreign-decl-crate-required";
+    /// A `foreign` declaration refusal: kind required.
+    foreign_decl_kind_required = "foreign-decl-kind-required";
+    /// A `foreign` declaration refusal: unknown kind.
+    foreign_decl_unknown_kind(got) = "foreign-decl-unknown-kind";
+    /// A `foreign` declaration refusal: opaque argument required.
+    foreign_decl_opaque_argument_required = "foreign-decl-opaque-argument-required";
+    /// A `foreign` declaration refusal: opaque one argument.
+    foreign_decl_opaque_one_argument = "foreign-decl-opaque-one-argument";
+    /// A `foreign` declaration refusal: opaque empty.
+    foreign_decl_opaque_empty = "foreign-decl-opaque-empty";
+    /// A `foreign` declaration refusal: struct argument required.
+    foreign_decl_struct_argument_required = "foreign-decl-struct-argument-required";
+    /// A `foreign` declaration refusal: struct empty.
+    foreign_decl_struct_empty = "foreign-decl-struct-empty";
+    /// A `foreign` declaration refusal: enum argument required.
+    foreign_decl_enum_argument_required = "foreign-decl-enum-argument-required";
+    /// A `foreign` declaration refusal: enum empty.
+    foreign_decl_enum_empty = "foreign-decl-enum-empty";
+    /// A `foreign` declaration refusal: closure argument required.
+    foreign_decl_closure_argument_required = "foreign-decl-closure-argument-required";
+    /// A `foreign` declaration refusal: closure unknown field.
+    foreign_decl_closure_unknown_field(got) = "foreign-decl-closure-unknown-field";
+    /// A `foreign` declaration refusal: closure args required.
+    foreign_decl_closure_args_required = "foreign-decl-closure-args-required";
+    /// A `foreign` declaration refusal: closure returns required.
+    foreign_decl_closure_returns_required = "foreign-decl-closure-returns-required";
+    /// A `foreign` declaration refusal: expected carrier list.
+    foreign_decl_expected_carrier_list = "foreign-decl-expected-carrier-list";
+    /// A `foreign` declaration refusal: invalid carrier.
+    foreign_decl_invalid_carrier(got) = "foreign-decl-invalid-carrier";
+    /// A `foreign` declaration refusal: expected carrier.
+    foreign_decl_expected_carrier = "foreign-decl-expected-carrier";
+    /// A `foreign` declaration refusal: unknown derive.
+    foreign_decl_unknown_derive(got) = "foreign-decl-unknown-derive";
+    /// A `foreign` declaration refusal: unknown variant ctor.
+    foreign_decl_unknown_variant_ctor(got) = "foreign-decl-unknown-variant-ctor";
+    /// A `foreign` declaration refusal: variant name required.
+    foreign_decl_variant_name_required = "foreign-decl-variant-name-required";
+    /// A `foreign` declaration refusal: variant name case.
+    foreign_decl_variant_name_case = "foreign-decl-variant-name-case";
+    /// A `foreign` declaration refusal: expected record.
+    foreign_decl_expected_record = "foreign-decl-expected-record";
+    /// A `foreign` declaration refusal: expected ctor.
+    foreign_decl_expected_ctor(what) = "foreign-decl-expected-ctor";
+    /// A `foreign` declaration refusal: expected string.
+    foreign_decl_expected_string = "foreign-decl-expected-string";
+    /// A `package.ipe` refusal: read import.
+    manifest_read_import(schema) = "manifest-read-import";
+    /// A `package.ipe` refusal: read type declaration.
+    manifest_read_type_declaration = "manifest-read-type-declaration";
+    /// A `package.ipe` refusal: read alias declaration.
+    manifest_read_alias_declaration = "manifest-read-alias-declaration";
+    /// A `package.ipe` refusal: read package twice.
+    manifest_read_package_twice = "manifest-read-package-twice";
+    /// A `package.ipe` refusal: read extra binding.
+    manifest_read_extra_binding = "manifest-read-extra-binding";
+    /// A `package.ipe` refusal: read package is function.
+    manifest_read_package_is_function = "manifest-read-package-is-function";
+    /// A `package.ipe` refusal: read version invalid.
+    manifest_read_version_invalid(raw, error) = "manifest-read-version-invalid";
+    /// A `package.ipe` refusal: read unknown package field.
+    manifest_read_unknown_package_field(got) = "manifest-read-unknown-package-field";
+    /// A `package.ipe` refusal: read push unaccepted.
+    manifest_read_push_unaccepted = "manifest-read-push-unaccepted";
+    /// A `package.ipe` refusal: read unknown capabilities field.
+    manifest_read_unknown_capabilities_field(got) = "manifest-read-unknown-capabilities-field";
+    /// A `package.ipe` refusal: read unknown build field.
+    manifest_read_unknown_build_field(got) = "manifest-read-unknown-build-field";
+    /// A `package.ipe` refusal: read field twice.
+    manifest_read_field_twice(field) = "manifest-read-field-twice";
+    /// A `package.ipe` refusal: read expected record.
+    manifest_read_expected_record = "manifest-read-expected-record";
+    /// A `package.ipe` refusal: read expected string.
+    manifest_read_expected_string = "manifest-read-expected-string";
+    /// A `package.ipe` refusal: read expected bool.
+    manifest_read_expected_bool = "manifest-read-expected-bool";
+    /// A `package.ipe` refusal: read expected list.
+    manifest_read_expected_list = "manifest-read-expected-list";
+    /// A `package.ipe` refusal: read expected ctor.
+    manifest_read_expected_ctor(what) = "manifest-read-expected-ctor";
+    /// A `package.ipe` refusal: read expected ctor app.
+    manifest_read_expected_ctor_app(what) = "manifest-read-expected-ctor-app";
+    /// A `package.ipe` refusal: read expected bare ctor.
+    manifest_read_expected_bare_ctor(what) = "manifest-read-expected-bare-ctor";
+    /// A `package.ipe` refusal: read missing argument.
+    manifest_read_missing_argument(ctor, index) = "manifest-read-missing-argument";
+    /// A `package.ipe` refusal: read unknown database.
+    manifest_read_unknown_database(got) = "manifest-read-unknown-database";
+    /// A `package.ipe` refusal: read unknown target.
+    manifest_read_unknown_target(got) = "manifest-read-unknown-target";
+    /// A `package.ipe` refusal: read unknown allocator.
+    manifest_read_unknown_allocator(got) = "manifest-read-unknown-allocator";
+    /// A `package.ipe` refusal: read dependency requirement.
+    manifest_read_dependency_requirement(name, raw, error) = "manifest-read-dependency-requirement";
+    /// A `package.ipe` refusal: read unknown dependency builder.
+    manifest_read_unknown_dependency_builder(got) = "manifest-read-unknown-dependency-builder";
+    /// A `package.ipe` refusal: read unknown rust dependency builder.
+    manifest_read_unknown_rust_dependency_builder(got) = "manifest-read-unknown-rust-dependency-builder";
+    /// A `package.ipe` refusal: read wrapper rejected.
+    manifest_read_wrapper_rejected(refusal) = "manifest-read-wrapper-rejected";
+    /// A `package.ipe` refusal: read unknown wrapper spec.
+    manifest_read_unknown_wrapper_spec(got) = "manifest-read-unknown-wrapper-spec";
+    /// A `package.ipe` refusal: read unknown wrapper field.
+    manifest_read_unknown_wrapper_field(got) = "manifest-read-unknown-wrapper-field";
+    /// A `package.ipe` refusal: read wrapper path required.
+    manifest_read_wrapper_path_required = "manifest-read-wrapper-path-required";
+    /// A `package.ipe` refusal: read unknown delivery field.
+    manifest_read_unknown_delivery_field(got, expected) = "manifest-read-unknown-delivery-field";
+    /// A `package.ipe` refusal: read frame origins in shell.
+    manifest_read_frame_origins_in_shell(shell) = "manifest-read-frame-origins-in-shell";
+    /// A `package.ipe` refusal: read ships empty.
+    manifest_read_ships_empty = "manifest-read-ships-empty";
+    /// A `package.ipe` refusal: read ships repeated.
+    manifest_read_ships_repeated = "manifest-read-ships-repeated";
+    /// A `package.ipe` refusal: read unsupported triple.
+    manifest_read_unsupported_triple(raw, supported) = "manifest-read-unsupported-triple";
+    /// A `package.ipe` refusal: read unknown ship builder.
+    manifest_read_unknown_ship_builder(got, known) = "manifest-read-unknown-ship-builder";
+    /// A `package.ipe` refusal: read too many servers.
+    manifest_read_too_many_servers(count, max) = "manifest-read-too-many-servers";
+    /// A `package.ipe` refusal: read server twice.
+    manifest_read_server_twice(raw) = "manifest-read-server-twice";
+    /// A `package.ipe` refusal: read servers refused.
+    manifest_read_servers_refused(refusal) = "manifest-read-servers-refused";
+    /// A `package.ipe` refusal: read too many frame origins.
+    manifest_read_too_many_frame_origins(count, max) = "manifest-read-too-many-frame-origins";
+    /// A `package.ipe` refusal: read frame origin twice.
+    manifest_read_frame_origin_twice(raw) = "manifest-read-frame-origin-twice";
+    /// A `package.ipe` refusal: read frame origins refused.
+    manifest_read_frame_origins_refused(refusal) = "manifest-read-frame-origins-refused";
+    /// A `package.ipe` refusal: read unknown desktop field.
+    manifest_read_unknown_desktop_field(got) = "manifest-read-unknown-desktop-field";
+    /// A `package.ipe` refusal: read unknown mobile field.
+    manifest_read_unknown_mobile_field(got) = "manifest-read-unknown-mobile-field";
+    /// A `package.ipe` refusal: read unknown push field.
+    manifest_read_unknown_push_field(got) = "manifest-read-unknown-push-field";
+    /// A `package.ipe` refusal: read push needs apns.
+    manifest_read_push_needs_apns = "manifest-read-push-needs-apns";
+    /// A `package.ipe` refusal: read push needs fcm.
+    manifest_read_push_needs_fcm = "manifest-read-push-needs-fcm";
+    /// A `package.ipe` refusal: read unknown apns.
+    manifest_read_unknown_apns(got) = "manifest-read-unknown-apns";
+    /// A `package.ipe` refusal: read unknown fcm field.
+    manifest_read_unknown_fcm_field(got) = "manifest-read-unknown-fcm-field";
+    /// A `package.ipe` refusal: read fcm incomplete.
+    manifest_read_fcm_incomplete = "manifest-read-fcm-incomplete";
+    /// A `package.ipe` refusal: read fcm refused.
+    manifest_read_fcm_refused(field, refusal) = "manifest-read-fcm-refused";
+    /// A `package.ipe` refusal: read unknown orientation.
+    manifest_read_unknown_orientation(got) = "manifest-read-unknown-orientation";
+    /// A `package.ipe` refusal: read unknown browser field.
+    manifest_read_unknown_browser_field(got, first, second) = "manifest-read-unknown-browser-field";
+    /// A `package.ipe` refusal: read int range.
+    manifest_read_int_range(field, got) = "manifest-read-int-range";
+    /// A `package.ipe` refusal: read int literal.
+    manifest_read_int_literal(field) = "manifest-read-int-literal";
+    /// A `package.ipe` refusal: read unknown wasm setting.
+    manifest_read_unknown_wasm_setting(got) = "manifest-read-unknown-wasm-setting";
+    /// A `package.ipe` refusal: read unknown wasm field.
+    manifest_read_unknown_wasm_field(got) = "manifest-read-unknown-wasm-field";
+    /// A `package.ipe` refusal: read wasm mode required.
+    manifest_read_wasm_mode_required = "manifest-read-wasm-mode-required";
+    /// A `package.ipe` refusal: read wasm mode renamed.
+    manifest_read_wasm_mode_renamed(retired) = "manifest-read-wasm-mode-renamed";
+    /// A `package.ipe` refusal: read unknown wasm mode.
+    manifest_read_unknown_wasm_mode(got) = "manifest-read-unknown-wasm-mode";
+    /// A `package.ipe` refusal: read program name twice.
+    manifest_read_program_name_twice(name) = "manifest-read-program-name-twice";
+    /// A `package.ipe` refusal: read unknown program field.
+    manifest_read_unknown_program_field(got) = "manifest-read-unknown-program-field";
+    /// A `package.ipe` refusal: read program name required.
+    manifest_read_program_name_required = "manifest-read-program-name-required";
+    /// A `package.ipe` refusal: read unknown shape.
+    manifest_read_unknown_shape(got) = "manifest-read-unknown-shape";
+    /// A `package.ipe` refusal: read invalid module.
+    manifest_read_invalid_module(name) = "manifest-read-invalid-module";
+    /// A `package.ipe` refusal: read unknown capability name.
+    manifest_read_unknown_capability_name(error) = "manifest-read-unknown-capability-name";
+    /// A `package.ipe` refusal: read unknown control model.
+    manifest_read_unknown_control_model(got) = "manifest-read-unknown-control-model";
+    /// A `package.ipe` refusal: read nullary capability.
+    manifest_read_nullary_capability(ctor) = "manifest-read-nullary-capability";
+    /// A `package.ipe` refusal: read not a capability.
+    manifest_read_not_a_capability(ctor) = "manifest-read-not-a-capability";
+    /// A `package.ipe` refusal: read js port axis required.
+    manifest_read_js_port_axis_required = "manifest-read-js-port-axis-required";
+    /// A `package.ipe` refusal: read unknown web capability.
+    manifest_read_unknown_web_capability(got, valid) = "manifest-read-unknown-web-capability";
+    /// A `package.ipe` refusal: read list or last.
+    manifest_read_list_or_last(rest, last) = "manifest-read-list-or-last";
+    /// A `package.ipe` refusal: server entry refused unshown.
+    manifest_server_entry_refused_unshown(refusal) = "manifest-server-entry-refused-unshown";
+    /// A `package.ipe` refusal: server entry refused.
+    manifest_server_entry_refused(raw, refusal) = "manifest-server-entry-refused";
+    /// A `package.ipe` refusal: frame entry refused unshown.
+    manifest_frame_entry_refused_unshown(refusal) = "manifest-frame-entry-refused-unshown";
+    /// A `package.ipe` refusal: frame entry refused.
+    manifest_frame_entry_refused(raw, refusal) = "manifest-frame-entry-refused";
+    /// A `package.ipe` refusal: public env ill formed.
+    manifest_public_env_ill_formed(name) = "manifest-public-env-ill-formed";
+    /// A `package.ipe` refusal: public env secret.
+    manifest_public_env_secret(name) = "manifest-public-env-secret";
+    /// A `package.ipe` refusal: public env temp root.
+    manifest_public_env_temp_root(name, roots) = "manifest-public-env-temp-root";
+    /// A `package.ipe` refusal: public env home.
+    manifest_public_env_home(name, homes) = "manifest-public-env-home";
+    /// A `package.ipe` refusal: public env duplicate.
+    manifest_public_env_duplicate(name, first) = "manifest-public-env-duplicate";
     /// The installable app's `icon` cannot be read beneath the project root.
     manifest_icon_unreadable(icon, reason) = "manifest-icon-unreadable";
     /// The installable app's `icon` is past the icon size cap.
