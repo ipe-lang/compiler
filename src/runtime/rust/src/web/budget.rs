@@ -351,6 +351,12 @@ pub struct SessionCmds {
     /// Where this session's Cmd tasks deliver a trip or a panic; the session
     /// driver owns it.
     ends: crate::threads::TripSink,
+    /// The session's liveness every Cmd it starts races: a Cmd ends, and its
+    /// unit returns, once the session is closed or its entry is gone.
+    session: super::SessionEnd,
+    /// The closer a test budget's session stays open on, held for its life.
+    #[cfg(test)]
+    _open: Option<tokio::sync::watch::Sender<super::Liveness>>,
 }
 
 /// The driver's hold on one input it took off a session queue, from the take
@@ -371,27 +377,56 @@ impl Drop for Turn {
 }
 
 impl SessionCmds {
-    /// A session budget of [`SESSION_CMD_CEILING`] under [`shared_cmds`].
+    /// A session budget of [`SESSION_CMD_CEILING`] under [`shared_cmds`],
+    /// its Cmds ending with the session `end` watches.
+    #[must_use]
+    pub(crate) fn ending_with(end: super::SessionEnd) -> Self {
+        Self::under(&shared_cmds(), SESSION_CMD_CEILING, end)
+    }
+
+    /// A test session budget of [`SESSION_CMD_CEILING`] whose session stays
+    /// open for the budget's life.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::under(&shared_cmds(), SESSION_CMD_CEILING)
+        Self::open_for_tests(&shared_cmds(), SESSION_CMD_CEILING)
     }
 
     /// A session budget of `session` under `process`, for boundary tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_limits(process: &Arc<Budget<Cmds>>, session: Cmds) -> Self {
-        Self::under(process, session)
+        Self::open_for_tests(process, session)
     }
 
-    fn under(process: &Arc<Budget<Cmds>>, session: Cmds) -> Self {
+    /// A budget whose session is held open by the budget itself.
+    #[cfg(test)]
+    fn open_for_tests(process: &Arc<Budget<Cmds>>, session: Cmds) -> Self {
+        let open = super::SessionLiveness::default();
+        let end = super::SessionEnd::of(&open);
+        Self {
+            _open: Some(open.closer),
+            ..Self::under(process, session, end)
+        }
+    }
+
+    fn under(process: &Arc<Budget<Cmds>>, session: Cmds, end: super::SessionEnd) -> Self {
         Self {
             budget: Budget::session(process, session),
             warned: AtomicBool::new(false),
             dropped_warned: AtomicBool::new(false),
             turns: AtomicUsize::new(0),
             ends: crate::threads::TripSink::new(),
+            session: end,
+            #[cfg(test)]
+            _open: None,
         }
+    }
+
+    /// The liveness of this budget's session, for a Cmd it admits.
+    #[must_use]
+    pub(crate) fn session_end(&self) -> super::SessionEnd {
+        self.session.clone()
     }
 
     /// The sink this session's Cmd tasks deliver their trip or panic to.
