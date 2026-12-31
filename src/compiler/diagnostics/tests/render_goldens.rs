@@ -739,10 +739,39 @@ fn golden_ffi_asserted_call_malformed() -> Result<(), Box<dyn std::error::Error>
     let d = Diagnostic::Name {
         span: Span::new(29, 65), // the whole `main = Rust.Ffi.call …` definition.
         msg: NameError::AssertedCallMalformed {
-            cause: AssertedCallRefusal::PathArity(AssertedCallee::Call),
+            callee: AssertedCallee::Call,
+            cause: AssertedCallRefusal::PathArity,
         },
     };
     check_golden("ffi_asserted_call_malformed", &d, "test.ipe", source)
+}
+
+/// IPE-N0038 names the spelling the user wrote, never another one.
+#[test]
+fn an_asserted_call_refusal_names_the_written_spelling() {
+    for (callee, written, shape) in [
+        (
+            AssertedCallee::RustFn,
+            "`Rust.fn`",
+            "`Rust.fn \"<crate>\" \"<function>\"`",
+        ),
+        (
+            AssertedCallee::RustConst,
+            "`Rust.const`",
+            "`Rust.const \"<crate>\" \"<constant>\"`",
+        ),
+    ] {
+        let d = Diagnostic::Name {
+            span: Span::new(0, 4),
+            msg: NameError::AssertedCallMalformed {
+                callee,
+                cause: AssertedCallRefusal::NoAnnotation,
+            },
+        };
+        let out = ipe_diagnostics::render(&d, "test.ipe", "main = 1\n");
+        assert!(out.contains(written) && out.contains(shape), "{out}");
+        assert!(!out.contains("Rust.Ffi.call"), "{out}");
+    }
 }
 
 // ---------------------------------------------------------------------------

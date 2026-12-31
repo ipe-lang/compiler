@@ -376,6 +376,7 @@ fn native_binding_never_resolves_through_a_foreign_ffi_spelling() {
             result,
             Err(Diagnostic::Name {
                 msg: NameError::AssertedCallMalformed {
+                    callee: ipe_diagnostics::AssertedCallee::RustFn,
                     cause: AssertedCallRefusal::ForeignFfiQualifier { .. },
                 },
                 ..

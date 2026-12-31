@@ -6731,6 +6731,7 @@ fn reject_bare_reserved_constructor(
         return Some(Diagnostic::Name {
             span,
             msg: NameError::AssertedCallMalformed {
+                callee: crate::asserted::AssertedCallee::Call,
                 cause: AssertedCallRefusal::BareReference,
             },
         });
@@ -8714,7 +8715,10 @@ fn canonicalise_asserted_call(
     };
     let malformed = |cause: AssertedCallRefusal| Diagnostic::Name {
         span,
-        msg: NameError::AssertedCallMalformed { cause },
+        msg: NameError::AssertedCallMalformed {
+            callee: which,
+            cause,
+        },
     };
     // Each spelling consumes its own leading string literals as the path; any
     // remaining arguments are value arguments applied to the forwarder.
@@ -8723,7 +8727,7 @@ fn canonicalise_asserted_call(
         return Err(malformed(match which {
             crate::asserted::AssertedCallee::Call => AssertedCallRefusal::NoArguments,
             crate::asserted::AssertedCallee::RustFn
-            | crate::asserted::AssertedCallee::RustConst => AssertedCallRefusal::PathArity(which),
+            | crate::asserted::AssertedCallee::RustConst => AssertedCallRefusal::PathArity,
         }));
     }
     let (path_args, value_args) = args.split_at(path_arity);

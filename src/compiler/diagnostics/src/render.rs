@@ -1037,8 +1037,11 @@ fn name_prose(msg: &NameError) -> String {
         } => {
             format!("`{qualifier}.{name}` is no longer part of Ipê.")
         }
-        NameError::AssertedCallMalformed { .. } => {
-            "I can't read this `Rust.Ffi.call` — it isn't in the one shape I accept.".to_string()
+        NameError::AssertedCallMalformed { callee, .. } => {
+            format!(
+                "I can't read this `{}` — it isn't in the one shape I accept.",
+                callee.spelling()
+            )
         }
         NameError::CustomElementCtorMalformed { cause } => match cause {
             CustomElementRefusal::Shape(_) => {
@@ -2281,17 +2284,18 @@ fn parse_label(msg: &ParseError) -> Option<String> {
 }
 
 /// The label of an IPE-N0038 refusal, laid out once for every producer.
-fn asserted_call_label(cause: &AssertedCallRefusal) -> String {
+fn asserted_call_label(callee: AssertedCallee, cause: &AssertedCallRefusal) -> String {
     format!(
-        "this `Rust.Ffi.call` is malformed: {}. The one accepted shape is a \
-         top-level annotated definition whose whole body is `Rust.Ffi.call \
-         \"<crate>::<function>\"`",
-        asserted_call_why(cause)
+        "this `{}` is malformed: {}. The one accepted shape is a top-level \
+         annotated definition whose whole body is `{}`",
+        callee.spelling(),
+        asserted_call_why(callee, cause),
+        callee.accepted_shape()
     )
 }
 
 /// The rule a malformed asserted call breaks.
-fn asserted_call_why(cause: &AssertedCallRefusal) -> String {
+fn asserted_call_why(callee: AssertedCallee, cause: &AssertedCallRefusal) -> String {
     let fixed = match cause {
         AssertedCallRefusal::TakesParameters => {
             "the definition takes parameters on the left — the annotation \
@@ -2306,24 +2310,27 @@ fn asserted_call_why(cause: &AssertedCallRefusal) -> String {
              annotated definition, not part of a larger expression"
         }
         AssertedCallRefusal::BareReference => {
-            "`Rust.Ffi.call` is not a value — it must be applied directly \
-             to a string-literal Rust path"
+            return format!(
+                "`{}` is not a value — it must be applied directly to a \
+                 string-literal Rust path",
+                callee.spelling()
+            );
         }
         AssertedCallRefusal::NoArguments => {
             "it is applied to no arguments — the first argument must be the \
              string-literal Rust path"
         }
-        AssertedCallRefusal::PathArity(AssertedCallee::Call) => {
-            "it must be applied to exactly one string-literal path"
-        }
-        AssertedCallRefusal::PathArity(AssertedCallee::RustFn) => {
-            "`Rust.fn` takes exactly two string literals: the crate and the item \
-             path (`Rust.fn \"libm\" \"sqrt\"`)"
-        }
-        AssertedCallRefusal::PathArity(AssertedCallee::RustConst) => {
-            "`Rust.const` takes exactly two string literals: the crate and the item \
-             path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
-        }
+        AssertedCallRefusal::PathArity => match callee {
+            AssertedCallee::Call => "it must be applied to exactly one string-literal path",
+            AssertedCallee::RustFn => {
+                "`Rust.fn` takes exactly two string literals: the crate and the item \
+                 path (`Rust.fn \"libm\" \"sqrt\"`)"
+            }
+            AssertedCallee::RustConst => {
+                "`Rust.const` takes exactly two string literals: the crate and the item \
+                 path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
+            }
+        },
         AssertedCallRefusal::NonLiteralArgument => {
             "the argument must be a string literal, never a computed value"
         }
@@ -2624,7 +2631,9 @@ fn name_label(msg: &NameError) -> Option<String> {
                 ))
             }
         }
-        NameError::AssertedCallMalformed { cause } => Some(asserted_call_label(cause)),
+        NameError::AssertedCallMalformed { callee, cause } => {
+            Some(asserted_call_label(*callee, cause))
+        }
         NameError::CustomElementCtorMalformed { cause } => Some(custom_element_label(cause)),
         NameError::BoundarySealIllegal { seal_type, reason } => {
             let why = match reason {
