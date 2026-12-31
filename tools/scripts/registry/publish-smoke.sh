@@ -365,7 +365,7 @@ git -C "$BAD_PKG" push --force --quiet origin "$BAD_SRC_HEAD:refs/heads/smoke-ba
 
 # GitHub refuses a pull request whose head is outside the base repository's fork
 # network, so publish pushes the branch and opens nothing.
-ABSENT_INDEX="ipe-smoke-absent-$ST&/${INDEX_REPO##*/}"
+ABSENT_INDEX="ipe-smoke-absent-$STAMP/${INDEX_REPO##*/}"
 neg_log "publishing BAD $BAD_PACKAGE@$BAD_VERSION (real push-path; PR opening is expected to fail)"
 "$IPE" package publish "$BAD_PKG" \
   --index "$ABSENT_INDEX" \
