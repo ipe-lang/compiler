@@ -68,6 +68,33 @@ impl From<IconRefusal> for PwaIconRefusal {
     }
 }
 
+/// A packaged app's icon bytes, read beneath the project root under [`ICON_READ_CAP`].
+///
+/// [`PackIcon::read`] is its one constructor: no link is followed below the
+/// root, a non-regular file is refused without blocking, and the bytes are
+/// bounded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackIcon(Vec<u8>);
+
+impl PackIcon {
+    /// Read the icon at `path` beneath `root`.
+    ///
+    /// # Errors
+    /// [`CliError::FileTooLarge`] past [`ICON_READ_CAP`];
+    /// [`CliError::SourceRefused`] for a link or a non-regular file;
+    /// [`CliError::Io`] on another failure.
+    pub fn read(root: &Path, path: &Path) -> Result<Self, CliError> {
+        crate::io_bounded::read_bytes_beneath(crate::PathRole::NamedInput, root, path, ICON_CAP)
+            .map(Self)
+    }
+
+    /// The icon's bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Read the icon at `path` beneath `root` and prove it an installable PNG.
 ///
 /// Every level below `root` is opened through the held level above it, so a

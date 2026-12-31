@@ -47,8 +47,10 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use ipe_canon::const_str_eq;
+use ipe_fs_open::{ByteCap, OpenRefusal, RegularFile};
 use ipe_sandbox::VcsKind;
 
+use crate::io_bounded::{self, FinalLink};
 use crate::{CliError, text};
 
 pub(crate) mod held;
@@ -1214,11 +1216,14 @@ impl OwnedPath {
 
     /// Replace the file with a copy of `source`, carrying its permission bits.
     ///
+    /// At most `cap` bytes are copied; a source past it is refused and the
+    /// target left as it was.
+    ///
     /// # Errors
-    /// [`CliError::OutputRefused`] for a symlink on the way; [`CliError::Io`] on a
-    /// filesystem failure.
-    pub fn copy_from(&self, source: &Path) -> Result<(), CliError> {
-        self.copy_with(source, |permissions| permissions)
+    /// [`CliError::FileTooLarge`] past `cap`; [`CliError::OutputRefused`] for a
+    /// symlink on the way; [`CliError::Io`] on a filesystem failure.
+    pub fn write_from(&self, source: CopySource, cap: ByteCap) -> Result<(), CliError> {
+        self.write_source(source, cap, |permissions| permissions)
     }
 
     /// Replace the file with a copy of `source`, its permission bits made executable.
@@ -1230,26 +1235,106 @@ impl OwnedPath {
     /// is never reached by path afterwards.
     ///
     /// # Errors
-    /// As [`OwnedPath::copy_from`].
-    pub fn copy_executable_from(&self, source: &Path) -> Result<(), CliError> {
-        self.copy_with(source, executable)
+    /// As [`OwnedPath::write_from`].
+    pub fn write_executable_from(&self, source: CopySource, cap: ByteCap) -> Result<(), CliError> {
+        self.write_source(source, cap, executable)
     }
 
     /// Replace the file with a copy of `source`, carrying its permission bits as `adjust` maps them.
-    fn copy_with(
+    ///
+    /// The permission bits and the content both come from the one held handle.
+    fn write_source(
         &self,
-        source: &Path,
+        source: CopySource,
+        cap: ByteCap,
         adjust: impl FnOnce(std::fs::Permissions) -> std::fs::Permissions,
     ) -> Result<(), CliError> {
-        let permissions = std::fs::metadata(source)
-            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, source, e))?
+        let CopySource { file, path } = source;
+        let too_large = || CliError::FileTooLarge {
+            path: path.clone(),
+            max: cap.get(),
+        };
+        if file.len() > cap.get() {
+            return Err(too_large());
+        }
+        let permissions = file
+            .metadata()
+            .map_err(|refusal| {
+                io_bounded::refusal_error(crate::PathRole::BuildOutput, &path, refusal)
+            })?
             .permissions();
-        let mut reader = std::fs::File::open(source)
-            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, source, e))?;
-        self.replace_with(Some(adjust(permissions)), |file| {
-            std::io::copy(&mut reader, file).map(|_| ())
-        })
+        let mut reader = file.into_reader(cap);
+        let mut grew = false;
+        let copied = self.replace_with(Some(adjust(permissions)), |out| {
+            std::io::copy(&mut reader, out)
+                .map(drop)
+                .inspect_err(|e| grew = over_cap(e))
+        });
+        if grew { Err(too_large()) } else { copied }
     }
+
+    /// The entry as a [`CopySource`], opened through the held level above it.
+    ///
+    /// `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// [`CliError::OutputRefused`] for a symlink on the way, the entry itself
+    /// included; [`CliError::Io`] for a non-regular entry or a filesystem failure.
+    pub fn open_source(&self) -> Result<Option<CopySource>, CliError> {
+        let Some((dir, name)) = self.held_parent(false)? else {
+            return Ok(None);
+        };
+        Ok(dir.open_regular_entry(name)?.map(|file| CopySource {
+            file,
+            path: self.path(),
+        }))
+    }
+}
+
+/// A regular file held open, to be copied into an [`OwnedPath`] under a byte cap.
+///
+/// Built only by a no-follow, non-blocking open proven regular on its own
+/// handle ([`CopySource::open`], [`OwnedPath::open_source`]), so a copy never
+/// follows a link and never blocks on a FIFO.
+#[derive(Debug)]
+pub struct CopySource {
+    file: RegularFile,
+    path: PathBuf,
+}
+
+impl CopySource {
+    /// Open the file at `path`, refusing a final link or a non-regular file.
+    ///
+    /// `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// [`CliError::SourceRefused`] for a link, a non-regular file or a denied
+    /// open; [`CliError::Io`] on another failure.
+    pub fn open(path: &Path) -> Result<Option<Self>, CliError> {
+        let role = crate::PathRole::BuildOutput;
+        match io_bounded::open_regular(role, path, FinalLink::Refuse) {
+            Ok(file) => io_bounded::prove_regular(role, file, path).map(|file| {
+                Some(Self {
+                    file,
+                    path: path.to_path_buf(),
+                })
+            }),
+            Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Whether `error` is a capped read passing its cap.
+fn over_cap(error: &std::io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<OpenRefusal>()),
+        Some(OpenRefusal::TooLarge(_))
+    )
 }
 
 /// `permissions` made readable and executable by everyone, with no set-ID or sticky bit.
@@ -2511,6 +2596,157 @@ mod tests {
     use super::test_links::junction_in_place;
     use super::test_links::{plant_link, staging_leftovers};
     use super::*;
+    use crate::io_bounded::RELEASE_APP_CAP;
+
+    /// The file at `path`, opened as a copy source.
+    fn source_of(path: &Path) -> CopySource {
+        CopySource::open(path)
+            .expect("open source")
+            .expect("source exists")
+    }
+
+    /// A cap of `bytes`.
+    fn cap_of(bytes: u64) -> ByteCap {
+        ByteCap::new(bytes).expect("a non-zero cap")
+    }
+
+    /// A linked source is refused at its open, by path and through a held level.
+    #[cfg(unix)]
+    #[test]
+    fn write_from_refuses_a_linked_source() {
+        let base = scratch("source_link");
+        let victim = base.join("victim");
+        std::fs::write(&victim, "keep").expect("victim file");
+        let link = base.join("app");
+        plant_link(&victim, &link);
+        let opened = CopySource::open(&link);
+        assert!(
+            matches!(opened, Err(CliError::SourceRefused { .. })),
+            "{opened:?}"
+        );
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        plant_link(&victim, &out.path().join("staged"));
+        let staged = out.path_to("staged");
+        assert!(
+            matches!(
+                staged,
+                Err(CliError::OutputRefused(OutputRefusal::Symlink(_)))
+            ),
+            "control: a linked entry is refused at validation, {staged:?}"
+        );
+        let late = out.path_to("late").expect("late path");
+        plant_link(&victim, &out.path().join("late"));
+        let opened = late.open_source();
+        assert!(
+            matches!(
+                opened,
+                Err(CliError::OutputRefused(OutputRefusal::Symlink(_)))
+            ),
+            "{opened:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A FIFO source is refused without waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn write_from_refuses_a_fifo_unread() {
+        let base = scratch("source_fifo");
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        let fifo = out.path().join("app");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo creates the fixture");
+        let opened = CopySource::open(&fifo);
+        assert!(
+            matches!(opened, Err(CliError::SourceRefused { .. })),
+            "{opened:?}"
+        );
+        let held = out.path_to("app").expect("path").open_source();
+        assert!(matches!(held, Err(CliError::Io { .. })), "{held:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A source past the cap, at open or grown after it, leaves the target as it was.
+    #[test]
+    fn write_from_refuses_past_its_cap() {
+        let base = scratch("source_cap");
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        let target = out.path_to("app").expect("path");
+        target.write(b"old").expect("first write");
+        let source = base.join("source");
+
+        std::fs::write(&source, b"123456789").expect("source past the cap");
+        let past = target.write_from(source_of(&source), cap_of(8));
+        assert!(
+            matches!(past, Err(CliError::FileTooLarge { max: 8, .. })),
+            "{past:?}"
+        );
+
+        std::fs::write(&source, b"123").expect("source under the cap");
+        let opened = source_of(&source);
+        std::fs::write(&source, b"123456789").expect("the source grows");
+        let grown = target.write_from(opened, cap_of(8));
+        assert!(
+            matches!(grown, Err(CliError::FileTooLarge { max: 8, .. })),
+            "{grown:?}"
+        );
+
+        assert!(matches!(target.holds(b"old"), Ok(true)), "target unchanged");
+        assert!(staging_leftovers(out.path()).is_empty());
+
+        std::fs::write(&source, b"12345678").expect("source at the cap");
+        target
+            .write_from(source_of(&source), cap_of(8))
+            .expect("a source at the cap is copied");
+        assert!(matches!(target.holds(b"12345678"), Ok(true)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// No [`OwnedPath`] method takes a path to read from: a copy source is an opened file.
+    #[test]
+    fn no_owned_path_method_takes_a_source_path() {
+        let mut inside = false;
+        let mut signature: Option<String> = None;
+        let mut seen = 0_usize;
+        for line in include_str!("output_dir.rs").lines() {
+            if line == "impl OwnedPath {" {
+                inside = true;
+                continue;
+            }
+            if line == "}" {
+                inside = false;
+            }
+            if !inside {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if signature.is_none()
+                && ["pub fn ", "pub(crate) fn ", "pub const fn "]
+                    .iter()
+                    .any(|head| trimmed.starts_with(head))
+            {
+                signature = Some(String::new());
+            }
+            let Some(mut declared) = signature.take() else {
+                continue;
+            };
+            declared.push_str(trimmed);
+            if !trimmed.ends_with('{') {
+                signature = Some(declared);
+                continue;
+            }
+            seen += 1;
+            let declared = declared.replace("impl Fn(&Path) -> bool", "");
+            let params = declared.split(" -> ").next().unwrap_or_default();
+            for source in ["&Path", "PathBuf", "path::Path", "<Path>"] {
+                assert!(!params.contains(source), "a path source in `{declared}`");
+            }
+        }
+        assert!(seen >= 9, "control: the scan reads the methods, saw {seen}");
+    }
 
     /// A hostile path in any refusal cannot carry an escape sequence or open a line.
     #[test]
@@ -3528,7 +3764,7 @@ mod tests {
             ),
             "a write re-walks and refuses the planted link, got {wrote:?}"
         );
-        let copied = late.copy_from(&victim_file);
+        let copied = late.write_from(source_of(&victim_file), RELEASE_APP_CAP);
         assert!(
             matches!(
                 copied,
@@ -3642,7 +3878,8 @@ mod tests {
             Some("two")
         );
         let copy = out.path_to("copy.txt").expect("copy path");
-        copy.copy_from(&out.path().join("a/b/c.txt")).expect("copy");
+        copy.write_from(source_of(&out.path().join("a/b/c.txt")), RELEASE_APP_CAP)
+            .expect("copy");
         assert_eq!(
             std::fs::read_to_string(out.path().join("copy.txt"))
                 .ok()
@@ -4686,7 +4923,7 @@ mod tests {
                 swap_when_held(held_parent, move || swap_for_link(&swapped, &link_target));
                 let result = match op {
                     "write" => target.write(b"payload"),
-                    "copy" => target.copy_from(&victim_file),
+                    "copy" => target.write_from(source_of(&victim_file), RELEASE_APP_CAP),
                     _ => target.remove(),
                 };
                 super::held::set_level_hook(None);
@@ -5150,7 +5387,7 @@ mod tests {
             });
             let result = match op {
                 "write" => target.write(b"payload"),
-                "copy" => target.copy_from(&source),
+                "copy" => target.write_from(source_of(&source), RELEASE_APP_CAP),
                 _ => target.remove(),
             };
             super::held::set_level_hook(None);
@@ -6370,7 +6607,8 @@ mod tests {
             "control: the source is set-user-ID"
         );
         let out = dist.path_to("app").expect("path");
-        out.copy_executable_from(&source).expect("copy");
+        out.write_executable_from(source_of(&source), RELEASE_APP_CAP)
+            .expect("copy");
         let mode = std::fs::metadata(out.path())
             .expect("copy")
             .permissions()

@@ -24,8 +24,10 @@ use std::path::{Path, PathBuf};
 use ipe_ir::Capability;
 
 use crate::CliError;
-use crate::output_dir::OwnedDir;
+use crate::io_bounded::RELEASE_APP_CAP;
+use crate::output_dir::{CopySource, OwnedDir};
 use crate::project::BundleId;
+use crate::pwa_icon::PackIcon;
 
 use super::permissions::{self, Platform};
 
@@ -638,8 +640,8 @@ fn desktop_value_escape(text: &str) -> String {
 /// Materialise `layout` as the bundle `dist/<root_name>` inside the owned `dist`.
 ///
 /// Generated files are written verbatim, the compiled `binary` is copied (and
-/// made executable on Unix), and the source `icon` is rendered into the bundle's
-/// per-OS icon slot. The bundle is built whole in a staging directory beside
+/// made executable on Unix) under [`RELEASE_APP_CAP`], and the source `icon` is
+/// rendered into the bundle's per-OS icon slot. The bundle is built whole in a staging directory beside
 /// `dist/<root_name>` and put there in one rename ([`OwnedDir::stage_dir`]): a
 /// fresh, deterministic tree that replaces the previous bundle only once
 /// complete, so a refusal at any file leaves the previous bundle exactly as it
@@ -654,12 +656,15 @@ fn desktop_value_escape(text: &str) -> String {
 /// `.icns`/`.ico` re-encode is the runner's job.
 ///
 /// # Errors
+/// [`CliError::ProjectRefused`] when `binary` is absent;
+/// [`CliError::SourceRefused`] when it is a link or not a regular file;
+/// [`CliError::FileTooLarge`] when it is past [`RELEASE_APP_CAP`];
 /// [`CliError::OutputRefused`] for a symlink or non-plain name on the way;
 /// [`CliError::Io`] naming the exact path on any filesystem failure.
 pub fn materialise(
     layout: &BundleLayout,
     binary: &Path,
-    icon: Option<&Path>,
+    icon: Option<&PackIcon>,
     dist: &OwnedDir,
 ) -> Result<PathBuf, CliError> {
     let staged = dist.stage_dir(&layout.root_name)?;
@@ -668,12 +673,19 @@ pub fn materialise(
         let out_file = staged.path_to(rel_to_native(&file.rel_path))?;
         match &file.content {
             BundleContent::Generated(text) => out_file.write(text.as_bytes())?,
-            BundleContent::AppBinary => out_file.copy_executable_from(binary)?,
+            BundleContent::AppBinary => {
+                let source = CopySource::open(binary)?.ok_or_else(|| {
+                    CliError::ProjectRefused(crate::text::msg::app_binary_missing(
+                        &binary.display(),
+                    ))
+                })?;
+                out_file.write_executable_from(source, RELEASE_APP_CAP)?;
+            }
             BundleContent::Icon => {
                 // Present only when the layout carries an icon, which the layout
                 // builder emits only when a source icon was given.
-                if let Some(src) = icon {
-                    out_file.copy_from(src)?;
+                if let Some(icon) = icon {
+                    out_file.write(icon.bytes())?;
                 }
             }
         }
@@ -1002,31 +1014,76 @@ mod tests {
         std::fs::write(base.join("app"), b"\x7fELF binary").expect("binary");
         std::fs::write(base.join("icon.png"), b"png").expect("icon");
         let identity = BundleIdentity::new("My App", Some("2.0.0"), BundleId::derived("My App"));
-        let bundle = layout(
+        let mut bundle = layout(
             DesktopOs::Linux,
             &identity,
             &accepts(&[]),
             Some(&base.join("icon.png")),
         )
         .expect("layout");
+        // The binary is written last, so its refusal lands mid-write.
+        bundle
+            .files
+            .sort_by_key(|file| matches!(file.content, BundleContent::AppBinary));
         assert!(
             bundle
                 .files
                 .iter()
-                .position(|file| matches!(file.content, BundleContent::Icon))
+                .position(|file| matches!(file.content, BundleContent::AppBinary))
                 > Some(0),
-            "control: a bundle file is written before the icon"
+            "control: a bundle file is written before the binary"
         );
         let dist = OwnedDir::claim(&base.join("dist")).expect("claim dist");
         (base, bundle, dist)
     }
 
+    /// The fixture icon, read as the pack reads it.
+    fn icon_of(base: &Path) -> PackIcon {
+        PackIcon::read(base, &base.join("icon.png")).expect("read icon")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_icon_swapped_for_a_link_is_refused() {
+        let (base, _bundle, _dist) = staged_bundle("icon-link");
+        let icon = base.join("icon.png");
+        std::fs::write(base.join("secret"), b"secret").expect("victim");
+        std::fs::remove_file(&icon).expect("remove icon");
+        crate::output_dir::test_links::plant_link(&base.join("secret"), &icon);
+        let read = PackIcon::read(&base, &icon);
+        assert!(
+            matches!(read, Err(CliError::SourceRefused { .. })),
+            "{read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_app_binary_is_refused_and_lays_nothing_down() {
+        let (base, bundle, dist) = staged_bundle("binary-link");
+        let binary = base.join("app");
+        std::fs::rename(&binary, base.join("elsewhere")).expect("move binary");
+        crate::output_dir::test_links::plant_link(&base.join("elsewhere"), &binary);
+        let result = materialise(&bundle, &binary, Some(&icon_of(&base)), &dist);
+        assert!(
+            matches!(result, Err(CliError::SourceRefused { .. })),
+            "{result:?}"
+        );
+        assert!(!dist.path().join(&bundle.root_name).exists());
+        assert!(staging_leftovers(dist.path()).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_bundle_refused_mid_write_lays_nothing_down() {
         let (base, bundle, dist) = staged_bundle("staged-absent");
-        let missing = base.join("no-icon.png");
-        let result = materialise(&bundle, &base.join("app"), Some(&missing), &dist);
-        assert!(matches!(result, Err(CliError::Io { .. })), "{result:?}");
+        let missing = base.join("no-app");
+        let result = materialise(&bundle, &missing, Some(&icon_of(&base)), &dist);
+        assert!(
+            matches!(result, Err(CliError::ProjectRefused(_))),
+            "{result:?}"
+        );
         assert!(
             !dist.path().join(&bundle.root_name).exists(),
             "no partial bundle"
@@ -1038,13 +1095,16 @@ mod tests {
     #[test]
     fn a_bundle_refused_mid_write_keeps_the_previous_bundle_byte_for_byte() {
         let (base, bundle, dist) = staged_bundle("staged-previous");
-        let (binary, icon) = (base.join("app"), base.join("icon.png"));
+        let (binary, icon) = (base.join("app"), icon_of(&base));
         let root = materialise(&bundle, &binary, Some(&icon), &dist).expect("the previous bundle");
         let before = tree_snapshot(&root);
         assert!(before.len() > 1, "control: the previous bundle holds files");
-        let missing = base.join("no-icon.png");
-        let result = materialise(&bundle, &binary, Some(&missing), &dist);
-        assert!(matches!(result, Err(CliError::Io { .. })), "{result:?}");
+        let missing = base.join("no-app");
+        let result = materialise(&bundle, &missing, Some(&icon), &dist);
+        assert!(
+            matches!(result, Err(CliError::ProjectRefused(_))),
+            "{result:?}"
+        );
         assert_eq!(tree_snapshot(&root), before);
         assert!(staging_leftovers(dist.path()).is_empty());
         let _ = std::fs::remove_dir_all(&base);
@@ -1053,7 +1113,7 @@ mod tests {
     #[test]
     fn a_staged_bundle_lands_every_file_and_leaves_nothing_behind() {
         let (base, bundle, dist) = staged_bundle("staged-happy");
-        let (binary, icon) = (base.join("app"), base.join("icon.png"));
+        let (binary, icon) = (base.join("app"), icon_of(&base));
         let root = materialise(&bundle, &binary, Some(&icon), &dist).expect("materialise");
         for file in &bundle.files {
             assert!(

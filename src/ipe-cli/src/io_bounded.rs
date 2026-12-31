@@ -89,6 +89,12 @@ pub const MANIFEST_CAP: ByteCap = held_cap::<MANIFEST_READ_CAP>();
 /// [`SESSION_TRACE_READ_CAP`] as a [`ByteCap`].
 pub const SESSION_TRACE_CAP: ByteCap = held_cap::<SESSION_TRACE_READ_CAP>();
 
+/// [`RELEASE_APP_READ_CAP`] as a [`ByteCap`].
+pub const RELEASE_APP_CAP: ByteCap = held_cap::<RELEASE_APP_READ_CAP>();
+
+/// The deployed `ipe.profile` cap, [`ipe_sandbox::run_jail::PROFILE_READ_CAP`], as a [`ByteCap`].
+pub const RELEASE_PROFILE_CAP: ByteCap = held_cap::<{ ipe_sandbox::run_jail::PROFILE_READ_CAP }>();
+
 // ── Regular-file open ─────────────────────────────────────────────────────────
 
 /// Why a path was refused before any of it was read.

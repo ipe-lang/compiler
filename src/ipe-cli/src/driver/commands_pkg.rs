@@ -412,6 +412,18 @@ fn client_desktop_bundle_id(manifest: &project::ProjectManifest) -> project::Bun
         .unwrap_or_else(|| project::BundleId::derived(manifest.name.as_str()))
 }
 
+/// The manifest's `icon`, read beneath the project `root` before any of it is packed.
+///
+/// # Errors
+/// As [`crate::pwa_icon::PackIcon::read`].
+fn read_pack_icon(
+    root: &Path,
+    icon: Option<&Path>,
+) -> Result<Option<crate::pwa_icon::PackIcon>, CliError> {
+    icon.map(|path| crate::pwa_icon::PackIcon::read(root, path))
+        .transpose()
+}
+
 /// The summary a packed desktop bundle prints: what was packed, where, the
 /// webview runtime note and, off Linux, the runner note.
 fn desktop_summary(name: &str, os: pack::desktop::DesktopOs, root: &Path) -> String {
@@ -708,6 +720,7 @@ impl<'a> BundleAssembler<'a> {
         let icon = manifest.icon.as_deref();
 
         let layout = pack::desktop::layout(os, &identity, accepts, icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         // Emit + compile the project to a binary. A webview app carries the
         // system webview as a dynamic dependency, so this is a plain
@@ -743,14 +756,9 @@ impl<'a> BundleAssembler<'a> {
         // posture names, then materialise (Linux) or describe (macOS/Windows).
         let bin_name = emitted_bin_filename(crate_dir.path())?;
         let binary = artifacts.join(&bin_name);
-        if !binary.is_file() {
-            return Err(CliError::ProjectRefused(text::msg::app_binary_missing(
-                &binary.display(),
-            )));
-        }
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
+        let bundle_root = pack::desktop::materialise(&layout, &binary, icon.as_ref(), &dist)?;
 
         let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
         Ok(Packaged {
@@ -798,9 +806,10 @@ impl<'a> BundleAssembler<'a> {
             .map_err(|e| CliError::Usage(crate::text::Message::relay(&e)))?;
 
         let layout = pack::mobile::layout(os, self.profile, &shell, &pin, &bundle, icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let shell_root = pack::mobile::materialise(&layout, icon, &dist)?;
+        let shell_root = pack::mobile::materialise(&layout, icon.as_ref(), &dist)?;
 
         let note = mobile_release_note(os);
         let summary = format!(
@@ -911,6 +920,7 @@ impl<'a> BundleAssembler<'a> {
         );
         let icon = manifest.icon.as_deref();
         let layout = pack::desktop::layout(os, &identity, pin.accepts(), icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         let cargo_bin = toolchain::require_cargo(toolchain::ToolIntent::Build)?;
         let finish = self.finish.native();
@@ -933,14 +943,9 @@ impl<'a> BundleAssembler<'a> {
         let artifacts = build.artifact_dir();
         build.run()?;
         let binary = artifacts.join(emitted_bin_filename(crate_dir.path())?);
-        if !binary.is_file() {
-            return Err(CliError::ProjectRefused(text::msg::app_binary_missing(
-                &binary.display(),
-            )));
-        }
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
+        let bundle_root = pack::desktop::materialise(&layout, &binary, icon.as_ref(), &dist)?;
         let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
         Ok(Packaged {
             root: bundle_root,

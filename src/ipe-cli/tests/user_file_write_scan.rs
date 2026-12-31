@@ -91,7 +91,6 @@ const SITES: &[Site] = &[
     ),
     ("bin/gen_cli_docs.rs", "run", SiteClass::Generated),
     ("cache.rs", "create_salt", SiteClass::NewFile),
-    ("driver/commands.rs", "set_executable", SiteClass::Generated),
     (
         "driver/commands_pkg.rs",
         "build_and_run_test_entry",

@@ -20,7 +20,7 @@ use crate::consent_source::{Owner, ScannedModule};
 use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
 use crate::machine_output::MachineOutput;
-use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
+use crate::output_dir::{CopySource, EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
 use crate::project_root::{
     AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
 };
@@ -1764,17 +1764,25 @@ fn copy_native_artifact(
     let bin_name = emitted_bin_filename(out_dir)?;
     let friendly = friendly_artifact_filename(manifest);
     let src = artifacts.join(&bin_name);
-    if !src.is_file() {
-        return Err(CliError::Usage(text::msg::build_binary_missing(
-            &src.display(),
-        )));
-    }
+    let source = CopySource::open(&src)?
+        .ok_or_else(|| CliError::Usage(text::msg::build_binary_missing(&src.display())))?;
     let dest = bin_dir.path_to(&friendly)?;
-    dest.copy_from(&src)?;
-    let dest = dest.path();
-    #[cfg(unix)]
-    set_executable(&dest)?;
-    Ok(dest)
+    dest.write_executable_from(source, io_bounded::RELEASE_APP_CAP)?;
+    Ok(dest.path())
+}
+
+/// The file a build wrote at `path`, opened as a copy source.
+///
+/// # Errors
+/// [`CliError::Io`] when absent; otherwise as [`CopySource::open`].
+fn built_source(path: &Path) -> Result<CopySource, CliError> {
+    CopySource::open(path)?.ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            path,
+            std::io::ErrorKind::NotFound.into(),
+        )
+    })
 }
 
 /// `ipe release eject [<dir>] --out <dir>` — emit a self-contained Rust Cargo project a
@@ -2346,20 +2354,16 @@ pub fn release_pipeline(
                 // distributed filename.
                 let bin_name = emitted_bin_filename(crate_dir.path())?;
                 let bin_path = artifacts.join(&bin_name);
-                if !bin_path.is_file() {
-                    return Err(CliError::Usage(text::msg::release_binary_missing(
-                        &bin_path.display(),
-                    )));
-                }
+                let source = CopySource::open(&bin_path)?.ok_or_else(|| {
+                    CliError::Usage(text::msg::release_binary_missing(&bin_path.display()))
+                })?;
                 // Copy the binary from the cargo target dir into the member root so the
                 // artifact lands at a predictable path regardless of CARGO_TARGET_DIR.
                 let dest = member
                     .claim()?
                     .path_to(friendly_artifact_filename(Some(manifest)))?;
-                dest.copy_from(&bin_path)?;
+                dest.write_executable_from(source, io_bounded::RELEASE_APP_CAP)?;
                 let dest = dest.path();
-                #[cfg(unix)]
-                set_executable(&dest)?;
                 let profile = run_sandbox::build_profile(resolved, driver)?;
                 let artifact = ReleasedArtifact {
                     path: dest.clone(),
@@ -2485,26 +2489,28 @@ pub fn release_pipeline(
                 cli_args::ReleaseMode::Embed => {
                     // Single-file embed: copy only the wrapper (app + profile baked in).
                     let dest = bundle_dir.path_to(RELEASE_WRAPPER)?;
-                    dest.copy_from(&wrapper_src)?;
-                    let dest = dest.path();
-                    #[cfg(unix)]
-                    set_executable(&dest)?;
-                    dest
+                    dest.write_executable_from(
+                        built_source(&wrapper_src)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
+                    dest.path()
                 }
                 cli_args::ReleaseMode::Bundle => {
                     // Bundle: wrapper + app + profile as siblings.
                     let wrapper_dest = bundle_dir.path_to(RELEASE_WRAPPER)?;
                     let app_dest = bundle_dir.path_to(RELEASE_APP)?;
-                    bundle_dir
-                        .path_to(RELEASE_PROFILE)?
-                        .copy_from(&profile_src)?;
-                    wrapper_dest.copy_from(&wrapper_src)?;
-                    app_dest.copy_from(&app_binary)?;
-                    #[cfg(unix)]
-                    {
-                        set_executable(&wrapper_dest.path())?;
-                        set_executable(&app_dest.path())?;
-                    }
+                    bundle_dir.path_to(RELEASE_PROFILE)?.write_from(
+                        built_source(&profile_src)?,
+                        io_bounded::RELEASE_PROFILE_CAP,
+                    )?;
+                    wrapper_dest.write_executable_from(
+                        built_source(&wrapper_src)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
+                    app_dest.write_executable_from(
+                        built_source(&app_binary)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
                     bundle_dir.path().to_path_buf()
                 }
             };
@@ -2757,29 +2763,6 @@ pub fn release_bundle_report(
         let _ = writeln!(body, "capabilities: {}", capabilities.join(", "));
     }
     style::frame(&style::gutter(&body))
-}
-
-/// Set the executable bit on a file (Unix only; no-op on other platforms).
-///
-/// # Errors
-///
-/// [`CliError::Io`] when the permission cannot be set.
-#[cfg(unix)]
-pub fn set_executable(path: &Path) -> Result<(), CliError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta = std::fs::metadata(path).map_err(|e| CliError::Io {
-        role: crate::PathRole::BuildOutput,
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let mut perms = meta.permissions();
-    let mode = perms.mode() | 0o111;
-    perms.set_mode(mode);
-    std::fs::set_permissions(path, perms).map_err(|e| CliError::Io {
-        role: crate::PathRole::BuildOutput,
-        path: path.to_path_buf(),
-        source: e,
-    })
 }
 
 /// Bytes one [`read_progress_chunk`] call reads before it ends the chunk
@@ -3158,11 +3141,17 @@ fn bundle_wasm_pkg_with<T>(
         // The staged file is removed on every outcome, after the crate is
         // proven still owned: nothing `wasm-opt` wrote outlives this step.
         let kept = prove_pkg().and_then(|()| {
-            if skipped.is_none() {
-                bundle.copy_from(&staged.path())
-            } else {
-                Ok(())
+            if skipped.is_some() {
+                return Ok(());
             }
+            let source = staged.open_source()?.ok_or_else(|| {
+                CliError::io(
+                    crate::PathRole::BuildOutput,
+                    &staged.path(),
+                    std::io::ErrorKind::NotFound.into(),
+                )
+            })?;
+            bundle.write_from(source, io_bounded::RELEASE_APP_CAP)
         });
         staged.remove()?;
         kept?;
