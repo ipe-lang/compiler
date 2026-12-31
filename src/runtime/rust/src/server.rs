@@ -3641,7 +3641,7 @@ pub(crate) enum AppBindError {
 #[derive(Debug)]
 pub(crate) enum JailListenRefusal {
     /// The posture variable is set but names no posture.
-    Posture(crate::env_grammar::EnvRefusal),
+    UnknownJailNet(crate::env_grammar::EnvRefusal),
     /// The jail granted no listener (the `isolated` posture).
     NotGranted,
     /// The resolved host is not loopback; the jail hands a loopback listener
@@ -3677,7 +3677,7 @@ pub(crate) enum JailListenRefusal {
 impl std::fmt::Display for JailListenRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Posture(refusal) => write!(f, "{refusal}"),
+            Self::UnknownJailNet(refusal) => write!(f, "{refusal}"),
             Self::NotGranted => f.write_str(
                 "the `ipe release run` jail granted this app no listener, yet it listens; \
                  this is an `ipe` bug, please report it",
@@ -3743,7 +3743,7 @@ fn jail_net_posture()
         Ok(Some(name)) => Ok(Some(
             JailNetPosture::from_name(name).unwrap_or(JailNetPosture::Isolated),
         )),
-        Err(refusal) => Err(JailListenRefusal::Posture(refusal)),
+        Err(refusal) => Err(JailListenRefusal::UnknownJailNet(refusal)),
     }
 }
 
