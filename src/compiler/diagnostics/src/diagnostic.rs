@@ -4259,7 +4259,8 @@ fn mismatch_fix(
         ),
         (Some("Int"), Some("Float")) => Some(
             "`/` answers with a `Float`: divide whole numbers with `//`, or convert with \
-             `Math.round` (`import Ipe.Math as Math`)",
+             `Math.round` (`import Ipe.Math as Math`); to write a `Float` as text, use \
+             `String.fromFloat`",
         ),
         (Some("Float"), Some("Int")) => Some("turn the `Int` into a `Float` with `toFloat`"),
         (head, Some("Maybe"))
@@ -5916,6 +5917,7 @@ mod fix_note_tests {
             ("String", "Float", "String.fromFloat"),
             ("Int", "String", "String.toInt"),
             ("Int", "Float", "`//`"),
+            ("Int", "Float", "String.fromFloat"),
             ("Float", "Int", "toFloat"),
             ("Int", "Maybe", "Maybe.withDefault"),
         ];
