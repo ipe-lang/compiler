@@ -2643,6 +2643,8 @@ fn on_demand_crates_stay_off_without_their_modules() {
             &[
                 "regex",
                 "bcrypt",
+                "argon2",
+                "icu_normalizer",
                 "uuid",
                 "serde_urlencoded",
                 "base64",
@@ -2650,7 +2652,7 @@ fn on_demand_crates_stay_off_without_their_modules() {
                 "futures_util",
             ][..],
         ),
-        (1 << 3, &["regex", "bcrypt"][..]),
+        (1 << 3, &["regex", "bcrypt", "argon2", "icu_normalizer"][..]),
         (1 << 4, &["futures_util"][..]),
     ] {
         for intent in EMIT_INTENTS {

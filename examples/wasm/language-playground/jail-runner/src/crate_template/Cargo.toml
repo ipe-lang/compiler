@@ -53,6 +53,8 @@ csv = "1"
 jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4", "v7"] }
 bcrypt = "0.17"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 toml = "0.8"
 serde-saphyr = { version = "1.3", default-features = false, features = ["deserialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "stream"] }

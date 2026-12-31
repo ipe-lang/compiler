@@ -1275,9 +1275,9 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::FontDisabledColor
         | KernelFn::TerminalAppLines
         | KernelFn::AuthHashPassword
-        | KernelFn::AuthHashPasswordCost
+        | KernelFn::AuthHashPasswordBcrypt
         | KernelFn::AuthVerifyPassword
-        | KernelFn::AuthPasswordStrength
+        | KernelFn::AuthCheckPassword
         | KernelFn::AuthSignToken
         | KernelFn::AuthVerifyToken
         | KernelFn::AuthRegister

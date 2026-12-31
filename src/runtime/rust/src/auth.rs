@@ -1,347 +1,64 @@
 //! Ipe.Auth kernels — authentication helpers.
 //!
 //! Two tiers (matches the Ipê-side `Ipe.Auth` doc):
-//!   - Pure crypto (Result Error _): hashPassword/Cost, verifyPassword,
-//!     passwordStrength, signToken, verifyToken.
+//!   - Pure crypto (Result Error _): the password hash, verify and policy
+//!     kernels, signToken, verifyToken.
 //!   - DB flows (Task Error _): register, login, setRole.
 //!
-//! Backed by `bcrypt` for password hashing and `jsonwebtoken` for
-//! JWT HS256. DB kernels reuse the sqlx pool from the `db` module.
+//! Passwords are hashed with Argon2id (`auth/password.rs`); `jsonwebtoken`
+//! backs JWT HS256. DB kernels reuse the sqlx pool from the `db` module.
+//!
+//! A password's plaintext is borrowed from its `Secret` and its NFC copy is
+//! wiped. Copies outside this module are not: the buffers inside the
+//! normaliser, and the values a development debugger keeps in its history.
 
 use super::*;
+use crate::secret::Secret;
 use std::collections::HashMap;
-#[cfg(feature = "db")]
-use std::sync::OnceLock;
 
-/// The bcrypt cost registration hashes at, and the login decoy hashes at.
-///
-/// One cost for both makes the unknown-email login path do the same KDF work
-/// as the known-email path, so login timing names no account.
-const REGISTER_COST: BcryptCost = BcryptCost(12);
+mod common_passwords;
+mod password;
 
-/// A valid bcrypt hash at [`REGISTER_COST`], the decoy when hashing fails.
-///
-/// Its cost field is tied to [`REGISTER_COST`] by a test that parses it.
-#[cfg(feature = "db")]
-const DECOY_FALLBACK_HASH: &str = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
+// ─── Password kernels ─────────────────────────────────────────────────
 
-/// The bcrypt hash at [`REGISTER_COST`] an unknown-email login verifies against.
-///
-/// It makes the unknown-email path do the known-email path's KDF work
-/// (anti-enumeration timing defence). Computed once; the verify result is
-/// always discarded. Only the db `auth_login` flow consumes it, so it is
-/// `db`-gated alongside its sole caller: a `jwt`-without-`db` auth build
-/// (hash/verify/sign kernels only) needs neither.
-#[cfg(feature = "db")]
-fn dummy_bcrypt_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| {
-        // bcrypt::hash is infallible for a fixed valid input + cost; on the
-        // structurally-unreachable Err, the fallback literal at the same cost
-        // keeps the verify running the KDF.
-        bcrypt::hash("ipe-login-timing-defence", REGISTER_COST.get())
-            .unwrap_or_else(|_| DECOY_FALLBACK_HASH.to_owned())
-    })
-}
-
-// ─── Pure crypto kernels ──────────────────────────────────────────────
-
-/// Ipê `hashPassword : String -> Result Error String`. Bcrypt at
-/// [`REGISTER_COST`], the login decoy's cost.
-pub fn auth_hash_password<E: From<String>>(pw: String) -> IpeResult<E, String> {
-    auth_hash_password_cost(pw, i64::from(REGISTER_COST.get()))
-}
-
-/// The lowest bcrypt cost the library accepts.
-const BCRYPT_COST_MIN: u32 = 4;
-
-/// The highest bcrypt cost hashed or verified: each +1 doubles the work, so a
-/// cost past this ceiling (~1–2 s/hash) is a CPU-exhaustion vector.
-const BCRYPT_COST_MAX: u32 = 15;
-
-/// A bcrypt work factor inside `[BCRYPT_COST_MIN, BCRYPT_COST_MAX]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BcryptCost(u32);
-
-/// Why a stored hash was refused before bcrypt ran on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StoredHashRefusal {
-    /// The hash is not a `$2[abxy]$NN$<salt><digest>` hash bcrypt verifies.
-    NotBcrypt,
-    /// The hash's cost field is above [`BCRYPT_COST_MAX`].
-    CostOverCeiling,
-}
-
-impl StoredHashRefusal {
-    /// The fixed message an `Auth.verifyPassword` refusal carries; it never
-    /// names the hash.
-    const fn message(self) -> &'static str {
-        match self {
-            Self::NotBcrypt => "auth.verifyPassword: stored hash is not a bcrypt hash",
-            Self::CostOverCeiling => "auth.verifyPassword: stored hash cost exceeds the ceiling",
-        }
+fn password_result<E: crate::FromIpeError, T>(result: Result<T, IpeError>) -> IpeResult<E, T> {
+    match result {
+        Ok(value) => IpeResult::Ok(value),
+        Err(error) => IpeResult::Err(E::from_ipe_error(error)),
     }
 }
 
-impl BcryptCost {
-    /// The `requested` cost clamped into the accepted range.
-    fn clamped(requested: i64) -> Self {
-        let clamped = requested.clamp(i64::from(BCRYPT_COST_MIN), i64::from(BCRYPT_COST_MAX));
-        Self(u32::try_from(clamped).unwrap_or(BCRYPT_COST_MAX))
-    }
-
-    /// The cost field of the bcrypt `hash`, read from its `$2[abxy]$NN$`
-    /// prefix.
-    fn of_hash(hash: &str) -> Result<Self, StoredHashRefusal> {
-        let [b'$', b'2', variant, b'$', tens, ones, b'$', ..] = hash.as_bytes() else {
-            return Err(StoredHashRefusal::NotBcrypt);
-        };
-        if !matches!(variant, b'a' | b'b' | b'x' | b'y') {
-            return Err(StoredHashRefusal::NotBcrypt);
-        }
-        let (Some(tens), Some(ones)) = (
-            char::from(*tens).to_digit(10),
-            char::from(*ones).to_digit(10),
-        ) else {
-            return Err(StoredHashRefusal::NotBcrypt);
-        };
-        let cost = tens.saturating_mul(10).saturating_add(ones);
-        if cost < BCRYPT_COST_MIN {
-            Err(StoredHashRefusal::NotBcrypt)
-        } else if cost > BCRYPT_COST_MAX {
-            Err(StoredHashRefusal::CostOverCeiling)
-        } else {
-            Ok(Self(cost))
-        }
-    }
-
-    /// The work factor bcrypt runs at.
-    const fn get(self) -> u32 {
-        self.0
-    }
+/// Ipê `hashPassword`: the Argon2id hash of a new password.
+pub fn auth_hash_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, String> {
+    password_result(password::hash_password(&password::HASH_BUDGET, &pw))
 }
 
-/// The byte length of a bcrypt hash's `$2[abxy]$NN$` prefix.
-const BCRYPT_PREFIX_LEN: usize = 7;
-
-/// The salt's length in bcrypt base64 characters.
-const BCRYPT_SALT_CHARS: usize = 22;
-
-/// The salt and digest's length in bcrypt base64 characters.
-const BCRYPT_BODY_CHARS: usize = 53;
-
-/// The salt's length in bytes.
-const BCRYPT_SALT_BYTES: usize = 16;
-
-/// The stored digest's length in bytes.
-const BCRYPT_DIGEST_BYTES: usize = 23;
-
-/// The base64 engine bcrypt encodes its salt and digest with: its own
-/// alphabet, no padding, canonical trailing bits.
-const BCRYPT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
-    &base64::alphabet::BCRYPT,
-    base64::engine::general_purpose::NO_PAD,
-);
-
-/// A stored hash bcrypt verifies without refusing it: the exact
-/// `$2[abxy]$NN$<salt><digest>` shape, its cost inside
-/// `[BCRYPT_COST_MIN, BCRYPT_COST_MAX]`, salt and digest each decoding to its
-/// full length. Verifying one always runs the KDF, at a bounded cost.
-#[derive(Clone, Copy)]
-struct StoredHash<'a> {
-    /// The hash text, proven to have that shape.
-    text: &'a str,
+/// Ipê `hashPasswordBcrypt`: a bcrypt hash of a new password, for a system
+/// that reads only bcrypt. `cost` is clamped to 10 to 15.
+pub fn auth_hash_password_bcrypt<E: crate::FromIpeError>(
+    pw: Secret,
+    cost: i64,
+) -> IpeResult<E, String> {
+    password_result(password::hash_password_bcrypt(
+        &password::HASH_BUDGET,
+        &pw,
+        cost,
+    ))
 }
 
-impl<'a> StoredHash<'a> {
-    /// The stored hash `text`, admitted only in the shape bcrypt verifies.
-    fn parse(text: &'a str) -> Result<Self, StoredHashRefusal> {
-        use base64::Engine as _;
-        BcryptCost::of_hash(text)?;
-        let decodes_to = |part: &str, len: usize| {
-            BCRYPT_BASE64
-                .decode(part)
-                .is_ok_and(|bytes| bytes.len() == len)
-        };
-        let body = text.get(BCRYPT_PREFIX_LEN..).unwrap_or_default();
-        match body.split_at_checked(BCRYPT_SALT_CHARS) {
-            Some((salt, digest))
-                if body.len() == BCRYPT_BODY_CHARS
-                    && decodes_to(salt, BCRYPT_SALT_BYTES)
-                    && decodes_to(digest, BCRYPT_DIGEST_BYTES) =>
-            {
-                Ok(Self { text })
-            }
-            _ => Err(StoredHashRefusal::NotBcrypt),
-        }
-    }
-
-    /// Whether `password` hashes to this hash.
-    fn verifies(self, password: &str) -> Result<bool, StoredHashRefusal> {
-        bcrypt::verify(password, self.text).map_err(|_| StoredHashRefusal::NotBcrypt)
-    }
+/// Ipê `verifyPassword`: whether the password matches an Argon2id or bcrypt
+/// hash. A stored string that is neither is an error.
+pub fn auth_verify_password(pw: Secret, hash: String) -> IpeResult<IpeError, bool> {
+    password_result(password::verify_password(
+        &password::HASH_BUDGET,
+        &pw,
+        &hash,
+    ))
 }
 
-/// A stored hash the login path verifies: a [`StoredHash`] at [`REGISTER_COST`].
-///
-/// Login runs bcrypt at [`REGISTER_COST`] whichever branch it takes: a known
-/// email verifies its `LoginHash`, and an unknown email or a stored hash at
-/// any other cost verifies the decoy, which is at the same cost. A failed
-/// login then costs the same whether the email exists and whatever its row
-/// holds. A hash at another cost has no `LoginHash` and never logs in.
-#[cfg(feature = "db")]
-#[derive(Clone, Copy)]
-struct LoginHash<'a>(StoredHash<'a>);
-
-/// Why a stored hash is not a [`LoginHash`]; login answers every cause alike.
-#[cfg(feature = "db")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginHashRefusal {
-    /// The hash is not a [`StoredHash`].
-    Stored(StoredHashRefusal),
-    /// The hash is a [`StoredHash`] at a cost other than [`REGISTER_COST`].
-    CostNotRegister {
-        /// The cost the hash names.
-        found: BcryptCost,
-    },
-}
-
-#[cfg(feature = "db")]
-impl<'a> LoginHash<'a> {
-    /// The `stored` hash, admitted only at [`REGISTER_COST`].
-    fn parse(stored: &'a str) -> Result<Self, LoginHashRefusal> {
-        let hash = StoredHash::parse(stored).map_err(LoginHashRefusal::Stored)?;
-        let found = BcryptCost::of_hash(hash.text).map_err(LoginHashRefusal::Stored)?;
-        if found == REGISTER_COST {
-            Ok(Self(hash))
-        } else {
-            Err(LoginHashRefusal::CostNotRegister { found })
-        }
-    }
-
-    /// The hash text bcrypt verifies.
-    const fn text(self) -> &'a str {
-        self.0.text
-    }
-}
-
-/// The one bcrypt run a login makes after reading the user's row.
-#[cfg(feature = "db")]
-enum LoginPath<'a> {
-    /// A known email with a [`LoginHash`]: verify it.
-    Verify(LoginHash<'a>),
-    /// An unknown email, or a stored hash that is no [`LoginHash`]: verify the
-    /// decoy and fail.
-    Decoy,
-}
-
-/// The login path for the `stored` hash a row read, `None` for an unknown
-/// email.
-#[cfg(feature = "db")]
-fn login_path(stored: Option<&str>) -> LoginPath<'_> {
-    stored
-        .and_then(|hash| LoginHash::parse(hash).ok())
-        .map_or(LoginPath::Decoy, LoginPath::Verify)
-}
-
-/// Whether `password` logs in on `path`; `decoy` is [`dummy_bcrypt_hash`].
-///
-/// The one site that runs bcrypt on the login path; both arms hand it a hash
-/// at [`REGISTER_COST`]. The decoy arm runs the KDF and never admits. The
-/// caller produces `decoy` before the path is known, so its one-time hash
-/// runs on whichever path the first login takes, never on the decoy arm only.
-#[cfg(feature = "db")]
-fn run_login_path(path: LoginPath<'_>, password: &str, decoy: &str) -> bool {
-    let (hash, admits) = match path {
-        LoginPath::Verify(hash) => (hash.text(), true),
-        LoginPath::Decoy => (decoy, false),
-    };
-    let verified = bcrypt::verify(password, hash).unwrap_or(false);
-    admits && verified
-}
-
-/// Ipê `hashPasswordCost : String -> Int -> Result Error String`.
-///
-/// Clamps cost to `[BCRYPT_COST_MIN, BCRYPT_COST_MAX]` = [4, 15] (4 = fast for
-/// tests, 12 = production default, 14–15 = high security). The bcrypt VALID
-/// range is [4, 31], but cost is caller-controlled: each +1 DOUBLES the work,
-/// so cost 31 is a single-call CPU-exhaustion DoS (~years per hash). Higher
-/// than the ceiling is always a self-DoS, so it is clamped down rather than
-/// honoured.
-///
-/// `Auth.login` verifies only hashes written at the registration cost
-/// (`hashPassword`, `register`); a hash at another cost never logs in. This
-/// kernel is for `verifyPassword`, which verifies at any admitted cost.
-pub fn auth_hash_password_cost<E: From<String>>(pw: String, cost: i64) -> IpeResult<E, String> {
-    if pw.chars().count() < 8 {
-        return IpeResult::Err("password must be at least 8 characters".to_string().into());
-    }
-    if pw.len() > 72 {
-        return IpeResult::Err(
-            "password longer than 72 bytes (bcrypt limit)"
-                .to_string()
-                .into(),
-        );
-    }
-    match bcrypt::hash(&pw, BcryptCost::clamped(cost).get()) {
-        Ok(h) => IpeResult::Ok(h),
-        Err(e) => IpeResult::Err(format!("bcrypt: {}", e).into()),
-    }
-}
-
-/// Ipê `verifyPassword : String -> String -> Result Error Bool`.
-/// `verifyPassword candidate hash` — true if candidate hashes to the same hash.
-///
-/// A hash that is not a [`StoredHash`] (not a bcrypt hash, or its cost above
-/// [`BCRYPT_COST_MAX`]) is refused before the KDF runs, with a fixed
-/// `InvalidInput` message that never names the hash.
-pub fn auth_verify_password(pw: String, hash: String) -> IpeResult<IpeError, bool> {
-    StoredHash::parse(&hash)
-        .and_then(|stored| stored.verifies(&pw))
-        .map_or_else(
-            |refusal| IpeResult::Err(IpeError::invalid_input(refusal.message().to_owned())),
-            IpeResult::Ok,
-        )
-}
-
-/// Ipê `passwordStrength : String -> Result Error String`. Validates length
-/// and character variety; returns a strength rating on Ok.
-///   <8 chars  → Err "too short"
-///   >72 bytes → Err "too long" (bcrypt limit)
-/// > all-letters or all-digits → Err "needs both letters and digits"
-/// > ≥12 chars + letter + digit + symbol → "strong"
-/// > ≥10 chars + letter + digit          → "medium"
-/// > otherwise (passes letter+digit check) → "weak"
-pub fn auth_password_strength<E: From<String>>(pw: String) -> IpeResult<E, String> {
-    if pw.chars().count() < 8 {
-        return IpeResult::Err("password must be at least 8 characters".to_string().into());
-    }
-    if pw.len() > 72 {
-        return IpeResult::Err(
-            "password longer than 72 bytes (bcrypt limit)"
-                .to_string()
-                .into(),
-        );
-    }
-    let has_letter = pw.chars().any(|c| c.is_alphabetic());
-    let has_digit = pw.chars().any(|c| c.is_ascii_digit());
-    let has_symbol = pw.chars().any(|c| !c.is_alphanumeric());
-    if !has_letter || !has_digit {
-        return IpeResult::Err(
-            "password must contain both letters and digits"
-                .to_string()
-                .into(),
-        );
-    }
-    let char_count = pw.chars().count();
-    let rating = if char_count >= 12 && has_symbol {
-        "strong"
-    } else if char_count >= 10 {
-        "medium"
-    } else {
-        "weak"
-    };
-    IpeResult::Ok(rating.to_string())
+/// Ipê `checkPassword`: whether a password may be set, without hashing it.
+pub fn auth_check_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, ()> {
+    password_result(password::check_password(&pw))
 }
 
 // ─── JWT kernels (HS256) ──────────────────────────────────────────────
@@ -1116,14 +833,14 @@ async fn ensure_users_schema<E: crate::FromIpeError + Send>(conn: &Db) -> IpeRes
 }
 
 #[cfg(feature = "db")]
-/// Ipê `register : Db -> String -> String -> Task Error Int`.
+/// Ipê `register : Db -> String -> Secret -> Task Error Int`.
 /// Creates a new user. Returns the new user id.
 pub fn auth_register<
     E: Send + From<String> + crate::FromUnavailable + crate::FromIpeError + 'static,
 >(
     conn: Db,
     email: String,
-    password: String,
+    password: Secret,
 ) -> IpeTask<E, i64> {
     Box::pin(async move {
         // Normalize the email (trim + lowercase) so a case/whitespace variant can't
@@ -1137,16 +854,18 @@ pub fn auth_register<
         if let IpeResult::Err(e) = ensure_users_schema::<E>(&conn).await {
             return IpeResult::Err(e);
         }
-        // bcrypt is CPU-bound and BLOCKING (~250 ms at cost 12). Running it on a
-        // tokio worker thread starves the async runtime (every concurrent register
-        // ties up a core worker). Offload to the blocking pool.
-        let hashed = crate::threads::join_blocking("auth.register", move || {
-            auth_hash_password::<E>(password)
+        let permit = match password::HASH_BUDGET.try_charge_current() {
+            Ok(permit) => permit,
+            Err(e) => return IpeResult::Err(E::from_ipe_error(e)),
+        };
+        // Argon2id is CPU-bound and blocking, so it runs off the async worker.
+        let hashed = password::join_permitted("auth.register", permit, move |permit| {
+            password::hash_new_password(permit, &password)
         })
         .await;
         let hash = match hashed {
-            Ok(IpeResult::Ok(h)) => h,
-            Ok(IpeResult::Err(e)) => return IpeResult::Err(e),
+            Ok(Ok(hash)) => hash,
+            Ok(Err(e)) => return IpeResult::Err(E::from_ipe_error(e)),
             Err(failure) => {
                 return IpeResult::Err(
                     failure.into_error("auth.register: password-hash task failed"),
@@ -1196,19 +915,18 @@ pub fn auth_register<
 }
 
 #[cfg(feature = "db")]
-/// Ipê `login : Db -> String -> String -> Task Error Int`.
+/// Ipê `login : Db -> String -> Secret -> Task Error Int`.
 ///
 /// Authenticates the user and returns the user id. Whether the email exists,
 /// what its row holds and whether the password was wrong all answer the same
-/// "invalid credentials" error after the same bcrypt run at [`REGISTER_COST`]
-/// (see [`LoginPath`]); only a hash written at that cost (`register`,
-/// `hashPassword`) logs in.
+/// "invalid credentials" error after the same derivations. A legacy bcrypt row
+/// that admits the password is rewritten with its Argon2id hash.
 pub fn auth_login<
     E: Send + From<String> + crate::FromUnavailable + crate::FromIpeError + 'static,
 >(
     conn: Db,
     email: String,
-    password: String,
+    password: Secret,
 ) -> IpeTask<E, i64> {
     Box::pin(async move {
         // Same canonicalisation as auth_register so a case/whitespace variant of a
@@ -1232,27 +950,56 @@ pub fn auth_login<
         // A known and an unknown email share one path from here: the row's
         // id and stored hash, each absent when unreadable or when no row
         // exists. A failed id read MUST NOT default to user 0 (authenticating
-        // as the wrong/zero user); it fails closed below, after the bcrypt run.
+        // as the wrong/zero user); it fails closed below, after the derivations.
         let (id, stored): (Option<i64>, Option<String>) = row.map_or((None, None), |row| {
             use sqlx::Row;
             (row.try_get(0).ok(), row.try_get(1).ok())
         });
-        // bcrypt is CPU-bound + blocking → blocking pool (see register). The
-        // run is at `REGISTER_COST` on both paths; a refused thread is
-        // `Unavailable` on both alike; a panicked verify fails closed as
-        // invalid credentials.
-        let verified = crate::threads::join_blocking("auth.login", move || {
-            let decoy = dummy_bcrypt_hash();
-            run_login_path(login_path(stored.as_deref()), &password, decoy)
+        let permit = match password::HASH_BUDGET.try_charge_current() {
+            Ok(permit) => permit,
+            Err(e) => return IpeResult::Err(E::from_ipe_error(e)),
+        };
+        // A refused thread is `Unavailable` whether or not the email is known;
+        // a panicked derivation fails closed as invalid credentials.
+        let replaced = stored.clone();
+        let verified = password::join_permitted("auth.login", permit, move |permit| {
+            password::login_job(permit, &password, stored.as_deref())
         })
         .await;
-        match (verified, id) {
-            (Ok(true), Some(id)) => IpeResult::Ok(id),
+        let invalid = || IpeResult::Err("auth.login: invalid credentials".to_string().into());
+        let (verdict, id) = match (verified, id) {
+            (Ok(Ok(verdict)), Some(id)) => (verdict, id),
+            (Ok(Err(e)), _) => return IpeResult::Err(E::from_ipe_error(e)),
             (Err(crate::threads::BlockingFailure::Refused(refused)), _) => {
-                IpeResult::Err(refused.into_error())
+                return IpeResult::Err(refused.into_error());
             }
-            (Ok(true), None) | (Ok(false) | Err(crate::threads::BlockingFailure::Panicked), _) => {
-                IpeResult::Err("auth.login: invalid credentials".to_string().into())
+            (Ok(Ok(_)), None) | (Err(crate::threads::BlockingFailure::Panicked), _) => {
+                return invalid();
+            }
+        };
+        match verdict {
+            password::LoginVerdict::Refused => invalid(),
+            password::LoginVerdict::Admitted => IpeResult::Ok(id),
+            password::LoginVerdict::Migrated(hash) => {
+                // Replaces only the hash that was verified: a row changed since
+                // the read keeps its newer value, and the login still succeeds.
+                let sql = db_format_sql(
+                    "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?"
+                        .to_string(),
+                );
+                let rewritten = async {
+                    let mut held = crate::db::checkout(&conn).await?;
+                    sqlx::query(super::sql_text::assembled(sql))
+                        .bind(&hash)
+                        .bind(id)
+                        .bind(replaced)
+                        .execute(&mut *held)
+                        .await
+                };
+                match rewritten.await {
+                    Ok(_) => IpeResult::Ok(id),
+                    Err(e) => IpeResult::Err(auth_db_error("auth.login: db: ", &e)),
+                }
             }
         }
     })
@@ -1290,49 +1037,40 @@ pub fn auth_set_role<E: Send + From<String> + crate::FromIpeError + 'static>(
 mod tests {
     use super::*;
 
-    // bcrypt cost 4 for fast tests (production uses 12).
-    const TEST_COST: i64 = 4;
+    /// A passphrase every policy admits.
+    const PASSPHRASE: &str = "correct horse battery staple";
+
+    fn typed(text: &str) -> Secret {
+        crate::secret::secret_from_string(text.to_owned())
+    }
+
+    fn pw() -> Secret {
+        typed(PASSPHRASE)
+    }
 
     #[test]
     fn test_hash_verify_roundtrip() {
-        let hash: IpeResult<String, String> =
-            auth_hash_password_cost("password123".into(), TEST_COST);
-        let h = match hash {
-            IpeResult::Ok(h) => h,
-            _ => panic!("hash"),
+        let hash: IpeResult<IpeError, String> = auth_hash_password(pw());
+        let IpeResult::Ok(hash) = hash else {
+            #[allow(clippy::panic)] // test
+            {
+                panic!("hash: {hash:?}")
+            }
         };
-        let ok: IpeResult<IpeError, bool> = auth_verify_password("password123".into(), h.clone());
-        assert!(matches!(ok, IpeResult::Ok(true)));
-        let bad: IpeResult<IpeError, bool> = auth_verify_password("wrongpass".into(), h);
-        assert!(matches!(bad, IpeResult::Ok(false)));
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{hash}"
+        );
+        let ok = auth_verify_password(pw(), hash.clone());
+        assert!(matches!(ok, IpeResult::Ok(true)), "{ok:?}");
+        let bad = auth_verify_password(typed("correct horse battery stapler"), hash);
+        assert!(matches!(bad, IpeResult::Ok(false)), "{bad:?}");
     }
 
     #[test]
     fn test_hash_too_short() {
-        let r: IpeResult<String, String> = auth_hash_password("short".into());
+        let r: IpeResult<IpeError, String> = auth_hash_password(typed("short"));
         assert!(matches!(r, IpeResult::Err(_)));
-    }
-
-    #[test]
-    fn test_password_strength() {
-        // <8 chars → Err
-        let r: IpeResult<String, String> = auth_password_strength("short".into());
-        assert!(matches!(r, IpeResult::Err(_)));
-        // All letters → Err
-        let r: IpeResult<String, String> = auth_password_strength("abcdefghij".into());
-        assert!(matches!(r, IpeResult::Err(_)));
-        // All digits → Err
-        let r: IpeResult<String, String> = auth_password_strength("1234567890".into());
-        assert!(matches!(r, IpeResult::Err(_)));
-        // 8 chars, letter+digit → weak
-        let r: IpeResult<String, String> = auth_password_strength("abc12345".into());
-        assert!(matches!(r, IpeResult::Ok(ref s) if s == "weak"));
-        // 10 chars, letter+digit → medium
-        let r: IpeResult<String, String> = auth_password_strength("abcde12345".into());
-        assert!(matches!(r, IpeResult::Ok(ref s) if s == "medium"));
-        // 12 chars + symbol → strong
-        let r: IpeResult<String, String> = auth_password_strength("abc12345xyz!".into());
-        assert!(matches!(r, IpeResult::Ok(ref s) if s == "strong"));
     }
 
     #[test]
@@ -2404,222 +2142,148 @@ mod tests {
         }
     }
 
-    // ── verifyPassword stored-hash refusals ───────────────────────────────────
+    // ── Password kernels ──────────────────────────────────────────────────────
 
-    /// A cost-15 bcrypt hash of `password123`.
-    const COST_15_HASH: &str = "$2b$15$v81ksFestWCfPXD9cGDMfeV2hI.YAhbV1wPHNRmEiDgXR9O6lROsq";
-
-    /// The kind and message of a refused `verifyPassword`.
-    fn password_refusal(result: IpeResult<IpeError, bool>) -> Option<(IpeErrorKind, String)> {
+    fn refusal<T: std::fmt::Debug>(
+        result: IpeResult<IpeError, T>,
+    ) -> Option<(IpeErrorKind, String)> {
         match result {
             IpeResult::Err(IpeError::Error(kind, info)) => Some((kind, info.message)),
             IpeResult::Ok(_) => None,
         }
     }
 
+    fn invalid(message: &str) -> Option<(IpeErrorKind, String)> {
+        Some((IpeErrorKind::InvalidInput, message.to_owned()))
+    }
+
     #[test]
-    fn verify_password_refuses_a_cost_above_the_ceiling_without_hashing() {
-        let started = std::time::Instant::now();
-        let at_ceiling = auth_verify_password("password123".into(), COST_15_HASH.to_owned());
-        let one_hash = started.elapsed();
-        assert!(
-            matches!(at_ceiling, IpeResult::Ok(true)),
-            "a cost-15 hash still verifies"
-        );
-        let over = COST_15_HASH.replacen("$15$", "$31$", 1);
-        let started = std::time::Instant::now();
-        let refused = password_refusal(auth_verify_password("password123".into(), over));
-        let refusal_time = started.elapsed();
+    fn every_hashing_kernel_refuses_a_password_below_the_floor() {
+        let short = "fourteen chars";
+        assert_eq!(short.chars().count(), 14);
+        let expected = invalid("password must be at least 15 characters");
         assert_eq!(
-            refused,
-            Some((
-                IpeErrorKind::InvalidInput,
-                "auth.verifyPassword: stored hash cost exceeds the ceiling".to_owned()
-            ))
+            refusal::<String>(auth_hash_password(typed(short))),
+            expected
         );
-        assert!(
-            refusal_time < one_hash / 100,
-            "the refusal ran no KDF: {refusal_time:?} vs {one_hash:?}"
+        assert_eq!(
+            refusal::<String>(auth_hash_password_bcrypt(typed(short), 10)),
+            expected
+        );
+        assert_eq!(refusal::<()>(auth_check_password(typed(short))), expected);
+        assert_eq!(
+            refusal::<()>(auth_check_password(typed("fifteen chars.."))),
+            None
         );
     }
 
     #[test]
-    fn verify_password_refuses_a_non_bcrypt_hash_without_echoing_it() {
-        for stored in [
-            "plain-stored-LEAKMARKER-7f3a".to_owned(),
-            "$2b$12$LEAKMARKER-7f3a-not-a-valid-salt-or-digest".to_owned(),
-        ] {
-            let refused =
-                password_refusal(auth_verify_password("password123".into(), stored.clone()));
+    fn the_character_ceiling_is_1024() {
+        assert_eq!(
+            refusal::<()>(auth_check_password(typed(&"a1".repeat(512)))),
+            None
+        );
+        assert_eq!(
+            refusal::<()>(auth_check_password(typed(&"a".repeat(1025)))),
+            invalid("password must be at most 1024 characters")
+        );
+    }
+
+    #[test]
+    fn a_listed_password_is_refused_in_any_case() {
+        let Some(listed) = common_passwords::COMMON.first() else {
+            #[allow(clippy::panic)] // test
+            {
+                panic!("the list is empty")
+            }
+        };
+        let expected = invalid("password is on the list of common passwords");
+        for typed_as in [(*listed).to_owned(), listed.to_uppercase()] {
             assert_eq!(
-                refused,
-                Some((
-                    IpeErrorKind::InvalidInput,
-                    "auth.verifyPassword: stored hash is not a bcrypt hash".to_owned()
-                )),
+                refusal::<String>(auth_hash_password(typed(&typed_as))),
+                expected
+            );
+            assert_eq!(
+                refusal::<()>(auth_check_password(typed(&typed_as))),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn composed_and_decomposed_forms_are_one_password() {
+        let hash: IpeResult<IpeError, String> =
+            auth_hash_password(typed("caf\u{e9} au lait tous les jours"));
+        let IpeResult::Ok(hash) = hash else {
+            #[allow(clippy::panic)] // test
+            {
+                panic!("hash: {hash:?}")
+            }
+        };
+        let decomposed = auth_verify_password(typed("cafe\u{301} au lait tous les jours"), hash);
+        assert!(matches!(decomposed, IpeResult::Ok(true)), "{decomposed:?}");
+    }
+
+    #[test]
+    fn a_legacy_bcrypt_hash_verifies_and_refuses_what_bcrypt_would_truncate() {
+        let prefix = "a".repeat(72);
+        let Some(row) = password::legacy_row(&prefix, 4) else {
+            #[allow(clippy::panic)] // test
+            {
+                panic!("legacy row")
+            }
+        };
+        let exact = auth_verify_password(typed(&prefix), row.clone());
+        assert!(matches!(exact, IpeResult::Ok(true)), "{exact:?}");
+        let longer = auth_verify_password(typed(&format!("{prefix}b")), row);
+        assert_eq!(
+            refusal(longer),
+            invalid("a bcrypt password must be at most 72 bytes")
+        );
+    }
+
+    #[test]
+    fn the_bcrypt_writer_clamps_its_cost_and_refuses_73_bytes() {
+        let written: IpeResult<IpeError, String> = auth_hash_password_bcrypt(pw(), 9);
+        let IpeResult::Ok(written) = written else {
+            #[allow(clippy::panic)] // test
+            {
+                panic!("bcrypt: {written:?}")
+            }
+        };
+        assert!(written.starts_with("$2b$10$"), "{written}");
+        let verified = auth_verify_password(pw(), written);
+        assert!(matches!(verified, IpeResult::Ok(true)), "{verified:?}");
+        assert_eq!(
+            refusal::<String>(auth_hash_password_bcrypt(typed(&"ab".repeat(37)), 10)),
+            invalid("a bcrypt password must be at most 72 bytes")
+        );
+    }
+
+    #[test]
+    fn verify_password_refuses_an_unusable_stored_string_without_echoing_it() {
+        for stored in [
+            "",
+            "correct horse battery staple",
+            "$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA",
+            "$1$abcdefgh$ijklmnop",
+        ] {
+            assert_eq!(
+                refusal(auth_verify_password(pw(), stored.to_owned())),
+                invalid("auth.verifyPassword: stored hash is not an Argon2id or bcrypt hash"),
                 "{stored}"
             );
-            let Some((_, message)) = refused else { return };
-            assert!(stored.contains("LEAKMARKER"));
-            assert!(!message.contains("LEAKMARKER"), "{message}");
         }
-    }
-
-    /// A stored hash bcrypt would turn back before hashing, or read in another
-    /// shape than it writes, is refused by the parse, so every admitted hash
-    /// runs the KDF; a hash bcrypt wrote is admitted and verifies.
-    #[test]
-    fn stored_hash_admits_only_the_shape_bcrypt_writes() {
-        let valid = bcrypt::hash("password123", BCRYPT_COST_MIN).expect("hash");
-        assert_eq!(
-            StoredHash::parse(&valid).map(|stored| stored.verifies("password123")),
-            Ok(Ok(true)),
-            "the control: a hash bcrypt wrote verifies"
-        );
-        let (head, _) = valid
-            .split_at_checked(valid.len() - 1)
-            .expect("a full hash");
-        let (prefix, body) = valid.split_at_checked(BCRYPT_PREFIX_LEN).expect("a prefix");
-        let (salt, digest) = body.split_at_checked(BCRYPT_SALT_CHARS).expect("a salt");
-        let (salt_head, _) = salt
-            .split_at_checked(BCRYPT_SALT_CHARS - 1)
-            .expect("a salt");
-        let refused = [
-            (head.to_owned(), "a digest one character short"),
-            (format!("{valid}."), "a digest one character long"),
-            (format!("{valid}$"), "a trailing `$` bcrypt's split skips"),
-            (format!("{prefix}${body}"), "an empty `$` segment"),
-            (format!("{head}/"), "digest trailing bits set"),
-            (
-                format!("{prefix}{salt_head}/{digest}"),
-                "salt trailing bits set",
-            ),
-            (format!("{head}+"), "a character outside bcrypt's alphabet"),
-            (format!("{head}\u{e9}"), "a multibyte character"),
-            (format!("{prefix}{salt}"), "a salt without a digest"),
-            (prefix.to_owned(), "a prefix alone"),
-        ];
-        for (stored, why) in refused {
+        for stored in [
+            "$argon2id$v=19$m=65537,t=1,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA",
+            "$2b$31$v81ksFestWCfPXD9cGDMfeV2hI.YAhbV1wPHNRmEiDgXR9O6lROsq",
+        ] {
             assert_eq!(
-                StoredHash::parse(&stored).err(),
-                Some(StoredHashRefusal::NotBcrypt),
-                "{why}: {stored}"
+                refusal(auth_verify_password(pw(), stored.to_owned())),
+                invalid("auth.verifyPassword: stored hash cost exceeds the ceiling"),
+                "{stored}"
             );
         }
-    }
-
-    #[test]
-    fn bcrypt_cost_parses_only_a_bcrypt_prefix_within_range() {
-        assert_eq!(BcryptCost::of_hash("$2b$04$"), Ok(BcryptCost(4)));
-        assert_eq!(BcryptCost::of_hash("$2y$15$"), Ok(BcryptCost(15)));
-        assert_eq!(BcryptCost::of_hash(COST_15_HASH), Ok(BcryptCost(15)));
-        assert_eq!(
-            BcryptCost::of_hash("$2b$16$"),
-            Err(StoredHashRefusal::CostOverCeiling)
-        );
-        for refused in ["$2b$3$", "$2b$03$", "$2c$10$", "$2b$1x$", "", "$2b"] {
-            assert_eq!(
-                BcryptCost::of_hash(refused),
-                Err(StoredHashRefusal::NotBcrypt),
-                "{refused:?}"
-            );
-        }
-        assert_eq!(BcryptCost::clamped(-5), BcryptCost(BCRYPT_COST_MIN));
-        assert_eq!(BcryptCost::clamped(12), BcryptCost(12));
-        assert_eq!(BcryptCost::clamped(i64::MAX), BcryptCost(BCRYPT_COST_MAX));
-    }
-
-    #[cfg(feature = "db")]
-    #[test]
-    fn the_login_decoy_hashes_at_the_registration_cost() {
-        assert_eq!(BcryptCost::of_hash(dummy_bcrypt_hash()), Ok(REGISTER_COST));
-    }
-
-    #[cfg(feature = "db")]
-    #[test]
-    fn the_decoy_fallback_hash_is_at_the_registration_cost() {
-        assert_eq!(BcryptCost::of_hash(DECOY_FALLBACK_HASH), Ok(REGISTER_COST));
-        assert!(StoredHash::parse(DECOY_FALLBACK_HASH).is_ok());
-    }
-
-    #[test]
-    fn a_registered_hash_is_at_the_registration_cost() {
-        let hash: IpeResult<String, String> = auth_hash_password("password123".into());
-        assert!(matches!(
-            &hash,
-            IpeResult::Ok(h) if BcryptCost::of_hash(h) == Ok(REGISTER_COST)
-        ));
-    }
-
-    // ── Login verifies at one cost ────────────────────────────────────────────
-
-    /// A `StoredHash` at the floor, below the registration cost.
-    #[cfg(feature = "db")]
-    fn floor_hash() -> String {
-        let hash = bcrypt::hash("hunter2!", BCRYPT_COST_MIN).expect("hash");
-        assert_eq!(BcryptCost::of_hash(&hash), Ok(BcryptCost(BCRYPT_COST_MIN)));
-        assert!(
-            StoredHash::parse(&hash).is_ok(),
-            "the fixture is a StoredHash"
-        );
-        hash
-    }
-
-    /// A stored hash at any admitted cost other than the registration cost is
-    /// a `StoredHash` but no `LoginHash`; the refusal names the cost found.
-    #[cfg(feature = "db")]
-    #[test]
-    fn a_stored_hash_at_another_cost_has_no_login_representation() {
-        let floor = floor_hash();
-        assert_eq!(
-            LoginHash::parse(&floor).err(),
-            Some(LoginHashRefusal::CostNotRegister {
-                found: BcryptCost(BCRYPT_COST_MIN)
-            })
-        );
-        assert!(StoredHash::parse(COST_15_HASH).is_ok());
-        assert_eq!(
-            LoginHash::parse(COST_15_HASH).err(),
-            Some(LoginHashRefusal::CostNotRegister {
-                found: BcryptCost(BCRYPT_COST_MAX)
-            })
-        );
-        assert_eq!(
-            LoginHash::parse(&COST_15_HASH.replacen("$15$", "$31$", 1)).err(),
-            Some(LoginHashRefusal::Stored(StoredHashRefusal::CostOverCeiling))
-        );
-        assert_eq!(
-            LoginHash::parse("hunter2!").err(),
-            Some(LoginHashRefusal::Stored(StoredHashRefusal::NotBcrypt))
-        );
-        let at_register = bcrypt::hash("hunter2!", REGISTER_COST.get()).expect("hash");
-        assert!(LoginHash::parse(&at_register).is_ok());
-    }
-
-    /// An unknown email and a known email whose stored hash is at a foreign
-    /// cost take the same path, the decoy; only a `LoginHash` is verified.
-    #[cfg(feature = "db")]
-    #[test]
-    fn an_unknown_email_and_a_foreign_cost_row_take_the_same_path() {
-        let floor = floor_hash();
-        assert!(matches!(login_path(None), LoginPath::Decoy));
-        assert!(matches!(login_path(Some(floor.as_str())), LoginPath::Decoy));
-        assert!(matches!(login_path(Some("hunter2!")), LoginPath::Decoy));
-        assert!(matches!(
-            login_path(Some(dummy_bcrypt_hash())),
-            LoginPath::Verify(_)
-        ));
-        // The decoy path runs and never admits, whatever the password.
-        assert!(!run_login_path(
-            login_path(Some(floor.as_str())),
-            "hunter2!",
-            dummy_bcrypt_hash()
-        ));
-        assert!(!run_login_path(
-            LoginPath::Decoy,
-            "ipe-login-timing-defence",
-            dummy_bcrypt_hash()
-        ));
     }
 
     // ── Armed revocation gate ─────────────────────────────────────────────────
@@ -3335,150 +2999,87 @@ fn header(raw: &str) -> bool { HeaderValue::from_str(raw).is_ok() }
         );
     }
 
-    /// The enclosing `fn` of every `bcrypt::verify` call in `source`.
-    fn bcrypt_verify_sites(source: &str) -> Vec<String> {
+    /// Every `.rs` file under `dir`, with its path.
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path.to_string_lossy().replace('\\', "/");
+                out.push((name, std::fs::read_to_string(&path).unwrap_or_default()));
+            }
+        }
+    }
+
+    /// The enclosing `fn` of every KDF reached in `source`.
+    fn kdf_sites(source: &str) -> std::collections::BTreeSet<String> {
         let tokens = tokens(source);
         tokens
-            .windows(4)
-            .filter(|window| {
-                window
-                    .iter()
-                    .map(|t| t.text.as_str())
-                    .eq(["bcrypt", ":", ":", "verify"])
-            })
-            .map(|window| {
-                window
-                    .last()
-                    .and_then(|t| t.func.clone())
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
-    /// Source with a `bcrypt::verify` outside any `fn`, one per `fn`, and
-    /// masked mentions.
-    const SYNTHETIC_VERIFIES: &str = r#"
-// bcrypt::verify(in a comment)
-const DOC: &str = "bcrypt::verify(in a literal)";
-fn one(p: &str) -> bool { bcrypt::verify(p, "h").unwrap_or(false) }
-fn two(p: &str) -> bool { let v = |h| bcrypt::verify(p, h); v("h").is_ok() }
-"#;
-
-    #[test]
-    fn bcrypt_verify_scan_masks_literals_and_names_the_fn() {
-        assert_eq!(bcrypt_verify_sites(SYNTHETIC_VERIFIES), ["one", "two"]);
-    }
-
-    /// What follows each `bcrypt` path root in `source`: `::verify` and
-    /// `::hash` are calls the site scan sees; a rename, glob or group import
-    /// names `verify` under a path the site scan cannot follow.
-    fn bcrypt_roots(source: &str) -> Vec<String> {
-        let tokens = tokens(source);
-        tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, token)| token.text == "bcrypt")
-            .map(|(at, _)| {
-                tokens
-                    .iter()
-                    .skip(at + 1)
-                    .take(3)
-                    .map(|t| t.text.as_str())
-                    .collect::<String>()
-            })
-            .collect()
-    }
-
-    /// The enclosing `fn` of every call of `name` in `source`, its
-    /// declaration aside.
-    fn call_sites(source: &str, name: &str) -> Vec<String> {
-        tokens(source)
             .windows(3)
             .filter_map(|window| match window {
-                [before, called, open]
-                    if called.text == name && open.text == "(" && before.text != "fn" =>
+                [root, first, second]
+                    if (root.text == "bcrypt" && first.text == ":" && second.text == ":")
+                        || root.text == "hash_password_into" =>
                 {
-                    Some(called.func.clone().unwrap_or_default())
+                    root.func.clone()
                 }
                 _ => None,
             })
             .collect()
     }
 
-    /// Source with every way to reach `bcrypt::verify` under another path,
-    /// beside the two calls the site scan sees.
-    const SYNTHETIC_ROOTS: &str = r#"
-use bcrypt::{verify as check};
-use bcrypt as b;
-fn f(p: &str) -> bool { bcrypt::verify(p, "h").is_ok() && bcrypt::hash(p, 4).is_ok() }
-fn g() { use bcrypt::*; }
-// bcrypt as c
-fn decoy() -> u8 { 0 }
-fn caller() -> u8 { decoy() }
-"#;
-
+    /// Only the password boundary reaches a password KDF or borrows a secret,
+    /// and inside it only the permit-taking functions derive.
     #[test]
-    fn bcrypt_root_scan_names_every_path_and_call_scan_skips_the_declaration() {
-        assert_eq!(
-            bcrypt_roots(SYNTHETIC_ROOTS),
-            ["::{", "asb;", "::verify", "::hash", "::*"]
+    fn password_kdfs_are_reached_only_through_a_permit() {
+        let mut sources = Vec::new();
+        rust_sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut sources,
         );
-        assert_eq!(call_sites(SYNTHETIC_ROOTS, "decoy"), ["caller"]);
-    }
-
-    /// The login path runs bcrypt at one site, `run_login_path`, whose two arms
-    /// both hand it a hash at `REGISTER_COST`; the other production site is
-    /// `verifyPassword`'s, which verifies at any admitted cost. The rest are
-    /// the test that measures the decoy's cost.
-    #[test]
-    fn bcrypt_verify_has_one_login_site() {
-        let auth = include_str!("auth.rs");
+        assert!(
+            sources
+                .iter()
+                .any(|(path, _)| path.ends_with("auth/password.rs"))
+        );
+        for (path, source) in &sources {
+            if path.ends_with("auth/password.rs") {
+                continue;
+            }
+            let code: String = code_only(source).into_iter().collect();
+            for root in ["bcrypt::", "argon2::", "use bcrypt", "use argon2"] {
+                assert!(!code.contains(root), "{path} reaches {root}");
+            }
+            // The other `expose` methods belong to the env and ingest token
+            // types; a file joining this list needs the same review.
+            let exposes_a_token = [
+                "env_registry/security.rs",
+                "web/console.rs",
+                "web/console_proxy.rs",
+                "web/push_exporter.rs",
+            ]
+            .iter()
+            .any(|allowed| path.ends_with(allowed));
+            if !exposes_a_token {
+                assert!(!code.contains(".expose("), "{path} borrows a secret");
+            }
+        }
+        let boundary = include_str!("auth/password.rs");
         assert_eq!(
-            bcrypt_verify_sites(auth),
+            kdf_sites(boundary),
             [
-                "verifies",
-                "run_login_path",
-                "login_refuses_a_stored_hash_above_the_cost_ceiling",
-                "login_refuses_a_stored_hash_above_the_cost_ceiling",
-            ],
-            "a new `bcrypt::verify` must not open a second login site"
-        );
-        assert!(
-            bcrypt_roots(auth)
-                .iter()
-                .all(|path| path == "::verify" || path == "::hash"),
-            "`bcrypt` is reached only as `bcrypt::verify`/`bcrypt::hash`, the paths the site \
-             scan sees: {:?}",
-            bcrypt_roots(auth)
-        );
-        let decoy_sites = call_sites(auth, "dummy_bcrypt_hash");
-        assert!(
-            !decoy_sites.iter().any(|site| site == "run_login_path"),
-            "the decoy is produced by the caller, before the path is known: {decoy_sites:?}"
-        );
-        assert_eq!(
-            decoy_sites
-                .iter()
-                .filter(|site| *site == "auth_login")
-                .count(),
-            1,
-            "`auth_login` produces the decoy on every path: {decoy_sites:?}"
-        );
-        let none: Vec<usize> = Vec::new();
-        assert_eq!(
-            constructions(auth, "LoginHash", &["parse"]),
-            none,
-            "`LoginHash` is built only inside `LoginHash::parse`"
-        );
-        assert_eq!(
-            constructions(auth, "LoginHash", &[]).len(),
-            1,
-            "the scan sees the sanctioned construction"
-        );
-        assert_eq!(
-            aliases(auth, "LoginHash"),
-            Vec::<String>::new(),
-            "`LoginHash` has no alias the construction scan cannot see"
+                "argon2_digest",
+                "bcrypt_matches",
+                "bcrypt_write",
+                "legacy_row"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
         );
     }
 
@@ -3573,12 +3174,8 @@ fn caller() -> u8 { decoy() }
         async fn test_email_normalized_case_insensitive() {
             let pool = crate::test_db::memory().await;
             // Register with mixed case + surrounding whitespace.
-            let id: IpeResult<String, i64> = auth_register(
-                pool.clone(),
-                "  Alice@Example.COM ".into(),
-                "hunter2!".into(),
-            )
-            .await;
+            let id: IpeResult<String, i64> =
+                auth_register(pool.clone(), "  Alice@Example.COM ".into(), pw()).await;
             let uid = match id {
                 IpeResult::Ok(i) => i,
                 IpeResult::Err(_) => 0,
@@ -3586,14 +3183,14 @@ fn caller() -> u8 { decoy() }
             assert!(uid > 0, "register with mixed-case email should succeed");
             // Login with a DIFFERENT case must resolve to the SAME account.
             let login: IpeResult<String, i64> =
-                auth_login(pool.clone(), "alice@example.com".into(), "hunter2!".into()).await;
+                auth_login(pool.clone(), "alice@example.com".into(), pw()).await;
             assert!(
                 matches!(login, IpeResult::Ok(u) if u == uid),
                 "login must be case-insensitive"
             );
             // A case-variant re-register must hit the UNIQUE constraint (no dup account).
             let dup: IpeResult<String, i64> =
-                auth_register(pool.clone(), "ALICE@example.com".into(), "hunter2!".into()).await;
+                auth_register(pool.clone(), "ALICE@example.com".into(), pw()).await;
             assert!(
                 matches!(dup, IpeResult::Err(_)),
                 "case-variant must not create a duplicate account"
@@ -3608,9 +3205,9 @@ fn caller() -> u8 { decoy() }
             let mut previous = 0;
             for email in ["first@example.com", "second@example.com"] {
                 let registered: IpeResult<String, i64> =
-                    auth_register(pool.clone(), email.into(), "hunter2!".into()).await;
+                    auth_register(pool.clone(), email.into(), pw()).await;
                 let login: IpeResult<String, i64> =
-                    auth_login(pool.clone(), email.into(), "hunter2!".into()).await;
+                    auth_login(pool.clone(), email.into(), pw()).await;
                 let stored: Result<i64, _> =
                     sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
                         .bind(email)
@@ -3655,13 +3252,13 @@ fn caller() -> u8 { decoy() }
         async fn register_duplicate_is_classified_unique_violation() {
             let pool = crate::test_db::memory().await;
             let first: IpeResult<IpeError, i64> =
-                auth_register(pool.clone(), "dup@example.com".into(), "hunter2!".into()).await;
+                auth_register(pool.clone(), "dup@example.com".into(), pw()).await;
             assert!(
                 matches!(first, IpeResult::Ok(_)),
                 "first register: {first:?}"
             );
             let (failure, message) = database_failure(
-                auth_register::<IpeError>(pool, "dup@example.com".into(), "hunter2!".into()).await,
+                auth_register::<IpeError>(pool, "dup@example.com".into(), pw()).await,
             );
             assert_eq!(failure, IpeDbFailure::UniqueViolation);
             assert_eq!(message, "auth.register: email already registered");
@@ -3683,7 +3280,7 @@ fn caller() -> u8 { decoy() }
             )
             .await;
             let (failure, message) = database_failure(
-                auth_register::<IpeError>(pool, "n@example.com".into(), "hunter2!".into()).await,
+                auth_register::<IpeError>(pool, "n@example.com".into(), pw()).await,
             );
             assert_eq!(failure, IpeDbFailure::NotNullViolation);
             assert!(message.starts_with("auth.register: db: "), "{message}");
@@ -3695,9 +3292,8 @@ fn caller() -> u8 { decoy() }
         #[tokio::test]
         async fn login_driver_failure_is_classified_without_driver_text() {
             let pool = pool_with("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)").await;
-            let (failure, message) = database_failure(
-                auth_login::<IpeError>(pool, "x@example.com".into(), "hunter2!".into()).await,
-            );
+            let (failure, message) =
+                database_failure(auth_login::<IpeError>(pool, "x@example.com".into(), pw()).await);
             assert_eq!(failure, IpeDbFailure::InvalidStatement);
             assert!(message.starts_with("auth.login: db: "), "{message}");
             assert!(!message.contains("password_hash"), "{message}");
@@ -3737,7 +3333,7 @@ fn caller() -> u8 { decoy() }
             let pool = crate::test_db::memory().await;
             // register
             let id: IpeResult<String, i64> =
-                auth_register(pool.clone(), "alice@example.com".into(), "hunter2!".into()).await;
+                auth_register(pool.clone(), "alice@example.com".into(), pw()).await;
             let user_id = match id {
                 IpeResult::Ok(i) => i,
                 IpeResult::Err(e) => panic!("{}", e),
@@ -3745,19 +3341,19 @@ fn caller() -> u8 { decoy() }
             assert!(user_id > 0);
             // login correct
             let login_ok: IpeResult<String, i64> =
-                auth_login(pool.clone(), "alice@example.com".into(), "hunter2!".into()).await;
+                auth_login(pool.clone(), "alice@example.com".into(), pw()).await;
             assert!(matches!(login_ok, IpeResult::Ok(uid) if uid == user_id));
             // login wrong password
             let login_bad: IpeResult<String, i64> =
-                auth_login(pool.clone(), "alice@example.com".into(), "wrong".into()).await;
+                auth_login(pool.clone(), "alice@example.com".into(), typed("wrong")).await;
             assert!(matches!(login_bad, IpeResult::Err(_)));
             // login non-existent email
             let login_noexist: IpeResult<String, i64> =
-                auth_login(pool.clone(), "nobody@example.com".into(), "anything".into()).await;
+                auth_login(pool.clone(), "nobody@example.com".into(), typed("anything")).await;
             assert!(matches!(login_noexist, IpeResult::Err(_)));
             // duplicate register
             let dup: IpeResult<String, i64> =
-                auth_register(pool.clone(), "alice@example.com".into(), "hunter2!".into()).await;
+                auth_register(pool.clone(), "alice@example.com".into(), pw()).await;
             assert!(matches!(dup, IpeResult::Err(_)));
             // set role
             let role: IpeResult<String, ()> = auth_set_role(pool, user_id, "admin".into()).await;
@@ -3792,168 +3388,108 @@ fn caller() -> u8 { decoy() }
             // The matched-email branch reads id first; a decode failure must fail
             // closed (Err), NOT silently authenticate as user 0.
             let login: IpeResult<String, i64> =
-                auth_login(pool, "badid@example.com".into(), "whatever".into()).await;
+                auth_login(pool, "badid@example.com".into(), typed("whatever")).await;
             assert!(
                 matches!(login, IpeResult::Err(_)),
                 "a failed id-column decode must yield Err, never Ok(0)"
             );
         }
 
-        /// A login against a stored hash whose cost is above the ceiling, or that
-        /// is not a bcrypt hash at all, is refused as invalid credentials without
-        /// running the KDF at that cost.
-        #[tokio::test]
-        async fn login_refuses_a_stored_hash_above_the_cost_ceiling() {
-            let pool = crate::test_db::memory().await;
-            let IpeResult::Ok(()) = ensure_users_schema::<IpeError>(&pool).await else {
-                panic!("users schema");
-            };
-            let at_floor = bcrypt::hash("hunter2!", BCRYPT_COST_MIN).expect("hash");
-            let over_ceiling = at_floor.replacen("$04$", "$31$", 1);
-            assert_ne!(over_ceiling, at_floor, "the fixture raised the cost field");
-            // A cost-12 prefix whose digest is one character short: bcrypt refuses
-            // it before hashing.
-            let at_default = at_floor.replacen("$04$", "$12$", 1);
-            let (malformed, _) = at_default
-                .split_at_checked(at_default.len() - 1)
-                .expect("a full hash");
-            assert!(bcrypt::verify("hunter2!", malformed).is_err());
-            let at_register = bcrypt::hash("hunter2!", REGISTER_COST.get()).expect("hash");
-            for (email, stored) in [
-                ("control@example.com", at_register.as_str()),
-                ("floor@example.com", at_floor.as_str()),
-                ("over@example.com", over_ceiling.as_str()),
-                ("malformed@example.com", malformed),
-                ("plain@example.com", "hunter2!"),
-            ] {
-                sqlx::query(
-                    "INSERT INTO users (email, password_hash, role, created_at) \
-                 VALUES (?, ?, 'user', 0)",
-                )
-                .bind(email)
-                .bind(stored)
-                .execute(&pool)
-                .await
-                .expect("insert");
-            }
-            let login = |email: &str| {
-                auth_login::<IpeError>(pool.clone(), email.to_owned(), "hunter2!".to_owned())
-            };
-            assert!(
-                matches!(login("control@example.com").await, IpeResult::Ok(_)),
-                "the control: a hash at the registration cost logs in"
-            );
-            assert!(
-                matches!(login("floor@example.com").await, IpeResult::Err(_)),
-                "a hash inside the ceiling but below the registration cost never logs in"
-            );
-            let started = std::time::Instant::now();
-            let over = login("over@example.com").await;
-            let elapsed = started.elapsed();
-            assert!(
-                matches!(
-                    &over,
-                    IpeResult::Err(IpeError::Error(_, info))
-                        if info.message == "auth.login: invalid credentials"
-                ),
-                "{over:?}"
-            );
-            assert!(
-                elapsed < std::time::Duration::from_secs(120),
-                "no cost-31 KDF ran: {elapsed:?}"
-            );
-            let started = std::time::Instant::now();
-            assert!(matches!(
-                bcrypt::verify("hunter2!", dummy_bcrypt_hash()),
-                Ok(false)
-            ));
-            let decoy_kdf = started.elapsed();
-            let started = std::time::Instant::now();
-            let malformed = login("malformed@example.com").await;
-            let elapsed = started.elapsed();
-            assert!(
-                matches!(
-                    &malformed,
-                    IpeResult::Err(IpeError::Error(_, info))
-                        if info.message == "auth.login: invalid credentials"
-                ),
-                "{malformed:?}"
-            );
-            assert!(
-                elapsed >= decoy_kdf / 10,
-                "a stored hash bcrypt refuses before hashing costs a decoy KDF: \
-             {elapsed:?} vs {decoy_kdf:?}"
-            );
-            assert!(
-                matches!(login("plain@example.com").await, IpeResult::Err(_)),
-                "a plaintext stored password never logs in"
-            );
-        }
-
-        /// Both hashes the login path can run bcrypt on are `LoginHash`es: the
-        /// decoy, its fallback, and the hash `register` writes.
-        #[tokio::test]
-        async fn a_registered_hash_is_a_login_hash() {
-            assert!(LoginHash::parse(dummy_bcrypt_hash()).is_ok());
-            assert!(LoginHash::parse(DECOY_FALLBACK_HASH).is_ok());
-            let pool = crate::test_db::memory().await;
-            let registered: IpeResult<IpeError, i64> =
-                auth_register(pool.clone(), "login@example.com".into(), "hunter2!".into()).await;
-            assert!(matches!(registered, IpeResult::Ok(_)), "{registered:?}");
-            let stored: String = sqlx::query_scalar("SELECT password_hash FROM users")
-                .fetch_one(&pool)
-                .await
-                .expect("the registered row");
-            assert!(
-                LoginHash::parse(&stored).is_ok(),
-                "the writer's hash is the reader's type: {stored}"
-            );
-        }
-
-        /// A row whose stored hash is at a cost other than the registration cost
-        /// never logs in, right password or not; rehashing at the registration
-        /// cost is what readmits it.
-        #[tokio::test]
-        async fn a_stored_hash_at_another_cost_never_logs_in() {
-            let floor = floor_hash();
-            let pool = crate::test_db::memory().await;
-            let schema = ensure_users_schema::<IpeError>(&pool).await;
+        async fn insert_row(pool: &DbPool, email: &str, stored: &str) {
+            let schema = ensure_users_schema::<IpeError>(pool).await;
             assert!(matches!(schema, IpeResult::Ok(())), "users schema");
             sqlx::query(
                 "INSERT INTO users (email, password_hash, role, created_at) \
-             VALUES ('floor@example.com', ?, 'user', 0)",
+             VALUES (?, ?, 'user', 0)",
             )
-            .bind(&floor)
-            .execute(&pool)
+            .bind(email)
+            .bind(stored)
+            .execute(pool)
             .await
             .expect("insert");
-            let login = |password: &str| {
-                auth_login::<IpeError>(
-                    pool.clone(),
-                    "floor@example.com".to_owned(),
-                    password.to_owned(),
-                )
-            };
-            let right = login("hunter2!").await;
-            assert!(
-                matches!(
-                    &right,
-                    IpeResult::Err(IpeError::Error(_, info))
-                        if info.message == "auth.login: invalid credentials"
-                ),
-                "the right password at a foreign cost: {right:?}"
-            );
-            let at_register = bcrypt::hash("hunter2!", REGISTER_COST.get()).expect("hash");
-            sqlx::query("UPDATE users SET password_hash = ? WHERE email = 'floor@example.com'")
-                .bind(&at_register)
-                .execute(&pool)
+        }
+
+        async fn stored_hash(pool: &DbPool) -> String {
+            sqlx::query_scalar("SELECT password_hash FROM users")
+                .fetch_one(pool)
                 .await
-                .expect("rehash");
-            assert!(
-                matches!(login("hunter2!").await, IpeResult::Ok(_)),
-                "the same account logs in once rehashed at the registration cost"
-            );
-            assert!(matches!(login("wrong-pass").await, IpeResult::Err(_)));
+                .expect("the row")
+        }
+
+        /// A legacy row admits its password once as bcrypt, then holds an
+        /// Argon2id hash that admits it again. A wrong password rewrites nothing.
+        #[tokio::test]
+        async fn a_legacy_row_is_rehashed_by_a_successful_login_only() {
+            let pool = crate::test_db::memory().await;
+            let legacy = password::legacy_row("hunter2!", 4).expect("legacy row");
+            insert_row(&pool, "old@example.com", &legacy).await;
+            let login = |password: &str| {
+                auth_login::<IpeError>(pool.clone(), "old@example.com".to_owned(), typed(password))
+            };
+            assert!(matches!(login("wrong").await, IpeResult::Err(_)));
+            assert_eq!(stored_hash(&pool).await, legacy);
+            assert!(matches!(login("hunter2!").await, IpeResult::Ok(_)));
+            let rewritten = stored_hash(&pool).await;
+            assert!(rewritten.starts_with("$argon2id$"), "{rewritten}");
+            assert!(matches!(login("hunter2!").await, IpeResult::Ok(_)));
+            assert_eq!(stored_hash(&pool).await, rewritten);
+        }
+
+        /// A rewrite that changes no row, as when the row moved since it was
+        /// read, leaves the login admitted.
+        #[tokio::test]
+        async fn a_login_survives_a_rewrite_that_changes_no_row() {
+            let pool = crate::test_db::memory().await;
+            let legacy = password::legacy_row("hunter2!", 4).expect("legacy row");
+            insert_row(&pool, "old@example.com", &legacy).await;
+            sqlx::query(
+                "CREATE TRIGGER keep BEFORE UPDATE ON users BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+            let login: IpeResult<IpeError, i64> =
+                auth_login(pool.clone(), "old@example.com".into(), typed("hunter2!")).await;
+            assert!(matches!(login, IpeResult::Ok(_)), "{login:?}");
+            assert_eq!(stored_hash(&pool).await, legacy);
+        }
+
+        /// A row no login derives against answers like a wrong password.
+        #[tokio::test]
+        async fn an_unusable_row_is_invalid_credentials() {
+            for stored in [
+                "hunter2!",
+                "$2b$31$v81ksFestWCfPXD9cGDMfeV2hI.YAhbV1wPHNRmEiDgXR9O6lROsq",
+                "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA",
+            ] {
+                let pool = crate::test_db::memory().await;
+                insert_row(&pool, "bad@example.com", stored).await;
+                let login: IpeResult<IpeError, i64> =
+                    auth_login(pool, "bad@example.com".into(), typed("hunter2!")).await;
+                assert!(
+                    matches!(
+                        &login,
+                        IpeResult::Err(IpeError::Error(_, info))
+                            if info.message == "auth.login: invalid credentials"
+                    ),
+                    "{stored}: {login:?}"
+                );
+            }
+        }
+
+        /// `register` applies the new-password policy and writes no row for a
+        /// refused one.
+        #[tokio::test]
+        async fn register_refuses_a_password_below_the_floor() {
+            let pool = crate::test_db::memory().await;
+            let refused: IpeResult<IpeError, i64> =
+                auth_register(pool.clone(), "s@example.com".into(), typed("hunter2!")).await;
+            assert!(matches!(refused, IpeResult::Err(_)), "{refused:?}");
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(rows, 0);
         }
     }
 }

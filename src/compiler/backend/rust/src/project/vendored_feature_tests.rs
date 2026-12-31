@@ -1202,6 +1202,26 @@ fn auth_wrappers_follow_auth_and_db() {
     }
 }
 
+/// Every emitted Auth password wrapper takes a `Secret` and hands it to the
+/// runtime unrevealed; no wrapper accepts a `String` password.
+#[test]
+fn auth_password_wrappers_take_a_secret() {
+    let text = super::auth_wrapper_texts(true, true).concat();
+    for head in [
+        "fn auth_hash_password(pw: ipe_runtime::secret::Secret)",
+        "fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, ",
+        "fn auth_verify_password(pw: ipe_runtime::secret::Secret, ",
+        "fn auth_check_password(pw: ipe_runtime::secret::Secret)",
+        "fn auth_register(conn: Db, email: String, password: ipe_runtime::secret::Secret)",
+        "fn auth_login(conn: Db, email: String, password: ipe_runtime::secret::Secret)",
+    ] {
+        assert!(text.contains(head), "missing wrapper signature: {head}");
+    }
+    for refused in ["pw: String", "password: String", "secret_reveal(pw"] {
+        assert!(!text.contains(refused), "a wrapper contains {refused}");
+    }
+}
+
 /// The dependency names `manifest`'s cross-platform `[dependencies]` table
 /// declares, and those its `[target.…]` tables declare as `(cfg, name)`, read
 /// by a TOML parser.
