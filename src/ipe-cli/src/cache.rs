@@ -467,14 +467,12 @@ impl TreeCapture {
     }
 }
 
-/// Walk the tree at `root` once, hashing it and keeping the files `keep` names.
-///
-/// `keep` maps a tree-relative path to the byte cap its file is kept under
-/// (`None`: hashed only). A file past its cap is recorded as
-/// [`KeptFile::Oversize`] and still hashed.
+/// [`capture_tree_from`] the tree at `root`, opened here, under the snapshot's
+/// hidden-entry policy.
 ///
 /// # Errors
 /// As [`hash_tree`].
+#[cfg(test)]
 pub fn capture_tree_within(
     root: &Path,
     ceiling: &TreeCeiling,
@@ -484,7 +482,12 @@ pub fn capture_tree_within(
     capture_tree_from(&held, root, ceiling, HiddenPolicy::Snapshot, keep)
 }
 
-/// [`capture_tree_within`] from the already-held root `held`, shown as `shown` in an error.
+/// Walk the tree under the already-held root `held`, shown as `shown` in an
+/// error, once, hashing it and keeping the files `keep` names.
+///
+/// `keep` maps a tree-relative path to the byte cap its file is kept under
+/// (`None`: hashed only). A file past its cap is recorded as
+/// [`KeptFile::Oversize`] and still hashed.
 ///
 /// The walk starts at the handle, never at a path: a caller that reached the
 /// tree one held component at a time captures exactly the directory it holds.

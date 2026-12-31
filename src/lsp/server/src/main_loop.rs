@@ -3648,6 +3648,8 @@ mod tests {
         let dep = |exposure| ipe_db::DepScope {
             package: ipe_db::DepPackage::new("s-lib"),
             exposure,
+            reach: ipe_db::Reach::Direct,
+            imports: ipe_db::DepImports::none(),
         };
         let refusals = |scopes: ipe_db::PackageScopes| {
             let mut state = State::new(Vec::new(), PositionEncoding::Utf8);

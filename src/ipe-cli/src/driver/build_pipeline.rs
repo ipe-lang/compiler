@@ -2963,7 +2963,11 @@ impl EmittedCrate {
         dir: OwnedDir,
         floor: crate::run_sandbox::EmitFloor,
     ) -> Self {
-        Self { dir, floor }
+        Self {
+            dir,
+            floor,
+            shared_runtime: false,
+        }
     }
 }
 

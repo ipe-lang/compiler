@@ -1329,7 +1329,10 @@ mod real_jail {
         // The audit's unjailed cargo steps run in a scratch the gate proved
         // private, so a `.cargo/config.toml` above the emitted crate, naming a
         // `rustc` wrapper, steers none of them.
-        let Some(_tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        jail_tools();
         let base = non_tmp_base("config-above");
         let (pkg, provisioned) = emit_real_native_package(&base, false);
 

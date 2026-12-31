@@ -4171,8 +4171,8 @@ mod tests {
         IngestLimit, IngestRefusal, IngestSource, InheritedInput, InheritedRole, LocalRefusal,
         LocalSource, LocalWall, MAX_REMOTE_BYTES, MAX_REMOTE_ENTRIES, MAX_WALL_SECS, Mode,
         PACKAGE_SOURCE, PackageName, RefsCeiling, RunError, Staging, Stream, TOOL_QUERY_LIMITS,
-        Transfer, TreeCeiling, Usage, WallBudget, capture, curl_limit_args, curl_refusal, measure,
-        read_capped, run_core, run_inherited, run_local_fed,
+        ToolConfigDir, Transfer, TreeCeiling, Usage, WallBudget, capture, curl_limit_args,
+        curl_refusal, measure, read_capped, run_core, run_inherited, run_local_fed,
     };
     use std::io::Read;
     use std::process::Command;

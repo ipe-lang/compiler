@@ -6235,6 +6235,7 @@ fn an_out_of_tree_crate_carries_the_projects_toolchain_and_a_gate_refuses_a_fore
             None,
             false,
             crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )
     };
 

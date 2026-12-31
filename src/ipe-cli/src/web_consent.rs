@@ -229,8 +229,14 @@ mod tests {
     #[test]
     fn ungranted_raw_names_the_raw_port_importer() {
         let raw_app = "module Main exposing (main)\nimport Ipe.Ffi.Js as Js\nmain = 1\n";
-        let prov =
-            WebAxisProvenance::from_sources([("Main", raw_app), ("Dep.Widget", CLIPBOARD_DEP)]);
+        let app = ScannedModule {
+            module: "Main".to_owned(),
+            owner: Owner::Project,
+        };
+        let prov = WebAxisProvenance::from_sources([
+            (&app, raw_app),
+            (&dep("Dep.Widget"), CLIPBOARD_DEP),
+        ]);
         let inferred = caps(&[
             Capability::JsPort(WebCapability::Raw),
             Capability::JsPort(WebCapability::Clipboard),
