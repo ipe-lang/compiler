@@ -2409,7 +2409,12 @@ impl<'a> Parser<'a> {
                     self.bump(Construct::CaseBranch)?;
                 }
                 Some(t) => {
-                    return Err(Self::malformed_case(t.span, CaseDefect::MissingArrow));
+                    let defect = if t.kind == Tok::If {
+                        CaseDefect::Guard
+                    } else {
+                        CaseDefect::MissingArrow
+                    };
+                    return Err(Self::malformed_case(t.span, defect));
                 }
                 None => {
                     return Err(Self::malformed_case(

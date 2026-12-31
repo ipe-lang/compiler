@@ -1651,6 +1651,28 @@ mod tests {
     }
 
     #[test]
+    fn a_case_guard_is_refused_as_a_guard() {
+        let defect = |branch: &str| {
+            let src = format!("{HDR}main =\n    case main of\n        {branch}\n");
+            match parse_module(&src, &mut Interner::new()) {
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    msg: ipe_diagnostics::ParseError::MalformedCase(defect),
+                    ..
+                }) => Some(defect),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            defect("Foo n if n -> 1"),
+            Some(ipe_diagnostics::CaseDefect::Guard)
+        );
+        assert_eq!(
+            defect("Foo 5 = 1"),
+            Some(ipe_diagnostics::CaseDefect::MissingArrow)
+        );
+    }
+
+    #[test]
     fn inline_let_parses_into_a_let_node() {
         // `let x = 2 in x + x` is a single-binding `Let` whose body is a Binops.
         let mut i = Interner::new();

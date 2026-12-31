@@ -4111,6 +4111,7 @@ const fn case_defect_str(d: CaseDefect) -> &'static str {
     match d {
         CaseDefect::MissingOf => "expected `of` after the scrutinee",
         CaseDefect::MissingArrow => "expected `->` in this branch",
+        CaseDefect::Guard => "a `case` branch takes no guard: put the `if` after `->`",
         CaseDefect::NoBranches => "this `case` has no branches",
         CaseDefect::FirstBranchNotIndented => "the first branch must be indented past `case`",
     }

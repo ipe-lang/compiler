@@ -298,6 +298,8 @@ pub enum CaseDefect {
     MissingOf,
     /// A branch is missing its `->`.
     MissingArrow,
+    /// A branch pattern is followed by `if`, as a guard would be.
+    Guard,
     /// The case has zero branches.
     NoBranches,
     /// The first branch is not indented past `case`.
