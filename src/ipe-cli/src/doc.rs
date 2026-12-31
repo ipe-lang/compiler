@@ -883,6 +883,7 @@ pub(crate) fn build_doc_bundle_over(
     // spellings as aliases that open it but are never listed.
     // The index is the one `build_index` lookups resolve against, so a listed
     // key and a resolved key come from the same producer.
+    let mut headings = std::collections::BTreeMap::new();
     let symbol_sources: Vec<BundleSource> = {
         let mut by_canonical: std::collections::BTreeMap<&str, (&str, Vec<String>)> =
             std::collections::BTreeMap::new();
@@ -923,8 +924,10 @@ pub(crate) fn build_doc_bundle_over(
                         matches!(entry.kind, ipe_docs::EntryKind::Symbol)
                             && entry.source_key == qualified
                     });
+                    let page = builtins.page(row);
+                    let heading = crate::style::TerminalLine::sanitize(&page.heading);
+                    headings.insert(qualified.clone(), heading);
                     if !canonical {
-                        let page = builtins.page(row);
                         owned.insert(qualified.clone());
                         rows.push(BundleSource::with_body(
                             qualified.clone(),
@@ -985,6 +988,7 @@ pub(crate) fn build_doc_bundle_over(
         &diagnostic_sources,
         &cli_sources,
     )
+    .map(|bundle| bundle.with_symbol_headings(headings))
     .map_err(bundle_build_error)
 }
 
@@ -4148,28 +4152,84 @@ fn module_stem(module: &str) -> String {
 /// script, the index pages, and page emission — so a link and the file it points
 /// at are computed identically and can never drift (issue #1874, item 9):
 ///
-/// - A **module** page lives at the root as `<Module-stem>.html`; a symbol links
-///   to its module page with a `#<symbol>` fragment.
+/// - A **module** page lives at the root as `<Module-stem>.html`.
+/// - A **symbol** no module page anchors lives at [`symbol_page_key`]; one a
+///   module page does anchor is linked through [`symbol_href`].
 /// - Every other kind lives at `<kind>/<key>.html`.
 fn entry_href(kind: crate::doc_bundle::DocKind, key: &str, base: &str) -> String {
     use crate::doc_bundle::DocKind;
     match kind {
         DocKind::Module => format!("{base}{}.html", module_stem(key)),
-        DocKind::Symbol => {
-            // `Module.symbol` → the module page anchored at the symbol.
-            match key.rsplit_once('.') {
-                Some((module, sym)) => format!("{base}{}.html#{sym}", module_stem(module)),
-                None => format!("{base}{}.html", module_stem(key)),
-            }
-        }
+        DocKind::Symbol => format!("{base}{}", symbol_page_key(key)),
         _ => format!("{base}{}/{key}.html", kind.prefix()),
     }
 }
 
+/// The root-relative href of every symbol a bundled module's page anchors, by
+/// its `Module.name` key.
+fn module_anchor_hrefs(docs: &DocsJson) -> BTreeMap<String, String> {
+    docs.modules
+        .iter()
+        .filter(|module| module.kind != ModuleKind::Local)
+        .flat_map(|module| {
+            let stem = module_stem(&module.name);
+            module
+                .unions
+                .iter()
+                .map(|u| &u.name)
+                .chain(module.values.iter().map(|v| &v.name))
+                .map(move |name| {
+                    (
+                        format!("{}.{name}", module.name),
+                        format!("{stem}.html#{name}"),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Where the site documents symbol `key`, relative to the site root: its anchor
+/// on a module page, else a page of its own (a built-in type, a constructor, an
+/// operator).
+fn symbol_href(key: &str, anchored: &BTreeMap<String, String>) -> String {
+    anchored
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| symbol_page_key(key))
+}
+
+/// The site-map key of a symbol's own page.
+///
+/// The slug is filename-safe and distinct for distinct keys, also on a file
+/// system that folds case: an uppercase letter is written as `-` and its
+/// lowercase form, and a key holding any other character than an identifier's
+/// (an operator) is written as `--` and its bytes in hex.
+fn symbol_page_key(key: &str) -> String {
+    let plain = !key.starts_with('.')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let mut slug = String::new();
+    if plain {
+        for c in key.chars() {
+            if c.is_ascii_uppercase() {
+                slug.push('-');
+            }
+            slug.push(c.to_ascii_lowercase());
+        }
+    } else {
+        slug.push_str("--");
+        for byte in key.bytes() {
+            let _ = write!(slug, "{byte:02x}");
+        }
+    }
+    format!("symbol/{slug}.html")
+}
+
 /// The site-map key (never base-relative) for a bundle entry's generated file —
-/// the flat path the serve loop and the on-disk writer store it under. Symbols
-/// have no page of their own (they live as anchors on their module page), so
-/// this returns `None` for them.
+/// the flat path the serve loop and the on-disk writer store it under. Modules
+/// render from the docs model and a symbol's page depends on the module pages
+/// ([`render_symbol_pages`]), so this returns `None` for both.
 fn entry_page_key(kind: crate::doc_bundle::DocKind, key: &str) -> Option<String> {
     use crate::doc_bundle::DocKind;
     match kind {
@@ -4726,6 +4786,9 @@ fn render_site_split(
         for (path, content) in render_entry_pages(bundle, &ref_search) {
             html_files.insert(path, content);
         }
+        for (path, content) in render_symbol_pages(docs, bundle, &ref_search) {
+            html_files.insert(path, content);
+        }
         neutralize_site_dead_links(&mut html_files);
     }
 
@@ -4771,6 +4834,9 @@ fn render_site_for_serve(
     // Per-entry pages: the targets every diagnostic / CLI / curated link points
     // at. Without these the links 404 (issue #1874, item 9).
     for (path, content) in render_entry_pages(bundle, &ref_search) {
+        files.insert(path, content);
+    }
+    for (path, content) in render_symbol_pages(docs, bundle, &ref_search) {
         files.insert(path, content);
     }
     neutralize_site_dead_links(&mut files);
@@ -4829,10 +4895,10 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
     }
 
     // The stems of the bundled modules that have a generated page. A bundle
-    // module or symbol row is listed only when it resolves to one of these, so
-    // a result never lands on a missing page or on a project module's page.
-    // A symbol is an anchor on its module's page: a built-in type or operator
-    // names no module, has no page, and is not listed.
+    // module row is listed only when it resolves to one of these, so a result
+    // never lands on a missing page or on a project module's page. Every symbol
+    // row has a home: a module page's anchor or its own page.
+    let anchored = module_anchor_hrefs(docs);
     let module_stems: HashSet<String> = docs
         .modules
         .iter()
@@ -4840,22 +4906,16 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
         .map(|m| module_stem(&m.name))
         .collect();
     for e in bundle.all_entries() {
-        let listed = match e.kind {
-            DocKind::Module => module_stems.contains(&module_stem(&e.key)),
-            DocKind::Symbol => e
-                .key
-                .rsplit_once('.')
-                .is_some_and(|(module, _)| module_stems.contains(&module_stem(module))),
-            _ => true,
+        let href = match e.kind {
+            DocKind::Module if !module_stems.contains(&module_stem(&e.key)) => continue,
+            DocKind::Symbol => symbol_href(&e.key, &anchored),
+            _ => entry_href(e.kind, &e.key, ""),
         };
-        if !listed {
-            continue;
-        }
         entries.push(SearchEntry {
             kind: e.kind.prefix(),
             key: e.key.clone(),
             title: e.title.as_str().to_owned(),
-            href: entry_href(e.kind, &e.key, ""),
+            href,
         });
     }
     search_index_json(&entries)
@@ -7654,6 +7714,12 @@ fn render_entry_page(
             html::escape(&entry.key)
         );
     }
+    push_entry_body(&mut body, entry);
+    html_page(entry.title.as_str(), "../style.css", &header, &body)
+}
+
+/// Append an entry's Markdown body as HTML, or the no-documentation line.
+fn push_entry_body(body: &mut String, entry: &crate::doc_bundle::DocEntry) {
     if entry.body.as_str().is_empty() {
         let _ = writeln!(
             body,
@@ -7671,7 +7737,37 @@ fn render_entry_page(
             &SHELL_IDS,
         ));
     }
-    html_page(entry.title.as_str(), "../style.css", &header, &body)
+}
+
+/// Emit the own page of every symbol no module page anchors (a built-in type, a
+/// constructor, an operator): its declaration line, when it has one, then the
+/// same body `ipe doc` shows for it.
+fn render_symbol_pages(
+    docs: &DocsJson,
+    bundle: &crate::doc_bundle::DocBundle,
+    chrome: &PageChrome,
+) -> BTreeMap<String, String> {
+    use crate::doc_bundle::DocKind;
+    let anchored = module_anchor_hrefs(docs);
+    bundle
+        .entries_for_kind(DocKind::Symbol)
+        .filter(|entry| !anchored.contains_key(&entry.key))
+        .map(|entry| {
+            let header = render_header(nav_section_for(DocKind::Symbol), "../", chrome);
+            let mut body = String::new();
+            let _ = writeln!(body, "<h1>{}</h1>", html::escape(entry.title.as_str()));
+            if let Some(heading) = bundle.symbol_heading(&entry.key) {
+                let _ = writeln!(
+                    body,
+                    "<pre class=\"sig\">{}</pre>",
+                    html::escape(heading.as_str())
+                );
+            }
+            push_entry_body(&mut body, entry);
+            let page = html_page(entry.title.as_str(), "../style.css", &header, &body);
+            (symbol_page_key(&entry.key), page)
+        })
+        .collect()
 }
 
 /// Emit a `<kind>/<key>.html` page for every non-module bundle entry, keyed by
@@ -12322,6 +12418,98 @@ serve app
             "<a href=\"b.html\">B</a> <span class=\"dead-link\">G</span> \
              <span class=\"dead-link\">alt</span>"
         );
+    }
+
+    /// Built-in types, constructors, and operators are listed in the search
+    /// index and land on a page or an anchor carrying their documentation; no
+    /// symbol entry of the bundle is left out.
+    #[test]
+    fn every_symbol_entry_is_searchable_and_lands_on_its_documentation() {
+        use crate::doc_bundle::DocKind;
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let site = render_site_for_serve(&docs, &bundle);
+        let index = site.get(SEARCH_INDEX_FILE).expect("the search index");
+        let rows: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let listed: BTreeMap<&str, &str> = rows
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter(|row| {
+                row.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(DocKind::Symbol.prefix())
+            })
+            .filter_map(|row| Some((row.get("key")?.as_str()?, row.get("href")?.as_str()?)))
+            .collect();
+
+        let anchors = site_anchors(&site);
+        for entry in bundle.entries_for_kind(DocKind::Symbol) {
+            let href = listed
+                .get(entry.key.as_str())
+                .copied()
+                .unwrap_or("unlisted");
+            let (file, fragment) = href
+                .split_once('#')
+                .map_or((href, None), |(file, fragment)| (file, Some(fragment)));
+            assert!(site.contains_key(file), "{}: {href}", entry.key);
+            if let Some(fragment) = fragment {
+                let escaped = html::escape(fragment);
+                assert!(
+                    anchors
+                        .get(file)
+                        .is_some_and(|ids| ids.contains(escaped.as_str())),
+                    "{}: {href}",
+                    entry.key
+                );
+            }
+        }
+
+        for (key, shown) in [("Int", "type Int"), ("Maybe.Just", "Maybe.Just : ")] {
+            let page = listed.get(key).and_then(|href| site.get(*href));
+            assert!(
+                page.is_some_and(|page| page.contains(&html::escape(shown))),
+                "{key}: {page:?}"
+            );
+        }
+        for op in ["//", "|.", "<|"] {
+            assert_eq!(
+                listed.get(op).copied(),
+                Some(symbol_page_key(op).as_str()),
+                "{op}"
+            );
+        }
+    }
+
+    /// A symbol's page name is one plain file name, and two keys never share
+    /// one, also when a file system folds case.
+    #[test]
+    fn symbol_page_names_are_plain_and_distinct() {
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let mut keys: Vec<String> = bundle
+            .entries_for_kind(crate::doc_bundle::DocKind::Symbol)
+            .map(|entry| entry.key.clone())
+            .collect();
+        for hostile in ["..", "../x", "a/b", "a\\b", "A", "a", "-a", "--2f"] {
+            keys.push(hostile.to_owned());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut names = BTreeSet::new();
+        for key in &keys {
+            let page = symbol_page_key(key);
+            assert!(
+                page.strip_prefix("symbol/").is_some_and(|file| {
+                    !file.starts_with('.')
+                        && file.chars().all(|c| {
+                            c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || matches!(c, '-' | '_' | '.')
+                        })
+                }),
+                "{key}: {page}"
+            );
+            assert!(names.insert(page.clone()), "{key} shares {page}");
+        }
     }
 
     /// Every diagnostic and CLI entry has a generated per-entry page at exactly
