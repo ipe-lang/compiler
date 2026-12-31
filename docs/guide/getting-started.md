@@ -16,6 +16,37 @@ page develops what that gives you.
 [elm]: https://elm-lang.org
 [pure]: pure-functions.md
 
+## Quickstart
+
+<!-- region:first-run -->
+```sh
+ipe init counter        # scaffolds a served web app — the default shape
+cd counter
+ipe dev run             # serves at http://localhost:8000 (server-rendered HTML + live SSE)
+```
+
+`ipe dev run` builds once; to rebuild and rerun automatically as you edit, run
+`ipe dev watch` instead.
+
+On a TTY `ipe init` asks the shape (`web` / `tui` / `cli` / `worker` / `server`
+/ `script`) and, for the web shape, the runtime: `served` (a co-located SSR +
+SSE server) or `client` (a wasm client).
+
+Name the positionals to skip the wizard: `ipe init <dir> [shape] [runtime]`. The
+host is a build-time choice, not an `init` argument.
+
+```sh
+ipe init myapp web client     # <dir>=myapp  <shape>=web  <runtime>=client
+```
+
+The first build of a new project on a fresh machine also compiles the Rust
+dependencies of the runtime, so it takes minutes rather than seconds (longer for
+a `client` wasm client). That cost is paid once; later builds reuse the compiled
+dependencies — see [faster builds](faster-builds.md).
+<!-- endregion -->
+
+The rest of this page builds a smaller program by hand.
+
 ## Create a project
 
 A project is a directory with a `package.ipe` manifest and a `src/` directory.
@@ -119,8 +150,9 @@ verified example.
   value, and how `Maybe` and `Result` make absence and failure explicit.
 - [The Elm Architecture](the-elm-architecture.md) — how a program that reacts
   to input over time (a web page, a terminal UI) is structured.
-- [Faster builds](faster-builds.md) — a fast linker, sccache, and dev-profile
-  flags that cut compile time; run `ipe health` to apply most of it in one step.
+- [Faster builds](faster-builds.md) — a fast linker, sccache, shared build
+  directories and the dev profile; run `ipe health` to apply most of it in one
+  step.
 - [Publishing a package](publishing.md) — turn a library into a package other
   developers can `ipe add`: the registry, `ipe login`, the audit gate, and
   `ipe package publish`.

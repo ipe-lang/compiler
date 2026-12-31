@@ -785,7 +785,8 @@ fn read_overlay_page(
 /// Front-matter is `---\n...\n---\n` at the very start of the file. Only
 /// `key:` and `title:` fields are read; other fields are ignored. When
 /// front-matter is absent: key = slug, title = first `# ` heading (fallback:
-/// humanised slug), body = full file text.
+/// humanised slug), body = full file text. Either way the body drops its
+/// whole-line HTML comments.
 fn parse_markdown_file(
     slug: &str,
     raw: &str,
@@ -803,7 +804,7 @@ fn parse_markdown_file(
         (None, 0)
     };
 
-    let body = raw[body_start..].to_owned();
+    let body = ipe_docs::mirror::without_comment_lines(&raw[body_start..]);
 
     let mut fm_key: Option<String> = None;
     let mut fm_title: Option<String> = None;
@@ -1271,6 +1272,15 @@ mod tests {
             "{:?}",
             refused.err()
         );
+    }
+
+    #[test]
+    fn a_whole_line_html_comment_is_not_served() {
+        let raw = "# P\n<!-- region:r -->\nkept <!-- inline -->\n\
+                   ```html\n<!-- shown -->\n```\n<!-- endregion -->\n";
+        let want = "# P\nkept <!-- inline -->\n```html\n<!-- shown -->\n```\n";
+        let parsed = parse_markdown_file("p", raw, "p.md");
+        assert_eq!(parsed.ok().map(|page| page.body), Some(want.to_owned()));
     }
 
     #[test]

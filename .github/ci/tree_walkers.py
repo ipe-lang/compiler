@@ -273,6 +273,8 @@ WALKERS: dict[str, Declaration] = {
     # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
     # (TREES) and the workspace members' src/.
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # root: docs/guide/.
+    "src/ipe-cli/tests/source_scans/docs_single_source.rs": Bounded(("docs/guide/",)),
     # roots: messages.md, examples/ffi/ READMEs, the explain pages.
     "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
     # root: src/compiler/lower/src/.
@@ -285,6 +287,11 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/static_emit.rs": NO_PROSE_READ,
     # root: tests/golden/.
     "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
+    # roots: the installers, the pin, README.md and the served docs dirs.
+    "src/ipe-cli/tests/toolchain_floor.rs": Bounded(
+        ("install.sh", "install.bat", "rust-toolchain.toml", "README.md",
+         "docs/constructs/", "docs/idioms/", "docs/topics/", "docs/guide/")
+    ),
     # roots: src/ and tools/ (ROOTS), plus .gitignore.
     "src/ipe-cli/tests/tool_path_scan.rs": Bounded(("src/", "tools/", ".gitignore")),
     # root: the crate's src/.

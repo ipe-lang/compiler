@@ -1386,9 +1386,9 @@ else
 fi
 
 # ── Minimum Rust version (for building from source) ─────────────────
-# Kept in sync with the workspace Cargo.toml: edition = "2024" requires
-# Rust >= 1.85 (stable since 2025-02-20).
-MIN_CARGO_VERSION="1.85.0"
+# The toolchain rust-toolchain.toml pins; tests/toolchain_floor.rs holds
+# this value and install.bat's equal to it.
+MIN_CARGO_VERSION="1.98.1"
 
 # version_gte MAJ MIN PATCH MAJ MIN PATCH — true when A >= B.
 version_gte() {

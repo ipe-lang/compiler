@@ -2,8 +2,7 @@
 # Ipê dev-loop performance harness — WALL-CLOCK (not CPU) benchmarks.
 #
 # Drives the reference served `Ipe.Tea.Web` app in `fixture/` with the SAME
-# commands a user runs (`ipe dev build`, `ipe dev run`, `ipe dev watch`) and reports the
-# numbers surfaced in README.md:
+# commands a user runs (`ipe dev build`, `ipe dev run`, `ipe dev watch`) and reports:
 #
 #   * Cold build          — a clean, from-scratch `ipe dev build` (full `rustc`).
 #   * Warm build          — the incremental rebuild `ipe dev watch` falls back to only
