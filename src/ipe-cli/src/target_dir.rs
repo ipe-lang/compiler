@@ -525,12 +525,14 @@ impl LinkableTargetDir {
         Self::lock_scratch(dir, crate::cargo_step::CARGO_BUILD_WALL)
     }
 
-    /// Prune `dir`'s stale siblings when it is a shared directory, then lock it within `wall`.
+    /// Prune `dir`'s stale siblings when it is in the per-user cache, then lock it within `wall`.
     ///
     /// Every attempt at the lock brings the directory into being again
-    /// ([`DirPrep`]): a shared one is re-proven private, so one a pruner
-    /// removed is recreated owner-only, never with the default mode. The
-    /// prune only reports: the result depends on `dir`'s own state alone.
+    /// ([`DirPrep`]): one in the cache is re-proven private, so one a pruner
+    /// removed is recreated owner-only, never with the default mode. A
+    /// project's cache directory is stamped [`PROJECT_STAMP_FILE`] under the
+    /// lock, the proof a later prune needs to remove it. The prune only
+    /// reports: the result depends on `dir`'s own state alone.
     fn lock_scratch(
         dir: Self,
         wall: crate::remote_ingest::LocalWall,
@@ -538,10 +540,19 @@ impl LinkableTargetDir {
         let prep = DirPrep::of(dir.origin);
         prep.apply(&dir.path)
             .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, &dir.path, e))?;
-        if let (Some(shared), Some(root)) = (SharedDir::of(dir.origin), dir.path.parent()) {
+        let shared = SharedDir::of(dir.origin);
+        let per_project = dir.origin == TargetDirOrigin::UserCache;
+        if let Some(root) = dir.path.parent()
+            && (shared.is_some() || per_project)
+        {
             prune_siblings(shared, root, &dir.path, SHARED_RETENTION).report();
         }
         let lock = TargetLock::acquire_in(&dir.path, prep, wall)?;
+        if per_project {
+            let stamp = dir.path.join(PROJECT_STAMP_FILE);
+            open_lock_file(&stamp, LockOpen::OpenOrCreate)
+                .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, &stamp, e))?;
+        }
         Ok(ScratchTarget { dir, lock })
     }
 
@@ -565,21 +576,22 @@ impl LinkableTargetDir {
         Ok(dir)
     }
 
-    /// Re-prove the shared development directory private and stamp its last use.
+    /// Re-prove a per-user cache build directory private and stamp its last use.
     ///
-    /// The directory is brought into being owner-only again, its stale
-    /// siblings pruned, and its lock taken and released, which sets its
-    /// last-use stamp, so a prune keeps it for [`SHARED_RETENTION`] more. A
-    /// sibling the prune cannot remove is reported, never a refusal. Any
-    /// other directory is left as it is. A session that builds many times
-    /// claims its directory before each build.
+    /// The shared development directory, or a project's relocated one, is
+    /// brought into being owner-only again, its stale siblings pruned, and its
+    /// lock taken and released, which sets its last-use stamp, so a prune
+    /// keeps it for [`SHARED_RETENTION`] more. A sibling the prune cannot
+    /// remove is reported, never a refusal. Any other directory is left as it
+    /// is. A session that builds many times claims its directory before each
+    /// build.
     ///
     /// # Errors
     /// The refusals of [`TargetLock`]; [`CliError::Io`] when the directory
     /// cannot be created or is not private.
     pub fn claim(&self) -> Result<(), CliError> {
         match self.origin {
-            TargetDirOrigin::DevCache => {
+            TargetDirOrigin::DevCache | TargetDirOrigin::UserCache => {
                 let held = Self::lock_scratch(self.clone(), crate::cargo_step::CARGO_BUILD_WALL)?;
                 drop(held);
                 Ok(())
@@ -589,7 +601,6 @@ impl LinkableTargetDir {
             | TargetDirOrigin::IpeHomePin
             | TargetDirOrigin::CargoConfigPin
             | TargetDirOrigin::CrateLocal
-            | TargetDirOrigin::UserCache
             | TargetDirOrigin::ScratchCache => Ok(()),
         }
     }
@@ -725,7 +736,12 @@ pub const RELEASE_PIN_SUBDIR: &str = "release-ipe";
 /// The lock file every run holds while it uses a shared build directory.
 pub const TEST_LOCK_FILE: &str = ".ipe-test.lock";
 
-/// How long a shared build directory unused by every run is kept.
+/// The empty file marking a project's relocated build directory as one ipe
+/// made, written only by a claim of it, under its lock. No prune removes a
+/// project directory without it.
+pub const PROJECT_STAMP_FILE: &str = ".ipe-project-target";
+
+/// How long a build directory under [`user_cache_root`] unused by every run is kept.
 pub const SHARED_RETENTION: std::time::Duration = std::time::Duration::from_hours(30 * 24);
 
 /// The most entries a prune lists under [`user_cache_root`].
@@ -1272,20 +1288,66 @@ impl PruneReport {
     }
 }
 
-/// Remove every `shared` build directory under `root` but `keep` that the
-/// effective user owns, no run has used within `retention`, and no run holds
-/// now, reporting what was left in place.
+/// Which proof a prune needs before it may judge a directory under [`user_cache_root`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// A shared directory of the claimed kind: its prefixed name is the proof.
+    Shared,
+    /// A project's relocated directory: proven by [`is_stamped_project`].
+    Project,
+}
+
+impl Judged {
+    /// How a claim of `shared` (`None`: of a project's directory) judges the entry `name`.
+    fn of(shared: Option<SharedDir>, name: &str) -> Option<Self> {
+        if shared.is_some_and(|kind| name.starts_with(kind.prefix())) {
+            Some(Self::Shared)
+        } else if is_project_key(name) {
+            Some(Self::Project)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether `name` is spelled like a [`user_cache_target`] key.
+fn is_project_key(name: &str) -> bool {
+    name.len() == USER_CACHE_KEY_LEN && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the project-keyed directory `dir` of access `access` carries proof
+/// that ipe made it: private to the effective user and holding that user's
+/// regular [`PROJECT_STAMP_FILE`].
 ///
-/// Only names carrying `shared`'s own prefix are judged: another kind of
-/// shared directory and a project's relocated directory never are. Another
-/// user's directory is never judged either, so it can neither be removed nor
-/// stop a prune. A directory is removed only while this process holds its
-/// lock ([`prune_if_stale`]). A sibling that cannot be read, locked or
-/// removed is skipped and counted; a root holding more than
-/// [`SCRATCH_SIBLING_CAP`] entries is not walked at all. Neither stops the
-/// build: the report has no error.
+/// # Errors
+/// A [`SiblingFault`] when the stamp cannot be read.
+fn is_stamped_project(dir: &Path, access: Access) -> Result<bool, SiblingFault> {
+    if !is_private_dir(ipe_fs_open::FileKind::Dir, access) {
+        return Ok(false);
+    }
+    let stamp = dir.join(PROJECT_STAMP_FILE);
+    match std::fs::symlink_metadata(&stamp) {
+        Ok(meta) => Ok(meta.is_file() && Access::of(&meta).owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(SiblingFault::io(&stamp, &e)),
+    }
+}
+
+/// Remove every build directory under `root` but `keep` that the effective user
+/// owns, no run has used within `retention`, and no run holds now, reporting
+/// what was left in place.
+///
+/// Judged are the names carrying `shared`'s own prefix and the project
+/// directories ipe stamped ([`is_stamped_project`]): another kind of shared
+/// directory, an unstamped one, and any other entry never are. Another user's
+/// directory is never judged either, so it can neither be removed nor stop a
+/// prune. A directory is removed only while this process holds its lock
+/// ([`prune_if_stale`]). A sibling that cannot be read, locked or removed is
+/// skipped and counted; a root holding more than [`SCRATCH_SIBLING_CAP`]
+/// entries is not walked at all. Neither stops the build: the report has no
+/// error.
 fn prune_siblings(
-    shared: SharedDir,
+    shared: Option<SharedDir>,
     root: &Path,
     keep: &Path,
     retention: std::time::Duration,
@@ -1295,7 +1357,7 @@ fn prune_siblings(
 
 /// [`prune_siblings`] with the listing cap `cap` and the per-sibling `prune` injected.
 fn prune_siblings_with(
-    shared: SharedDir,
+    shared: Option<SharedDir>,
     root: &Path,
     keep: &Path,
     retention: std::time::Duration,
@@ -1323,12 +1385,15 @@ fn prune_siblings_with(
     let mut skips = None;
     let now = std::time::SystemTime::now();
     for (name, kind) in entries {
-        let is_own_kind = name
+        let Some(judged) = name
             .as_os_str()
             .to_str()
-            .is_some_and(|text| text.starts_with(shared.prefix()));
+            .and_then(|text| Judged::of(shared, text))
+        else {
+            continue;
+        };
         let sibling = root.join(name.as_os_str());
-        if !is_own_kind || kind != ipe_fs_open::FileKind::Dir || sibling == keep {
+        if kind != ipe_fs_open::FileKind::Dir || sibling == keep {
             continue;
         }
         let access = match std::fs::symlink_metadata(&sibling) {
@@ -1341,6 +1406,16 @@ fn prune_siblings_with(
         };
         if !is_prunable(kind, access) {
             continue;
+        }
+        if judged == Judged::Project {
+            match is_stamped_project(&sibling, access) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(fault) => {
+                    Skips::record(&mut skips, fault);
+                    continue;
+                }
+            }
         }
         match prune(&sibling, now, retention) {
             Ok(Pruned::Removed | Pruned::Kept) => {}
@@ -1450,14 +1525,17 @@ fn prune_if_stale_with(
     remove_locked_dir(dir, || {})
 }
 
-/// Remove the scratch build directory `dir` whose lock this process holds,
-/// calling `after_contents` once everything but the lock file is gone.
+/// Remove the build directory `dir` whose lock this process holds, calling
+/// `after_contents` once everything but its project stamp and lock file is
+/// gone.
 ///
-/// The lock file is unlinked last, so a run that opens it meanwhile waits on
-/// the held lock until nothing is left to remove under it, then finds the
-/// name gone and starts afresh. A run that makes a new lock file after the
-/// unlink keeps the directory: the final removal of a non-empty directory is
-/// no error, and nothing else is removed after it.
+/// The [`PROJECT_STAMP_FILE`] goes after everything it vouches for, so a
+/// removal that failed above leaves the directory judged again. The lock file
+/// is unlinked last, so a run that opens it meanwhile waits on the held lock
+/// until nothing is left to remove under it, then finds the name gone and
+/// starts afresh. A run that makes a new lock file after the unlink keeps the
+/// directory: the final removal of a non-empty directory is no error, and
+/// nothing else is removed after it.
 ///
 /// # Errors
 /// A [`SiblingFault`] when `dir` cannot be listed (more than
@@ -1472,7 +1550,7 @@ fn remove_locked_dir(dir: &Path, after_contents: impl FnOnce()) -> Result<Pruned
             Err(refusal) => return Err(SiblingFault::refused(dir, refusal)),
         };
     for (name, kind) in entries {
-        if name.as_os_str() == TEST_LOCK_FILE {
+        if name.as_os_str() == TEST_LOCK_FILE || name.as_os_str() == PROJECT_STAMP_FILE {
             continue;
         }
         let entry = dir.join(name.as_os_str());
@@ -1492,11 +1570,13 @@ fn remove_locked_dir(dir: &Path, after_contents: impl FnOnce()) -> Result<Pruned
         }
     }
     after_contents();
-    let lock_path = dir.join(TEST_LOCK_FILE);
-    match std::fs::remove_file(&lock_path) {
-        Ok(()) => {}
-        Err(e) if gone(&e) => {}
-        Err(e) => return Err(SiblingFault::io(&lock_path, &e)),
+    for last in [PROJECT_STAMP_FILE, TEST_LOCK_FILE] {
+        let path = dir.join(last);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(SiblingFault::io(&path, &e)),
+        }
     }
     match std::fs::remove_dir(dir) {
         Ok(()) => Ok(Pruned::Removed),
@@ -2315,6 +2395,31 @@ mod tests {
         }
 
         #[test]
+        fn a_pruned_project_dir_loses_its_stamp_only_after_its_contents() {
+            let base = temp("prune-project-order");
+            let root = user_cache_root(&base);
+            let old = sibling(&root, "0123456789abcdef", OLD);
+            std::fs::write(old.join(PROJECT_STAMP_FILE), "").expect("stamp");
+            std::fs::write(old.join("debug").join("unit.rlib"), "unit").expect("unit");
+            let mut seen = Vec::new();
+            let removed = remove_locked_dir(&old, || {
+                seen = std::fs::read_dir(&old)
+                    .expect("dir kept")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name())
+                    .collect::<Vec<_>>();
+                seen.sort();
+            });
+            assert!(matches!(removed, Ok(Pruned::Removed)), "{removed:?}");
+            assert_eq!(
+                seen,
+                [PROJECT_STAMP_FILE, TEST_LOCK_FILE].map(std::ffi::OsString::from)
+            );
+            assert!(!old.exists(), "the dir is removed");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
         fn a_dir_another_pruner_removed_is_no_error() {
             let base = temp("prune-raced");
             let root = user_cache_root(&base);
@@ -2428,7 +2533,7 @@ mod tests {
                 .expect("holder");
             holder.try_lock().expect("held elsewhere");
 
-            let report = prune_siblings(SharedDir::Scratch, &root, &own, SHARED_RETENTION);
+            let report = prune_siblings(Some(SharedDir::Scratch), &root, &own, SHARED_RETENTION);
             assert!(
                 matches!(report.outcome, PruneOutcome::Walked(None)),
                 "{report:?}"
@@ -2438,10 +2543,7 @@ mod tests {
             assert!(own.exists(), "the run's own dir is kept");
             assert!(young.exists(), "a sibling used within retention is kept");
             assert!(held.exists(), "a sibling another run holds is kept");
-            assert!(
-                project.exists(),
-                "a project's relocated dir is never pruned"
-            );
+            assert!(project.exists(), "an unstamped project dir is kept");
             drop(holder);
             let _ = std::fs::remove_dir_all(&base);
         }
@@ -2460,7 +2562,7 @@ mod tests {
             let old = sibling(&root, "scratch-old", OLD);
             std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000))
                 .expect("seal");
-            let report = prune_siblings(SharedDir::Scratch, &root, &own, SHARED_RETENTION);
+            let report = prune_siblings(Some(SharedDir::Scratch), &root, &own, SHARED_RETENTION);
             std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700))
                 .expect("unseal");
             assert!(
@@ -2492,7 +2594,7 @@ mod tests {
                 .expect("holder");
             holder.try_lock().expect("held elsewhere");
             let report = prune_siblings_with(
-                SharedDir::Scratch,
+                Some(SharedDir::Scratch),
                 &root,
                 &own,
                 SHARED_RETENTION,
@@ -2536,7 +2638,7 @@ mod tests {
             let cap = ipe_fs_open::EntryCap::new(4).expect("non-zero");
             let mut calls = 0_u32;
             let report = prune_siblings_with(
-                SharedDir::Scratch,
+                Some(SharedDir::Scratch),
                 &root,
                 &own,
                 SHARED_RETENTION,
@@ -2568,7 +2670,7 @@ mod tests {
             std::fs::write(elsewhere.join("debug").join("unit.rlib"), "unit").expect("unit");
             let linked = root.join("scratch-linked");
             std::os::unix::fs::symlink(&elsewhere, &linked).expect("planted link");
-            let report = prune_siblings(SharedDir::Scratch, &root, &own, SHARED_RETENTION);
+            let report = prune_siblings(Some(SharedDir::Scratch), &root, &own, SHARED_RETENTION);
             assert!(
                 matches!(report.outcome, PruneOutcome::Walked(None)),
                 "{report:?}"
@@ -3156,11 +3258,119 @@ mod tests {
                 scratch.exists(),
                 "another kind of shared dir is never judged"
             );
-            assert!(
-                project.exists(),
-                "a project's relocated dir is never judged"
-            );
+            assert!(project.exists(), "an unstamped project dir is never judged");
             assert!(resolved.path().is_dir(), "the claimed dir is kept");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A directory under `root` as a claim leaves a project's: owner-only and
+        /// stamped, its lock last used `last_use` ago.
+        fn stamped_project(root: &Path, name: &str, last_use: std::time::Duration) -> PathBuf {
+            let dir = sibling(root, name, last_use);
+            std::fs::write(dir.join(PROJECT_STAMP_FILE), "").expect("stamp");
+            owner_only(dir)
+        }
+
+        /// `dir`, closed to other users where the host has permission bits.
+        fn owner_only(dir: PathBuf) -> PathBuf {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .expect("owner-only");
+            }
+            dir
+        }
+
+        #[test]
+        fn a_claim_prunes_a_stale_stamped_project_dir() {
+            let base = temp("project-prune");
+            let root = user_cache_root(&base);
+            let crate_dir = base.join("crate");
+            let stale = stamped_project(&root, "0123456789abcdef", OLD);
+            let resolved =
+                LinkableTargetDir::resolve(LINKER, BuildPosture::Dev, &crate_dir, &cache(&base))
+                    .expect("resolves");
+            assert!(resolved.claim().is_ok());
+            assert!(!stale.exists(), "a stale project dir ipe made is removed");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn a_claim_keeps_every_project_dir_it_cannot_prove_stale_and_made_by_ipe() {
+            let base = temp("project-keep");
+            let root = user_cache_root(&base);
+            let crate_dir = base.join("crate");
+            let unstamped = owner_only(sibling(&root, "1111111111111111", OLD));
+            let young = stamped_project(
+                &root,
+                "2222222222222222",
+                std::time::Duration::from_secs(60),
+            );
+            let held = stamped_project(&root, "3333333333333333", OLD);
+            let not_a_file = owner_only(sibling(&root, "4444444444444444", OLD));
+            std::fs::create_dir(not_a_file.join(PROJECT_STAMP_FILE)).expect("stamp dir");
+            let not_a_key = stamped_project(&root, "ABCDEF0123456789", OLD);
+            let holder = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(held.join(TEST_LOCK_FILE))
+                .expect("holder");
+            holder.try_lock().expect("held elsewhere");
+            #[cfg(unix)]
+            let entered_by_others = {
+                use std::os::unix::fs::PermissionsExt as _;
+                let dir = stamped_project(&root, "5555555555555555", OLD);
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+                    .expect("open the dir");
+                dir
+            };
+            let resolved =
+                LinkableTargetDir::resolve(LINKER, BuildPosture::Dev, &crate_dir, &cache(&base))
+                    .expect("resolves");
+            assert!(resolved.claim().is_ok());
+            assert!(unstamped.exists(), "no stamp, no proof ipe made it");
+            assert!(
+                young.exists(),
+                "a project dir used within retention is kept"
+            );
+            assert!(held.exists(), "a project dir another run holds is kept");
+            assert!(
+                not_a_file.exists(),
+                "a stamp that is no file proves nothing"
+            );
+            assert!(not_a_key.exists(), "a name ipe never gives is never judged");
+            #[cfg(unix)]
+            assert!(
+                entered_by_others.exists(),
+                "a dir other users may enter proves nothing"
+            );
+            drop(holder);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn a_project_cache_claim_stamps_its_dir_and_its_last_use() {
+            let base = temp("project-claim");
+            let root = user_cache_root(&base);
+            let crate_dir = non_ascii_crate(&base);
+            let stale = stamped_project(&root, "0123456789abcdef", OLD);
+            let resolved = LinkableTargetDir::resolve(
+                HostLinker::AsciiOnly,
+                BuildPosture::Release,
+                &crate_dir,
+                &cache(&base),
+            )
+            .expect("resolves");
+            assert_eq!(resolved.origin(), TargetDirOrigin::UserCache);
+            std::fs::remove_dir_all(resolved.path()).expect("pruned meanwhile");
+            assert!(resolved.claim().is_ok());
+            assert!(resolved.path().join(PROJECT_STAMP_FILE).is_file());
+            assert!(
+                lock_age(resolved.path()).is_some_and(|age| age < OLD),
+                "the claim stamps the dir's last use"
+            );
+            assert!(!stale.exists(), "a release claim prunes stale project dirs");
             let _ = std::fs::remove_dir_all(&base);
         }
 
