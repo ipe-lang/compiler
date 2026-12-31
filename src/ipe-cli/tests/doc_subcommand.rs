@@ -2044,3 +2044,121 @@ fn bare_port_error_names_typed_flag() -> io::Result<()> {
     assert!(!refusal.contains("generate"), "{stderr}");
     Ok(())
 }
+
+/// Every type name a project template writes in a declaration opens a type
+/// page under `ipe doc`, spelled as the template spells it.
+#[test]
+fn every_template_type_name_opens_a_page() -> io::Result<()> {
+    let dir = fresh_dir("template_types")?;
+    let names = template_type_names()?;
+    assert!(
+        names.contains("WebReq") && names.contains("Element"),
+        "the web template's types are collected: {names:?}"
+    );
+    for name in &names {
+        let (ok, stdout, stderr) = run_in(&dir, &["doc", name, "--plain"]);
+        assert!(ok, "`ipe doc {name}` opens:\n{stderr}");
+        assert!(
+            stdout
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("type ")),
+            "`ipe doc {name}` opens a type page:\n{stdout}"
+        );
+    }
+    Ok(())
+}
+
+/// The type names every `templates/*.ipe` and `*.ipe.in` writes, less those the
+/// template declares itself.
+fn template_type_names() -> io::Result<std::collections::BTreeSet<String>> {
+    let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(templates)? {
+        let path = entry?.path();
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if !(file.ends_with(".ipe") || file.ends_with(".ipe.in")) {
+            continue;
+        }
+        let source = fs::read_to_string(&path)?
+            .replace("{module}", "Lib")
+            .replace("{name}", "demo")
+            .replace("{bundle_id}", "com.example.demo")
+            .replace("{ships}", "");
+        let mut interner = ipe_intern::Interner::new();
+        let module = ipe_parse::parse_module(&source, &mut interner)
+            .map_err(|diagnostic| io::Error::other(format!("{file}: {diagnostic:?}")))?;
+
+        let mut written = std::collections::BTreeSet::new();
+        for value in &module.values {
+            if let Some(annotation) = &value.value.type_annotation {
+                annotation_type_names(&annotation.value, &interner, &mut written);
+            }
+        }
+        for alias in &module.aliases {
+            annotation_type_names(&alias.value.body.value, &interner, &mut written);
+        }
+        for union in &module.unions {
+            for ctor in &union.value.ctors {
+                for arg in &ctor.value.args {
+                    annotation_type_names(arg, &interner, &mut written);
+                }
+            }
+        }
+
+        let declared: std::collections::BTreeSet<&str> = module
+            .unions
+            .iter()
+            .map(|union| union.value.name.value)
+            .chain(module.aliases.iter().map(|alias| alias.value.name.value))
+            .filter_map(|symbol| interner.resolve(symbol))
+            .collect();
+        names.extend(
+            written
+                .into_iter()
+                .filter(|name| !declared.contains(name.as_str())),
+        );
+    }
+    Ok(names)
+}
+
+/// Every type constructor name in `annotation`, qualifier included.
+fn annotation_type_names(
+    annotation: &ipe_syntax::TypeAnnotation,
+    interner: &ipe_intern::Interner,
+    into: &mut std::collections::BTreeSet<String>,
+) {
+    use ipe_syntax::TypeAnnotation;
+    match annotation {
+        TypeAnnotation::TLambda(from, to) => {
+            annotation_type_names(from, interner, into);
+            annotation_type_names(to, interner, into);
+        }
+        TypeAnnotation::TType(qualifier, segments, args) => {
+            let name = std::iter::once(qualifier)
+                .chain(segments)
+                .filter_map(|symbol| interner.resolve(*symbol))
+                .filter(|segment| !segment.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            into.insert(name);
+            for arg in args {
+                annotation_type_names(arg, interner, into);
+            }
+        }
+        TypeAnnotation::TTuple(elements) => {
+            for element in elements {
+                annotation_type_names(element, interner, into);
+            }
+        }
+        TypeAnnotation::TRecord(fields) | TypeAnnotation::TRecordOpen(_, fields) => {
+            for (_, field) in fields {
+                annotation_type_names(field, interner, into);
+            }
+        }
+        TypeAnnotation::TVar(_) | TypeAnnotation::TUnit => {}
+    }
+}
