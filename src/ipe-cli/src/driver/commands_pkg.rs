@@ -226,8 +226,8 @@ pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShap
     }
 }
 
-/// Gate the desktop bundle's app shape: refuse any shape that is not a
-/// webview-capable `Web` or `WebView` app.
+/// Gate the desktop bundle's app shape: refuse any shape that is not a `Web`
+/// app.
 ///
 /// This is the principle-1 fail-closed gate that fires BEFORE any cargo build.
 /// It delegates to [`pack::desktop::require_webview`], which is the single
