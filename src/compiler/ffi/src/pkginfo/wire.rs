@@ -36,6 +36,8 @@ pub(super) struct WireGeneric {
 pub(super) struct WireFunction {
     pub(super) name: String,
     #[serde(default)]
+    pub(super) substituted: bool,
+    #[serde(default)]
     pub(super) params: Vec<WireParam>,
     #[serde(default)]
     pub(super) results: Vec<WireParam>,
@@ -112,6 +114,10 @@ pub(super) struct WireConstant {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct WirePkgInfo {
+    /// [`ipe_diagnostics::FFI_INSPECTION_SCHEMA`] of the inspector that wrote
+    /// the document; `0` when the document carries none.
+    #[serde(default)]
+    pub(super) schema: u32,
     pub(super) pkg: String,
     pub(super) name: String,
     #[serde(default)]

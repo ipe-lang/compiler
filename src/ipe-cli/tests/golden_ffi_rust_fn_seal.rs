@@ -9,7 +9,7 @@
 //! the app compiles against it. The refusal tests prove the fail-closed edges: a
 //! `Rust.fn` applied to the wrong argument shape is refused (IPE-N0038); a
 //! clamp-requiring assertion is refused naming the real carrier; a `Rust.fn`
-//! naming an uninstalled crate is refused (the un-introspectable target — never
+//! naming an uninstalled crate or an uninspected item is refused (never
 //! blind-trusted). The `IPE_E2E=1` gate proves THE SEAL end to end: the emitted
 //! crate builds against a real foreign crate and runs.
 //!
@@ -25,13 +25,13 @@ use ipe::RootFixture;
 use ipe::project_root::SourceTree;
 use ipe_ffi::driver::{FfiCache, install_from_inspection};
 
-/// Seed the project's FFI cache with an inspection for a crate `tm`: `shift` is
-/// inspected with exact `i64` carriers (the compile-time check passes) and
-/// `clamped` is inspected with `u32` carriers (the exact-carrier refusal).
-/// `hidden_double` / `boom` are NOT inspected — the over-drop case rustc backs.
+/// Seed the project's FFI cache with an inspection for a crate `tm`: `shift`,
+/// `hidden_double` and `boom` are inspected with exact `i64` carriers, and
+/// `clamped` with `u32` carriers (the exact-carrier refusal).
 fn seed_ffi_cache(project_root: &Path) -> bool {
     let cache = FfiCache::at_project_root(project_root);
     let doc = serde_json::json!({
+        "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         "pkg": "tm",
         "name": "tm",
         "version": "0.1.0",
@@ -47,6 +47,18 @@ fn seed_ffi_cache(project_root: &Path) -> bool {
                 "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "u32"}],
                 "results": [{"name": "", "type": "Int", "rustType": "u32"}],
                 "effect": "pure"
+            },
+            {
+                "name": "hidden_double",
+                "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "i64"}],
+                "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                "effect": "pure"
+            },
+            {
+                "name": "boom",
+                "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "i64"}],
+                "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                "effect": "pure"
             }
         ],
         "errors": [],
@@ -57,9 +69,9 @@ fn seed_ffi_cache(project_root: &Path) -> bool {
     install_from_inspection(&cache, &doc.to_string()).is_ok()
 }
 
-/// The fixture program in the `Rust.fn` spelling: three native bindings — one
-/// against an inspected symbol, two against uninspected ones — threaded so the
-/// printed output proves the round-trip AND the panic→`Err` fold. Both the
+/// The fixture program in the `Rust.fn` spelling: three native bindings,
+/// threaded so the printed output proves the round-trip AND the panic→`Err`
+/// fold. Both the
 /// native-binding qualifier (`import Ipe.Ffi.Rust as Rust`) and the
 /// driver-generated forwarder module (`import Rust.Ffi`) are in scope.
 const MAIN_IPE: &str = "module Main exposing (main)\n\
@@ -319,6 +331,34 @@ fn a_rust_fn_on_an_uninstalled_crate_is_refused() {
     assert!(
         msg.contains("nope"),
         "the refusal must name the uninstalled crate: {msg}"
+    );
+}
+
+/// A `Rust.fn` naming an item the inspection does not report is refused: nothing
+/// else can guarantee the emitted crate builds.
+#[test]
+fn a_rust_fn_on_an_uninspected_item_is_refused() {
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let main = "module Main exposing (main)\n\
+            import Ipe.Io as Io\n\
+        import Ipe.Ffi.Rust as Rust\n\
+        import Rust.Ffi\n\n\
+        ghost : Int -> Result Error Int\n\
+        ghost =\n\
+        \x20   Rust.fn \"tm\" \"Hidden::not_inspected\"\n\n\
+        main =\n\
+        \x20   case ghost 1 of\n\
+        \x20       Ok _ -> Io.println \"ok\"\n\
+        \x20       Err _ -> Io.println \"err\"\n";
+    let fixture = ffi_fixture(main);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ffi_rust_fn_uninspected_out");
+    e2e_support::scratch::fresh(&out);
+    let err = ipe::build_fixture(&fixture, &out, &runtime)
+        .expect_err("a Rust.fn on an uninspected item must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("not among the crate's inspected"),
+        "the refusal must say the item is uninspected: {msg}"
     );
 }
 

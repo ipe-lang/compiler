@@ -31,6 +31,7 @@ fn inspection(name: &str) -> String {
 /// [`inspection`] of a package `name` whose lib target is `lib`.
 fn inspection_with_lib(name: &str, lib: &str) -> String {
     serde_json::json!({
+        "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         "pkg": name,
         "name": name,
         "version": "0.1.0",

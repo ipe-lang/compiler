@@ -226,6 +226,7 @@ pub struct FnInfo {
     self_returning: bool,
     generic: Option<GenericFn>,
     call_path: String,
+    substituted: bool,
 }
 
 impl FnInfo {
@@ -364,6 +365,13 @@ impl FnInfo {
     #[must_use]
     pub fn call_path(&self) -> &str {
         &self.call_path
+    }
+
+    /// Whether the signature holds a type the inspector chose for a generic
+    /// parameter or an `impl Trait`, rather than the declared Rust type.
+    #[must_use]
+    pub const fn is_substituted(&self) -> bool {
+        self.substituted
     }
 }
 
@@ -873,6 +881,7 @@ impl ConstInfo {
 /// A fully-validated package inspection result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgInfo {
+    inspection_schema: u32,
     pkg_path: PkgPath,
     name: PackageName,
     lib_ident: CrateLibIdent,
@@ -928,6 +937,13 @@ impl PkgInfo {
                 },
             })?;
         Self::try_from(wire)
+    }
+
+    /// The [`ipe_diagnostics::FFI_INSPECTION_SCHEMA`] the document was
+    /// written at; `0` when it carries none.
+    #[must_use]
+    pub const fn inspection_schema(&self) -> u32 {
+        self.inspection_schema
     }
 
     /// The crate path as given to the inspector.
@@ -1379,6 +1395,7 @@ impl TryFrom<WireFunction> for FnInfo {
             self_returning: w.self_returning,
             generic,
             call_path: w.call_path,
+            substituted: w.substituted,
         })
     }
 }
@@ -1729,6 +1746,7 @@ impl TryFrom<WirePkgInfo> for PkgInfo {
         let foreign_types = crate::transparency::ForeignTypeCatalog::classify(&w.types);
         let consts = decode_consts(w.constants);
         Ok(Self {
+            inspection_schema: w.schema,
             pkg_path,
             name,
             lib_ident,

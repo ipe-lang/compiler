@@ -43,6 +43,13 @@ pub use render::{
 };
 pub use span::{Located, Span};
 
+/// The facts an FFI inspection document records faithfully.
+///
+/// The inspector stamps it on every document; the compiler trusts a document's
+/// facts for an asserted call only at exactly this value. Bump it whenever a
+/// fact the compiler relies on changes meaning.
+pub const FFI_INSPECTION_SCHEMA: u32 = 1;
+
 #[cfg(test)]
 mod tests {
     use super::*;

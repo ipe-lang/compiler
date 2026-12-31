@@ -5816,8 +5816,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -5865,8 +5866,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6371,8 +6373,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps,
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6796,8 +6799,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: Vec::new(),
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
