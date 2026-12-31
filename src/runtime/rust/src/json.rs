@@ -973,6 +973,7 @@ pub fn decode_key_value_pairs<E: crate::DecodeErrorSink + 'static, T: 'static + 
         vec![],
     )
 }
+
 /// `maybe : Decoder a -> Decoder (Maybe a)` — `Just` on success, `Nothing` on any decode error.
 ///
 /// Never fails, unlike [`decode_nullable`], which turns only `null` into
