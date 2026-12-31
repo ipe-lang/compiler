@@ -6129,6 +6129,7 @@ pub fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DR
                 reject_duplicate_pattern_binders(&b.pat, cx.interner)?;
                 let can_pat = canonicalise_pattern(&b.pat, &let_env, cx)?;
                 bind_pattern_names(&b.pat, &mut let_env, cx.names);
+                form_fields::note_record_binding(b, &mut let_env);
                 can_bindings.push(canon::LetBinding {
                     pat: can_pat,
                     body: can_body,

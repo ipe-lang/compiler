@@ -3,7 +3,8 @@
 -- A `Field` names one input and says how to read its text. A `Form` combines
 -- fields into one typed value: `fields` builds a record from a record of forms,
 -- each made by `field` or `secretField`, and `map` and `map2` transform and
--- pair forms. `run` turns the submitted name/value pairs into
+-- pair forms. That record of forms is written in the `fields` call, or bound to a
+-- name by a `let` of the same definition. `run` turns the submitted name/value pairs into
 -- that value, or into a `State` holding what to show again. The same definition
 -- draws the inputs (`input`, `secretInput`) and handles the submit
 -- (`onSubmit`), so a field name is written once.
@@ -329,13 +330,21 @@ addRule rule asked =
 {-| `fields { email = emailForm, password = passwordForm }` — a form that
 builds a record from the forms written under each key, reading every one.
 
-The record must be written in the call itself, with at least one field: the
-compiler reads the field names from it. `fields <| record` and `record |> fields`
-are the same call. Passing `fields` as a value, composing it, or giving it
-anything but a record literal is refused.
+The compiler reads the field names from the record, which has at least one field
+and is one of two things. It is a record literal written in the call, or it is a
+name that a `let` of the same definition binds directly to a record literal: in
+`let campos = { email = emailForm } in fields campos`, the key is `email`. A `do`
+statement `campos = { ... }` is such a `let`. A named record is read field by
+field, so each form in it is evaluated once, where it is bound.
 
-The built record takes its keys from the record written here. The name each
-input is sent under comes from its `Field` or `SecretField`.
+A parameter, a top-level or imported value, an alias, the result of a function
+call and a record update are refused: bind the literal itself in a `let`.
+
+`fields record`, `fields <| record` and `record |> fields` are the same call.
+Passing `fields` as a value or composing it is refused.
+
+The built record takes its keys from the record literal. The name each input is
+sent under comes from its `Field` or `SecretField`.
 -}
 fields : spec -> Form record
 fields _ =

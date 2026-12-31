@@ -1044,7 +1044,11 @@ fn name_prose(msg: &NameError) -> String {
         NameError::FormFieldsMalformed { cause } => {
             let problem = match cause {
                 crate::diagnostic::FormFieldsFault::NotARecordLiteral => {
-                    "`Form.fields` needs a record literal here."
+                    "`Form.fields` needs a record it can read here."
+                }
+                crate::diagnostic::FormFieldsFault::NotALocalRecord => {
+                    "`Form.fields` cannot read the fields of this name: no `let` in this \
+                     function binds it directly to a record."
                 }
                 crate::diagnostic::FormFieldsFault::NotCalled => {
                     "`Form.fields` must be called where it is written, not passed around \
@@ -1058,8 +1062,8 @@ fn name_prose(msg: &NameError) -> String {
                 }
             };
             format!(
-                "{problem} The compiler reads the field names from the record written at \
-                 this call."
+                "{problem} The compiler reads the field names from a record written in the \
+                 call, or in the `let` that binds the name."
             )
         }
         NameError::Unknown => "Something is off with a name in this code.".to_string(),
@@ -2471,18 +2475,20 @@ fn name_label(msg: &NameError) -> Option<String> {
                 format!("remove `{field}` from the argument; `{alias}` already supplies it")
             }
         }),
-        NameError::FormFieldsMalformed { cause } => Some(match cause {
-            crate::diagnostic::FormFieldsFault::NotCalled => "call it with the record itself: \
-                 `Form.fields { email = Form.field emailField }`"
-                .to_string(),
-            crate::diagnostic::FormFieldsFault::NotARecordLiteral
-            | crate::diagnostic::FormFieldsFault::EmptyRecord => {
-                "write `Form.fields { email = Form.field emailField }`".to_string()
-            }
-            crate::diagnostic::FormFieldsFault::ExtraArgument => {
-                "remove this argument: `Form.fields { email = Form.field emailField }`".to_string()
-            }
-        }),
+        NameError::FormFieldsMalformed { cause } => {
+            let lead = match cause {
+                crate::diagnostic::FormFieldsFault::NotCalled => "call it with the record: ",
+                crate::diagnostic::FormFieldsFault::ExtraArgument => "remove this argument: ",
+                crate::diagnostic::FormFieldsFault::NotARecordLiteral
+                | crate::diagnostic::FormFieldsFault::NotALocalRecord
+                | crate::diagnostic::FormFieldsFault::EmptyRecord => "",
+            };
+            Some(format!(
+                "{lead}write `Form.fields {{ email = Form.field emailField }}`, or bind the \
+                 record with `campos = {{ email = Form.field emailField }}` in a `let` and \
+                 write `Form.fields campos`"
+            ))
+        }
         NameError::RustNameFold { .. } | NameError::Unknown => None,
     }
 }
