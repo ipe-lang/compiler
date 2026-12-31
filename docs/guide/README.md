@@ -38,6 +38,10 @@ at the top and follow the links; each page assumes only the ones before it.
   developers can `ipe add`: how the curated registry works, the one-time
   `ipe login` + signing-key setup, the `ipe package audit` Tier-1 gate, and
   `ipe package publish`.
+- [The package manifest](package.md) — `package.ipe` as inert, typed data:
+  what it declares about a project.
+- [Record and replay](replay.md) — record a TEA session and replay it with no
+  input and no effects.
 
 ## Standard-library guides
 
@@ -108,8 +112,12 @@ cross-link where topics meet.
   `Url`, SSRF-guarded), [WebSockets](websocket.md) (long-lived bidirectional
   frames on a typed `WsUrl`).
 - **Building interfaces** — [Interface elements](ui.md) (the `Element` tree:
-  layout, events, and accessibility roles), [Styling](css.md) (typed CSS values
-  and rules).
+  layout, events, and accessibility roles), [Forms](forms.md) (one declaration
+  that draws the inputs and checks the submit), [Styling](css.md) (typed CSS
+  values and rules), [Accessibility](accessibility.md) (the accessibility
+  surface of `Ipe.Ui` and `Ipe.Html`).
+- **Calling Rust** — [Calling Rust](rust-ffi.md) (generated crate bindings,
+  asserted calls, wrapper crates, and the grant a release needs).
 - **Escape hatches** — the surfaces that bypass a safe default behind a disclosed
   `unsafe` capability: [the unsafe database surface](db-unsafe.md) (raw SQL,
   untyped column reads), [the unsafe Store surface](db-store-unsafe.md)
