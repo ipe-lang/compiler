@@ -32638,13 +32638,12 @@ impl<'a> Lowerer<'a> {
                 // `None` → the ordinary `lower_arm_pat` path (which keeps a
                 // still-unsupported nested list fail-closed IPE-L0116).
                 let (arm_pat, arm_guard, nested_bindings) =
-                    match self.desugar_ctor_nested_special_args(&br.pat)? {
-                        Some((pat, guard, bindings)) => (pat, guard, bindings),
-                        None => {
-                            let mut tail_binds = Vec::new();
-                            let pat = self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
-                            (pat, None, tail_binds)
-                        }
+                    if let Some(desugared) = self.desugar_ctor_nested_special_args(&br.pat)? {
+                        desugared
+                    } else {
+                        let mut tail_binds = Vec::new();
+                        let pat = self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
+                        (pat, None, tail_binds)
                     };
                 // A pattern binder that binds a fn-typed value (the `varN`
                 // projection `Codec f -> …` case) is a promotable fn binder for

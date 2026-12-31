@@ -286,12 +286,12 @@ struct Synth {
 }
 
 impl Synth {
-    fn node<T>(&mut self, value: T) -> Located<T> {
+    const fn node<T>(&mut self, value: T) -> Located<T> {
         Located::new(self.spans.fresh(), value)
     }
 
     /// `value` at its source span, or at a fresh span when it has none.
-    fn place<T>(&mut self, source: Option<Span>, value: T) -> Located<T> {
+    const fn place<T>(&mut self, source: Option<Span>, value: T) -> Located<T> {
         match source {
             Some(span) => Located::new(span, value),
             None => self.node(value),

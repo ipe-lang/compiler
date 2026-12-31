@@ -6113,7 +6113,10 @@ fn named_ffi_dep_lines(ffi: &crate::FfiEmit, files: &BTreeMap<RelPath, String>) 
     let mut named = std::collections::BTreeSet::new();
     let emitted = files.iter().filter(|(path, _)| {
         let path = path.as_str();
-        path.ends_with(".rs") && !path.starts_with("src/ipe_runtime/")
+        std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            && !path.starts_with("src/ipe_runtime/")
     });
     for (_, text) in emitted {
         match crate_refs::crate_references(text) {

@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn a_keyword_method_renders_raw_and_an_unescapable_one_is_refused() {
         let mut v = method_left();
-        v["method"] = json!("gen");
+        set(&mut v, "method", json!("gen"));
         let c = decode(2, v).expect("decodes");
         let params = vec!["k".to_owned(), "v".to_owned()];
         assert_eq!(
@@ -748,7 +748,7 @@ mod tests {
         );
         for bad in ["self", "Self", "super", "crate", "_"] {
             let mut v = method_left();
-            v["method"] = json!(bad);
+            set(&mut v, "method", json!(bad));
             assert_eq!(
                 wire_defect(decode(2, v)),
                 Some(WireDefect::UnnameablePathSegment {
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn a_callee_path_or_type_through_a_keyword_segment_is_refused() {
         let mut v = method_left();
-        v["path"] = json!(["::match", "Pair"]);
+        set(&mut v, "path", json!(["::match", "Pair"]));
         assert_eq!(
             wire_defect(decode(2, v)),
             Some(WireDefect::UnnameablePathSegment {
@@ -774,7 +774,11 @@ mod tests {
             })
         );
         let mut v = method_left();
-        v["argTypes"] = json!([{"ctor": "::type::Pair", "args": [{"param": 0}, {"param": 1}]}]);
+        set(
+            &mut v,
+            "argTypes",
+            json!([{"ctor": "::type::Pair", "args": [{"param": 0}, {"param": 1}]}]),
+        );
         assert!(
             matches!(
                 call_defect(decode(2, v)),

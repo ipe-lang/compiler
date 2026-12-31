@@ -1060,6 +1060,7 @@ impl fmt::Display for WireDefect {
 struct UnsanitizedWireDefect<'a>(&'a WireDefect);
 
 impl fmt::Display for UnsanitizedWireDefect<'_> {
+    #[allow(clippy::too_many_lines)] // one declarative arm per wire defect
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             WireDefect::UnknownCallKind { got } => write!(

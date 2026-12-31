@@ -1279,6 +1279,7 @@ fn call_arity_prose(callee: Option<&str>, count: ArgCount) -> String {
 }
 
 /// The prose band for a type-family diagnostic.
+#[allow(clippy::too_many_lines)] // one declarative arm per type-family diagnostic
 fn type_prose(msg: &TypeError) -> String {
     match msg {
         TypeError::TypeMismatch {

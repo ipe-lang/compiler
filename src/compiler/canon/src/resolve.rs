@@ -7164,11 +7164,11 @@ fn canonicalise_binops(
     let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
     let mut index = 0;
     while let Some(&source) = sources.get(index) {
-        let piped = match (pipes.get(&index), sources.get(index + 1)) {
+        let folded = match (pipes.get(&index), sources.get(index + 1)) {
             (Some(&op), Some(&next)) => form_fields::canonicalise_pipe(source, op, next, env, cx)?,
             _ => None,
         };
-        let (operand, last) = match piped {
+        let (operand, last) = match folded {
             Some(call) => (call, index + 1),
             None => (canonicalise_expr(source, env, cx)?, index),
         };
