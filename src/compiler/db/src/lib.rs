@@ -2239,7 +2239,29 @@ fn lower_rooted(
         widget_host(&program),
     )
     .map_err(|d| PipelineError::Lower(d, Vec::new()))?;
+    // The `Ui.cells` placement gate (IPE-L0132 / IPE-L0153) rides the same
+    // admission, judged by the surfaces the lowered program links.
+    ipe_canon::custom_element_gate::check_ui_cells_placement(
+        &linked.module,
+        &db.interner().lock(),
+        roots,
+        cells_surface(&program),
+    )
+    .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
     Ok(Arc::new(program))
+}
+
+/// The surface `program` links, as far as `Ui.cells` goes: the same facts the
+/// backend's emit guard reads.
+fn cells_surface(program: &ipe_ir::Program) -> ipe_canon::custom_element_gate::CellsSurface {
+    use ipe_canon::custom_element_gate::CellsSurface;
+    if program.modules.iter().any(|m| m.uses_console) {
+        CellsSurface::Cli
+    } else if ipe_backend_rust::links_web_surface(program) {
+        CellsSurface::Web
+    } else {
+        CellsSurface::Paintable
+    }
 }
 
 /// Whether `program` can host a browser widget: it links the `web` runtime and

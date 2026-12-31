@@ -3210,7 +3210,7 @@ fn lower_label(msg: &LowerError) -> String {
         }
         LowerError::UiCellsInCliShape(_) => {
             "`Ui.cells` is terminal-screen-only; not available in the Cli shape — a \
-             Cli view returns `String` (line output) and has no character-grid surface. \
+             Cli view returns `Lines msg` (line output) and has no character-grid surface. \
              Use `Tui.tea` for a full-screen cell-grid app, or format the \
              content as a `String` for line output"
                 .to_string()

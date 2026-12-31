@@ -1,10 +1,9 @@
 use super::{
     ArgPlan, Callee, DResult, Diagnostic, Expr, GenericScope, Guard, IrType, KernelClass, KernelFn,
-    LitKind, LowerError, NativeUiEmit, Span, Symbol, UiDelegate, UiEmitPlan,
-    appearance_literal_record_fields, callee_name, clone_targets_in_expr, emit_expr_at,
-    emit_lambda_unboxed, emit_shared_lambda, emit_sub_arm, float_literal, free_vars,
-    func_value_name, int_literal, kernel_name, once_closure_bug, render_type,
-    shape_appearance_literal_args, ui_call_shape,
+    LitKind, NativeUiEmit, Symbol, UiDelegate, UiEmitPlan, appearance_literal_record_fields,
+    callee_name, clone_targets_in_expr, emit_expr_at, emit_lambda_unboxed, emit_shared_lambda,
+    emit_sub_arm, float_literal, free_vars, func_value_name, int_literal, kernel_name,
+    once_closure_bug, render_type, shape_appearance_literal_args, ui_call_shape,
 };
 use crate::EmitCtx;
 use core::fmt::Write as _;
@@ -2955,8 +2954,8 @@ pub fn emit_ui_call(
 /// A [`ArgPlan::Positional`] plan emits each argument in order and formats them
 /// into the plan's runtime path — the uniform shape that subsumes the majority
 /// of UI kernels. A [`ArgPlan::Native`] plan dispatches to the bespoke emission
-/// for that capability or security leaf. The single [`Guard::RejectInWebShape`]
-/// check runs first, fail-closed.
+/// for that capability or security leaf. The shape guards run first,
+/// fail-closed.
 #[allow(clippy::too_many_lines)] // the capability-leaf emitters, gathered under one native dispatch
 #[allow(clippy::many_single_char_names)] // r/g/b/a are the conventional colour-channel names in moved arms
 #[allow(clippy::too_many_arguments)] // the emit thread-through (ctx, callee, on_form, indent, child, generics)
@@ -2971,29 +2970,18 @@ pub fn emit_ui_plan(
     child: u16,
     generics: GenericScope,
 ) -> DResult<String> {
-    // Guard first — fail closed. `Ui.cells` paints raw terminal cells and has
-    // no browser denotation; in a Web/WebView build its runtime helper degrades
-    // to plain text, so it would ipe-succeed and silently render wrong. Reject
-    // it here — the one point it is emitted — converting a wrong render into a
-    // shape-keyed ipe error.
+    // Guards first — fail closed. `Ui.cells` paints raw terminal cells and has
+    // no browser or line-view denotation. The placement front gate (IPE-L0132 /
+    // IPE-L0153, run inside `lower_program`) refuses every reached reference in
+    // such a program, so one arriving here is a compiler defect.
     if plan.guard == Guard::RejectInWebShape
         && (ctx.uses_web || ctx.uses_webview || ctx.uses_console)
     {
-        let app = if ctx.uses_webview {
-            ipe_diagnostics::AppShape::WebView
-        } else if ctx.uses_web {
-            ipe_diagnostics::AppShape::Web
-        } else {
-            ipe_diagnostics::AppShape::Cli
-        };
-        let msg = if ctx.uses_console {
-            LowerError::UiCellsInCliShape(app)
-        } else {
-            LowerError::UiCellsInWebShape(app)
-        };
-        return Err(Diagnostic::Lower {
-            span: Span::DUMMY,
-            msg,
+        return Err(Diagnostic::CompilerBug {
+            where_: "ipe_backend_rust::emit_ui_plan",
+            detail: "`Ui.cells` reached emit in a build that cannot paint a character grid; \
+                     the IPE-L0132 / IPE-L0153 placement front gate should have refused it"
+                .to_owned(),
         });
     }
 

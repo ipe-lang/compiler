@@ -675,7 +675,7 @@ code! {
     /// in hand, so the kernel is legal only as a saturated call
     IPE_L0152 = "IPE-L0152", "a handler-wrapping kernel must be applied to all its arguments", "IPE-L0152";
     /// `Ui.cells` (a terminal character-grid builder) was used in a Cli
-    /// (`Cli.tea`) program. A Cli view returns `String` (line output),
+    /// (`Cli.tea`) program. A Cli view returns `Lines msg` (line output),
     /// so a character grid has no denotation there. Use `Tui.tea` for
     /// a full-screen cell-grid app.
     IPE_L0153 = "IPE-L0153", "Ui.cells is terminal-screen-only and not available in the Cli shape", "IPE-L0153";

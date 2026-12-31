@@ -2680,14 +2680,14 @@ pub enum LowerError {
     SecretFromStringUnapplied,
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Web`/`WebView`
     /// program. It paints directly to the terminal and has no denotation in a
-    /// browser view, so it is admissible only under the `Terminal` shape
-    /// (`Tui.tea` / `Cli.tea`). The carried [`AppShape`] is
-    /// the web-family shape that rejected it — the SECURITY-tier fail-closed
-    /// gate converts a would-be wrong-render into an ipe-time error. [IPE-L0132]
+    /// browser view, so it is admissible only under `Tui.tea`. The carried
+    /// [`AppShape`] is the web-family shape that rejected it: the SECURITY-tier
+    /// fail-closed gate converts a would-be wrong-render into an ipe-time error.
+    /// [IPE-L0132]
     UiCellsInWebShape(AppShape),
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Cli`
-    /// (`Cli.tea`) program. A Cli view returns `String` (line I/O),
-    /// so a `Cells` grid has no string denotation. Rejected at ipe time.
+    /// (`Cli.tea`) program. A Cli view returns `Lines msg` (line output),
+    /// so a `Cells` grid has no denotation there. Rejected at ipe time.
     /// [IPE-L0153]
     UiCellsInCliShape(AppShape),
     /// A `CustomElement.fromFile` handle is constructed in a program that serves
@@ -4908,16 +4908,16 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         )],
         LowerError::UiCellsInWebShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a raw character grid onto the terminal, which a browser \
-             cannot render. Use it only under `Tui.tea`; \
-             for the same content in a Web view, render it with `Ui.text` (or a \
-             `Ui.column` of rows) instead."
+             cannot render (a desktop webview counts as the Web shape). Use it only \
+             under `Tui.tea`; for the same content in a Web view, render it with \
+             `Ui.text` (or a `Ui.column` of rows) instead."
                 .into(),
         )],
         LowerError::UiCellsInCliShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a terminal character grid — a Cli (line-oriented) view \
-             returns `String`, so there is no character-grid surface to paint on. \
-             Use it only under `Tui.tea`; for line output, \
-             format the content as a `String` instead."
+             returns `Lines msg`, so there is no character-grid surface to paint on. \
+             Use it only under `Tui.tea`; for line output, format the content as a \
+             `String` and render it with `Ipe.Ui.Cli.text` instead."
                 .into(),
         )],
         LowerError::UiWidgetInNonWebShape { shape } => vec![HelpLine::Note(

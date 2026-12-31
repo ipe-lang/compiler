@@ -1476,9 +1476,8 @@ pub(crate) struct EmitCtx<'a> {
     /// Cargo feature and the tui module is wired into `ipe_runtime/mod.rs`.
     pub(crate) uses_tui: bool,
     /// `true` when the program uses the `Ipe.Terminal` line-oriented app-entry
-    /// (`Cli.tea`). When set, the guard in `emit_ui_plan` rejects
-    /// `Ui.cells` with IPE-L0153 (a terminal cell grid has no string
-    /// denotation in a line-oriented Cli view).
+    /// (`Cli.tea`). A `Ui.cells` reaching `emit_ui_plan` with it set is a
+    /// compiler bug: the front gate refuses it with IPE-L0153.
     pub(crate) uses_console: bool,
     /// The app surface the program's entry `main` pins, read from its return type.
     ///
@@ -4210,6 +4209,20 @@ fn visit_type_nodes(ty: &IrType, visit: &mut impl FnMut(&IrType)) {
             }
         }
     }
+}
+
+/// Whether the crate emitted for `program` links a browser surface: a module's
+/// `uses_web` / `uses_webview` fact, or a declared type that requires `web`.
+#[must_use]
+pub fn links_web_surface(program: &Program) -> bool {
+    let mut web = program.modules.iter().any(|m| m.uses_web || m.uses_webview);
+    visit_program_types(program, &mut |ty| {
+        web |= matches!(
+            ipe_ir::ir_type_feature_requirement(ty),
+            Some(ipe_ir::RuntimeFeatureId::Web)
+        );
+    });
+    web
 }
 
 /// Visit every node of every [`IrType`] the emitter can spell in `program`'s

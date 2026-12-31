@@ -1,12 +1,13 @@
-//! The `Ui.cells` shape-admissibility gate (IPE-L0132).
+//! The `Ui.cells` shape-admissibility gate (IPE-L0132 / IPE-L0153).
 //!
 //! `Ui.cells : List (List Char) -> Element msg` paints a raw terminal cell grid
 //! and has no browser denotation. Its runtime helper degrades to plain text on a
 //! non-terminal backend, so a `Web` / `WebView` program using it would `ipe`-
-//! succeed and then silently render the wrong thing. The backend gate converts
-//! that into a fail-closed `IPE-L0132` diagnostic the moment `Ui.cells` is
-//! emitted under a web-family shape (SECURITY — fail closed, never a `cargo`
-//! failure and never a panic).
+//! succeed and then silently render the wrong thing. The placement front gate
+//! inside `lower_program` turns that into a fail-closed `IPE-L0132` /
+//! `IPE-L0153` diagnostic at the reference the entry reaches (SECURITY — fail
+//! closed, never a `cargo` failure and never a panic). The reached-reference
+//! cases live in `ui_widget_shape_gate.rs`.
 //!
 //! These tests are COMPILE-ONLY (they run the `ipe` pipeline + write the
 //! project, but never invoke `cargo`), so they are fast and NOT gated on
@@ -162,11 +163,8 @@ fn terminal_view_with_ui_cells_is_accepted() -> Result<(), BoxError> {
 /// `Cli.tea` requires `view : Model -> Lines msg`. `Ui.cells` returns
 /// `Element msg` (a 2D cell grid), which is incompatible with `Lines msg`. The
 /// type checker rejects the program with IPE-T0001 (type mismatch) before the
-/// backend shape gate (IPE-L0153) is reached. The shape gate is defense-in-depth:
-/// unreachable helper functions containing `Ui.cells` are eliminated by dead
-/// code analysis before emission, so the gate fires only if the type system
-/// is bypassed (e.g., programmatic IR construction). This test confirms
-/// the type-level rejection.
+/// placement gate runs. This test confirms the type-level rejection; a helper
+/// that type-checks on its own and is reached from the entry gets IPE-L0153.
 const CLI_UI_CELLS: &str = r"module Main exposing (main)
 
 import Ipe.Tea.Cli as Cli
@@ -208,9 +206,7 @@ main =
 ";
 
 /// `Ui.cells` in a `Cli.tea` view is rejected because the type checker
-/// rejects `Element msg` where `Lines msg` is required (IPE-T0001). The backend
-/// shape gate (IPE-L0153) is defense-in-depth for paths that bypass type
-/// inference.
+/// rejects `Element msg` where `Lines msg` is required (IPE-T0001).
 #[test]
 fn cli_view_with_ui_cells_is_rejected() -> Result<(), BoxError> {
     match compile("cli_ui_cells", CLI_UI_CELLS)? {

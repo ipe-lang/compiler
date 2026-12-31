@@ -25,11 +25,18 @@
 //! is the sole mint site), but this walk is exhaustive over the expression tree
 //! anyway — defence in depth, so a future node placement cannot slip past the
 //! existence check.
+//!
+//! The module also places `Ui.cells` ([`check_ui_cells_placement`]): a raw
+//! character grid has no denotation in a browser page (IPE-L0132) or a line
+//! view (IPE-L0153). `Ui.cells` emits only when reached, so it is judged over
+//! the entry closure, at the reference.
 
-use ipe_diagnostics::{DResult, Diagnostic, LowerError, NonWebShape, Span};
-use ipe_intern::Symbol;
+use ipe_diagnostics::{AppShape, DResult, Diagnostic, LowerError, NonWebShape, Span};
+use ipe_intern::{Interner, Symbol};
+use ipe_kernels::StdlibKernel;
 
 use crate::ast::{CaseBranch, Def, Expr, Expr_, LetBinding, Module};
+use crate::reach::{EntryClosure, Roots, def_body, walk_expr};
 use crate::shape_runtime::Shape;
 
 /// One `CustomElement.fromFile "<js-path>"` constructor reached in a linked program: its
@@ -112,6 +119,66 @@ pub fn check_widget_placement(
             where_: "ipe_canon::custom_element_gate::check_widget_placement",
             detail: "a `Web.tea` entry lowered to a program that serves no web page".to_owned(),
         }),
+    }
+}
+
+/// The surface of the lowered program as far as a raw character grid goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CellsSurface {
+    /// Neither a web nor a line-oriented surface is linked.
+    Paintable,
+    /// The `web` surface is linked. A desktop webview is a web surface.
+    Web,
+    /// The line-oriented console surface is linked.
+    Cli,
+}
+
+/// Refuse a `Ui.cells` reference the entry reaches when `surface` cannot paint a
+/// character grid.
+///
+/// The first such reference in source order is the one reported. With no entry
+/// (a library, or a package's whole-API audit) nothing is emitted, so nothing
+/// is judged: each program that reaches the reference judges it for itself.
+///
+/// # Errors
+/// IPE-L0132 for [`CellsSurface::Web`] and IPE-L0153 for [`CellsSurface::Cli`],
+/// at the reference's span, paired with the module path holding it.
+pub fn check_ui_cells_placement(
+    linked: &Module,
+    interner: &Interner,
+    roots: Roots,
+    surface: CellsSurface,
+) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+    let msg = match surface {
+        CellsSurface::Paintable => return Ok(()),
+        CellsSurface::Web => LowerError::UiCellsInWebShape(AppShape::Web),
+        CellsSurface::Cli => LowerError::UiCellsInCliShape(AppShape::Cli),
+    };
+    if roots.entry_def(linked, interner).is_none() {
+        return Ok(());
+    }
+    let closure = EntryClosure::of(linked, interner, roots);
+    let first = closure
+        .defs(linked)
+        .flat_map(|def| {
+            let mut found = Vec::new();
+            walk_expr(def_body(def), &mut |e| {
+                if matches!(
+                    e.value,
+                    Expr_::VarKernel {
+                        id: Some(StdlibKernel::UiCells),
+                        ..
+                    }
+                ) {
+                    found.push((e.span, def.home()));
+                }
+            });
+            found
+        })
+        .min_by_key(|(span, _)| (span.lo, span.hi));
+    match first {
+        Some((span, home)) => Err((Diagnostic::Lower { span, msg }, home.to_vec())),
+        None => Ok(()),
     }
 }
 
