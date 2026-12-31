@@ -253,6 +253,58 @@ fn the_capabilities_help_names_every_tagged_plain_line() {
     );
 }
 
+/// Words naming the compiler's own guarantees and test layout, which a user page
+/// never needs.
+const COMPILER_PROCESS_WORDS: [&str; 3] = ["SEAL", "IPE_E2E", "tests/golden"];
+
+/// The pages a user reads, as directories under the repository root.
+const USER_DOC_DIRS: [&str; 6] = [
+    "docs/guide",
+    "docs/topics",
+    "docs/idioms",
+    "docs/constructs",
+    "src/compiler/diagnostics/explain",
+    "src/ipe-cli/help",
+];
+
+/// The compiler-process words `text` uses.
+fn process_words(text: &str) -> Vec<&'static str> {
+    COMPILER_PROCESS_WORDS
+        .into_iter()
+        .filter(|word| text.contains(word))
+        .collect()
+}
+
+#[test]
+fn user_docs_name_no_compiler_process_words() -> io::Result<()> {
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    for dir in USER_DOC_DIRS {
+        let mut pages = 0_usize;
+        for entry in std::fs::read_dir(root.join(dir))? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "md") {
+                continue;
+            }
+            pages += 1;
+            for word in process_words(&std::fs::read_to_string(&path)?) {
+                offenders.push(format!("{}: {word}", path.display()));
+            }
+        }
+        assert!(pages > 0, "{dir} holds no page");
+    }
+    assert!(offenders.is_empty(), "{offenders:#?}");
+    Ok(())
+}
+
+#[test]
+fn a_compiler_process_word_is_seen() {
+    assert_eq!(
+        process_words("see `tests/golden/x`, the SEAL"),
+        ["SEAL", "tests/golden"]
+    );
+}
+
 #[test]
 fn every_shape_list_is_the_one_ipe_init_takes() {
     for list in &SHAPE_LISTS {

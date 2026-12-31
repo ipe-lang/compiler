@@ -108,9 +108,7 @@ A `Config` decoder is a `Json.Decode` decoder, so the
 `Ipe.Json.Decode.Pipeline` steps work on it. Start the chain with
 `Config.succeed` and the record's constructor, then feed the constructor one
 field per step: `required` for a field the document must hold, `optional` with
-a default for one it may leave out. The golden
-[`tests/golden/config_pipeline_wide`](https://github.com/ipe-lang/compiler/blob/main/tests/golden/config_pipeline_wide/src/Main.ipe)
-decodes a ten-field `Server` this way:
+a default for one it may leave out. This decodes a ten-field `Server`:
 
 ```ipe
 import Ipe.Config as Config exposing (Decoder)
