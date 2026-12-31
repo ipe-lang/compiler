@@ -2341,6 +2341,10 @@ messages! {
     output_unnameable_entry(path) = "output-unnameable-entry";
     /// An eject output that is not absent or empty.
     output_not_fresh(path) = "output-not-fresh";
+    /// A handed-over tree with no `Cargo.lock`.
+    output_handover_unlocked(path) = "output-handover-unlocked";
+    /// A handed-over tree holding the build cache.
+    output_handover_cache(path, cache) = "output-handover-cache";
     /// A product path with a component other than a plain name.
     output_unsafe_component(path) = "output-unsafe-component";
     /// A walked file that resolves outside the project.

@@ -1042,6 +1042,30 @@ fn establish_lock(
     locked
 }
 
+/// Lock an emitted crate to the pinned set before its owner receives it.
+///
+/// No build runs: the crate's `Cargo.lock` is derived and judged exactly as a
+/// build of it would ([`establish_lock`]), by the toolchain resolved in
+/// `crate_dir`.
+///
+/// # Errors
+/// The refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
+pub(crate) fn lock_handover(
+    cargo: &CargoBin,
+    crate_dir: &OwnedDir,
+    verbosity: Verbosity,
+) -> Result<(), CliError> {
+    let build = build_command(
+        cargo.path(),
+        crate_dir.path(),
+        &crate_dir.path().join("target"),
+        BuildPosture::Release,
+        CargoTarget::Host,
+    );
+    crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&build)?)?;
+    establish_lock(&build, crate_dir, verbosity).map(drop)
+}
+
 /// Download the crates the proven lock names before the build, under a stage of
 /// their own, so a slow download does not read as a slow compile.
 ///

@@ -1786,7 +1786,7 @@ fn built_source(path: &Path) -> Result<CopySource, CliError> {
 }
 
 /// `ipe release eject [<dir>] --out <dir>` — emit a self-contained Rust Cargo project a
-/// user can `cargo build` with no `ipe` toolchain installed.
+/// user can build with no `ipe` toolchain installed.
 ///
 /// The escape hatch from the dependency-crate model: where `ipe dev build` emits a
 /// project that names the runtime as a path dependency (resolved by the
@@ -1794,21 +1794,24 @@ fn built_source(path: &Path) -> Result<CopySource, CliError> {
 /// it to only the modules the program reaches. The emitted `ipe_runtime/mod.rs`
 /// already declares `pub mod X;` for exactly the reached top-level modules, so
 /// [`build_emit_manifest`] copies only those source files. The result is a
-/// small, auditable, offline-buildable crate: pure, reviewable Rust with no
-/// external runtime path and no registry fetch.
+/// small, auditable crate: pure, reviewable Rust with no external runtime path.
+/// It ships the `Cargo.lock` of the pinned dependency set, so
+/// `cargo build --release --locked` fetches only crates ipe tested. Eject needs
+/// `cargo` to write that lock.
 ///
 /// Eject is native-only and FFI-free by contract:
-///   - A foreign-crate FFI binding would need external crates pulled from a
-///     registry, which the source-only, self-contained contract forbids — so an
-///     FFI-bearing program is a hard [`CliError::EjectUnsupported`] refusal
-///     rather than a tree that would not resolve offline.
+///   - A foreign-crate FFI binding would need external crates outside the
+///     pinned set and the runtime source eject vendors — so an FFI-bearing
+///     program is a hard [`CliError::EjectUnsupported`] refusal.
 ///   - a wasm target (the `web client` delivery, a `wasm` block, or a wasm
 ///     `IPE_TARGET`) is a distinct compilation axis with its own bundling
 ///     step; eject targets a plain-`cargo build` native crate.
 ///
 /// # Errors
-/// [`CliError::EjectUnsupported`] for an FFI-bearing program; the same
-/// pipeline / filesystem / runtime-resolution errors as [`build_project`].
+/// [`CliError::EjectUnsupported`] for an FFI-bearing program; a missing
+/// `cargo`; [`CliError::LockDrift`] when the derived lock disagrees with the
+/// pinned set; the same pipeline / filesystem / runtime-resolution errors as
+/// [`build_project`].
 pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_eject(rest)?;
     let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
@@ -1856,6 +1859,9 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
         RuntimeRemedy::WithRuntimeFlag,
     )?;
 
+    // Resolved before anything is claimed, so a missing toolchain leaves no tree.
+    let cargo = toolchain::require_cargo(toolchain::ToolIntent::Eject)?;
+
     // The ejected project is handed to the user, so it goes to a fresh
     // directory clear of the sources and of every tree ipe owns — never over
     // anything already there. It is claimed before the build, so the emit
@@ -1886,6 +1892,18 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
         HostIntent::Served,
     )
     .map(drop)?;
+    target
+        .owned()
+        .path_to(".gitignore")?
+        .write(OWNER_GITIGNORE)?;
+    // The lock is part of the product: a tree that cannot be locked to the
+    // pinned set is never handed over.
+    let verbosity = if show_progress {
+        Verbosity::Progress
+    } else {
+        Verbosity::Quiet
+    };
+    crate::cargo_step::lock_handover(&cargo, target.owned(), verbosity)?;
     // From here on the tree is the user's: ipe drops its ownership marker so no
     // later ipe command treats the ejected project as disposable output.
     let out_dir = target.release_to_user()?;
@@ -1895,7 +1913,7 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Success,
             &format!(
-                "{} ejected → {} (self-contained; `cd {} && cargo build`)",
+                "{} ejected → {} (self-contained; `cd {} && cargo build --release --locked`)",
                 style::outcome_glyph(style::Outcome::Success),
                 out_dir.display(),
                 out_dir.display()
@@ -1904,6 +1922,9 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     }
     Ok(())
 }
+
+/// The `.gitignore` of an ejected project: cargo's build output stays out of its history.
+const OWNER_GITIGNORE: &[u8] = b"/target\n";
 
 /// The emit options `ipe release eject` builds with.
 ///

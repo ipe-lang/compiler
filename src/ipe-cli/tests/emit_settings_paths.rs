@@ -243,6 +243,56 @@ fn split_name_is_identity() -> Result<(), BoxError> {
     Ok(())
 }
 
+/// The lock the crate at `dir` ships resolves its manifest with no change.
+fn assert_lock_replays(dir: &Path) -> Result<(), BoxError> {
+    let target = e2e_support::target::BuildTarget::Isolated(e2e_support::target::isolated(
+        e2e_support::target::IsolationReason::DefaultResolutionUnderTest,
+    )?);
+    let mut cmd = e2e_support::target::cargo_command(&target);
+    cmd.args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null());
+    let ran = e2e_support::run_bounded(cmd, BOUNDS)?;
+    assert!(
+        ran.status.success(),
+        "`cargo metadata --locked` refuses the shipped lock:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    Ok(())
+}
+
+/// Without `cargo` the lock cannot be written, so eject refuses and leaves no tree.
+#[cfg(unix)] // the child's tool lookup is replaced through `PATH`
+#[test]
+fn eject_without_cargo_hands_over_nothing() -> Result<(), BoxError> {
+    let fixture = ipe::RootFixture::from_tree(&split_tree())?;
+    let base = scratch("eject_without_cargo");
+    let no_tools = base.join("no-tools");
+    std::fs::create_dir_all(&no_tools)?;
+    let out = base.join("ejected");
+    let ran = run_ipe(
+        &[
+            OsStr::new("release"),
+            OsStr::new("eject"),
+            fixture.path().as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ],
+        &[("PATH", no_tools.as_os_str())],
+    );
+    let left = out.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    let refusal = ran.err().map(|error| error.to_string());
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|text| text.contains("lock the tested dependency set")),
+        "eject without cargo refuses naming the step that needs it: {refusal:?}"
+    );
+    assert!(!left, "a refused eject leaves no tree");
+    Ok(())
+}
+
 /// An ejected served-web program vendors its runtime's `#[path]` siblings.
 ///
 /// Every runtime file a vendored module declares is vendored with it, so under
@@ -272,7 +322,10 @@ fn ejected_served_web_builds() -> Result<(), BoxError> {
         runtime.join("native_bridge.rs").is_file(),
         "the `#[path]` sibling of `js_port_glue` is vendored"
     );
+    assert!(out.join("Cargo.lock").is_file(), "an eject ships its lock");
     if e2e_support::e2e_tier() != e2e_support::Tier::Unit {
+        // Before `build_rust_binary`, which resolves its own lock.
+        assert_lock_replays(&out)?;
         let built = e2e_support::build_rust_binary("ejected_served_web", &out);
         assert!(
             built.is_ok(),
