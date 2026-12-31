@@ -8,7 +8,7 @@ rem
 rem   install.bat
 rem
 rem   set IPE_INSTALL_DIR=C:\tools\ipe   install somewhere else
-rem   set IPE_VERSION=v0.2.3             install a specific release
+rem   set IPE_VERSION=ipe-v0.2.3         install a specific release
 rem
 rem The PowerShell body below the marker line is copied to a temp .ps1 and run.
 set "IPE_BAT=%~f0"

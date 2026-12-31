@@ -31,7 +31,7 @@ message. Illustrative — the three states of one line, not three commands:
 ```text
   ⠙ Resolving the latest release…      (while it runs)
   ✓ Found ipe-v0.1.36                  (on success — the same line)
-  ✗ Binary for latest release not found — set IPE_VERSION=vX.Y.Z   (on failure)
+  ✗ Binary for latest release not found — set IPE_VERSION=ipe-vX.Y.Z (on failure)
 ```
 
 Off a terminal (piped, redirected, or `NO_COLOR`) each step is a single

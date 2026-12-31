@@ -1351,6 +1351,7 @@ const COMMANDS: [&str; 53] = [
     "install",
     "tar",
     "unzip",
+    "cygpath",
     "sha256sum",
     "shasum",
     "sha256",
