@@ -79,16 +79,10 @@ fn names_snapshot(ty: &syn::Type) -> bool {
 const BANNED_READS: &[&str] = &["PackageSourceSet", "Lockfile"];
 
 /// Functions that may read the working tree, each with why it certifies nothing.
-const EXEMPT: &[(&str, &str)] = &[
-    (
-        "disclose_package",
-        "`ipe doc`'s disclosure: a documentation surface that admits nothing",
-    ),
-    (
-        "regenerate_ffi_bindings",
-        "writes the generated FFI bindings the build then reads from the snapshot's set",
-    ),
-];
+const EXEMPT: &[(&str, &str)] = &[(
+    "regenerate_ffi_bindings",
+    "writes the generated FFI bindings the build then reads from the snapshot's set",
+)];
 
 /// Whether `meta` holds only under `cfg(test)`.
 fn test_only(meta: &Meta) -> bool {
@@ -488,7 +482,7 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         refusals(&scan(sanctioned, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "one capture at its sanctioned site passes"
     );
-    let exempt = "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n";
+    let exempt = "fn regenerate_ffi_bindings() { parse_manifest(p); }\nfn run_audit_over() {}\n";
     assert!(
         refusals(&scan(exempt, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "a named exemption is out of scope"
