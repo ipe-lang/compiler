@@ -25,6 +25,8 @@ use ipe::watch::{WatchEvent, WatchHandle, WatchOptions};
 
 use e2e_support::wait_for;
 
+mod support;
+
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// The supervisor's listener relocation var `ipe dev watch` places its child with.
@@ -687,6 +689,65 @@ fn operator_port_vars_never_relocate_a_watched_child() -> Result<(), BoxError> {
         operator_refused && operator_free,
         "nothing may listen on the operator port under watch \
          (refused {operator_refused}, free {operator_free})"
+    );
+    Ok(())
+}
+
+/// `ipe dev watch` links the runtime one-shot builds share under `IPE_HOME`,
+/// never a private copy beside the emitted crate.
+///
+/// The manifest is written before cargo builds anything, so the session is
+/// stopped as soon as it names a runtime.
+#[cfg(unix)]
+#[test]
+fn a_watch_generation_links_the_shared_runtime() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping (set IPE_E2E=1 to run)");
+        return Ok(());
+    }
+    let (ipe_dir, out_dir) = fresh_dirs("shared_runtime")?;
+    write_main(
+        &ipe_dir,
+        "module Main exposing (main)\n\nimport Ipe.Io\n\nmain = Io.println \"watched\"\n",
+    )?;
+    let base = ipe_test_temp::temp_root().join(format!("watch_shared_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home)?;
+
+    let mut cmd = std::process::Command::new(support::ipe_bin());
+    cmd.arg("dev")
+        .arg("watch")
+        .arg(&ipe_dir)
+        .arg("--out")
+        .arg(&out_dir)
+        .env("IPE_HOME", &home)
+        .env_remove("IPE_RUNTIME_DIR")
+        .env_remove("IPE_RUNTIME_VENDORED")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    e2e_support::target::set_target_dir_env(&mut cmd, &base.join("target"));
+    let mut watch = cmd.spawn()?;
+
+    let manifest_path = out_dir.join("rust").join("Cargo.toml");
+    let shared = home.join("runtime").join("shared-");
+    let shared = shared.to_string_lossy();
+    let mut manifest = String::new();
+    let named = wait_for(Duration::from_secs(240), || {
+        manifest = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+        manifest.contains(&*shared) || manifest.contains("ipe_runtime_dep")
+    });
+    let _ = watch.kill();
+    let _ = watch.wait();
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        named,
+        "watch wrote no manifest naming a runtime:\n{manifest}"
+    );
+    assert!(
+        manifest.contains(&*shared),
+        "watch must link the shared runtime under IPE_HOME:\n{manifest}"
     );
     Ok(())
 }

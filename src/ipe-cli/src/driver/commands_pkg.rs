@@ -894,6 +894,7 @@ impl<'a> BundleAssembler<'a> {
             None,
             false,
             floor,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )?;
 
         let identity = pack::desktop::BundleIdentity::new(

@@ -724,6 +724,22 @@ const REBUILD_TARGET: ipe_ir::Target = ipe_ir::Target::Native;
 /// is allowed.
 const REBUILD_INTENT: ipe_backend_rust::BuildIntent = crate::verb::Verb::DEV_WATCH.intent();
 
+/// The build options every rebuild of a watch session emits under.
+fn watch_build_options(
+    debugger: bool,
+    hot_appearance: bool,
+    runtime_emit: crate::RuntimeEmit,
+) -> crate::BuildOptions {
+    crate::BuildOptions {
+        target: REBUILD_TARGET,
+        intent: REBUILD_INTENT,
+        debugger,
+        hot_appearance,
+        runtime_emit,
+        ..crate::BuildOptions::default()
+    }
+}
+
 /// The emit settings a watch rebuild of `resolved` folds, before the FFI
 /// bindings and the runtime dependency are filled in.
 ///
@@ -739,14 +755,7 @@ fn watch_emit_settings(
     hot_appearance: bool,
     runtime_emit: crate::RuntimeEmit,
 ) -> ipe_backend_rust::EmitSettings {
-    let options = crate::BuildOptions {
-        target: REBUILD_TARGET,
-        intent: REBUILD_INTENT,
-        debugger,
-        hot_appearance,
-        runtime_emit,
-        ..crate::BuildOptions::default()
-    };
+    let options = watch_build_options(debugger, hot_appearance, runtime_emit);
     let manifest_path = resolved.blame_path();
     crate::driver::emit_settings(
         &crate::driver::SettingsSource::Manifest {
@@ -759,25 +768,40 @@ fn watch_emit_settings(
     )
 }
 
-/// The runtime dependency every rebuild of `opts` names, derived once before
-/// the loop starts.
+/// The runtime dependency one rebuild of `opts` into a `role` target names,
+/// derived as every other build derives it.
 ///
-/// A linked emit names the runtime's content; a vendored one names none and
-/// copies the runtime tree instead.
+/// Called once per generation, so a shared runtime directory is proven again
+/// before each rebuild links it, and alternating `ipe dev build` and
+/// `ipe dev watch` names one runtime at one path.
 ///
 /// # Errors
 /// The debugger refusal every dev build shares, for the debugger on a vendored
-/// emit; the runtime's bundling errors.
+/// emit; those of [`crate::driver::linked_runtime_dep`].
 fn watch_runtime_dep(
     opts: &WatchOptions,
+    role: crate::runtime_embed::BundleRole,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    watch_runtime_dep_under(opts, role, || crate::runtime_embed::ipe_home().ok())
+}
+
+/// [`watch_runtime_dep`] with the user's `IPE_HOME` read by `home`.
+///
+/// # Errors
+/// As [`watch_runtime_dep`].
+fn watch_runtime_dep_under(
+    opts: &WatchOptions,
+    role: crate::runtime_embed::BundleRole,
+    home: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
     crate::driver::refuse_debugger_without_runtime_dep(opts.debugger, opts.runtime_emit)?;
-    match opts.runtime_emit {
-        crate::RuntimeEmit::Linked => Ok(Some(ipe_backend_rust::RuntimeDep::bundled(
-            opts.runtime.content_id()?,
-        ))),
-        crate::RuntimeEmit::Vendored => Ok(None),
-    }
+    crate::driver::linked_runtime_dep_under(
+        &opts.runtime,
+        role,
+        REBUILD_INTENT,
+        &watch_build_options(opts.debugger, opts.hot_appearance, opts.runtime_emit),
+        home,
+    )
 }
 
 /// The floor every watch rebuild's crate carries: the development marker.
@@ -1207,7 +1231,8 @@ fn run_inner(
         })?;
     }
 
-    let runtime_dep = watch_runtime_dep(opts)?;
+    // Refused once, before the loop, rather than on every rebuild.
+    crate::driver::refuse_debugger_without_runtime_dep(opts.debugger, opts.runtime_emit)?;
 
     // The DEV-ONLY blue-green front proxy. When engaged it binds the user's port
     // up front and holds it for the whole session; the app binaries run behind it
@@ -1306,6 +1331,9 @@ fn run_inner(
     // The trusted-frames reach of the current cycle's settings, shown once
     // that cycle compiles green.
     let mut cycle_reach: Option<crate::frame_reach::FrameReach> = None;
+    // The runtime dependency of the current cycle's settings; its writer
+    // places the runtime exactly where that cycle's manifest names it.
+    let mut cycle_dep: Option<ipe_backend_rust::RuntimeDep> = None;
 
     // Kick off the first build immediately — don't wait for a file event.
     if evt_tx
@@ -1418,6 +1446,16 @@ fn run_inner(
                         continue;
                     }
                 }
+                cycle_dep = match watch_runtime_dep(opts, out_target.bundle_role()) {
+                    Ok(dep) => dep,
+                    Err(e) => {
+                        emit_watch_line(
+                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
+                            WatchRole::Failure,
+                        );
+                        continue;
+                    }
+                };
                 // Borrow each module's text from the snapshot:
                 // `sync_source_root` clones only at the real mutation points
                 // (a new input, or an actually-changed set), so the database
@@ -1443,9 +1481,8 @@ fn run_inner(
                         // The backend writes FFI bindings (src/ffi.rs) into the
                         // emitted project — the same slot `run_build` fills.
                         ffi: resolved.snapshot.ffi().emit.clone(),
-                        // The runtime dependency the session's emit model names,
-                        // derived once before the loop.
-                        runtime_dep: runtime_dep.clone(),
+                        // The runtime dependency this cycle's emit model names.
+                        runtime_dep: cycle_dep.clone(),
                         ..settings
                     },
                 });
@@ -1764,6 +1801,7 @@ fn run_inner(
                             None,
                             false,
                             REBUILD_FLOOR,
+                            &crate::driver::written_placement(cycle_dep.as_ref()),
                         ) {
                             Ok(dir) => dir,
                             Err(e) => {
@@ -3928,7 +3966,7 @@ mod tests {
     #[cfg(unix)]
     use super::{
         EventWait, Received, after_child_exit, child_command, event_wait, failure_fallback,
-        next_event, spawn_command,
+        next_event, spawn_command, watch_runtime_dep_under,
     };
     use crate::delivery::Shape;
     use std::ffi::OsStr;
@@ -3948,7 +3986,7 @@ mod tests {
             );
             opts.runtime_emit = runtime_emit;
             opts.debugger = debugger;
-            watch_runtime_dep(&opts)
+            watch_runtime_dep(&opts, crate::runtime_embed::BundleRole::Scratch)
         };
         assert!(matches!(
             session(crate::RuntimeEmit::Vendored, false),
@@ -3962,6 +4000,63 @@ mod tests {
             session(crate::RuntimeEmit::Linked, false),
             Ok(Some(_))
         ));
+    }
+
+    /// A watch rebuild places the runtime exactly as `ipe dev build` does, and
+    /// proves the shared directory again on every rebuild: one tampered between
+    /// two rebuilds is replaced before the second links it.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // a failed scratch setup is the test failure
+    fn a_watch_rebuild_places_the_runtime_as_a_one_shot_build_does() {
+        let home = ipe_test_temp::temp_root()
+            .join(format!("ipe_watch_runtime_dep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create home");
+        let mut opts = super::WatchOptions::new(
+            PathBuf::from("Main.ipe"),
+            PathBuf::from("out"),
+            crate::runtime_embed::RuntimeSource::Embedded,
+        );
+        opts.runtime_emit = crate::RuntimeEmit::Linked;
+        let watched = || {
+            watch_runtime_dep_under(&opts, crate::runtime_embed::BundleRole::Out, || {
+                Some(home.clone())
+            })
+            .expect("the watched placement")
+            .expect("a linked emit names its runtime")
+        };
+        let one_shot = crate::driver::linked_runtime_dep_under(
+            &crate::runtime_embed::RuntimeSource::Embedded,
+            crate::runtime_embed::BundleRole::Out,
+            ipe_backend_rust::BuildIntent::Development,
+            &crate::BuildOptions {
+                runtime_emit: crate::RuntimeEmit::Linked,
+                ..crate::BuildOptions::default()
+            },
+            || Some(home.clone()),
+        )
+        .expect("the one-shot placement")
+        .expect("a linked emit names its runtime");
+        let first = watched();
+        let shared = PathBuf::from(first.placement.manifest_path());
+        let source = shared.join("src").join("mod.rs");
+        let tampered = std::fs::write(&source, "// tampered\n");
+        let second = watched();
+        let reread = std::fs::read_to_string(&source);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            shared.starts_with(home.join("runtime")),
+            "a watch rebuild links the shared runtime, got {first:?}"
+        );
+        assert_eq!(first, one_shot, "watch and build name different runtimes");
+        tampered.expect("tamper with the shared source");
+        assert_eq!(second, first, "the replaced directory keeps its path");
+        assert_ne!(
+            reread.expect("reread the shared source"),
+            "// tampered\n",
+            "a tampered shared runtime is linked unproven"
+        );
     }
 
     /// A watch rebuild names its crate by the project's identity, exactly as a
@@ -5913,6 +6008,7 @@ mod tests {
             None,
             false,
             super::REBUILD_FLOOR,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )?;
         assert!(
             written.dev_marked().is_ok(),

@@ -1352,19 +1352,12 @@ fn compile_source_set_here(
     // wasm share the ONE dependency model (the wasm emit selects the crate's
     // `wasm-client` floor + reached surface, built for `wasm32-unknown-unknown`).
     // Where the crate lives is decided here, before the emit, since the
-    // manifest names it ([`linked_placement`]).
-    let runtime_dep = if options.links_runtime_dependency() {
-        let placed = runtime.content_id().and_then(|content| {
-            linked_placement(runtime, target.bundle_role(), settings.intent, options)
-                .map(|placement| ipe_backend_rust::RuntimeDep { content, placement })
-        });
-        match placed {
-            Ok(dep) => Some(dep),
+    // manifest names it ([`linked_runtime_dep`]).
+    let runtime_dep =
+        match linked_runtime_dep(runtime, target.bundle_role(), settings.intent, options) {
+            Ok(dep) => dep,
             Err(e) => return (Err(e), CacheOutcome::Miss),
-        }
-    } else {
-        None
-    };
+        };
 
     // The on-disk build caches key only the Ipê sources — the FFI bindings
     // text and opaque map live OUTSIDE that key, so a cache hit could serve a
@@ -1378,11 +1371,7 @@ fn compile_source_set_here(
     } else {
         cache_site
     };
-    let placement = runtime_dep
-        .as_ref()
-        .map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
-            dep.placement.clone()
-        });
+    let placement = written_placement(runtime_dep.as_ref());
     let settings = ipe_backend_rust::EmitSettings {
         ffi: ffi_emit.cloned(),
         runtime_dep,
@@ -1400,7 +1389,7 @@ fn compile_source_set_here(
         && let Some(emitted) = cache::try_load(site, epoch, &cache_key)
     {
         return (
-            write_placed_project(
+            write_emitted_project(
                 &emitted,
                 target,
                 runtime,
@@ -1439,7 +1428,7 @@ fn compile_source_set_here(
                 ipe_backend_rust::RustBackend::configured(&guard, &settings).emit(&program)
             };
             if let Ok(emitted) = emit_result {
-                let written = write_placed_project(
+                let written = write_emitted_project(
                     &emitted,
                     target,
                     runtime,
@@ -1495,7 +1484,7 @@ fn compile_source_set_here(
         Err(e) => return (Err(e), CacheOutcome::Miss),
     };
 
-    let written = write_placed_project(
+    let written = write_emitted_project(
         &emitted,
         target,
         runtime,
@@ -2715,6 +2704,13 @@ pub fn inject_wasm_widget_bundle(
 /// as it is written ([`crate::run_sandbox::EmitFloor`]), so every binary a
 /// dev-intent path links names its posture, whichever cargo step builds it.
 ///
+/// `placement` is where the manifest names the runtime crate: a
+/// [`RuntimeDepPlacement::Shared`] runtime is not bundled beside the crate. It
+/// must be the one the emit's settings carried ([`written_placement`]), so the
+/// manifest and the files written agree.
+///
+/// [`RuntimeDepPlacement::Shared`]: ipe_backend_rust::RuntimeDepPlacement::Shared
+///
 /// # Errors
 /// [`CliError::Io`] on any filesystem failure; [`CliError::StaticRefusal`]
 /// for a webview shape under a static plan; [`CliError::Pipeline`] on a
@@ -2723,36 +2719,6 @@ pub fn inject_wasm_widget_bundle(
 /// replaced since it was claimed; [`CliError::Usage`] when a native
 /// development emit has no `src/main.rs` or no `fn main` anchor.
 pub fn write_emitted_project(
-    emitted: &ipe_backend::EmittedProject,
-    target: &EmitTarget,
-    runtime: &RuntimeSource,
-    static_plan: Option<&ipe_backend_rust::static_build::StaticPlan>,
-    tree_shake_vendored: bool,
-    floor: crate::run_sandbox::EmitFloor,
-) -> Result<EmittedCrate, CliError> {
-    write_placed_project(
-        emitted,
-        target,
-        runtime,
-        static_plan,
-        tree_shake_vendored,
-        floor,
-        &ipe_backend_rust::RuntimeDepPlacement::Bundled,
-    )
-}
-
-/// [`write_emitted_project`] for a linked emit whose manifest names the
-/// runtime crate at `placement`: a [`RuntimeDepPlacement::Shared`] runtime is
-/// not bundled beside the crate.
-///
-/// `placement` must be the one the emit's settings carried, so the manifest
-/// and the files written agree.
-///
-/// [`RuntimeDepPlacement::Shared`]: ipe_backend_rust::RuntimeDepPlacement::Shared
-///
-/// # Errors
-/// As [`write_emitted_project`].
-fn write_placed_project(
     emitted: &ipe_backend::EmittedProject,
     target: &EmitTarget,
     runtime: &RuntimeSource,
@@ -2810,7 +2776,7 @@ fn write_placed_project(
 /// An emitted crate together with the floor line [`write_emitted_project`]
 /// wrote into it.
 ///
-/// Only [`write_placed_project`] builds one, so the floor a cargo step reads
+/// Only [`write_emitted_project`] builds one, so the floor a cargo step reads
 /// here is the floor the crate's `src/main.rs` carries — never a claim a
 /// caller restates.
 #[derive(Debug)]
@@ -3018,7 +2984,7 @@ pub fn build_emit_manifest(
         // a host-absolute path. Its manifest version carries `role` and the
         // bundle's content digest, so cargo never shares a compiled unit
         // between two bundles that differ. A shared runtime is proven in its
-        // own directory ([`linked_placement`]) and bundles nothing here.
+        // own directory ([`placement_under`]) and bundles nothing here.
         match placement {
             ipe_backend_rust::RuntimeDepPlacement::Bundled => {
                 let bundled = runtime.bundled(role)?;
@@ -3037,7 +3003,57 @@ pub fn build_emit_manifest(
     Ok(manifest)
 }
 
-/// Where the runtime crate of a linked emit lives.
+/// The runtime dependency an emit of `options` into a `role` target names.
+///
+/// It names the runtime's content and where its crate lives, or `None` for an
+/// emit that carries the runtime tree itself. Every build, one-shot or
+/// watched, derives it here, so they name one runtime at one path.
+///
+/// # Errors
+/// The runtime's bundling errors and the refusals of [`placement_under`].
+pub(crate) fn linked_runtime_dep(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    linked_runtime_dep_under(runtime, role, intent, options, || {
+        runtime_embed::ipe_home().ok()
+    })
+}
+
+/// [`linked_runtime_dep`] with the user's `IPE_HOME` read by `home`.
+///
+/// # Errors
+/// As [`linked_runtime_dep`].
+pub(crate) fn linked_runtime_dep_under(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    if !options.links_runtime_dependency() {
+        return Ok(None);
+    }
+    let runtime = options.runtime_origin.admitted_runtime(runtime);
+    let content = runtime.content_id()?;
+    let placement = placement_under(runtime, role, intent, options, home)?;
+    Ok(Some(ipe_backend_rust::RuntimeDep { content, placement }))
+}
+
+/// The placement the writer is handed for the emit whose settings carried
+/// `dep`: a vendored emit names no runtime crate, so nothing is shared.
+pub(crate) fn written_placement(
+    dep: Option<&ipe_backend_rust::RuntimeDep>,
+) -> ipe_backend_rust::RuntimeDepPlacement {
+    dep.map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
+        dep.placement.clone()
+    })
+}
+
+/// Where the runtime crate of a linked emit lives, the user's `IPE_HOME` read
+/// by `home` only once the shared bundle is proven lexable.
 ///
 /// A development build of the developer's own output directory links the
 /// user's shared runtime directory ([`runtime_embed::shared::admits`]), so
@@ -3050,22 +3066,6 @@ pub fn build_emit_manifest(
 /// The refusals of [`RuntimeSource::shared_bundle`], and the lexability
 /// refusal of [`refuse_unlexable_rust`] for a shared runtime whose Rust text
 /// the lexer refuses, judged before anything is written.
-fn linked_placement(
-    runtime: &RuntimeSource,
-    role: runtime_embed::BundleRole,
-    intent: ipe_backend_rust::BuildIntent,
-    options: &BuildOptions,
-) -> Result<ipe_backend_rust::RuntimeDepPlacement, CliError> {
-    placement_under(runtime, role, intent, options, || {
-        runtime_embed::ipe_home().ok()
-    })
-}
-
-/// [`linked_placement`] with the user's `IPE_HOME` read by `home`, only once
-/// the shared bundle is proven lexable.
-///
-/// # Errors
-/// As [`linked_placement`].
 fn placement_under(
     runtime: &RuntimeSource,
     role: runtime_embed::BundleRole,
