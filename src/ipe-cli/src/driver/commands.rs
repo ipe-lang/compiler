@@ -1336,7 +1336,13 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
         DevRoute::Bundle(host) => {
             // The bundle writes under the root `--out` names, as every dev build does.
             let output = resolve_output_root(out.as_deref(), manifest)?;
-            let packaged = bundle_delivery(host, BundleFinish::Dev { output }, &held)?;
+            let packaged = bundle_delivery(
+                host,
+                BundleFinish::Dev {
+                    held: &held,
+                    output,
+                },
+            )?;
             packaged.announce(args.format);
             return Ok(BuildSuccess::bundled(entry, packaged));
         }
@@ -2161,7 +2167,6 @@ pub fn release_pipeline(
                         driver,
                         member,
                     },
-                    &held,
                 )?;
                 packaged.announce(args.format);
                 let artifact = ReleasedArtifact {
@@ -4696,7 +4701,13 @@ pub struct JudgedRelease<'h> {
     consented: ConsentedCapabilities,
 }
 
-impl JudgedRelease<'_> {
+impl<'h> JudgedRelease<'h> {
+    /// The held build the consent gates judged.
+    #[must_use]
+    pub const fn held(&self) -> &'h HeldBuild {
+        self.held
+    }
+
     /// The capabilities the consent gates admitted.
     #[must_use]
     pub const fn consented(&self) -> &ConsentedCapabilities {

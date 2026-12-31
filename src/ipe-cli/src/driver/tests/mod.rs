@@ -6979,6 +6979,7 @@ fn bundle_debug_desktop(
         let judged = consented.map(|resolved| JudgedRelease::admitted(&held, resolved));
         let finish = match &judged {
             None => BundleFinish::Dev {
+                held: &held,
                 output: crate::output_dir::OutputRoot::resolve(
                     None,
                     &crate::output_dir::ProjectPaths::from_manifest(held.root().manifest()),
@@ -7008,7 +7009,7 @@ fn bundle_debug_desktop(
                 }
             }
         };
-        bundle_delivery(BundleHost::Desktop, finish, &held).map(|_| ())
+        bundle_delivery(BundleHost::Desktop, finish).map(|_| ())
     });
     let left_release = tmp.join("out").join("release").exists();
     let _ = fs::remove_dir_all(&tmp);

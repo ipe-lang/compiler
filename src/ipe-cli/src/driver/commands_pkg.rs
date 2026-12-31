@@ -62,10 +62,14 @@ pub use crate::delivery_set::BundleHost;
 /// resolved (`--out`, else the default). A release bundle writes them under
 /// its own release member root (`release/<slug>/`), carried with the consent
 /// witness, so a release bundle without a member place has no representation.
-/// Neither place is created until a product is written.
+/// Neither place is created until a product is written. The posture also
+/// carries the one held build the bundle is made from, so a release cannot be
+/// packaged from a build other than the judged one.
 pub enum BundleFinish<'a> {
     /// `ipe dev build`: a debug bundle under `output`.
     Dev {
+        /// The held build being bundled.
+        held: &'a HeldBuild,
         /// The output root the build resolved.
         output: OutputRoot,
     },
@@ -81,6 +85,14 @@ pub enum BundleFinish<'a> {
 }
 
 impl<'a> BundleFinish<'a> {
+    /// The held build this bundle is made from.
+    const fn held(&self) -> &'a HeldBuild {
+        match self {
+            Self::Dev { held, .. } => held,
+            Self::Release { judged, .. } => judged.held(),
+        }
+    }
+
     /// The native build posture this bundle's binary is finished in.
     const fn native(&self) -> NativeFinish<'a> {
         match self {
@@ -104,7 +116,7 @@ impl<'a> BundleFinish<'a> {
     /// claimed when the crate is written.
     fn crate_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
             Self::Release { member, .. } => EmitTarget::Member(member.area(OutputArea::Rust)),
         }
     }
@@ -113,7 +125,7 @@ impl<'a> BundleFinish<'a> {
     /// or the member, claimed when the crate is written.
     fn shell_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
             Self::Release { member, .. } => {
                 EmitTarget::Member(member.area(OutputArea::ClientShell))
             }
@@ -124,7 +136,7 @@ impl<'a> BundleFinish<'a> {
     /// root or the member.
     fn dist_dir(&self) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Dist]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Dist]),
             Self::Release { member, .. } => member.area(OutputArea::Dist).claim(),
         }
     }
@@ -139,7 +151,7 @@ impl<'a> BundleFinish<'a> {
     /// As [`ReleaseMember::claim_parent`] and [`ReleaseMember::path`].
     fn wasm_root(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Dev { output } => Ok(output.path().to_path_buf()),
+            Self::Dev { output, .. } => Ok(output.path().to_path_buf()),
             Self::Release { member, .. } => {
                 member.claim_parent()?;
                 member.path()
@@ -154,7 +166,7 @@ impl<'a> BundleFinish<'a> {
     /// `release/<web client slug>/rust/www/` under the root it was handed.
     fn wasm_crate(&self, project: &ProjectPaths) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Rust]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Rust]),
             Self::Release { member, .. } => {
                 let slug =
                     crate::delivery_set::PlannedDelivery::release(MOBILE_BUNDLE_DELIVERY, None)
@@ -194,15 +206,11 @@ impl<'a> BundleFinish<'a> {
 /// A [`pack::desktop::DesktopRefusal`] / [`pack::mobile::MobileRefusal`] wrapped
 /// as [`CliError::Usage`] when the app's shape/target does not fit the host;
 /// the underlying build's errors; [`CliError::Io`] on any filesystem failure.
-pub fn bundle_delivery(
-    host: BundleHost,
-    finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<Packaged, CliError> {
+pub fn bundle_delivery(host: BundleHost, finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     match host {
-        BundleHost::Desktop => pack_desktop(finish, held),
-        BundleHost::ClientDesktop => pack_client_desktop(finish, held),
-        BundleHost::Mobile(os) => pack_mobile(os, finish, held),
+        BundleHost::Desktop => pack_desktop(finish),
+        BundleHost::ClientDesktop => pack_client_desktop(finish),
+        BundleHost::Mobile(os) => pack_mobile(os, finish),
     }
 }
 
@@ -575,11 +583,11 @@ impl GatedMobile<'_> {
 }
 
 impl<'a> BundleAssembler<'a> {
-    /// Construct an assembler for the held build `held` finished in `finish`.
+    /// Construct an assembler for the build `finish` holds.
     /// Private: a runnable assembler is reachable only through a gate witness.
-    const fn new(held: &'a HeldBuild, finish: BundleFinish<'a>) -> Self {
+    const fn new(finish: BundleFinish<'a>) -> Self {
         Self {
-            held,
+            held: finish.held(),
             profile: finish.profile(),
             finish,
         }
@@ -598,10 +606,8 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`] when
     /// the shape is not webview-capable.
-    pub fn gate_desktop(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedDesktop<'a>, CliError> {
+    pub fn gate_desktop(finish: BundleFinish<'a>) -> Result<GatedDesktop<'a>, CliError> {
+        let held = finish.held();
         let declared = held
             .root()
             .manifest()
@@ -622,7 +628,7 @@ impl<'a> BundleAssembler<'a> {
             )));
         };
         Ok(GatedDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             webview,
         })
     }
@@ -636,12 +642,10 @@ impl<'a> BundleAssembler<'a> {
     /// [`CliError::Usage`] wrapping a [`pack::mobile::MobileRefusal`] when
     /// the shape is not a wasm-enabled `Web` app, or when the project accepts
     /// push but names no `delivery.mobile.push`.
-    pub fn gate_mobile(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedMobile<'a>, CliError> {
+    pub fn gate_mobile(finish: BundleFinish<'a>) -> Result<GatedMobile<'a>, CliError> {
+        let held = finish.held();
         validate_mobile_pack(held.root().manifest(), held.shape())?;
-        Ok(GatedMobile(Self::new(held, finish)))
+        Ok(GatedMobile(Self::new(finish)))
     }
 
     /// Run the client-desktop gate ([`validate_client_desktop_pack`]) and,
@@ -651,12 +655,12 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// As [`validate_client_desktop_pack`].
     pub fn gate_client_desktop(
-        held: &'a HeldBuild,
         finish: BundleFinish<'a>,
     ) -> Result<GatedClientDesktop<'a>, CliError> {
+        let held = finish.held();
         let storage_key = validate_client_desktop_pack(held.root().manifest(), held.shape())?;
         Ok(GatedClientDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             storage_key,
         })
     }
@@ -1049,7 +1053,7 @@ fn mobile_release_note(os: pack::mobile::MobileOs) -> String {
 /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`];
 /// build/emit errors from the underlying compile; [`CliError::Io`] on any
 /// filesystem failure while materialising the bundle.
-pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packaged, CliError> {
+pub fn pack_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     // The desktop bundle is the host OS's webview-native app; the delivery
     // grammar carries no per-OS override (a cross-OS artifact is finished on that
     // OS's own runner), so the packager always targets this host's OS.
@@ -1065,7 +1069,7 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packag
     // naming its shape. The witness constructor runs the gate and is the only
     // way to obtain a runnable assembler — assembling an ungated shape has no
     // representation.
-    BundleAssembler::gate_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_desktop(finish)?.assemble(os)
 }
 
 /// `build|release web client <os> [<path>]` — build the client-wasm SPA and lay out
@@ -1090,7 +1094,6 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packag
 pub fn pack_mobile(
     os: pack::mobile::MobileOs,
     finish: BundleFinish<'_>,
-    held: &HeldBuild,
 ) -> Result<Packaged, CliError> {
     // Gate the app's web-delivery capability BEFORE any build: it must be a
     // wasm-enabled `Web` SPA. A declared non-`Web` shape, or a `Web` app with the
@@ -1102,7 +1105,7 @@ pub fn pack_mobile(
     // name rather than silently packaging a terminal or script app as an SPA.
     // The witness constructor runs the gate and is the only way to obtain a
     // runnable assembler — assembling an ungated shape has no representation.
-    BundleAssembler::gate_mobile(held, finish)?.assemble(os)
+    BundleAssembler::gate_mobile(finish)?.assemble(os)
 }
 
 /// `build|release web client desktop [<path>]` — build the client-wasm SPA
@@ -1117,13 +1120,10 @@ pub fn pack_mobile(
 /// [`CliError::ProjectRefused`] wrapping a [`pack::desktop::DesktopRefusal`] on
 /// a host that is not a desktop; the refusals of [`validate_client_desktop_pack`]
 /// and [`BundleAssembler::assemble_client_desktop`].
-pub fn pack_client_desktop(
-    finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<Packaged, CliError> {
+pub fn pack_client_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     let os = pack::desktop::resolve_os(None)
         .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
-    BundleAssembler::gate_client_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_client_desktop(finish)?.assemble(os)
 }
 
 /// The delivery the mobile bundle build is re-invoked with: the browser
@@ -7061,8 +7061,11 @@ main =
         let output =
             OutputRoot::resolve(None, &ProjectPaths::from_manifest(held.root().manifest()))
                 .expect("the default output root resolves");
-        let gated = BundleAssembler::gate_desktop(&held, BundleFinish::Dev { output })
-            .expect("a web app passes the desktop gate");
+        let gated = BundleAssembler::gate_desktop(BundleFinish::Dev {
+            held: &held,
+            output,
+        })
+        .expect("a web app passes the desktop gate");
         let out = ipe_test_temp::temp_root()
             .join(format!("ipe-desktop-packager-emit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
