@@ -480,6 +480,12 @@ pub enum BuiltinTag {
     /// `CryptoCiphertext` — the nullary opaque sealed AEAD value
     /// (`Crypto.Ciphertext`).
     CryptoCiphertext,
+    /// `CryptoPublicKey` — the nullary opaque parsed verification key
+    /// (`Crypto.PublicKey`).
+    CryptoPublicKey,
+    /// `CryptoSignature` — the nullary opaque unverified signature bytes
+    /// (`Crypto.Signature`).
+    CryptoSignature,
     /// `EmailAddress` — the nullary opaque validated email address.
     EmailAddress,
     /// `Principal` — the nullary opaque authenticated subject. No Ipê
@@ -3052,7 +3058,19 @@ pub enum StdlibKernel {
     CryptoSha1,
     CryptoMd5,
     CryptoRsaSha256Sign,
-    CryptoRsaSha256Verify,
+    /// `Crypto.publicKeyFromPem : String -> Result Error PublicKey`.
+    CryptoPublicKeyFromPem,
+    /// `Crypto.publicKeyFromDer : Bytes -> Result Error PublicKey`.
+    CryptoPublicKeyFromDer,
+    /// `Crypto.publicKeyFromCertificate : Bytes -> Result Error PublicKey` —
+    /// the certificate's subject key; no trust decision.
+    CryptoPublicKeyFromCertificate,
+    /// `Crypto.signatureFromBytes : Bytes -> Signature`.
+    CryptoSignatureFromBytes,
+    /// `Crypto.verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool`.
+    CryptoVerifyRsaSha256,
+    /// `Crypto.verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool`.
+    CryptoVerifyRsaPkcs1Digest,
     CryptoConstantTimeEqual,
     CryptoAesGcmEncrypt,
     CryptoAesGcmDecrypt,
@@ -5442,7 +5460,12 @@ impl StdlibKernel {
         Self::CryptoSha1,
         Self::CryptoMd5,
         Self::CryptoRsaSha256Sign,
-        Self::CryptoRsaSha256Verify,
+        Self::CryptoPublicKeyFromPem,
+        Self::CryptoPublicKeyFromDer,
+        Self::CryptoPublicKeyFromCertificate,
+        Self::CryptoSignatureFromBytes,
+        Self::CryptoVerifyRsaSha256,
+        Self::CryptoVerifyRsaPkcs1Digest,
         Self::CryptoConstantTimeEqual,
         Self::CryptoAesGcmEncrypt,
         Self::CryptoAesGcmDecrypt,
@@ -7738,12 +7761,17 @@ impl StdlibKernel {
             Self::CryptoSha1
                 | Self::CryptoMd5
                 | Self::CryptoHmacSha1
-                // RSA sign/verify: emit into `crypto_core.rs` but their bodies are
-                // `#[cfg(feature = "crypto")]` (the `rsa` subtree), so they need the
+                // The RSA signer emits into `crypto_core.rs` but its body is
+                // `#[cfg(feature = "crypto")]` (the `rsa` subtree), so it needs the
                 // heavy feature. `crypto` implies `crypto-core`, so the floor is
-                // still present for their `crypto_core`-resident symbol.
+                // still present for its `crypto_core`-resident symbol.
                 | Self::CryptoRsaSha256Sign
-                | Self::CryptoRsaSha256Verify
+                // Public-key parsers and RSA verifiers live in `crypto.rs`.
+                | Self::CryptoPublicKeyFromPem
+                | Self::CryptoPublicKeyFromDer
+                | Self::CryptoPublicKeyFromCertificate
+                | Self::CryptoVerifyRsaSha256
+                | Self::CryptoVerifyRsaPkcs1Digest
                 | Self::CryptoAesGcmEncrypt
                 | Self::CryptoAesGcmDecrypt
                 | Self::CryptoChacha20Encrypt
@@ -7762,15 +7790,16 @@ impl StdlibKernel {
     /// `Mac.toBytes` / `Mac.fromHex`), the typed tag check
     /// `Crypto.verifyHmacSha256`, the AEAD value constructors and extractor
     /// (`Crypto.aadFromBytes` / `ciphertextFromBytes` / `ciphertextToBytes`),
-    /// and the
+    /// `Crypto.signatureFromBytes`, and the
     /// `Digest` extractors (`Crypto.digestToBytes` / `Crypto.digestToHex`).
     ///
-    /// EXCLUDES RSA sign/verify: although their emit symbols reside in
-    /// `crypto_core.rs`, their bodies are `#[cfg(feature = "crypto")]` (they pull
-    /// the ~34-crate `rsa` subtree), so they need the heavy `crypto` feature — they
-    /// are classified by [`Self::is_crypto`], which implies `crypto-core`. Gating
+    /// EXCLUDES the RSA signer: although its emit symbol resides in
+    /// `crypto_core.rs`, its body is `#[cfg(feature = "crypto")]` (it pulls
+    /// the ~34-crate `rsa` subtree), so it needs the heavy `crypto` feature — it
+    /// is classified by [`Self::is_crypto`], which implies `crypto-core`. Gating
     /// an RSA-only program on `crypto-core` alone would drop the `#[cfg]`-off RSA
-    /// arm and ship an E0433.
+    /// arm and ship an E0433. The public-key parsers and RSA verifiers live in
+    /// `crypto.rs`, so they are [`Self::is_crypto`] too.
     ///
     /// Used by `ipe_lower` to detect `uses_crypto_core` and by the backend to
     /// select the `crypto-core` Cargo feature (which pulls `sha2` / `hmac` /
@@ -7802,6 +7831,7 @@ impl StdlibKernel {
                 | Self::CryptoCiphertextFromBytes
                 | Self::CryptoCiphertextToBytes
                 | Self::CryptoVerifyHmacSha256
+                | Self::CryptoSignatureFromBytes
         )
     }
 
@@ -10137,7 +10167,8 @@ mod tests {
             let lives_in_heavy_crypto = emit == "crypto_sha1"
                 || emit == "crypto_md5"
                 || emit.contains("hmac_sha1")
-                || emit.contains("rsa_sha256")
+                || emit.contains("rsa")
+                || emit.contains("public_key")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")
                 || emit.contains("_key_from_password");
@@ -10176,7 +10207,8 @@ mod tests {
             let heavy = emit == "crypto_sha1"
                 || emit == "crypto_md5"
                 || emit.contains("hmac_sha1")
-                || emit.contains("rsa_sha256")
+                || emit.contains("rsa")
+                || emit.contains("public_key")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")
                 || emit.contains("_key_from_password");
@@ -10317,6 +10349,12 @@ mod tests {
             StdlibKernel::CryptoAadFromBytes,
             StdlibKernel::CryptoCiphertextFromBytes,
             StdlibKernel::CryptoCiphertextToBytes,
+            StdlibKernel::CryptoPublicKeyFromPem,
+            StdlibKernel::CryptoPublicKeyFromDer,
+            StdlibKernel::CryptoPublicKeyFromCertificate,
+            StdlibKernel::CryptoSignatureFromBytes,
+            StdlibKernel::CryptoVerifyRsaSha256,
+            StdlibKernel::CryptoVerifyRsaPkcs1Digest,
             StdlibKernel::CryptoAesKeyFromPassword,
             // `Path.absolute` reads the process working directory, which a
             // browser tab has no denotation for, despite the `Path` family allow.
@@ -10497,6 +10535,12 @@ mod tests {
             StdlibKernel::CryptoAadFromBytes,
             StdlibKernel::CryptoCiphertextFromBytes,
             StdlibKernel::CryptoCiphertextToBytes,
+            StdlibKernel::CryptoPublicKeyFromPem,
+            StdlibKernel::CryptoPublicKeyFromDer,
+            StdlibKernel::CryptoPublicKeyFromCertificate,
+            StdlibKernel::CryptoSignatureFromBytes,
+            StdlibKernel::CryptoVerifyRsaSha256,
+            StdlibKernel::CryptoVerifyRsaPkcs1Digest,
             // Auth (jsonwebtoken + secret consumers) + subprocess spawn (no WASI
             // spawn mapping — but these are `Ffi`/`Server`-shaped, denied).
             StdlibKernel::AuthSignToken,

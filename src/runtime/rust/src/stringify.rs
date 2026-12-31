@@ -507,6 +507,8 @@ shown_leaves! {
     "CryptoDigest" => Redacted(Reveal);
     "CryptoAad" => Redacted(Reveal);
     "CryptoCiphertext" => Redacted(Reveal);
+    "CryptoPublicKey" => Redacted(Withhold);
+    "CryptoSignature" => Redacted(Reveal);
     "Color" => Value;
     "ColorError" => Value;
     "WcagLevel" => Value;

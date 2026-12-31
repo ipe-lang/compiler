@@ -316,6 +316,8 @@ fn leaf_of_bounded(ctx: &EmitCtx, ty: &IrType, app: AppShape, fuel: u32) -> Mode
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is not serde — a transient runtime value, not a session datum.
         | IrType::Locale

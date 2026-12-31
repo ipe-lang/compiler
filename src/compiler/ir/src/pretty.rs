@@ -302,6 +302,8 @@ fn ir_type_name_at(interner: &Interner, ty: &IrType, depth: u16) -> String {
         IrType::CryptoDigest => "Digest".to_owned(),
         IrType::CryptoAad => "Aad".to_owned(),
         IrType::CryptoCiphertext => "Ciphertext".to_owned(),
+        IrType::CryptoPublicKey => "PublicKey".to_owned(),
+        IrType::CryptoSignature => "Signature".to_owned(),
         IrType::EmailAddress => "EmailAddress".to_owned(),
         IrType::Url => "Url".to_owned(),
         IrType::UrlRelative => "Url.Relative".to_owned(),

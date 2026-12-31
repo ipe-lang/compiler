@@ -8815,6 +8815,8 @@ mod tests {
             ("Ipe.Crypto", "Digest", "type Digest"),
             ("Ipe.Crypto", "Key", "type Key"),
             ("Ipe.Crypto", "Mac", "type Mac"),
+            ("Ipe.Crypto", "PublicKey", "type PublicKey"),
+            ("Ipe.Crypto", "Signature", "type Signature"),
             ("Ipe.Json.Decode", "Decoder", "type Decoder a"),
             ("Ipe.Json.Encode", "Value", "type Value"),
         ] {

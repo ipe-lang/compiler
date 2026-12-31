@@ -1,10 +1,11 @@
 // Crypto heavy primitives — the gated, rarely-used cryptography.
 //
-// This module holds the legacy checksum hashes (SHA-1/MD5), HMAC-SHA-1, the symmetric AEAD
+// This module holds RSA key parsing and signature verification, the legacy checksum
+// hashes (SHA-1/MD5), HMAC-SHA-1, the symmetric AEAD
 // ciphers (AES-256-GCM + ChaCha20-Poly1305) and the PBKDF2 password-key
 // derivation — each pulling a crate used nowhere else (`sha1`, `md-5`,
 // `aes-gcm`, `chacha20poly1305`, `pbkdf2`). The crypto floor — the entropy
-// pair, the SHA-2 hash/HMAC family, the RSA sign/verify pair, the typed
+// pair, the SHA-2 hash/HMAC family, the RSA signer, the typed
 // `Key`/`Mac` newtypes and the constant-time compare — lives in the sibling
 // `crypto_core` module and is re-exported here, so every `crypto::…` path
 // (including the ones the kernel-wrapper prelude and generated user code name)
@@ -27,7 +28,7 @@ use super::*;
 // code naming `crypto::Key`/`crypto::Mac` — resolves regardless of this split.
 pub use crate::crypto_core::*;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::crypto_core::{AEAD_NONCE_LEN, MacTag, hmac_tag};
+use crate::crypto_core::{AEAD_NONCE_LEN, MacTag, PublicKeyKind, hmac_tag};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::IpeError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -266,6 +267,161 @@ pub fn crypto_aes_key_from_password_key(password: String, salt: String) -> Key {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn crypto_chacha_key_from_password_key(password: String, salt: String) -> Key {
     derive_password_key(&password, &salt)
+}
+
+// ═══════════════════════════════════════════════════════════
+// RSA signature verification
+// ═══════════════════════════════════════════════════════════
+
+/// The narrowest RSA modulus a parsed key may have.
+#[cfg(not(target_arch = "wasm32"))]
+const RSA_MIN_MODULUS_BITS: usize = 2048;
+
+/// The widest RSA modulus a parsed key may have.
+#[cfg(not(target_arch = "wasm32"))]
+const RSA_MAX_MODULUS_BITS: usize = 4096;
+
+/// The longest encoded key input (PEM text, DER, or certificate) a parser reads.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_KEY_INPUT_BYTES: usize = 64 * 1024;
+
+/// The `InvalidInput` refusal of a key parser.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_refusal<A>(source: &str, reason: &str) -> IpeResult<IpeError, A> {
+    IpeResult::Err(IpeError::invalid_input(format!("{source}: {reason}")))
+}
+
+/// Admit a decoded key: the one modulus policy every parser goes through.
+#[cfg(not(target_arch = "wasm32"))]
+fn admit_rsa_key(source: &str, key: Option<rsa::RsaPublicKey>) -> IpeResult<IpeError, PublicKey> {
+    use rsa::traits::PublicKeyParts as _;
+    let Some(key) = key else {
+        return key_refusal(source, "not a well-formed RSA public key");
+    };
+    if !(RSA_MIN_MODULUS_BITS..=RSA_MAX_MODULUS_BITS).contains(&key.n().bits()) {
+        return key_refusal(source, "the RSA modulus must be 2048 to 4096 bits");
+    }
+    IpeResult::Ok(PublicKey::new(PublicKeyKind::Rsa(key)))
+}
+
+/// The key of a DER `SubjectPublicKeyInfo`, with nothing after it.
+#[cfg(not(target_arch = "wasm32"))]
+fn spki_key(der: &[u8]) -> Option<rsa::RsaPublicKey> {
+    use rsa::pkcs8::DecodePublicKey as _;
+    rsa::RsaPublicKey::from_public_key_der(der).ok()
+}
+
+/// The key of a DER PKCS#1 `RSAPublicKey`, with nothing after it.
+#[cfg(not(target_arch = "wasm32"))]
+fn pkcs1_key(der: &[u8]) -> Option<rsa::RsaPublicKey> {
+    use rsa::pkcs1::DecodeRsaPublicKey as _;
+    rsa::RsaPublicKey::from_pkcs1_der(der).ok()
+}
+
+/// The subject key of a DER X.509 certificate, with nothing after it.
+///
+/// No trust decision is made: validity, chain, revocation and usage are not read.
+#[cfg(not(target_arch = "wasm32"))]
+fn certificate_key(der: &[u8]) -> Option<rsa::RsaPublicKey> {
+    use x509_cert::der::{Decode as _, Encode as _};
+    let certificate = x509_cert::Certificate::from_der(der).ok()?;
+    let spki = certificate
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .ok()?;
+    spki_key(&spki)
+}
+
+/// `Crypto.publicKeyFromPem : String -> Result Error PublicKey` — exactly one
+/// PEM block, labelled `PUBLIC KEY`, `RSA PUBLIC KEY` or `CERTIFICATE`.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_public_key_from_pem(pem: String) -> IpeResult<IpeError, PublicKey> {
+    const SOURCE: &str = "Crypto.publicKeyFromPem";
+    if pem.len() > MAX_KEY_INPUT_BYTES {
+        return key_refusal(SOURCE, "the input is too large");
+    }
+    let Ok((label, der)) = rsa::pkcs8::der::pem::decode_vec(pem.trim().as_bytes()) else {
+        return key_refusal(SOURCE, "expected exactly one PEM block");
+    };
+    let key = match label {
+        "PUBLIC KEY" => spki_key(&der),
+        "RSA PUBLIC KEY" => pkcs1_key(&der),
+        "CERTIFICATE" => certificate_key(&der),
+        _ => return key_refusal(SOURCE, "the PEM label names no public key or certificate"),
+    };
+    admit_rsa_key(SOURCE, key)
+}
+
+/// `Crypto.publicKeyFromDer : Bytes -> Result Error PublicKey` — a DER
+/// `SubjectPublicKeyInfo`.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_public_key_from_der(der: Vec<u8>) -> IpeResult<IpeError, PublicKey> {
+    const SOURCE: &str = "Crypto.publicKeyFromDer";
+    if der.len() > MAX_KEY_INPUT_BYTES {
+        return key_refusal(SOURCE, "the input is too large");
+    }
+    admit_rsa_key(SOURCE, spki_key(&der))
+}
+
+/// `Crypto.publicKeyFromCertificate : Bytes -> Result Error PublicKey` — the
+/// subject key of a DER X.509 certificate, which is not checked for trust.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_public_key_from_certificate(der: Vec<u8>) -> IpeResult<IpeError, PublicKey> {
+    const SOURCE: &str = "Crypto.publicKeyFromCertificate";
+    if der.len() > MAX_KEY_INPUT_BYTES {
+        return key_refusal(SOURCE, "the input is too large");
+    }
+    admit_rsa_key(SOURCE, certificate_key(&der))
+}
+
+/// Whether `signature` is the PKCS#1 v1.5 signature of `hashed` under `key`.
+#[cfg(not(target_arch = "wasm32"))]
+fn rsa_pkcs1_verifies(
+    key: &PublicKey,
+    scheme: rsa::Pkcs1v15Sign,
+    hashed: &[u8],
+    signature: &Signature,
+) -> bool {
+    match key.kind() {
+        PublicKeyKind::Rsa(rsa_key) => rsa_key.verify(scheme, hashed, signature.as_bytes()).is_ok(),
+    }
+}
+
+/// `Crypto.verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool` —
+/// PKCS#1 v1.5 with SHA-256 over `msg`.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_verify_rsa_sha256(key: PublicKey, msg: Vec<u8>, signature: Signature) -> bool {
+    use sha2::Digest as _;
+    rsa_pkcs1_verifies(
+        &key,
+        rsa::Pkcs1v15Sign::new::<sha2::Sha256>(),
+        &sha2::Sha256::digest(&msg),
+        &signature,
+    )
+}
+
+/// `Crypto.verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool` —
+/// PKCS#1 v1.5 over a digest, with the hash the digest is tagged with.
+///
+/// A SHA-1 or MD5 digest is `False`: both are collision-broken.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_verify_rsa_pkcs1_digest(
+    key: PublicKey,
+    digest: Digest,
+    signature: Signature,
+) -> bool {
+    let (scheme, hashed) = match digest.tag() {
+        DigestTag::Sha256(out) => (rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), out.as_slice()),
+        DigestTag::Sha512(out) => (rsa::Pkcs1v15Sign::new::<sha2::Sha512>(), out.as_slice()),
+        DigestTag::Sha1(_) | DigestTag::Md5(_) => return false,
+    };
+    rsa_pkcs1_verifies(&key, scheme, hashed, &signature)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -771,5 +927,336 @@ only one tip for the future, sunscreen would be it."
             chacha == derived,
             "both derivations share one PBKDF2 output"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_rsa {
+    use super::*;
+    use crate::{IpeError, IpeErrorKind};
+
+    /// The bytes every fixture signature covers.
+    const MSG: &[u8] = b"ipe rsa fixture";
+
+    // Public material generated once with openssl; no private key is kept.
+    const KEY_A_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo4IQ+IJ3ro98iiloj3vc
+EOgDFLMRlahCJQ22Zmw1juOUZh5gv09LrpQE2yPVcLHC1t9daZucqLQZXbahlyg6
+/zss52PfETaH/DiZd4znv1V2lqdX0/RR2SgdUF37bSuzPRo1nQrhzi2G+iJ6SjVe
+FWeGRhdAfVk6bo9jNDTFspBobZ7JfbF0HBjf99tKlejPpUcHbNqygPqsGZSFQ/g+
+1P/1xF6U9yC9z7p0FM+X1CxF0RBvzNNsy158OT/5nC+jn3F1b69i2J3+hXpyA7J1
+94aMxoOqHPj9B10DjE34YkN/W+9P5OavcEWWFi/28zBXr55TzQjWG8eCvQPPzNaL
+nwIDAQAB
+-----END PUBLIC KEY-----
+";
+    const KEY_A_PKCS1_PEM: &str = "-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEAo4IQ+IJ3ro98iiloj3vcEOgDFLMRlahCJQ22Zmw1juOUZh5gv09L
+rpQE2yPVcLHC1t9daZucqLQZXbahlyg6/zss52PfETaH/DiZd4znv1V2lqdX0/RR
+2SgdUF37bSuzPRo1nQrhzi2G+iJ6SjVeFWeGRhdAfVk6bo9jNDTFspBobZ7JfbF0
+HBjf99tKlejPpUcHbNqygPqsGZSFQ/g+1P/1xF6U9yC9z7p0FM+X1CxF0RBvzNNs
+y158OT/5nC+jn3F1b69i2J3+hXpyA7J194aMxoOqHPj9B10DjE34YkN/W+9P5Oav
+cEWWFi/28zBXr55TzQjWG8eCvQPPzNaLnwIDAQAB
+-----END RSA PUBLIC KEY-----
+";
+    const KEY_B_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0KToqU7y00A+RqKIVHIm
+Kw1prcFV52XE3o8YgudTVoyf9st0KjXMat3nP1rYpUbkXv+iORTV2isnM+iYMYRj
+Eou/JMoiUpF6CZGDL3bIvihBqcUK/bboAtIpSTJSU541LYv0WJELDC+uqC3pAc+O
++hFOmMjm0MhUxX4QmqMeqOklaXxns4gyw62EKD0AcJFgO9/AdViIkiZYP+0+hn0t
+DSeMOPzHqaY+RYXsmNg8y3AIiqlzWgW4ENQSLHA8FI+y2M9EWlWSzs5stJDsnPSw
+9JvilJWIlTVW+1NiU/6PtviZRcaarTLas3zIaTeyOUOvFLwk6YNNBw9CZCm6v600
+MwIDAQAB
+-----END PUBLIC KEY-----
+";
+    const CERT_A_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIDDzCCAfegAwIBAgIUfugBF/8UVlJ0IB1mrtzEwl8HOzgwDQYJKoZIhvcNAQEL
+BQAwFjEUMBIGA1UEAwwLaXBlLWZpeHR1cmUwIBcNMjYxMjMxMjIyNjI1WhgPMjEy
+NjEyMDcyMjI2MjVaMBYxFDASBgNVBAMMC2lwZS1maXh0dXJlMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo4IQ+IJ3ro98iiloj3vcEOgDFLMRlahCJQ22
+Zmw1juOUZh5gv09LrpQE2yPVcLHC1t9daZucqLQZXbahlyg6/zss52PfETaH/DiZ
+d4znv1V2lqdX0/RR2SgdUF37bSuzPRo1nQrhzi2G+iJ6SjVeFWeGRhdAfVk6bo9j
+NDTFspBobZ7JfbF0HBjf99tKlejPpUcHbNqygPqsGZSFQ/g+1P/1xF6U9yC9z7p0
+FM+X1CxF0RBvzNNsy158OT/5nC+jn3F1b69i2J3+hXpyA7J194aMxoOqHPj9B10D
+jE34YkN/W+9P5OavcEWWFi/28zBXr55TzQjWG8eCvQPPzNaLnwIDAQABo1MwUTAd
+BgNVHQ4EFgQUPECtuK1BvVBUBFEk8hZpqHe1mmkwHwYDVR0jBBgwFoAUPECtuK1B
+vVBUBFEk8hZpqHe1mmkwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC
+AQEAb1wYM0oMW3JEpDz8f9v+JOsPUJLZxWnC1reSQ8wuoPUAgUBmHZeJ9Ys+Fuy/
+3FmYCOPkXDbZBASEgPH38FLp0Cprk0WkDakl4A0dCDFrvnfs2wr4LEjA2CS1Whay
+hphJpgc5CR2sVGEYhhOE5SgYK3FgawUH+kDvDLTLvDEyx3exql4IrJyCAia1aKTx
+6p/184wraK40LnFOqPYzta8tvTiEettcFuh9QVEXwNVLkFaCx+ZkMsAop9tJdc4A
+v7C/iLJItMH5/F2cXtydIkj3wl6FFwLW12GqS2hZu8iX+wDw9HpiT68EK1JNlLT3
++0KwVkMQO9hREuwCGmENJSk4OA==
+-----END CERTIFICATE-----
+";
+    const KEY_1024_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCmIjdkT5dmTNNvZRU1+8ngawhP
+e5W9Jb7+aBWzYh74b2O4wBFa0gLrcaax/SmXwT0G9sR6JZqJMRuvVHtpgx4AbbCr
+ngcacDYtiu8z+/Sys9K1s/2tMtUtbMM0OPErEnYGYgvAfxEsdU+mlR5qeDl2xuTf
+4BBhMG1yj5mbsjnVgQIDAQAB
+-----END PUBLIC KEY-----
+";
+    const KEY_8192_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIEIjANBgkqhkiG9w0BAQEFAAOCBA8AMIIECgKCBAEAz/bLqDwKgZ9Hwbhfk8qY
+oMOZ2fRIN4PnXZ42Sb189nksIH7xJMWbSKDRDbVIcNaE9zKQKtfI7m05Tg0jIZyV
+OhzKUQzy3Bp90/L6wGeG/jO76JsYLZ0xLlW7TkoeqB4O0HWWdTY6eRUkT5QLvjKm
+EOkfVKlNali7SGqwPmDbGPPj4HxSUgVg4QZ2uGfrwvvzZwfHw5/rc6XeLZ+8jxDf
+RGO93/+djVoeFWw6JMUdqe1JeX46xe/jnFzTIvgUAbizKf6PhyzeH48WXpLXbFaH
+ocoGRKnBov86Am+mEfzAbVW00HC8QZKcW45lPbuCZkPqaHUiGDi9FD798qcEPLg1
+byyDEu1r4mHln6HuAKwnvEvWFWQyGHpTIudW1v92el4tcpyyovy8lJoL3OgC/Xpd
+y4gRCJI0VaHM81lc7hDPY0B05MNK25f/El6eFbg71N3qAfLmPCcbxz0kuQvzBxCX
+znOBMvY5b+QslpRfaE6mJGro7mnhjDusMjKJrpubDYTwkhQMpByzgW5aJSU0Hdu5
+6GXfFGoXXm2BStvwz+QGfNOragBOhDxJNAnOPekl3IM5pv7VhiBhhjlIC/EoIUz6
++r0NPfrKh5hBytf65JNz3TluLn67YccJ1b5Dq74qNAz+hjd+nLwXGO85HIQT3muu
+kP8dDDjoMt+uQwGw6BcsbluzyqJFNnjiVI6+jPCIbOSF80ZWBots7Or0qffTiExT
+7h/uoDeDt28N7HoYKzUluVxQelKztWSMLJ3mxso3BJaaPkYRTSXyCSeI8NmZR5Wm
+4wXZtyW+xgchdQZZ9aNzkcTzOO5X6wrfAEohTSAvaO9eYdHzDDep/CFPMsQ3AoGx
+4xrvUGPTn3phl4a3lTqi0nVrKadUN7tHW0ywZlFX5HrkNrN7TMkq4TEZd6RcVPtz
+894koUH5qjIFjk55K9X+qwp/bAnweozKUDZTyGFiO+PB2jFOEWP0duA7Z9KGddBy
+CvavG9rxhuvSqhbrGUtUi7wQr5WBr5xjlqmLCgdRFDVNrdOkrl9zOnaDgEcGS/eD
+PrK6YJ3skIizo2UrHuguG8Ed15d6VnwdXvx4wOVGWbxpmerVv310BuA9ui7ExiWV
+13X1rpimWhkV9D5rbMoSHQS2/eJaWH99IYUZ+Z6qTh8oQxAyiYl++8R20rmNLWMA
+0gCkvvZbbLlMqHajcFftjjWb2AutCPA1tk3Z0i4rT5eqJM9y8G+S0CxqFVd17Xp3
+BMX6uFHw2Wo15smr2mMFQQN+IPDC522XNFruJmuZGYqumJAbHjT98ueUTd0d0ldK
+WrQpSvHRO6m0/2A0rKLsPJl0xyL/aLwtnYuQHuPAWoK3fo0fR2PIH4vmmqIPD4K0
+cQIDAQAB
+-----END PUBLIC KEY-----
+";
+    const KEY_EC_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEicoaVm7/HZVTqS2J/n0vuFKN7yuD
+OGT49LnEC0G4vcNphevU99j8Ppq7TllAdf+wmlFGdnRNagz7TmG+JmihmA==
+-----END PUBLIC KEY-----
+";
+    const KEY_A_DER: &str = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a38210f882 \
+        77ae8f7c8a29688f7bdc10e80314b31195a842250db6666c358ee394661e60bf4f4bae9404db \
+        23d570b1c2d6df5d699b9ca8b4195db6a197283aff3b2ce763df113687fc3899778ce7bf5576 \
+        96a757d3f451d9281d505dfb6d2bb33d1a359d0ae1ce2d86fa227a4a355e1567864617407d59 \
+        3a6e8f633434c5b290686d9ec97db1741c18dff7db4a95e8cfa547076cdab280faac19948543 \
+        f83ed4fff5c45e94f720bdcfba7414cf97d42c45d1106fccd36ccb5e7c393ff99c2fa39f7175 \
+        6faf62d89dfe857a7203b275f7868cc683aa1cf8fd075d038c4df862437f5bef4fe4e6af7045 \
+        96162ff6f33057af9e53cd08d61bc782bd03cfccd68b9f0203010001";
+    const CERT_A_DER: &str = "3082030f308201f7a00302010202147ee80117ff14565274201d66aedcc4c25f073b38300d06 \
+        092a864886f70d01010b050030163114301206035504030c0b6970652d666978747572653020 \
+        170d3236313233313232323632355a180f32313236313230373232323632355a301631143012 \
+        06035504030c0b6970652d6669787475726530820122300d06092a864886f70d010101050003 \
+        82010f003082010a0282010100a38210f88277ae8f7c8a29688f7bdc10e80314b31195a84225 \
+        0db6666c358ee394661e60bf4f4bae9404db23d570b1c2d6df5d699b9ca8b4195db6a197283a \
+        ff3b2ce763df113687fc3899778ce7bf557696a757d3f451d9281d505dfb6d2bb33d1a359d0a \
+        e1ce2d86fa227a4a355e1567864617407d593a6e8f633434c5b290686d9ec97db1741c18dff7 \
+        db4a95e8cfa547076cdab280faac19948543f83ed4fff5c45e94f720bdcfba7414cf97d42c45 \
+        d1106fccd36ccb5e7c393ff99c2fa39f71756faf62d89dfe857a7203b275f7868cc683aa1cf8 \
+        fd075d038c4df862437f5bef4fe4e6af704596162ff6f33057af9e53cd08d61bc782bd03cfcc \
+        d68b9f0203010001a3533051301d0603551d0e041604143c40adb8ad41bd5054045124f21669 \
+        a877b59a69301f0603551d230418301680143c40adb8ad41bd5054045124f21669a877b59a69 \
+        300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101006f \
+        5c18334a0c5b7244a43cfc7fdbfe24eb0f5092d9c569c2d6b79243cc2ea0f5008140661d9789 \
+        f58b3e16ecbfdc599808e3e45c36d904048480f1f7f052e9d02a6b9345a40da925e00d1d0831 \
+        6bbe77ecdb0af82c48c0d824b55a16b2869849a60739091dac546118861384e528182b71606b \
+        0507fa40ef0cb4cbbc3132c777b1aa5e08ac9c820226b568a4f1ea9ff5f38c2b68ae342e714e \
+        a8f633b5af2dbd38847adb5c16e87d415117c0d54b905682c7e66432c028a7db4975ce00bfb0 \
+        bf88b248b4c1f9fc5d9c5edc9d2248f7c25e851702d6d761aa4b6859bbc897fb00f0f47a624f \
+        af042b524d94b4f7fb42b05643103bd85112ec021a610d25293838";
+    const CERT_EC_DER: &str = "308201793082011fa00302010202140c5c57dbebb5e2b09345e686e2c42a82c33fb674300a06 \
+        082a8648ce3d0403023011310f300d06035504030c066970652d65633020170d323631323331 \
+        3232333031395a180f32313236313230373232333031395a3011310f300d06035504030c0669 \
+        70652d65633059301306072a8648ce3d020106082a8648ce3d0301070342000489ca1a566eff \
+        1d9553a92d89fe7d2fb8528def2b833864f8f4b9c40b41b8bdc36985ebd4f7d8fc3e9abb4e59 \
+        4075ffb09a514676744d6a0cfb4e61be2668a198a3533051301d0603551d0e04160414afe900 \
+        01f02ce8f08addd5e9c95d1913fec21551301f0603551d23041830168014afe90001f02ce8f0 \
+        8addd5e9c95d1913fec21551300f0603551d130101ff040530030101ff300a06082a8648ce3d \
+        040302034800304502201f3f443b605d9ebc743046a5d9af76b8f1b4fbd9cd090c73a3c90a5a \
+        708e0625022100af9d56ca1079a778b9b491abc1db43df02bbb7e90fda9ec3d0512b944d47c8 \
+        70";
+    const SIG_SHA1: &str = "9b917e314381832c832f10ddfc2b21aadfe76f2f85131bcbf0ab5792060a00ca996395147519 \
+        a5f30edec5a5a176b0b9ec838fc823260e95bc49b0181745f2884ca25bf79505946fc2993e0c \
+        e8454287b312aea0a4940f14306323c9d3572f8c247ef205fc1e42250a26e4c8ce56af7205de \
+        9b79575077e2b6462b28840f040c863fa0d9d4444c51d5eebb1afcfecd2768e57ec0116d2ce0 \
+        c1490391badbe76e6f5608d8c70829761b11762298b79e575756c7b76b0afd6f03b9e9a23424 \
+        92740bf0c005e646feccd8b8fa058ea0f42a811254dda40ee5e8d80245329d95676f972f931c \
+        d54405ba3961d030519359e70e33dfee82f82ca8d33bd871c71bab11";
+    const SIG_SHA256: &str = "122d3626365fdf206f25d6b6f952676360ab7890db8c9e6bdf2272e59c2d206607c4d2541348 \
+        2e9de121316f1be8980936364fc6de3a034102274d0964bd03f0b3e762464726757927548849 \
+        2039a32ad5995bea5f746934496a985c8f7a0d9fed418c95641171d235c47c61aa291254b33e \
+        03cf2a30c78345c815d69059d4e55358aa27c5a557c2156e3a21520fc52abdfa870b60fd4bc7 \
+        82ad1530b0c34d068d8ef1593d7512515fa740e2cc828d6661796e60ebd63b480e7214ca827e \
+        2b61f5e7de89a41543f4d70cfd8401bc08b51f2354e4df1ab8286b96f2f871f22cc7211999ca \
+        a70639932b87130779676a85344a81edc17c41cc52dd211582d8c7b2";
+    const SIG_SHA512: &str = "638106fbe5fade64d74edc1e44d4b61926512568b9f554f52e1f13ff784e40182f789d96c21f \
+        ddf203a2ae948251fc88a3f63612b834da7a0707ffed11a12834426a3134d701f7cff15bb7cb \
+        0263b592af3a649618a092695a91b82876fcdda8529d14621c70da1174978f00d702e8ea65d2 \
+        d83811ff3cbf2b77dc0f9cfab54e04cfd006eac02a64e72ed503a81b534134ef12be16352555 \
+        1c19ad3922dab652071fdafc186d60f7ecf845c0e9e5195727da863076d7ad5bc46de76c1fd2 \
+        8f2e6caedacd398ef1105f6ede9401f2d52334bbc0c657369eaaf17b0f58bb9b68a47476f2d5 \
+        3b4964834c1ae5e2a807e23ced34146874aaf074408c2a821ddeb5f0";
+
+    /// The bytes of a hex fixture.
+    #[allow(clippy::expect_used)] // a mistyped fixture fails the test
+    fn unhex(text: &str) -> Vec<u8> {
+        hex::decode(text).expect("a fixture is hex")
+    }
+
+    /// The key of `r`; a refusal fails the test.
+    #[allow(clippy::expect_used)] // a refused fixture key fails the test
+    fn accepted(r: IpeResult<IpeError, PublicKey>) -> PublicKey {
+        match r {
+            IpeResult::Ok(key) => Ok(key),
+            IpeResult::Err(e) => Err(e),
+        }
+        .expect("the fixture key parses")
+    }
+
+    fn key_a() -> PublicKey {
+        accepted(crypto_public_key_from_pem(KEY_A_PEM.to_owned()))
+    }
+
+    fn signature(hex_text: &str) -> Signature {
+        crypto_signature_from_bytes(unhex(hex_text))
+    }
+
+    /// Whether `r` is an `InvalidInput` refusal.
+    fn invalid_input(r: &IpeResult<IpeError, PublicKey>) -> bool {
+        matches!(
+            r,
+            IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, _))
+        )
+    }
+
+    #[test]
+    fn every_accepted_encoding_yields_the_same_key() {
+        let key = key_a();
+        for pem in [KEY_A_PKCS1_PEM, CERT_A_PEM] {
+            assert!(accepted(crypto_public_key_from_pem(pem.to_owned())) == key);
+        }
+        assert!(accepted(crypto_public_key_from_der(unhex(KEY_A_DER))) == key);
+        assert!(accepted(crypto_public_key_from_certificate(unhex(CERT_A_DER))) == key);
+        assert!(accepted(crypto_public_key_from_pem(KEY_B_PEM.to_owned())) != key);
+    }
+
+    #[test]
+    fn pem_refuses_weak_foreign_and_malformed_keys() {
+        let two_blocks = format!("{KEY_A_PEM}{KEY_B_PEM}");
+        let two_labels = format!("{KEY_A_PEM}{CERT_A_PEM}");
+        let trailing = format!("{KEY_A_PEM}trailing");
+        let private_label = KEY_A_PEM.replace("PUBLIC KEY", "PRIVATE KEY");
+        let wrong_label = KEY_A_PEM.replace("PUBLIC KEY", "RSA PUBLIC KEY");
+        let oversized = format!("{}\n{KEY_A_PEM}", "a".repeat(MAX_KEY_INPUT_BYTES));
+        let refused = [
+            KEY_1024_PEM,
+            KEY_8192_PEM,
+            KEY_EC_PEM,
+            two_blocks.as_str(),
+            two_labels.as_str(),
+            trailing.as_str(),
+            private_label.as_str(),
+            wrong_label.as_str(),
+            oversized.as_str(),
+            "",
+            "not a key",
+        ];
+        for (index, pem) in refused.into_iter().enumerate() {
+            assert!(
+                invalid_input(&crypto_public_key_from_pem(pem.to_owned())),
+                "refused input {index} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn der_refuses_truncated_trailing_and_foreign_bytes() {
+        let spki = unhex(KEY_A_DER);
+        let mut truncated = spki.clone();
+        truncated.pop();
+        let mut trailing = spki.clone();
+        trailing.push(0);
+        for der in [truncated, trailing, unhex(CERT_A_DER), Vec::new()] {
+            assert!(invalid_input(&crypto_public_key_from_der(der)));
+        }
+    }
+
+    #[test]
+    fn certificate_refuses_truncated_trailing_and_non_rsa_input() {
+        let certificate = unhex(CERT_A_DER);
+        let mut truncated = certificate.clone();
+        truncated.pop();
+        let mut trailing = certificate.clone();
+        trailing.push(0);
+        for der in [truncated, trailing, unhex(CERT_EC_DER), unhex(KEY_A_DER)] {
+            assert!(invalid_input(&crypto_public_key_from_certificate(der)));
+        }
+    }
+
+    #[test]
+    fn genuine_signatures_verify() {
+        assert!(crypto_verify_rsa_sha256(
+            key_a(),
+            MSG.to_vec(),
+            signature(SIG_SHA256)
+        ));
+        assert!(crypto_verify_rsa_pkcs1_digest(
+            key_a(),
+            crypto_sha256(MSG.to_vec()),
+            signature(SIG_SHA256)
+        ));
+        assert!(crypto_verify_rsa_pkcs1_digest(
+            key_a(),
+            crypto_sha512(MSG.to_vec()),
+            signature(SIG_SHA512)
+        ));
+    }
+
+    #[test]
+    fn tampered_signature_wrong_key_and_wrong_data_are_refused() {
+        let genuine = unhex(SIG_SHA256);
+        let mut flipped = genuine.clone();
+        if let Some(last) = flipped.last_mut() {
+            *last ^= 1;
+        }
+        let mut short = genuine.clone();
+        short.pop();
+        let mut long = genuine.clone();
+        long.push(0);
+        for bytes in [flipped, short, long, Vec::new()] {
+            assert!(!crypto_verify_rsa_sha256(
+                key_a(),
+                MSG.to_vec(),
+                crypto_signature_from_bytes(bytes)
+            ));
+        }
+        let other = accepted(crypto_public_key_from_pem(KEY_B_PEM.to_owned()));
+        assert!(!crypto_verify_rsa_sha256(
+            other,
+            MSG.to_vec(),
+            signature(SIG_SHA256)
+        ));
+        assert!(!crypto_verify_rsa_sha256(
+            key_a(),
+            b"ipe rsa fixturf".to_vec(),
+            signature(SIG_SHA256)
+        ));
+    }
+
+    #[test]
+    fn a_wrong_or_broken_hash_is_refused() {
+        // Genuine SHA-1 signature: refused for its algorithm, not its bytes.
+        let sha1 = crypto_sha1(MSG.to_vec());
+        assert!(!crypto_verify_rsa_pkcs1_digest(
+            key_a(),
+            sha1,
+            signature(SIG_SHA1)
+        ));
+        assert!(!crypto_verify_rsa_pkcs1_digest(
+            key_a(),
+            crypto_md5(MSG.to_vec()),
+            signature(SIG_SHA256)
+        ));
+        assert!(!crypto_verify_rsa_pkcs1_digest(
+            key_a(),
+            crypto_sha512(MSG.to_vec()),
+            signature(SIG_SHA256)
+        ));
+        assert!(!crypto_verify_rsa_sha256(
+            key_a(),
+            MSG.to_vec(),
+            signature(SIG_SHA512)
+        ));
     }
 }

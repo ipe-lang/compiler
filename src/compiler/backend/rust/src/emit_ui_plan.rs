@@ -778,7 +778,12 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoSha1
         | KernelFn::CryptoMd5
         | KernelFn::CryptoRsaSha256Sign
-        | KernelFn::CryptoRsaSha256Verify
+        | KernelFn::CryptoPublicKeyFromPem
+        | KernelFn::CryptoPublicKeyFromDer
+        | KernelFn::CryptoPublicKeyFromCertificate
+        | KernelFn::CryptoSignatureFromBytes
+        | KernelFn::CryptoVerifyRsaSha256
+        | KernelFn::CryptoVerifyRsaPkcs1Digest
         | KernelFn::CryptoConstantTimeEqual
         | KernelFn::CryptoAesGcmEncrypt
         | KernelFn::CryptoAesGcmDecrypt

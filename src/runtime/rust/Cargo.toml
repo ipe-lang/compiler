@@ -34,6 +34,9 @@ jsonwebtoken = { version = "9", optional = true }
 # `crypto` feature (which implies `crypto-core`).
 sha2 = { version = "0.10", optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
+# DER certificate parsing for `Crypto.publicKeyFromCertificate` (`crypto.rs`
+# only): the subject key is read, no trust decision is made.
+x509-cert = { version = "0.2.5", default-features = false, optional = true }
 aes-gcm = { version = "0.10", optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 pbkdf2 = { version = "0.12", optional = true }
@@ -455,7 +458,7 @@ redis_store = ["redis", "tokio", "tokio/sync", "dep:serde_json", "json", "serde"
 # Heavy crypto surface (`crypto.rs`): legacy SHA-1/MD5 checksums, AEAD, PBKDF2,
 # RSA. Owns `sha1` + `md-5` (crypto.rs-only) and implies `crypto-core` (the RSA
 # arm, the `Key` reveal, and the re-exported floor all live there).
-crypto = ["rsa", "bcrypt", "aes-gcm", "chacha20poly1305", "pbkdf2", "dep:sha1", "dep:md-5", "encoding", "crypto-core"]
+crypto = ["rsa", "bcrypt", "aes-gcm", "chacha20poly1305", "pbkdf2", "dep:sha1", "dep:md-5", "dep:x509-cert", "encoding", "crypto-core"]
 # `jwt`: the JWT encode/decode surface (`jwt.rs`, `all(json, crypto)`-gated).
 # Splits `jsonwebtoken` (+ its ring closure) out of the floor `json` feature so
 # a plain JSON program does not link it. `auth.rs` (register/login) also needs

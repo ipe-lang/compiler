@@ -1184,6 +1184,8 @@ pub fn collect_generics(ty: &IrType, out: &mut Vec<Symbol>) {
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is monomorphic — no generics to collect.
         | IrType::Locale
@@ -1919,6 +1921,16 @@ pub enum IrType {
     /// Backed by `ipe_runtime::crypto_core::Ciphertext`.
     /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
     CryptoCiphertext,
+    /// `Ipe.Crypto.PublicKey` — a parsed public verification key.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::PublicKey`.
+    /// `Clone` + `PartialEq` + redacted `Debug`. Non-serde.
+    CryptoPublicKey,
+    /// `Ipe.Crypto.Signature` — unverified signature bytes.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::Signature`.
+    /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
+    CryptoSignature,
 
     // ── Ipe.Email.EmailAddress ─────────────────────────────────────────────
     /// Opaque validated email address (`ipe_runtime::email::EmailAddress`).
@@ -2284,6 +2296,8 @@ pub fn ir_type_is_derivable(
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         // `EmailAddress` derives Clone+PartialEq+Debug — fully derivable.
         | IrType::EmailAddress
         // `Locale` derives Clone+PartialEq+Debug — fully derivable.
@@ -2586,7 +2600,9 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::CryptoMac
         | IrType::CryptoDigest
         | IrType::CryptoAad
-        | IrType::CryptoCiphertext => Some(RuntimeFeatureId::CryptoCore),
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature => Some(RuntimeFeatureId::CryptoCore),
         // ── `db` — the Db query fragment + connection descriptors ────────────
         // `SqlFragment` renders `ipe_runtime::db::SqlFragment`; `Dsn` /
         // `Connection` render the `dsn` / `external_conn` modules; all three are
@@ -2826,6 +2842,8 @@ pub fn carrier_leaf(ty: &IrType) -> CarrierLeaf<'_> {
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` wraps a `String` — derives `Clone`.
         | IrType::Locale
@@ -4842,6 +4860,8 @@ mod tests {
             (IrType::CryptoDigest, RuntimeFeatureId::CryptoCore),
             (IrType::CryptoAad, RuntimeFeatureId::CryptoCore),
             (IrType::CryptoCiphertext, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoPublicKey, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoSignature, RuntimeFeatureId::CryptoCore),
             (IrType::SqlFragment, RuntimeFeatureId::Db),
             (IrType::Dsn, RuntimeFeatureId::Db),
             (IrType::DbLocation, RuntimeFeatureId::Db),

@@ -70,6 +70,10 @@ pins! {
     "CryptoAad" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Aad;
     #[cfg(feature = "crypto-core")]
     "CryptoCiphertext" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Ciphertext;
+    #[cfg(feature = "crypto-core")]
+    "CryptoPublicKey" => Redacted(Withhold): ipe_runtime_rust::crypto_core::PublicKey;
+    #[cfg(feature = "crypto-core")]
+    "CryptoSignature" => Redacted(Reveal): ipe_runtime_rust::crypto_core::Signature;
     "Color" => Value: ipe_runtime_rust::color::Color;
     "ColorError" => Value: ipe_runtime_rust::color::ColorError;
     "WcagLevel" => Value: ipe_runtime_rust::color::WcagLevel;

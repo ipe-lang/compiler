@@ -476,6 +476,18 @@ pub struct Builtins {
     /// Produced by `aesGcmEncrypt`/`chacha20Encrypt` or parsed by
     /// `ciphertextFromBytes`.  Lowered to `IrType::CryptoCiphertext`.
     pub crypto_ciphertext: Symbol,
+    /// `"PublicKey"` — a parsed public verification key
+    /// (`ipe_runtime::crypto_core::PublicKey`).
+    ///
+    /// Built only by the `publicKeyFrom*` parsers.  Lowered to
+    /// `IrType::CryptoPublicKey`.
+    pub crypto_public_key: Symbol,
+    /// `"Signature"` — unverified signature bytes
+    /// (`ipe_runtime::crypto_core::Signature`).
+    ///
+    /// Built only by `signatureFromBytes`.  Lowered to
+    /// `IrType::CryptoSignature`.
+    pub crypto_signature: Symbol,
     // ── Ipe.Email.EmailAddress ──────────────────────────────────────────────
     /// `"EmailAddress"` — opaque validated email address
     /// (`ipe_runtime::email::EmailAddress`).  The ONLY constructor is
@@ -900,6 +912,8 @@ impl Builtins {
             crypto_digest: interner.intern("Digest")?,
             crypto_aad: interner.intern("Aad")?,
             crypto_ciphertext: interner.intern("Ciphertext")?,
+            crypto_public_key: interner.intern("PublicKey")?,
+            crypto_signature: interner.intern("Signature")?,
             // ── Ipe.Email.EmailAddress ────────────────────────────────────────────
             email_address: interner.intern("EmailAddress")?,
             // ── Ipe.Auth.Principal ────────────────────────────────────────────────

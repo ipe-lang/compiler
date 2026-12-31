@@ -30,6 +30,9 @@
 //! * `crypto_hotp_rfc4226` — HOTP and TOTP written in Ipê over `hmacSha1` and
 //!   `macToBytes`; the RFC 4226 and RFC 6238 (SHA-1) published values.
 //!
+//! * `crypto_rsa_verify_bytes` — `verifyRsaSha256` and `verifyRsaPkcs1Digest`
+//!   over openssl public values, with every refused key and signature.
+//!
 //! * `crypto_constant_time` — `constantTimeEqual "abc" "abc"` → `true`;
 //!   `constantTimeEqual "abc" "abd"` → `false`.
 //!
@@ -90,6 +93,52 @@ fn assert_runs_and_matches_oracle(name: &str) {
     let outcome = crate::support::build_and_run_emitted(name, &out);
     crate::support::assert_go_parity(name, &dir, &outcome.stdout);
     assert_eq!(outcome.exit_code, Some(0), "exit 0, matching the oracle");
+}
+
+// ── RSA verification ────────────────────────────────────────────────────────
+
+/// The PEM, DER and certificate encodings of one public key accept a genuine
+/// SHA-256 or SHA-512 signature; a SHA-1 digest, a tampered signature, another
+/// message, another key and a weak or unreadable key are refused.
+#[test]
+fn crypto_rsa_verify_bytes() {
+    assert_runs_and_matches_oracle("crypto_rsa_verify_bytes");
+}
+
+/// RSA verification is native only: a browser build naming it is refused by
+/// `ipe` itself, never by `cargo`.
+#[test]
+#[allow(clippy::panic)] // test assertion: a non-pipeline error variant IS the failure
+fn crypto_rsa_verify_is_refused_for_the_browser() {
+    let fixture = ipe::RootFixture::main(
+        "module Main exposing (main)\n\
+         import Ipe.Bytes as Bytes\n\
+         import Ipe.Crypto as Crypto\n\
+         import Ipe.Task as Task\n\
+         \n\
+         main =\n\
+         \x20   case Crypto.publicKeyFromPem \"\" of\n\
+         \x20       Ok key -> Task.succeed (Crypto.verifyRsaSha256 key (Bytes.fromString \"m\") (Crypto.signatureFromBytes (Bytes.fromString \"s\")))\n\
+         \x20       Err e -> Task.fail e\n",
+    );
+    assert!(fixture.is_ok(), "fixture setup: {:?}", fixture.err());
+    let Ok(fixture) = fixture else { return };
+    let out = crate::support::scratch_root().join("ipec_crypto_rsa_verify_wasm");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let options = ipe::BuildOptions {
+        target: ipe_ir::Target::WasmClient,
+        ..ipe::BuildOptions::default()
+    };
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, &options).map(drop);
+    let Err(ipe::CliError::Pipeline { diag, .. }) = built else {
+        panic!("expected a pipeline diagnostic, got: {built:?}");
+    };
+    let rendered = format!("{diag:?}");
+    assert!(
+        rendered.contains("ServerOnlyKernelForWasm"),
+        "expected IPE-N0029, got: {rendered}"
+    );
 }
 
 // ── sha256 / sha512 / sha1 / md5 ────────────────────────────────────────────

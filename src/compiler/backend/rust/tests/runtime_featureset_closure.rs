@@ -1989,6 +1989,8 @@ fn gate_samples() -> Vec<IrType> {
         IrType::CryptoDigest,
         IrType::CryptoAad,
         IrType::CryptoCiphertext,
+        IrType::CryptoPublicKey,
+        IrType::CryptoSignature,
         IrType::EmailAddress,
         IrType::Url,
         IrType::UrlRelative,

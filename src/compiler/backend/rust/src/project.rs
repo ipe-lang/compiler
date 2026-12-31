@@ -4052,6 +4052,8 @@ const fn is_non_serde_leaf(ty: &IrType) -> bool {
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` — not serde; rejected in a HydrationState record.
         | IrType::Locale
@@ -5722,11 +5724,12 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
     Ok(step2)
 }
 
-/// Build the heavy-`Ipe.Crypto`-enabled `Cargo.toml` by appending the five
+/// Build the heavy-`Ipe.Crypto`-enabled `Cargo.toml` by appending the six
 /// crypto-exclusive dependencies to the `[dependencies]` table.
 ///
 /// `crypto.rs` (the gated heavy `Ipe.Crypto` kernels) is the sole consumer of
-/// `sha1`, `md-5`, `aes-gcm`, `chacha20poly1305`, and `pbkdf2`. These are leaves
+/// `sha1`, `md-5`, `aes-gcm`, `chacha20poly1305`, `pbkdf2`, and `x509-cert`.
+/// These are leaves
 /// — a program using only the `crypto_core` floor (SHA-2 / HMAC / entropy pair)
 /// pulls none of them. `sha2` / `hmac` / `subtle` stay unconditional in the base
 /// manifest because always-on surfaces (`secret.rs`, `db.rs`, `web`, `email`)
@@ -5742,7 +5745,7 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
 /// a golden-drift invariant violation (fail-loud, never a silent no-op).
 fn crypto_cargo_toml(base: &str) -> DResult<String> {
     let deps = format!(
-        "{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n\n",
+        "{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{}\n\n",
         crate_specs::SHA1.name,
         crate_specs::SHA1.version,
         crate_specs::MD5.name,
@@ -5753,6 +5756,7 @@ fn crypto_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::CHACHA20POLY1305.version,
         crate_specs::PBKDF2.name,
         crate_specs::PBKDF2.version,
+        crate_specs::X509_CERT.dependency_line(&[]),
     );
     append_dependencies(base, &deps, "ipe_backend_rust::project::crypto_cargo_toml")
 }

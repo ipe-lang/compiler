@@ -330,6 +330,30 @@ fn crypto_digest_and_message_roles_are_not_interchangeable() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: RSA verification takes a `PublicKey`, `Bytes` and a `Signature`.
+/// Each refused fixture differs from `crypto_verify_rsa_ok.ipe`, which checks,
+/// by one value in the wrong role.
+#[test]
+fn crypto_rsa_verification_roles_are_not_interchangeable() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_verify_rsa_ok.ipe")?;
+    assert!(
+        ok,
+        "the verification path must type-check, got stderr:\n{stderr}"
+    );
+    for name in [
+        "crypto_signature_message_swap_is_type_error.ipe",
+        "crypto_public_key_as_mac_key_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(name)?;
+        assert!(!ok, "{name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{name}: expected a type mismatch, got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// The digest path type-checks: `Bytes.fromString` encodes the input, a hash
 /// returns a `Digest`, and `digestToHex` / `digestToBytes` read it. This is the
 /// positive counterpart to

@@ -129,6 +129,8 @@ impl BuiltinTag {
             | Self::CryptoDigest
             | Self::CryptoAad
             | Self::CryptoCiphertext
+            | Self::CryptoPublicKey
+            | Self::CryptoSignature
             | Self::EmailAddress
             | Self::Principal
             | Self::Claims
@@ -734,6 +736,11 @@ pub const BUILTIN_TYPES: &[BuiltinRow] = &[
     bare("PseudoClass", Reserved, View, Exact(0))
         .tagged(BuiltinTag::UiPseudoClass)
         .compares(HeadEq::Structural),
+    // `Ipe.Crypto`'s parsed verification key: the `publicKeyFrom*` parsers are its only origin.
+    bare("PublicKey", Reserved, SecretOrSink, Exact(0))
+        .via(&["Crypto"])
+        .tagged(BuiltinTag::CryptoPublicKey)
+        .compares(HeadEq::Structural),
     bare("ReadOnly", Reserved, SealedHandle, Exact(0))
         .tagged(BuiltinTag::ConnReadOnly)
         .compares(HeadEq::Never),
@@ -791,6 +798,11 @@ pub const BUILTIN_TYPES: &[BuiltinRow] = &[
     bare("Setting", Reserved, Opaque, Exact(1))
         .tagged(BuiltinTag::Setting)
         .compares(HeadEq::Never),
+    // `Ipe.Crypto`'s unverified signature bytes: only a verifier decides them.
+    bare("Signature", Reserved, SecretOrSink, Exact(0))
+        .via(&["Crypto"])
+        .tagged(BuiltinTag::CryptoSignature)
+        .compares(HeadEq::Structural),
     bare("SqlField", Reserved, SecretOrSink, Exact(0))
         .tagged(BuiltinTag::SqlField)
         .compares(HeadEq::ByDefinition),
@@ -1507,6 +1519,8 @@ mod tests {
             "Secret",
             "Aad",
             "Ciphertext",
+            "PublicKey",
+            "Signature",
             "Algorithm",
             "Path",
             "Regex",

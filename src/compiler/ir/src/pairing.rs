@@ -203,6 +203,8 @@ pub fn paired_children<'a>(a: &'a IrType, b: &'a IrType) -> Option<PairedChildre
         | IrType::CryptoDigest
         | IrType::CryptoAad
         | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Url
         | IrType::UrlRelative

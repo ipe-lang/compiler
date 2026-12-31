@@ -652,6 +652,25 @@ pub const CRYPTO_MAC: TyShape = TyShape::Con(BuiltinTag::CryptoMac, &[]);
 pub const CRYPTO_DIGEST: TyShape = TyShape::Con(BuiltinTag::CryptoDigest, &[]);
 pub const CRYPTO_AAD: TyShape = TyShape::Con(BuiltinTag::CryptoAad, &[]);
 pub const CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::CryptoCiphertext, &[]);
+pub const CRYPTO_PUBLIC_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoPublicKey, &[]);
+pub const CRYPTO_SIGNATURE: TyShape = TyShape::Con(BuiltinTag::CryptoSignature, &[]);
+pub const RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Con(BuiltinTag::Result, &[ERROR, CRYPTO_PUBLIC_KEY]);
+pub const STRING_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&STRING, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&BYTES, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_CRYPTO_SIGNATURE: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE);
+const CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&CRYPTO_SIGNATURE, &BOOL);
+const BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE_TO_BOOL);
+const CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_DIGEST, &CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_PUBLIC_KEY, &BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(
+    &CRYPTO_PUBLIC_KEY,
+    &CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL,
+);
 pub const EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::EmailAddress, &[]);
 pub const CLAIMS: TyShape = TyShape::Con(BuiltinTag::Claims, &[]);
 // The nullary config-tag ADTs, returned by their constructor kernels.

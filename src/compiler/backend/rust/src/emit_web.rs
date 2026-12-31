@@ -1746,6 +1746,8 @@ const fn ir_type_display_name(ty: &IrType) -> &'static str {
         IrType::CryptoDigest => "Digest",
         IrType::CryptoAad => "Aad",
         IrType::CryptoCiphertext => "Ciphertext",
+        IrType::CryptoPublicKey => "PublicKey",
+        IrType::CryptoSignature => "Signature",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",

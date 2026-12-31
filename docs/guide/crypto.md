@@ -146,6 +146,53 @@ openSsn key rowId stored =
   2^32 values. A version prefix such as `v1:` in the stored text names the key
   and format to open with.
 
+## Verifying an RSA signature
+
+`verifyRsaSha256` takes a `PublicKey`, the signed `Bytes` and a `Signature`, so
+none of the three can be passed for another. It checks an RSA PKCS#1 v1.5
+SHA-256 signature, the kind `rsaSha256Sign` makes. That function returns base64,
+so decode it before wrapping it with `signatureFromBytes`:
+
+```ipe
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto exposing (PublicKey)
+
+
+signedBy : PublicKey -> String -> String -> Bool
+signedBy key body signatureBase64 =
+    case Bytes.fromBase64 signatureBase64 of
+        Just raw ->
+            Crypto.verifyRsaSha256 key (Bytes.fromString body) (Crypto.signatureFromBytes raw)
+
+        Nothing ->
+            False
+
+
+checkWebhook : String -> String -> String -> Bool
+checkWebhook publicKeyPem body signatureBase64 =
+    case Crypto.publicKeyFromPem publicKeyPem of
+        Ok key ->
+            signedBy key body signatureBase64
+
+        Err _ ->
+            False
+```
+
+- **Parse the key once.** `publicKeyFromPem` and `publicKeyFromDer` accept only
+  an RSA key of 2048 to 4096 bits and return an `Err` for anything else, so a
+  program can refuse a bad key when it starts and pass the `PublicKey` around.
+- **A hash you already have** goes to `verifyRsaPkcs1Digest`, with a `sha256` or
+  `sha512` digest.
+- **SHA-1 and MD5 cannot verify.** Two different messages with the same hash can
+  be constructed for both, so a signature over such a digest does not say which
+  message was signed. `verifyRsaPkcs1Digest` returns `False` for them.
+- **A certificate's key is not trust in the certificate.**
+  `publicKeyFromCertificate` reads the subject key and checks nothing else: not
+  the certificate's signature, issuer, chain, validity dates, names or
+  revocation. Anyone can make a certificate holding their own key, so use it
+  only for a certificate you already trust, such as one pinned in your program.
+- **Native targets only.** A browser build that names these functions is refused.
+
 ## One-time passwords (HOTP / TOTP)
 
 `hmacSha1` exists for HOTP (RFC 4226), TOTP (RFC 6238) and legacy interop; for a
@@ -229,7 +276,9 @@ places in a call.
   `hmacSha512` / `hmacSha1`, the AEAD pairs (`aesGcmEncrypt` / `aesGcmDecrypt`,
   `chacha20Encrypt` / `chacha20Decrypt`) with `aadFromBytes`,
   `ciphertextFromBytes` / `ciphertextToBytes`, `keyFromString` / `keyFromBytes`,
-  `macToHex` / `macToBytes` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`, and
+  `macToHex` / `macToBytes` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`,
+  `rsaSha256Sign`, `publicKeyFromPem` / `publicKeyFromDer` / `publicKeyFromCertificate`,
+  `signatureFromBytes`, `verifyRsaSha256` / `verifyRsaPkcs1Digest`, and
   `randomBytes` / `randomToken`.
 - **Sibling guides:** [Text encodings](encoding.md) — hex and base64 for rendering
   digests and ciphertext. [Bytes](bytes.md) — the raw octet type. [Tasks](task.md)

@@ -30,7 +30,15 @@
 --     time.
 module Ipe.Crypto exposing
     ( sha256, sha512, sha1, md5
-    , rsaSha256Sign, rsaSha256Verify
+    , rsaSha256Sign
+    , PublicKey
+    , publicKeyFromPem
+    , publicKeyFromDer
+    , publicKeyFromCertificate
+    , Signature
+    , signatureFromBytes
+    , verifyRsaSha256
+    , verifyRsaPkcs1Digest
     , constantTimeEqual
     , Aad
     , aadFromBytes
@@ -147,12 +155,52 @@ verifyHmacSha256 = Kernel.kernel "Crypto_verifyHmacSha256"
 rsaSha256Sign : String -> String -> Result Error String
 rsaSha256Sign = Kernel.kernel "Crypto_rsaSha256Sign"
 
--- | `rsaSha256Verify publicKey message signature` — `True` exactly when the
--- base64 signature was made for this message by the matching private key. The
--- key is a PEM public key, `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`. A bad
--- key or signature gives `False`.
-rsaSha256Verify : String -> String -> String -> Bool
-rsaSha256Verify = Kernel.kernel "Crypto_rsaSha256Verify"
+-- Verification takes a `PublicKey`, the signed `Bytes` and a `Signature`, so
+-- none of the three can be passed for another. Every `publicKeyFrom*` parser
+-- accepts only an RSA key of 2048 to 4096 bits; anything else is an `Err`.
+
+-- | A public key that verifies signatures. Build one with `publicKeyFromPem`,
+-- `publicKeyFromDer` or `publicKeyFromCertificate`.
+type PublicKey = PublicKey
+
+-- | The raw bytes of a signature. They prove nothing until a verify function
+-- returns `True`.
+type Signature = Signature
+
+-- | A public key from PEM text: `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY`, or
+-- `BEGIN CERTIFICATE` (its subject key, see `publicKeyFromCertificate`). The
+-- text holds exactly one block.
+publicKeyFromPem : String -> Result Error PublicKey
+publicKeyFromPem = Kernel.kernel "Crypto_publicKeyFromPem"
+
+-- | A public key from the DER bytes of a `SubjectPublicKeyInfo`.
+publicKeyFromDer : Bytes -> Result Error PublicKey
+publicKeyFromDer = Kernel.kernel "Crypto_publicKeyFromDer"
+
+-- | The subject public key of a DER X.509 certificate. This reads the key and
+-- decides nothing about the certificate: its signature, issuer, chain, validity
+-- dates, names and revocation are not checked. Use it only for a certificate
+-- you already trust, such as one pinned in your program or fetched over an
+-- authenticated channel.
+publicKeyFromCertificate : Bytes -> Result Error PublicKey
+publicKeyFromCertificate = Kernel.kernel "Crypto_publicKeyFromCertificate"
+
+-- | A signature from its raw bytes. A base64 or hex signature is decoded to
+-- bytes first.
+signatureFromBytes : Bytes -> Signature
+signatureFromBytes = Kernel.kernel "Crypto_signatureFromBytes"
+
+-- | `verifyRsaSha256 key message signature` — `True` exactly when `signature`
+-- is the RSA PKCS#1 v1.5 SHA-256 signature of `message` under the private key
+-- matching `key`.
+verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool
+verifyRsaSha256 = Kernel.kernel "Crypto_verifyRsaSha256"
+
+-- | `verifyRsaPkcs1Digest key digest signature` — `verifyRsaSha256` for a
+-- message you have already hashed. The digest is a `sha256` or `sha512` one;
+-- a `sha1` or `md5` digest is always `False`.
+verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool
+verifyRsaPkcs1Digest = Kernel.kernel "Crypto_verifyRsaPkcs1Digest"
 
 
 -- ── Constant-time comparison ──────────────────────────────────────────────────

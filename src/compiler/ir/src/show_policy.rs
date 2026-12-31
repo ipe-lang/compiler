@@ -113,6 +113,8 @@ show_leaves! {
     CRYPTO_DIGEST = "CryptoDigest" => Redacted;
     CRYPTO_AAD = "CryptoAad" => Redacted;
     CRYPTO_CIPHERTEXT = "CryptoCiphertext" => Redacted;
+    CRYPTO_PUBLIC_KEY = "CryptoPublicKey" => Redacted;
+    CRYPTO_SIGNATURE = "CryptoSignature" => Redacted;
     COLOR = "Color" => Value;
     COLOR_ERROR = "ColorError" => Value;
     WCAG_LEVEL = "WcagLevel" => Value;
@@ -333,6 +335,8 @@ impl IrType {
             Self::CryptoDigest => leaf(l::CRYPTO_DIGEST),
             Self::CryptoAad => leaf(l::CRYPTO_AAD),
             Self::CryptoCiphertext => leaf(l::CRYPTO_CIPHERTEXT),
+            Self::CryptoPublicKey => leaf(l::CRYPTO_PUBLIC_KEY),
+            Self::CryptoSignature => leaf(l::CRYPTO_SIGNATURE),
             Self::EmailAddress => leaf(l::EMAIL_ADDRESS),
             Self::Url => leaf(l::URL),
             Self::UrlRelative => leaf(l::URL_RELATIVE),

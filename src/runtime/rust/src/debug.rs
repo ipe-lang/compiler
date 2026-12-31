@@ -207,6 +207,10 @@ mod tests {
                 ]))
                 .expect("a 28-byte sealed value"),
             ),
+            case(
+                "CryptoSignature",
+                &crate::crypto_core::crypto_signature_from_bytes(vec![7; 4]),
+            ),
             case("Bytes", &b"hello".to_vec()),
             case(
                 "Url",

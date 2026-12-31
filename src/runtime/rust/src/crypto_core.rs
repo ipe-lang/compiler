@@ -4,7 +4,7 @@
 // `crypto_random_token`, emitted into every program via the kernel-wrapper
 // prelude), the SHA-2 hash + HMAC family, the typed `Key`/`Mac`/`Aad`/
 // `Ciphertext` role newtypes, and the constant-time compare — the primitives the crypto floor keeps. The
-// RSA SHA-256 sign/verify pair is `cfg(feature = "crypto")`: it compiles (and
+// RSA SHA-256 signer is `cfg(feature = "crypto")`: it compiles (and
 // pulls the `rsa` crate) only when the program reaches the heavy crypto floor
 // (a `Crypto` kernel, a `Jwt` kernel, or the `Auth` surface). The heavier,
 // rarely-used primitives (legacy SHA-1/MD5, AES-GCM + ChaCha20-Poly1305 AEAD,
@@ -204,6 +204,13 @@ impl Digest {
         Self(tag)
     }
 
+    /// The algorithm-tagged output.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) const fn tag(&self) -> &DigestTag {
+        &self.0
+    }
+
     /// The output rendered as lowercase hex.
     fn to_hex(&self) -> String {
         hex::encode(self.0.as_bytes())
@@ -348,6 +355,86 @@ pub fn crypto_ciphertext_from_bytes(bytes: Vec<u8>) -> IpeMaybe<Ciphertext> {
 #[must_use]
 pub fn crypto_ciphertext_to_bytes(ciphertext: Ciphertext) -> Vec<u8> {
     ciphertext.0
+}
+
+// ── Signature verification roles ─────────────────────────────────────────────
+//
+// `PublicKey` and `Signature` keep a verification key, the signed bytes and a
+// signature from being passed for one another. A `PublicKey` is parsed once, in
+// `crypto`, so a verifier never meets an unparsed or out-of-policy key.
+
+/// `Crypto.PublicKey` — a parsed public verification key.
+#[derive(Clone, PartialEq)]
+pub struct PublicKey(PublicKeyKind);
+
+/// The algorithms a [`PublicKey`] is closed over.
+#[derive(Clone, PartialEq)]
+pub(crate) enum PublicKeyKind {
+    /// An RSA key inside the accepted modulus range.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    Rsa(rsa::RsaPublicKey),
+}
+
+/// `Crypto.Signature` — the raw bytes of a signature, unverified until a
+/// verifier accepts them.
+#[derive(Clone)]
+pub struct Signature(Vec<u8>);
+
+#[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+impl PublicKey {
+    /// The key holding `kind`; the parsers in `crypto` are the only callers.
+    #[must_use]
+    pub(crate) const fn new(kind: PublicKeyKind) -> Self {
+        Self(kind)
+    }
+
+    /// The algorithm-tagged key.
+    #[must_use]
+    pub(crate) const fn kind(&self) -> &PublicKeyKind {
+        &self.0
+    }
+}
+
+impl Signature {
+    /// The bytes a verifier checks.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+crate::ct_eq::impl_ct_eq!(Signature);
+
+impl std::fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PublicKey")
+            .field(&crate::redact::Redacted::new(()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Signature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Signature(<{} bytes>)", self.0.len())
+    }
+}
+
+crate::stringify::show_row!("CryptoPublicKey", Redacted(Withhold), [] PublicKey, |_| crate::stringify::REDACTED_SHOW.to_owned());
+
+crate::stringify::show_row!(
+    "CryptoSignature",
+    Redacted(Reveal),
+    [] Signature,
+    shown: |s| format!("<{} bytes>", s.0.len()),
+    dev: |s, _| crate::stringify::dev_bytes(&s.0),
+);
+
+/// `Crypto.signatureFromBytes : Bytes -> Signature` — any bytes; whether they
+/// are a signature is decided only by a verifier.
+#[must_use]
+pub fn crypto_signature_from_bytes(bytes: Vec<u8>) -> Signature {
+    Signature(bytes)
 }
 
 /// Crate-internal promotion of a derived 32-byte key to a `Key`.
@@ -724,45 +811,6 @@ pub fn crypto_rsa_sha256_sign<E: From<String>>(
     IpeResult::Ok(STANDARD.encode(signature.to_bytes()))
 }
 
-/// Ipê `rsaSha256Verify : String -> String -> String -> Bool`
-/// (pemPublicKey, msg, base64Signature). Returns `false` on any failure — never panics.
-/// Accepts SPKI/PKIX public keys (`-----BEGIN PUBLIC KEY-----`, the common openssl form)
-/// and PKCS#1 public keys (`-----BEGIN RSA PUBLIC KEY-----`; tries PKIX first,
-/// then PKCS#1). Signature is standard base64 (with padding).
-#[cfg(feature = "crypto")]
-pub fn crypto_rsa_sha256_verify(key_pem: String, msg: String, sig_b64: String) -> bool {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use rsa::{
-        pkcs1::DecodeRsaPublicKey,
-        pkcs1v15::{Signature, VerifyingKey},
-        pkcs8::DecodePublicKey,
-        signature::Verifier,
-    };
-    use sha2::Sha256;
-
-    // Try SPKI/PKIX first (-----BEGIN PUBLIC KEY-----), then PKCS#1.
-    let pub_key = match rsa::RsaPublicKey::from_public_key_pem(&key_pem) {
-        Ok(k) => k,
-        _ => match rsa::RsaPublicKey::from_pkcs1_pem(&key_pem) {
-            Ok(k) => k,
-            _ => {
-                return false;
-            }
-        },
-    };
-    // Standard base64 (with `=` padding).
-    let sig_bytes = match STANDARD.decode(sig_b64.as_bytes()) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let verifying_key: VerifyingKey<Sha256> = VerifyingKey::<Sha256>::new(pub_key);
-    let signature = match Signature::try_from(sig_bytes.as_slice()) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    verifying_key.verify(msg.as_bytes(), &signature).is_ok()
-}
-
 /// Ipê `constantTimeEqual : String -> String -> Bool` — timing-safe byte compare.
 pub fn crypto_constant_time_equal(a: String, b: String) -> bool {
     crate::ct_eq::ct_bytes_eq(a.as_bytes(), b.as_bytes())
@@ -939,6 +987,8 @@ mod tests_core {
         assert_eq!(crypto_mac_to_hex(mac512), HMAC_SHA512_RFC1);
     }
 
+    /// A signing fixture too narrow for the verifiers' 2048-bit floor, so the
+    /// signer is checked against the `rsa` crate directly.
     #[cfg(feature = "crypto")]
     const RSA_PRIV_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIBOgIBAAJBAK1QGnsdSyVv+JT4WDnGIIr3QA75yZTiTsgxkiXH9sjXrPHT1hXn
@@ -950,42 +1000,31 @@ R/3PhF+J1YFX5QIgG9S7a5pNlAa78gW32+2GU4F56IMnk9mRCKksbvJVrd8CIFuA
 y7anow7/QOtvB1/UdyrxegB+sHZoBWA9+SsMl2zn
 -----END RSA PRIVATE KEY-----";
 
-    // SPKI/PKIX public key derived from RSA_PRIV_PEM (`openssl rsa -pubout`).
-    // Ipê's rsaSha256Verify takes a PUBLIC key — this is the correct pairing.
     #[cfg(feature = "crypto")]
-    const RSA_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----
-MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBAK1QGnsdSyVv+JT4WDnGIIr3QA75yZTi
-TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
------END PUBLIC KEY-----";
-
-    #[cfg(feature = "crypto")]
+    #[allow(clippy::expect_used)] // a failed sign or decode fails the test
     #[test]
-    fn test_rsa_sign_verify_roundtrip() {
+    fn rsa_signer_output_verifies_under_its_public_key() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rsa::pkcs1::DecodeRsaPrivateKey as _;
+        use sha2::Digest as _;
+
         let msg = "hello, ipe".to_string();
-        let sig: IpeResult<String, String> =
+        let signed: IpeResult<String, String> =
             crypto_rsa_sha256_sign(RSA_PRIV_PEM.to_string(), msg.clone());
-        // Sign returns standard base64 (implements base64.StdEncoding).
-        let sig_b64 = match sig {
-            IpeResult::Ok(s) => s,
-            IpeResult::Err(e) => panic!("sign failed: {}", e),
-        };
-        // Verify takes the PUBLIC key, not the private key (mirrors the spec).
-        assert!(crypto_rsa_sha256_verify(
-            RSA_PUB_PEM.to_string(),
-            msg,
-            sig_b64
-        ));
-    }
-
-    #[cfg(feature = "crypto")]
-    #[test]
-    fn test_rsa_verify_wrong_sig() {
-        // "deadbeef" is not valid standard base64 with padding → decodes to false.
-        assert!(!crypto_rsa_sha256_verify(
-            RSA_PUB_PEM.to_string(),
-            "hello".to_string(),
-            "deadbeef".to_string()
-        ));
+        let sig = match signed {
+            IpeResult::Ok(text) => STANDARD.decode(text).ok(),
+            IpeResult::Err(_) => None,
+        }
+        .expect("the test key signs");
+        let public = rsa::RsaPrivateKey::from_pkcs1_pem(RSA_PRIV_PEM)
+            .expect("the test key parses")
+            .to_public_key();
+        let hashed = sha2::Sha256::digest(msg.as_bytes());
+        assert!(
+            public
+                .verify(rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed, &sig)
+                .is_ok()
+        );
     }
 
     #[test]
