@@ -423,6 +423,11 @@ const ADMISSION: &[&str] = &[
     "admit_against_audit",
 ];
 
+/// Each out-of-line module a whole-file source declares, as the declaring file,
+/// the module, and the module's own file, which is judged whole. Any other
+/// `mod x;` stays refused: its readers would go unscanned.
+const SCANNED_CHILDREN: &[(&str, &str, &str)] = &[("audit.rs", "waivers", "audit/waivers.rs")];
+
 /// The text of `src/<rel>`.
 fn source_of(rel: &str) -> Result<String, String> {
     let path = e2e_support::manifest_dir!().join("src").join(rel);
@@ -440,6 +445,7 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             &["run_audit_over", "capture_package", "disclose_package"][..],
             &[][..],
         ),
+        ("audit/waivers.rs", Scope::Whole, &[][..], &[][..]),
         ("publish.rs", Scope::Whole, &["run_publish"][..], &[][..]),
         (
             "driver/commands_pkg.rs",
@@ -448,7 +454,16 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             ADMISSION_BANNED,
         ),
     ] {
-        let found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        let mut found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        for (parent, module, child) in SCANNED_CHILDREN {
+            if *parent == rel {
+                let declared = ("<file>".to_owned(), format!("mod {module}"));
+                assert!(
+                    found.reaches.remove(&declared),
+                    "`{child}` is listed as a child of `{rel}`, which declares no such module"
+                );
+            }
+        }
         refused.extend(
             refusals(&found, required)
                 .into_iter()
