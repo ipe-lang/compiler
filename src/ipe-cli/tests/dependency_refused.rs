@@ -657,6 +657,54 @@ fn lint_refuses_an_absent_cached_tree_without_fetching() {
     assert!(!created, "lint must never fetch");
 }
 
+/// `package audit` of `dir`, with no advisory database so nothing reaches the network.
+fn audit(dir: &Path) -> Run {
+    run(&[
+        "package",
+        "audit",
+        "--no-advisory-db",
+        &dir.to_string_lossy(),
+    ])
+}
+
+/// The audit refuses a locked index tree absent from the cache, naming it.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture edit is the test failure
+fn package_audit_refuses_an_absent_cached_index_tree() {
+    let (base, dir) = locked_index_project("audit-absent", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    std::fs::remove_dir_all(dir.join(CACHE_ENTRY)).expect("empty the cache");
+    let r = audit(&dir);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "a missing locked tree must be refused");
+    assert!(
+        r.stderr
+            .contains("dependency `s-lib` 1.0.0 is locked but not in `.ipe/packages`"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// The audit reads each dependency tree only when it hashes to its `ipe.lock` pin.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture edit is the test failure
+fn package_audit_refuses_a_tampered_cached_index_tree() {
+    let (base, dir) = locked_index_project("audit-tamper", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    std::fs::write(
+        dir.join(CACHE_ENTRY).join("src/SLib/Inner.ipe"),
+        SLIB_INNER.replace("    1", "    2"),
+    )
+    .expect("flip a byte");
+    let r = audit(&dir);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "a tampered tree must be refused");
+    assert!(
+        r.stderr
+            .contains("no longer matches the sha256 in `ipe.lock`"),
+        "{}",
+        r.stderr
+    );
+}
+
 /// A tampering's scratch tag and the edit it makes to a cached tree.
 type Tamper = (&'static str, fn(&Path));
 

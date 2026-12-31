@@ -234,8 +234,11 @@ tests do not reach. A package with a program whose exposed values reach native
 code is judged through both. An exposed module with native code cannot be named
 `Main`, the module path the test program takes.
 
-For now `audit` and `publish` refuse a package that declares any dependency, so a
-library you publish carries all its code in its own `src/`.
+A package may depend on index packages (`dep`). `audit` and `publish` compile it
+against the trees `ipe.lock` pins in `.ipe/packages`, so run `ipe type-check`
+first to fetch them; a missing or changed tree is refused. The index gate trusts
+no submitted lock: it fetches each pin again and refuses one the index does not
+record. A `depPath` or `depGit` dependency cannot be published.
 
 A passing audit is the precondition for a clean publish — if `audit` rejects, the
 index will too, so fix it here first.
@@ -328,7 +331,7 @@ remaining dependencies need.
   the list [above](#audit-before-you-publish): a capability mismatch means your
   `declares` list and `ipe capabilities` disagree; an enforced-semver reject
   means the version does not clear the bump `ipe diff` requires; a supply-chain
-  reject comes from `cargo-deny` or a dependency hash mismatch.
+  reject comes from `cargo-deny`.
 - **The supply-chain check says `cargo-deny` is missing or too old.** Install
   0.19.0 or newer (`cargo install cargo-deny --locked`).
 - **`publish` refuses your source.** The source must be a GitHub repository; set

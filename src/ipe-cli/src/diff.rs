@@ -25,7 +25,9 @@ use semver::Version;
 use crate::CliError;
 use crate::api_surface::{DiffError, ModuleApi, PublicApi, extract_tree};
 use crate::machine_output::{MachineOutput, MachineStatus};
+use crate::project::PackageSnapshot;
 use crate::published_version::PublishedVersion;
+use crate::source_snapshot::ClosureModules;
 use crate::text;
 
 /// Whether a public-API delta breaks existing users.
@@ -445,29 +447,38 @@ pub fn check_semver_bump(
     report(&old_api, &new_api, old_version, new_version).map_err(DiffError::from)
 }
 
-/// [`check_semver_bump`] with the new side given as the captured module `new_sources` of `new_root`.
+/// Check the bump from the package at `old_tree` to the captured `new_sources`,
+/// each compiled against its index closure.
 ///
 /// The new API is extracted from exactly the text a caller judged (a
 /// [`crate::project::PackageSnapshot`]'s sources), never from a re-read of
-/// `new_root`, which only names the tree in a diagnostic.
+/// `new_root`, which only names the tree in a diagnostic. The old tree is
+/// captured once, and `old_closure` reads the dependencies it pins.
 ///
 /// # Errors
-/// As [`check_semver_bump`]; [`DiffError::Empty`] when `new_sources` holds no module.
-pub fn check_semver_bump_over(
+/// As [`check_semver_bump`]; [`DiffError::Empty`] when `new_sources` holds no
+/// module; the capture and `old_closure` refusals.
+pub(crate) fn check_semver_bump_over(
     old_tree: &Path,
+    old_closure: impl FnOnce(&PackageSnapshot) -> Result<ClosureModules, CliError>,
     new_root: &Path,
     new_sources: &crate::project::ModuleSources,
+    new_closure: &ClosureModules,
     old_version: &Version,
     new_version: &Version,
-) -> Result<SemverReport, DiffError> {
+) -> Result<SemverReport, CliError> {
     if new_sources.is_empty() {
         return Err(DiffError::Empty {
             path: new_root.to_path_buf(),
-        });
+        }
+        .into());
     }
-    let old_api = extract_tree(old_tree)?;
-    let new_api = crate::api_surface::extract_sources(new_sources)?;
-    report(&old_api, &new_api, old_version, new_version).map_err(DiffError::from)
+    let old = PackageSnapshot::capture(old_tree)?;
+    let closure = old_closure(&old)?;
+    let old_api = crate::api_surface::extract_compiled(old.sources(), &closure)?;
+    let new_api = crate::api_surface::extract_compiled(new_sources, new_closure)?;
+    report(&old_api, &new_api, old_version, new_version)
+        .map_err(|overflow| DiffError::from(overflow).into())
 }
 
 /// Build the [`SemverReport`] for two already-extracted APIs + versions.

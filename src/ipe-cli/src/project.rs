@@ -726,6 +726,26 @@ impl ProjectManifest {
         }
     }
 
+    /// Refuse a dependency a published package cannot carry: only an index
+    /// dependency is the same tree for every reader of the package.
+    ///
+    /// # Errors
+    /// [`CliError::DependencyNotCompiled`] naming the first `depPath` or
+    /// `depGit` dependency.
+    pub fn refuse_unpublishable_dependencies(&self) -> Result<(), CliError> {
+        let unpublishable = self
+            .dependencies
+            .iter()
+            .find(|(_, dep)| !matches!(dep, IpeDep::Index(_)));
+        match unpublishable {
+            None => Ok(()),
+            Some((name, dep)) => Err(CliError::DependencyNotCompiled {
+                name: name.clone(),
+                kind: dep.kind(),
+            }),
+        }
+    }
+
     /// The entry module path the build should compile, derived from `programs`.
     ///
     /// A manifest with no `programs` (or one whose sole/default program does not

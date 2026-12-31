@@ -403,6 +403,19 @@ pub fn locked_index(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
 /// [`locked_index`] with the lock it read; `None` when no index dependency is declared.
 fn locked_direct(root: &ProjectRoot) -> Result<Option<(Lockfile, Vec<LockedIndex>)>, CliError> {
     let declared = root.manifest().declared();
+    let wanted = bounded_index_edges(declared)?;
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let lock = Lockfile::read_held(root.held_dir())?;
+    let locked = direct_pins(&lock, wanted)?;
+    Ok(Some((lock, locked)))
+}
+
+/// The index dependencies of `declared`, refused past [`max_dependencies`] declarations.
+fn bounded_index_edges(
+    declared: &crate::project::DeclaredDeps,
+) -> Result<Vec<(&PackageName, &semver::VersionReq)>, CliError> {
     if let Some((name, _)) = declared.iter().nth(max_dependencies()) {
         return Err(refused(
             name,
@@ -411,18 +424,52 @@ fn locked_direct(root: &ProjectRoot) -> Result<Option<(Lockfile, Vec<LockedIndex
             },
         ));
     }
-    let wanted = index_edges(declared);
+    Ok(index_edges(declared))
+}
+
+/// Each of `wanted` as `lock` pins it.
+fn direct_pins(
+    lock: &Lockfile,
+    wanted: Vec<(&PackageName, &semver::VersionReq)>,
+) -> Result<Vec<LockedIndex>, CliError> {
+    wanted
+        .into_iter()
+        .map(|(name, req)| {
+            pinned(lock, name, req).map_err(|fault| refused(name, direct_fault(fault)))
+        })
+        .collect()
+}
+
+/// [`index_closure`] of a captured package: `declared` and `lock` are its
+/// captured manifest and `ipe.lock`, and each tree is read from
+/// `.ipe/packages` under the directory `holder`. Nothing is fetched.
+///
+/// # Errors
+/// Every refusal of [`index_closure`]; [`CliError::Io`] when `holder` is not a
+/// directory.
+pub fn captured_closure(
+    holder: &Path,
+    declared: &crate::project::DeclaredDeps,
+    lock: &Lockfile,
+) -> Result<Vec<IndexLibrary>, CliError> {
+    let wanted = bounded_index_edges(declared)?;
     if wanted.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let lock = Lockfile::read_held(root.held_dir())?;
-    let mut locked = Vec::with_capacity(wanted.len());
-    for (name, req) in wanted {
-        let pinned =
-            pinned(&lock, name, req).map_err(|fault| refused(name, direct_fault(fault)))?;
-        locked.push(pinned);
-    }
-    Ok(Some((lock, locked)))
+    let direct = direct_pins(lock, wanted)?;
+    let held =
+        HeldDir::open_following(holder, crate::PathRole::Project)?.ok_or_else(|| CliError::Io {
+            role: crate::PathRole::Project,
+            path: holder.to_path_buf(),
+            source: std::io::ErrorKind::NotFound.into(),
+        })?;
+    walk_closure(
+        &held,
+        declared,
+        direct,
+        |name, req| pinned(lock, name, req),
+        |_| Ok(()),
+    )
 }
 
 /// The refusal of a direct index dependency not pinned as declared.
@@ -486,6 +533,15 @@ pub fn locked_closure(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> 
     let Some((lock, _)) = locked_direct(root)? else {
         return Ok(Vec::new());
     };
+    lock_entries(&lock)
+}
+
+/// Every index-origin entry of `lock`, sorted by name.
+///
+/// # Errors
+/// [`DepRefusalKind::ClosureTooLarge`] naming the first index entry past
+/// [`max_dependencies`].
+pub(crate) fn lock_entries(lock: &Lockfile) -> Result<Vec<LockedIndex>, CliError> {
     let mut locked = Vec::new();
     for dep in lock.packages() {
         let LockedOrigin::Index { source, rev } = &dep.origin else {

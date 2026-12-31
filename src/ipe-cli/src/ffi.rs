@@ -5447,7 +5447,11 @@ mod tests {
             "module Package exposing (package)\n\npackage =\n    { name = \"swapped\"\n    }\n",
         )
         .expect("swap package.ipe");
-        let assembled = crate::driver::PackageSourceSet::from_snapshot(&snapshot).map(drop);
+        let assembled = crate::driver::PackageSourceSet::from_snapshot(
+            &snapshot,
+            &crate::source_snapshot::ClosureModules::empty(),
+        )
+        .map(drop);
         let _ = std::fs::remove_dir_all(&root);
         assert!(
             assembled.is_ok(),

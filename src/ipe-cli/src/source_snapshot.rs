@@ -51,9 +51,9 @@ use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::HeldDir;
 use crate::package_name::PackageName;
 use crate::project::{
-    CompiledDeps, MAX_DISCOVERED_MODULES, MAX_DISCOVERY_DEPTH, MAX_DISCOVERY_ENTRIES,
-    ModulePathShape, ModuleSources, extract_imports_from_source, inject_compiled_std_closure,
-    module_path_shape,
+    CompiledDeps, DiscoveredModule, MAX_DISCOVERED_MODULES, MAX_DISCOVERY_DEPTH,
+    MAX_DISCOVERY_ENTRIES, ModulePathShape, ModuleSources, PackageSnapshot,
+    extract_imports_from_source, inject_compiled_std_closure, module_path_shape,
 };
 use crate::project_root::{EntrySet, ProjectRoot, SourceDir};
 
@@ -346,21 +346,7 @@ impl SourceSnapshot {
                 path: &read.path,
             }),
         )?;
-        let mut dep_modules = BTreeMap::new();
-        for (module, read) in read_deps {
-            // A `depPath` library is declared by the project and declares nothing.
-            let (reach, imports) = scopes
-                .get(&read.package)
-                .cloned()
-                .unwrap_or_else(|| (ipe_db::Reach::Direct, ipe_db::DepImports::none()));
-            let placed = Placed::Dependency {
-                package: read.package,
-                exposure: read.exposure,
-                reach,
-                imports,
-            };
-            dep_modules.insert(module, SnapshotModule::new(placed, read.path, read.text));
-        }
+        let dep_modules = place_dependencies(read_deps, &scopes);
         let own = sources
             .keys()
             .map(|module| (module.clone(), SourceDir::Src))
@@ -764,6 +750,102 @@ fn held_paths(sources: &ModuleSources, tests: &ModuleSources) -> BTreeMap<Module
         .chain(sources)
         .map(|(module, (path, _))| (module.clone(), path.clone()))
         .collect()
+}
+
+/// Give each read dependency module its scope. A module of a package absent
+/// from `scopes` is a `depPath` library's: declared by the project, declaring nothing.
+fn place_dependencies(
+    read_deps: Vec<(ModulePath, DepRead)>,
+    scopes: &BTreeMap<PackageName, (ipe_db::Reach, ipe_db::DepImports)>,
+) -> BTreeMap<ModulePath, SnapshotModule> {
+    let mut dep_modules = BTreeMap::new();
+    for (module, read) in read_deps {
+        let (reach, imports) = scopes
+            .get(&read.package)
+            .cloned()
+            .unwrap_or_else(|| (ipe_db::Reach::Direct, ipe_db::DepImports::none()));
+        let placed = Placed::Dependency {
+            package: read.package,
+            exposure: read.exposure,
+            reach,
+            imports,
+        };
+        dep_modules.insert(module, SnapshotModule::new(placed, read.path, read.text));
+    }
+    dep_modules
+}
+
+/// The admitted index closure a captured package is compiled against.
+///
+/// [`ClosureModules::read`] is the only mint, so a captured package is never
+/// compiled as if a dependency it declares were absent.
+#[derive(Debug)]
+pub struct ClosureModules(BTreeMap<ModulePath, SnapshotModule>);
+
+impl ClosureModules {
+    /// The closure of a package declaring no dependency.
+    #[cfg(test)]
+    pub(crate) const fn empty() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// The index closure of `package`, pinned by its captured `ipe.lock`, each
+    /// tree read once from `.ipe/packages` under `holder`. Nothing is fetched.
+    ///
+    /// # Errors
+    /// [`CliError::DependencyNotCompiled`] naming the first `depPath` or
+    /// `depGit` dependency; every refusal of
+    /// [`dep_library::captured_closure`], an absent cached tree among them;
+    /// every module [`dep_library::judge_claims`] refuses;
+    /// [`CliError::DiscoveryLimitReached`] past the module or byte ceiling.
+    pub fn read(package: &PackageSnapshot, holder: &Path) -> Result<Self, CliError> {
+        let manifest = package.manifest();
+        manifest.refuse_unpublishable_dependencies()?;
+        let declared = manifest.declared();
+        if dep_library::index_edges(declared).is_empty() {
+            return Ok(Self(BTreeMap::new()));
+        }
+        let index = dep_library::captured_closure(holder, declared, package.lock())?;
+        let mut walk = Walk::new(Limits::DEFAULT);
+        for library in index {
+            walk.index(library)?;
+        }
+        let (_, tests) = package.test_modules()?;
+        let Walk {
+            deps: read_deps,
+            scopes,
+            ..
+        } = walk;
+        dep_library::judge_claims(
+            &held_paths(package.sources(), &tests),
+            read_deps.iter().map(|(module, read)| ModuleClaim {
+                package: &read.package,
+                module,
+                path: &read.path,
+            }),
+        )?;
+        Ok(Self(place_dependencies(read_deps, &scopes)))
+    }
+
+    /// Add every dependency module to `sources` and to the inference `entries`,
+    /// returning the proof that carries their scopes.
+    pub(crate) fn join(
+        &self,
+        sources: &mut ModuleSources,
+        entries: &mut Vec<DiscoveredModule>,
+    ) -> CompiledDeps {
+        for (module, held) in &self.0 {
+            entries.push(DiscoveredModule::dependency(
+                held.path().to_path_buf(),
+                module.clone(),
+            ));
+            sources.insert(
+                module.clone(),
+                (held.path().to_path_buf(), held.text().to_owned()),
+            );
+        }
+        CompiledDeps::of(package_scopes(&self.0))
+    }
 }
 
 /// Add the dependency modules `deps` to `sources`, inject the stdlib closure and prepare FFI over `catalog`, giving each module its origin.

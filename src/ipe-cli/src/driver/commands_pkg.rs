@@ -19,7 +19,7 @@ use crate::project_root::{
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
 use crate::source_snapshot::{
-    BuildRole, Limits, SourceOrigin, SourceSnapshot, TestView, is_test_entry_module,
+    BuildRole, ClosureModules, Limits, SourceOrigin, SourceSnapshot, TestView, is_test_entry_module,
 };
 use crate::verb::Verb;
 use crate::{
@@ -4074,18 +4074,18 @@ impl PackageSourceSet {
     /// The source set of a captured package: its modules as the snapshot holds them, never re-read.
     ///
     /// # Errors
-    /// The FFI catalog errors of [`ffi::prepare_ffi`];
-    /// [`CliError::DependencyNotCompiled`] when the captured manifest declares
-    /// a dependency.
-    pub fn from_snapshot(snapshot: &project::PackageSnapshot) -> Result<Self, CliError> {
-        let deps = snapshot.manifest().compiled_dependencies()?;
-        Ok(Self::assemble(
-            snapshot.sources().clone(),
-            snapshot.modules().to_vec(),
-            Some(snapshot.manifest()),
-            deps,
-        )?
-        .searched_in(manifest_looked_in(snapshot.manifest())))
+    /// The FFI catalog errors of [`ffi::prepare_ffi`].
+    pub(crate) fn from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
+    ) -> Result<Self, CliError> {
+        let mut sources = snapshot.sources().clone();
+        let mut entries = snapshot.modules().to_vec();
+        let deps = closure.join(&mut sources, &mut entries);
+        Ok(
+            Self::assemble(sources, entries, Some(snapshot.manifest()), deps)?
+                .searched_in(manifest_looked_in(snapshot.manifest())),
+        )
     }
 
     /// The source set of a captured package's own test program, `tests/Main.ipe`.
@@ -4100,10 +4100,10 @@ impl PackageSourceSet {
     /// a `src/` module holds; the refusals of
     /// [`project::PackageSnapshot::test_modules`] and of
     /// [`PackageSourceSet::from_snapshot`].
-    pub fn harness_from_snapshot(
+    pub(crate) fn harness_from_snapshot(
         snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
     ) -> Result<Option<Self>, CliError> {
-        let deps = snapshot.manifest().compiled_dependencies()?;
         let (test_modules, mut test_sources) = snapshot.test_modules()?;
         if !test_modules
             .iter()
@@ -4134,6 +4134,7 @@ impl PackageSourceSet {
             sources.insert(path, (test_file, text));
             entries.push(module);
         }
+        let deps = closure.join(&mut sources, &mut entries);
         Ok(Some(
             Self::assemble(sources, entries, Some(snapshot.manifest()), deps)?
                 .searched_in(TestView::DIR.looked_in()),
