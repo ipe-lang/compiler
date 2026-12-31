@@ -193,6 +193,9 @@ pub enum Expected {
     RParen,
     RBrace,
     Identifier,
+    /// A lowercase name with no `.`, where the identifier found is qualified
+    /// or capitalised.
+    PlainName,
     Constructor,
     TypeAtom,
     Expression,

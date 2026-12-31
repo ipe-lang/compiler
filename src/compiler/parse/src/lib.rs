@@ -2660,6 +2660,31 @@ mod tests {
         assert_eq!(err_code(&format!("{HDR}main = )")), "IPE-P0001");
     }
 
+    /// A qualified or capitalised name refused where a lowercase one belongs
+    /// never renders as "found an identifier, expected an identifier".
+    #[test]
+    fn a_misshapen_name_is_not_reported_as_expecting_an_identifier() {
+        use ipe_diagnostics::{Diagnostic, Expected, ParseError};
+        for body in [
+            "main () {\n    Io.println 1\n}\n",
+            "main =\n    case 1 of\n        a.b -> 1\n",
+            "main =\n    { X = 1 }\n",
+        ] {
+            let mut i = Interner::new();
+            let msg = parse_module(&format!("{HDR}{body}"), &mut i);
+            assert!(
+                matches!(
+                    &msg,
+                    Err(Diagnostic::Parse {
+                        msg: ParseError::UnexpectedToken { expected, .. },
+                        ..
+                    }) if expected.0.as_ref() == [Expected::PlainName]
+                ),
+                "{body:?}: {msg:?}"
+            );
+        }
+    }
+
     #[test]
     fn qualified_ctor_in_pattern_is_p0074() {
         // A qualified constructor (`Module.Ctor`) in pattern position gets its

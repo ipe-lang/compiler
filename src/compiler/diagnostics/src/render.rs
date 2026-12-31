@@ -4059,6 +4059,7 @@ const fn expected_str(e: Expected) -> &'static str {
         Expected::RParen => "`)`",
         Expected::RBrace => "`}`",
         Expected::Identifier => "an identifier",
+        Expected::PlainName => "a lowercase name with no `.`",
         Expected::Constructor => "a constructor",
         Expected::TypeAtom => "a type",
         Expected::Expression => "an expression",

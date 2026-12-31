@@ -407,11 +407,21 @@ impl<'a> Parser<'a> {
 
     /// "found `<tok>`, expected `<set>`" — the IPE-P0001 funnel.
     fn unexpected_token(tok: &Token, expected: &[Expected]) -> Diagnostic {
+        let found = tok_kind(&tok.kind);
+        // An identifier refused where an identifier is expected has the wrong
+        // shape; naming the shape keeps the message from contradicting itself.
+        let expected = expected
+            .iter()
+            .map(|e| match e {
+                Expected::Identifier if found == TokenKind::Ident => Expected::PlainName,
+                other => *other,
+            })
+            .collect();
         Diagnostic::Parse {
             span: tok.span,
             msg: ParseError::UnexpectedToken {
-                found: tok_kind(&tok.kind),
-                expected: ExpectedSet(expected.into()),
+                found,
+                expected: ExpectedSet(expected),
             },
         }
     }
