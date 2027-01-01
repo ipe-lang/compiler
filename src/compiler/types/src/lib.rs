@@ -2465,7 +2465,7 @@ fn generic_undetermined(
         };
     };
     let var = if wildcard_bound_index(interner, var_sym).is_some() {
-        "any"
+        canon::WILDCARD_SPELLING
     } else {
         match interner.resolve(var_sym) {
             Some(spelling) => spelling,

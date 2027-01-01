@@ -315,7 +315,7 @@ const PARAM_JOIN_STDOUT: &str = "3 1 1 3 3 1 3 3 1 3 1";
 #[test]
 fn param_join_with_a_stored_read_builds_and_runs() {
     let out = crate::support::scratch_root().join("ipec_i3344_param_join_run");
-    let _ = std::fs::remove_dir_all(&out);
+    e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
     let built = crate::support::build_golden(&golden_dir(PARAM_JOIN), &out, &runtime);
     assert!(

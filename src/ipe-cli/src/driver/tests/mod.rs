@@ -7248,7 +7248,7 @@ fn eject_named(name: &str) -> Ejected {
     }
 }
 
-/// An ejected project is named after the project and carries no ipe build cache.
+/// An ejected project is named after the project and carries none of ipe's build cache.
 #[test]
 fn release_eject_names_the_crate_after_the_project() {
     let Ejected {
@@ -7258,7 +7258,7 @@ fn release_eject_names_the_crate_after_the_project() {
         manifest.contains("\nname = \"eject-webapp\"\n"),
         "the package is named after the project, with no suffix:\n{manifest}"
     );
-    assert!(!cached, "an ejected project carries no ipe build cache");
+    assert!(!cached, "an ejected project carries none of the build cache");
 }
 
 /// A project named like a crate it can depend on does not take that crate's name.

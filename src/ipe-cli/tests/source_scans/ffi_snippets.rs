@@ -120,13 +120,29 @@ fn annotation_refusal(lines: &[&str], at: usize, callee: Callee) -> Option<Strin
     (!accepted).then(|| format!("is refused under the annotation `{}`", ty.trim()))
 }
 
+/// `text` up to its first inline `#[cfg(test)]` module: a test feeds the
+/// compiler refused forms on purpose, and no message is spelled there.
+fn production_lines(text: &str) -> impl Iterator<Item = &str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let end = lines
+        .windows(2)
+        .position(|pair| {
+            matches!(pair, [gate, item]
+                if gate.trim() == "#[cfg(test)]"
+                    && item.starts_with("mod ")
+                    && item.ends_with('{'))
+        })
+        .unwrap_or(lines.len());
+    lines.into_iter().take(end)
+}
+
 #[test]
 fn compiler_messages_spell_accepted_snippets() {
     let sources = rust_sources(&repo_root().join("src/compiler"));
     let mut offences = Vec::new();
     let mut seen = Vec::new();
     for (name, text) in sources {
-        for (index, line) in text.lines().enumerate() {
+        for (index, line) in production_lines(&text).enumerate() {
             if line.trim_start().starts_with("//") {
                 continue;
             }

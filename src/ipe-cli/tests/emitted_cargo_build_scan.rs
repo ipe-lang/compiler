@@ -71,6 +71,8 @@ const INCLUDE_MACRO: &str = "include";
 const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ("cargo_step.rs", "CargoBuild::command", "build_command", 1),
     ("cargo_step.rs", "WatchBuild::command", "build_command", 1),
+    // Runs no build: it requires the floor, then locks the crate.
+    ("cargo_step.rs", "lock_handover", "build_command", 1),
     (
         "driver/build_pipeline.rs",
         "EmittedCrate::dev_marked",

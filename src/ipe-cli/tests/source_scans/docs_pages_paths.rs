@@ -6,8 +6,8 @@ use std::path::Path;
 
 use ipe::doc_bundle::SERVED_PAGE_DIRS;
 
-const BUNDLE: &str = include_str!("../src/doc_bundle.rs");
-const WORKFLOW: &str = include_str!("../../../.github/workflows/docs-pages.yml");
+const BUNDLE: &str = include_str!("../../src/doc_bundle.rs");
+const WORKFLOW: &str = include_str!("../../../../.github/workflows/docs-pages.yml");
 
 /// The repository directories `source` embeds with `include_dir!`, or the text
 /// of an invocation this cannot read.

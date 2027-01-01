@@ -1386,7 +1386,7 @@ else
 fi
 
 # ── Minimum Rust version (for building from source) ─────────────────
-# The toolchain rust-toolchain.toml pins; tests/toolchain_floor.rs holds
+# The toolchain rust-toolchain.toml pins; tests/source_scans/toolchain_floor.rs holds
 # this value and install.bat's equal to it.
 MIN_CARGO_VERSION="1.98.1"
 

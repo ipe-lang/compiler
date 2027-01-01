@@ -950,6 +950,12 @@ pub const CARGO_TARGET_DIR: HostKey = HostKey("CARGO_TARGET_DIR");
 /// rustup's home directory.
 pub const RUSTUP_HOME: HostKey = HostKey("RUSTUP_HOME");
 
+/// The toolchain `rustup` runs, over any toolchain file.
+pub const RUSTUP_TOOLCHAIN: HostKey = HostKey("RUSTUP_TOOLCHAIN");
+
+/// Cargo's switch that forbids network access.
+pub const CARGO_NET_OFFLINE: HostKey = HostKey("CARGO_NET_OFFLINE");
+
 /// The XDG user configuration base directory.
 pub const XDG_CONFIG_HOME: HostKey = HostKey("XDG_CONFIG_HOME");
 
@@ -981,6 +987,8 @@ pub const HOST_KEYS: &[HostKey] = &[
     CARGO_HOME,
     CARGO_TARGET_DIR,
     RUSTUP_HOME,
+    RUSTUP_TOOLCHAIN,
+    CARGO_NET_OFFLINE,
     XDG_CONFIG_HOME,
     OUT_DIR,
     RUSTFLAGS,

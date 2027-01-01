@@ -149,6 +149,8 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     (HARNESS_LOCATOR, HARNESS, "require_runtime", 1),
     (ADMISSION, PIPELINE, CORE, 1),
     (ADMISSION_BOUND, PIPELINE, CORE, 1),
+    // The placement a watch or build links admits its runtime as the core does.
+    (ADMISSION, PIPELINE, "linked_runtime_dep_under", 1),
     (CORE_BINDING, PIPELINE, CORE, 2),
 ];
 

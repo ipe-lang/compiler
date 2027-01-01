@@ -15,4 +15,6 @@ ipe release eject [<dir>]
 
 ## Notes
 
-The project ships the `Cargo.lock` of the dependency set ipe tested; build it with `cargo build --release --locked`. Eject needs `cargo` to write the lock, and the network when the crates are not cached. After editing `Cargo.toml`, a build without `--locked` resolves dependencies outside that set.
+- the project ships the `Cargo.lock` of the dependency set ipe tested; build it with `cargo build --release --locked`
+- eject needs `cargo` to write the lock, and the network when the crates are not cached
+- after editing `Cargo.toml`, a build without `--locked` resolves dependencies outside that set

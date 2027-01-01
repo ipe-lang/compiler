@@ -2102,7 +2102,7 @@ fn every_template_type_name_opens_a_page() -> io::Result<()> {
 /// The type names every `templates/*.ipe` and `*.ipe.in` writes, less those the
 /// template declares itself.
 fn template_type_names() -> io::Result<std::collections::BTreeSet<String>> {
-    let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let templates = e2e_support::manifest_dir!().join("templates");
     let mut names = std::collections::BTreeSet::new();
     for entry in fs::read_dir(templates)? {
         let path = entry?.path();

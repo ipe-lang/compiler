@@ -279,6 +279,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if let syn::Item::Mod(module) = item
             && module.content.is_none()
             && matches!(self.scope, Scope::Whole)
+            && !AUDIT_SUBMODULES.iter().any(|judged| module.ident == judged)
         {
             let site = self.site();
             self.reaches.insert((site, format!("mod {}", module.ident)));
@@ -416,6 +417,9 @@ fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
     out
 }
 
+/// The out-of-line modules of `audit.rs`, each judged whole like `audit.rs`.
+const AUDIT_SUBMODULES: &[&str] = &["waivers"];
+
 /// The admission functions of `commands_pkg.rs` the scan judges.
 const ADMISSION: &[&str] = &[
     "run_audit_entry",
@@ -439,6 +443,15 @@ fn source_of(rel: &str) -> Result<String, String> {
 #[test]
 fn the_package_gate_reads_the_package_once() -> Result<(), String> {
     let mut refused = Vec::new();
+    for module in AUDIT_SUBMODULES {
+        let rel = format!("audit/{module}.rs");
+        let found = scan_banning(&source_of(&rel)?, Scope::Whole, &[])?;
+        refused.extend(
+            refusals(&found, &[])
+                .into_iter()
+                .map(|line| format!("{rel}: {line}")),
+        );
+    }
     for (rel, scope, required, also_banned) in [
         (
             "audit.rs",
