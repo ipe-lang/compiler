@@ -733,10 +733,7 @@ pub struct DiskModules {
 ///
 /// # Errors
 /// [`CliError::SymlinkInSource`] for a link; every other refusal of the walk.
-pub fn disk_modules(
-    dirs: &SourceDirs,
-    libraries: &[DepLibrary],
-) -> Result<DiskModules, CliError> {
+pub fn disk_modules(dirs: &SourceDirs, libraries: &[DepLibrary]) -> Result<DiskModules, CliError> {
     let mut walk = Walk::new(Limits::DEFAULT);
     if let Some(src) = &dirs.src {
         walk.tree(src, Tree::Own(SourceDir::Src))?;
