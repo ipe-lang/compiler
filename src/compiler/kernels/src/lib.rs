@@ -1944,6 +1944,65 @@ const _: () = assert!(
     "a kernel whose scheme yields a Program / WebApp carrier must be StdlibKernel::is_app_entry, and only those",
 );
 
+/// Whether `shape`'s final result, past every arrow, runs later: a `Task` or a `Sub`.
+#[must_use]
+pub const fn shape_yields_effect(shape: &TyShape) -> bool {
+    match shape {
+        TyShape::Fun(_, res) => shape_yields_effect(res),
+        TyShape::Con(tag, _) => matches!(tag, BuiltinTag::Task | BuiltinTag::Sub),
+        TyShape::Var(_) | TyShape::Tuple(_) | TyShape::Record { .. } | TyShape::Unit => false,
+    }
+}
+
+/// Whether a kernel's declared capability and its result type agree on determinism.
+///
+/// A kernel declaring [`Capability::Random`] or [`Capability::Clock`] answers
+/// through a `Task` or a `Sub`, so the same arguments never give a pure
+/// expression two values; an unschemed one is refused. `answers_now` is
+/// [`StdlibKernel::answers_undeferred`], and is refused on any kernel that
+/// needs no such exception.
+#[must_use]
+pub const fn capability_result_agrees(
+    capability: Option<Capability>,
+    shape: Option<&TyShape>,
+    answers_now: bool,
+) -> bool {
+    let nondeterministic = matches!(capability, Some(Capability::Random | Capability::Clock));
+    let deferred = match shape {
+        Some(shape) => shape_yields_effect(shape),
+        None => false,
+    };
+    if answers_now {
+        nondeterministic && !deferred
+    } else {
+        !nondeterministic || deferred
+    }
+}
+
+/// Whether every kernel of `kernels` satisfies [`capability_result_agrees`].
+#[must_use]
+pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
+    let mut rest = kernels;
+    while let Some((kernel, tail)) = rest.split_first() {
+        if !capability_result_agrees(
+            kernel.row().capability,
+            kernel.scheme_shape(),
+            kernel.answers_undeferred(),
+        ) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel declaring entropy or clock use has a scheme that is not a `Task` or `Sub`, so a pure expression never observes either [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    nondeterministic_kernels_are_deferred(StdlibKernel::ALL),
+    "a kernel declaring Random or Clock must yield a Task or Sub, and StdlibKernel::answers_undeferred must name only those that do not",
+);
+
 /// The widest constructor a decoder `succeed` takes (`Json.Decode`, `Config`, `Db.Decode`).
 ///
 /// The runtime curries a `succeed` constructor through one helper per
@@ -6811,6 +6870,7 @@ impl StdlibKernel {
         matches!(
             self,
             Self::TaskSucceed
+                | Self::AuthSignToken
                 | Self::LogInfo
                 | Self::LogDebug
                 | Self::LogWarn
@@ -7898,6 +7958,15 @@ impl StdlibKernel {
                 | Self::CharIsUpper
                 | Self::CharIsAlphaNum
         )
+    }
+
+    /// `true` for the kernels declaring [`Capability::Clock`] that answer as a plain value.
+    ///
+    /// `Auth.verifyToken` is a verdict on a token at the current time, and
+    /// `Time.timeString` formats the time its caller passes in.
+    #[must_use]
+    pub const fn answers_undeferred(self) -> bool {
+        matches!(self, Self::AuthVerifyToken | Self::TimeTimeString)
     }
 
     /// `true` when this variant belongs to the `Ipe.Auth` kernel family
@@ -9298,9 +9367,28 @@ mod tests {
 
     use super::StdlibKernel;
     use super::{
-        EndpointKind, RemoteRole, remote_roles_cover_remote_kernels, shape_yields_setting,
+        Capability, EndpointKind, RemoteRole, TyShape, capability_result_agrees,
+        remote_roles_cover_remote_kernels, shape_yields_setting,
         split_settings_cover_setting_kernels,
     };
+
+    /// A kernel drawing entropy or reading the clock is refused a plain result,
+    /// and the exception list is refused where no exception is needed.
+    #[test]
+    fn a_nondeterministic_kernel_with_a_plain_result_is_refused() {
+        const PLAIN: &TyShape = &super::schemes::SECRET_TO_RESULT_ERR_STRING;
+        const DEFERRED: &TyShape = &super::schemes::AUTH_SIGN_TOKEN;
+        for capability in [Capability::Random, Capability::Clock] {
+            let capability = Some(capability);
+            assert!(!capability_result_agrees(capability, Some(PLAIN), false));
+            assert!(!capability_result_agrees(capability, None, false));
+            assert!(capability_result_agrees(capability, Some(DEFERRED), false));
+            assert!(capability_result_agrees(capability, Some(PLAIN), true));
+            assert!(!capability_result_agrees(capability, Some(DEFERRED), true));
+        }
+        assert!(capability_result_agrees(None, Some(PLAIN), false));
+        assert!(!capability_result_agrees(None, Some(PLAIN), true));
+    }
 
     /// Whether `kernel`'s mapper argument `arg` binds a stored element at parameter `param`.
     fn binds(kernel: StdlibKernel, arg: usize, param: usize) -> bool {

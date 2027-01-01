@@ -8788,7 +8788,7 @@ mod tests {
         let ok_src = "module Main exposing (sign)\n\n\
              import Ipe.Auth as Auth\n\
              import Ipe.Secret as Secret\n\n\
-             sign : Dict String String -> Result Error String\n\
+             sign : Dict String String -> Task Error String\n\
              sign claims =\n    Auth.signToken (Secret.fromString \"s\") claims 3600\n";
         let (m, mut i) = canon_src(ok_src).expect("the Dict-claims fixture must canonicalise");
         let solved = infer(&m, &mut i);
@@ -8800,7 +8800,7 @@ mod tests {
         let bad_src = "module Main exposing (bad)\n\n\
              import Ipe.Auth as Auth\n\
              import Ipe.Secret as Secret\n\n\
-             bad : Result Error String\n\
+             bad : Task Error String\n\
              bad =\n    Auth.signToken (Secret.fromString \"s\") { sub = \"x\" } 3600\n";
         let (m2, mut i2) = canon_src(bad_src).expect("the record-claims fixture must canonicalise");
         let solved = infer(&m2, &mut i2);
@@ -8810,6 +8810,33 @@ mod tests {
              (a flexible claims variable would accept a shape the emitted \
              HashMap<String,String>-pinned wrapper cannot build): {solved:?}"
         );
+    }
+
+    /// `Auth.signToken` draws entropy and reads the clock, so it is a `Task`:
+    /// annotating or matching it as a `Result` is refused at type-check.
+    #[test]
+    fn auth_sign_token_used_as_a_result_is_refused() {
+        let annotated = "module Main exposing (sign)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Secret as Secret\n\n\
+             sign : Dict String String -> Result Error String\n\
+             sign claims =\n    Auth.signToken (Secret.fromString \"s\") claims 3600\n";
+        let matched = "module Main exposing (sign)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Secret as Secret\n\n\
+             sign : Dict String String -> String\n\
+             sign claims =\n    \
+             case Auth.signToken (Secret.fromString \"s\") claims 3600 of\n        \
+             Ok token ->\n            token\n\n        \
+             Err _ ->\n            \"\"\n";
+        for src in [annotated, matched] {
+            let (m, mut i) = canon_src(src).expect("the Result-use fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "Auth.signToken used as a Result must be rejected at type-check: {solved:?}"
+            );
+        }
     }
 
     /// Reference-parity semantics (Boundary Scheme Promotion, class-1

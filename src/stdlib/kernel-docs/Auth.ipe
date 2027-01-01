@@ -71,13 +71,15 @@ checkPassword =
 -- | Sign a set of claims into an HS256 token.
 --
 -- `Auth.signToken secret claims expirySeconds`: `secret` is at least 32 bytes,
--- `claims` is a `Dict String String`, and `expirySeconds` is not negative. The
--- runtime sets `exp` and `iat`. It also sets `cap`, the absolute end of the
--- token's life (8 hours after issue unless `IPE_AUTH_MAX_LIFETIME` or
--- `Web.authMaxLifetime` says otherwise), and a random session id `jti`. When
--- `claims` already holds a `cap` or `jti`, as when a token is issued again, the
--- session keeps its id and the cap never moves later. An `nbf` claim is whole
--- Unix seconds.
+-- `claims` is a `Dict String String`, and `expirySeconds` is not negative. It
+-- gives a `Task Error String`, not a `Result`, because signing reads the clock
+-- and draws a random session id: chain it with `Task.andThen` in a handler, or
+-- run it with `Cmd.perform` in an app. The runtime sets `exp` and `iat`. It also
+-- sets `cap`, the absolute end of the token's life (8 hours after issue unless
+-- `IPE_AUTH_MAX_LIFETIME` or `Web.authMaxLifetime` says otherwise), and a random
+-- session id `jti`. When `claims` already holds a `cap` or `jti`, as when a
+-- token is issued again, the session keeps its id and the cap never moves later.
+-- An `nbf` claim is whole Unix seconds.
 signToken =
     Kernel.kernel "Auth_signToken"
 

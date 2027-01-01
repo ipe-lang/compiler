@@ -1749,7 +1749,7 @@ pub fn auth_check_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeErro
 }\n\n\
 pub fn auth_sign_token(\n    \
     secret: ipe_runtime::secret::Secret, claims: HashMap<String, String>, expiry_seconds: i64,\n\
-) -> IpeResult<IpeError, String> {\n    \
+) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_sign_token(ipe_runtime::secret::secret_reveal(secret), claims, expiry_seconds)\n\
 }\n\n\
 pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> IpeResult<ipe_runtime::IpeAuthError, HashMap<String, String>> {\n    \

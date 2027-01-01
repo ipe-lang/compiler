@@ -1388,9 +1388,9 @@ pub const STRING_TO_MAYBE_EMAIL_ADDRESS: TyShape = TyShape::Fun(&STRING, &MAYBE_
 pub const EMAIL_ADDRESS_TO_STRING: TyShape = TyShape::Fun(&EMAIL_ADDRESS, &STRING);
 // Email.send : EmailProvider -> EmailMessage -> Task String  (record → S4).
 // Auth.
-pub const DICT_SS_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&DICT_STRING_STRING, &TyShape::Fun(&INT, &RESULT_ERR_STRING));
-pub const AUTH_SIGN_TOKEN: TyShape = TyShape::Fun(&SECRET, &DICT_SS_TO_INT_TO_RESULT_ERR_STRING);
+pub const DICT_SS_TO_INT_TO_TASK_STRING: TyShape =
+    TyShape::Fun(&DICT_STRING_STRING, &TyShape::Fun(&INT, &TASK_STRING));
+pub const AUTH_SIGN_TOKEN: TyShape = TyShape::Fun(&SECRET, &DICT_SS_TO_INT_TO_TASK_STRING);
 pub const STRING_TO_RESULT_ERR_DICT_SS: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_DICT_SS);
 // Auth.verifyToken : Secret -> String -> Result AuthError (Dict String String).
 pub const AUTH_ERROR: TyShape = TyShape::Con(BuiltinTag::AuthError, &[]);

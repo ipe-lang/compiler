@@ -3220,12 +3220,12 @@ subscriptions _model =
 
 issueToken : Request -> Task Error Response
 issueToken _req =
-    case Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600 of
-        Ok token ->
-            Task.succeed (Server.text token)
-
-        Err e ->
-            Task.succeed (Server.text (String.concat [ "token-error:", Error.message e ]))
+    Task.onError
+        (\e -> Task.succeed (Server.text (String.concat [ "token-error:", Error.message e ])))
+        (Task.map
+            (\token -> Server.text token)
+            (Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600)
+        )
 
 
 revoke : Request -> Auth.Principal -> Task Error Response
@@ -3451,7 +3451,7 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
 }
 
 /// A standalone `Web.appWith` app armed by `Web.withRevocation` whose `init`
-/// signs and verifies its own token, so every session carries a credential
+/// signs a token that `update` verifies, so every session carries a credential
 /// whose cap the operator sets.
 const IPE_WEB_CAPPED_SESSION: &str = r#"module Main exposing (main)
 
@@ -3475,6 +3475,7 @@ signingKey =
 
 type Msg
     = Increment
+    | Signed (Result Error String)
 
 
 type alias Model =
@@ -3495,12 +3496,9 @@ userOf token =
 
 init : WebReq -> ( Model, Cmd Msg )
 init _req =
-    case Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600 of
-        Ok token ->
-            ( { user = userOf token, count = 0 }, Cmd.none )
-
-        Err _ ->
-            ( { user = "unsigned", count = 0 }, Cmd.none )
+    ( { user = "unsigned", count = 0 }
+    , Cmd.perform (Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600) Signed
+    )
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -3508,6 +3506,12 @@ update msg model =
     case msg of
         Increment ->
             ( { model | count = model.count + 1 }, Cmd.none )
+
+        Signed (Ok token) ->
+            ( { model | user = userOf token }, Cmd.none )
+
+        Signed (Err _) ->
+            ( model, Cmd.none )
 
 
 htmlView : Model -> Html Msg
@@ -3593,10 +3597,31 @@ fn standalone_web_tea_session_ends_at_cap() -> Result<(), BoxError> {
         let _guard = spawn_ready_with(test_name, &exe, port, &launch)?;
         let addr = format!("127.0.0.1:{port}");
 
-        let page = get_page(test_name, &addr, "/", None)?;
+        // `init`'s token is signed by a `Cmd`, so the admitted user shows on a
+        // render after the first.
+        let opened = get_page(test_name, &addr, "/", None)?;
+        let deadline = Instant::now() + CAP_POLL_CEILING;
+        let page = loop {
+            let page = get_page(test_name, &addr, "/", Some(&opened.cookie))?;
+            if page.body.contains(">user:alice<") {
+                break page;
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "{test_name}: the session did not admit its own token\n--- body ---\n{}",
+                    head(&page.body, 2000)
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(
+            page.sid, opened.sid,
+            "{test_name}: a reload must keep the session"
+        );
         assert!(
-            page.body.contains(">user:alice<") && page.body.contains(">0<"),
-            "{test_name}: `init` did not admit its own token\n--- body ---\n{}",
+            page.body.contains(">0<"),
+            "{test_name}: the counter must start at zero\n--- body ---\n{}",
             head(&page.body, 2000)
         );
         let (raw_headers, body) = post_click(test_name, &addr, "/_ipe/event", &page, 1)?;

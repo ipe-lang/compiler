@@ -1,9 +1,10 @@
 //! Ipe.Auth kernels — authentication helpers.
 //!
 //! Two tiers (matches the Ipê-side `Ipe.Auth` doc):
-//!   - Pure crypto (Result Error _): the password hash, verify and policy
-//!     kernels, signToken, verifyToken.
-//!   - DB flows (Task Error _): register, login, setRole.
+//!   - Plain results (Result): the password hash, verify and policy kernels,
+//!     verifyToken.
+//!   - Tasks (Task Error _): signToken, and the DB flows register, login,
+//!     setRole.
 //!
 //! Passwords are hashed with Argon2id (`auth/password.rs`); `jsonwebtoken`
 //! backs JWT HS256. DB kernels reuse the sqlx pool from the `db` module.
@@ -63,10 +64,8 @@ pub fn auth_check_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, (
 
 // ─── JWT kernels (HS256) ──────────────────────────────────────────────
 
-/// Ipê `signToken : String -> a -> Int -> Result Error String`.
-/// `signToken secret claims expirySeconds`. `claims` is a string-keyed map of
-/// string values at the runtime level (Ipê's polymorphic `a` resolves to
-/// HashMap<String,String> at the FFI boundary). Adds `exp` (now + expirySeconds),
+/// Ipê `signToken : Secret -> Dict String String -> Int -> Task Error String`.
+/// `signToken secret claims expirySeconds`. Adds `exp` (now + expirySeconds),
 /// `iat` (now), `cap` (now + AuthMaxLifetime), and `jti` (a random session id)
 /// claims. Secret must be ≥32 bytes (matches  production gate).
 ///
@@ -80,13 +79,16 @@ pub fn auth_check_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, (
 /// guarantees `jti` is immutable across re-issues, exactly like `cap`.
 ///
 /// A fresh `jti` is drawn from the OS random source; a host without entropy
-/// mints no token and fails with kind `Unavailable`.
-pub fn auth_sign_token<E: From<String> + crate::FromUnavailable>(
+/// mints no token and fails with kind `Unavailable`. The clock is read and the
+/// `jti` drawn when the task runs, never when it is built.
+pub fn auth_sign_token<E: From<String> + crate::FromUnavailable + Send + 'static>(
     secret: String,
     claims: HashMap<String, String>,
     expiry_seconds: i64,
-) -> IpeResult<E, String> {
-    sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+) -> IpeTask<E, String> {
+    Box::pin(async move {
+        sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+    })
 }
 
 /// [`auth_sign_token`] drawing a fresh `jti`'s bytes from `fill`.
@@ -1045,6 +1047,15 @@ pub fn auth_set_role<E: Send + From<String> + crate::FromIpeError + 'static>(
 mod tests {
     use super::*;
 
+    /// The body `auth_sign_token`'s task runs, for the synchronous cases.
+    fn sign_now<E: From<String> + crate::FromUnavailable>(
+        secret: String,
+        claims: HashMap<String, String>,
+        expiry_seconds: i64,
+    ) -> IpeResult<E, String> {
+        sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+    }
+
     /// A passphrase every policy admits.
     const PASSPHRASE: &str = "correct horse battery staple";
 
@@ -1088,7 +1099,7 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "user-123".to_string());
         claims.insert("role".to_string(), "admin".to_string());
-        let token: IpeResult<String, String> = auth_sign_token(secret.clone(), claims, 3600);
+        let token: IpeResult<String, String> = sign_now(secret.clone(), claims, 3600);
         let t = match token {
             IpeResult::Ok(t) => t,
             _ => panic!("sign"),
@@ -1108,8 +1119,7 @@ mod tests {
 
     #[test]
     fn test_jwt_short_secret_rejected() {
-        let token: IpeResult<String, String> =
-            auth_sign_token("short".into(), HashMap::new(), 3600);
+        let token: IpeResult<String, String> = sign_now("short".into(), HashMap::new(), 3600);
         assert!(matches!(token, IpeResult::Err(_)));
     }
 
@@ -1159,7 +1169,7 @@ mod tests {
         claims.insert("sub".to_string(), "u".to_string());
         claims.insert("zzz".to_string(), "z".to_string());
         claims.insert("role".to_string(), "admin".to_string());
-        let token = match auth_sign_token::<String>(secret, claims, 3600) {
+        let token = match sign_now::<String>(secret, claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("sign: {}", e),
         };
@@ -1196,11 +1206,11 @@ mod tests {
         };
         let mut matched = false;
         for _ in 0..5 {
-            let a = match auth_sign_token::<String>(secret.clone(), make_claims(), 0) {
+            let a = match sign_now::<String>(secret.clone(), make_claims(), 0) {
                 IpeResult::Ok(t) => t,
                 IpeResult::Err(e) => panic!("sign a: {}", e),
             };
-            let b = match auth_sign_token::<String>(secret.clone(), make_claims(), 0) {
+            let b = match sign_now::<String>(secret.clone(), make_claims(), 0) {
                 IpeResult::Ok(t) => t,
                 IpeResult::Err(e) => panic!("sign b: {}", e),
             };
@@ -1254,7 +1264,7 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "user-123".to_string());
         claims.insert("aud".to_string(), "my-service".to_string());
-        let token: IpeResult<String, String> = auth_sign_token(secret.clone(), claims, 3600);
+        let token: IpeResult<String, String> = sign_now(secret.clone(), claims, 3600);
         let t = match token {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("sign: {e}"),
@@ -1274,14 +1284,14 @@ mod tests {
         // A negative TTL must NOT mint a token (it would otherwise underflow
         // into a never-expiring token). Expect Err.
         let secret = "a-test-secret-of-32-bytes-padding".to_string();
-        let token: IpeResult<String, String> = auth_sign_token(secret, HashMap::new(), -1);
+        let token: IpeResult<String, String> = sign_now(secret, HashMap::new(), -1);
         assert!(
             matches!(token, IpeResult::Err(_)),
             "negative expiry must be rejected"
         );
         // i64::MIN (the pathological underflow case) must also be rejected.
         let secret = "a-test-secret-of-32-bytes-padding".to_string();
-        let token2: IpeResult<String, String> = auth_sign_token(secret, HashMap::new(), i64::MIN);
+        let token2: IpeResult<String, String> = sign_now(secret, HashMap::new(), i64::MIN);
         assert!(matches!(token2, IpeResult::Err(_)));
     }
 
@@ -1355,11 +1365,11 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u2".to_string());
         // Original mint.
-        let first_token: String =
-            match auth_sign_token::<String>(SECRET.to_string(), claims.clone(), 3600) {
-                IpeResult::Ok(t) => t,
-                IpeResult::Err(e) => panic!("first mint: {e}"),
-            };
+        let first_token: String = match sign_now::<String>(SECRET.to_string(), claims.clone(), 3600)
+        {
+            IpeResult::Ok(t) => t,
+            IpeResult::Err(e) => panic!("first mint: {e}"),
+        };
         // Extract the cap from the first token.
         let payload = crate::jwt::decode_payload(&first_token).expect("first payload");
         let original_cap = crate::jwt::read_numeric_date(&payload, "cap")
@@ -1372,11 +1382,10 @@ mod tests {
                 IpeResult::Err(e) => panic!("first verify: {e:?}"),
             };
         // Re-issue by signing with the original claims (including cap).
-        let reissued_token: String =
-            match auth_sign_token::<String>(SECRET.to_string(), verified, 3600) {
-                IpeResult::Ok(t) => t,
-                IpeResult::Err(e) => panic!("re-issue mint: {e}"),
-            };
+        let reissued_token: String = match sign_now::<String>(SECRET.to_string(), verified, 3600) {
+            IpeResult::Ok(t) => t,
+            IpeResult::Err(e) => panic!("re-issue mint: {e}"),
+        };
         let reissued_payload =
             crate::jwt::decode_payload(&reissued_token).expect("reissued payload");
         let reissued_cap = crate::jwt::read_numeric_date(&reissued_payload, "cap")
@@ -1394,7 +1403,7 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u-cap".to_string());
         claims.insert("cap".to_string(), i64::MAX.to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1422,8 +1431,7 @@ mod tests {
         let now = now_unix();
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u3".to_string());
-        let valid_token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
-        {
+        let valid_token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1493,7 +1501,7 @@ mod tests {
     fn fresh_minted_token_carries_cap_claim() {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u4".to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1534,7 +1542,7 @@ mod tests {
         // Token with 1800s slide window; exp ≈ now + 1800.
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u5".to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 1800) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 1800) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1843,7 +1851,7 @@ mod tests {
             let mut claims = HashMap::new();
             claims.insert("sub".to_string(), "u".to_string());
             claims.insert("nbf".to_string(), nbf);
-            auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
+            sign_now::<String>(SECRET.to_string(), claims, 3600)
         };
         let IpeResult::Ok(future) = sign((now + 3600).to_string()) else {
             panic!("an integer `nbf` signs");
@@ -1875,7 +1883,7 @@ mod tests {
             let mut claims = HashMap::new();
             claims.insert("sub".to_string(), "u".to_string());
             claims.insert("cap".to_string(), cap);
-            auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
+            sign_now::<String>(SECRET.to_string(), claims, 3600)
         };
         assert!(
             matches!(sign(format!("{}.5", now + 120)), IpeResult::Err(_)),

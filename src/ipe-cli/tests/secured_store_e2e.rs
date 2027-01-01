@@ -399,12 +399,12 @@ handleToken : Request -> Task Error Response
 handleToken req =
     case claimsFor (Maybe.withDefault "" (Server.param "who" req)) of
         Just claims ->
-            case Auth.signToken signingKey claims 3600 of
-                Ok token ->
-                    Task.succeed (Server.text token)
-
-                Err e ->
-                    Task.succeed (Server.text (String.concat [ "err:", Error.message e ]))
+            Task.onError
+                (\e -> Task.succeed (Server.text (String.concat [ "err:", Error.message e ])))
+                (Task.map
+                    (\token -> Server.text token)
+                    (Auth.signToken signingKey claims 3600)
+                )
 
         Nothing ->
             Task.succeed (Server.text "err:unknown caller")

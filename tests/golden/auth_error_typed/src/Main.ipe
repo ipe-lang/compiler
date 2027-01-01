@@ -26,6 +26,8 @@ import Ipe.Maybe
 import Ipe.Secret
 import Ipe.String
 import Ipe.System as System
+import Ipe.Task as Task
+import Ipe.Task as Task
 
 
 signingKey =
@@ -41,14 +43,9 @@ shortKey =
 
 
 -- A token for `sub`, valid for `ttl` seconds, carrying `extra` claims too.
-mint : String -> List ( String, String ) -> Int -> String
+mint : String -> List ( String, String ) -> Int -> Task Error String
 mint sub extra ttl =
-    case Auth.signToken signingKey (Dict.fromList (List.append [ ( "sub", sub ) ] extra)) ttl of
-        Ok token ->
-            token
-
-        Err _ ->
-            "sign-failed"
+    Auth.signToken signingKey (Dict.fromList (List.append [ ( "sub", sub ) ] extra)) ttl
 
 
 -- `token`'s header and signature around `donor`'s payload.
@@ -80,20 +77,26 @@ verdict label result =
             label ++ ": " ++ Describe.describe err
 
 
+-- One line per check, over the minted tokens.
+report : String -> String -> String -> String -> String
+report token donor expired early =
+    String.join "\n"
+        [ verdict "own key" (Auth.verifyToken signingKey token)
+        , verdict "other key" (Auth.verifyToken otherKey token)
+        , verdict "spliced payload" (Auth.verifyToken signingKey (splice token donor))
+        , verdict "zero lifetime" (Auth.verifyToken signingKey expired)
+        , verdict "future nbf" (Auth.verifyToken signingKey early)
+        , verdict "not a token" (Auth.verifyToken signingKey "not-a-token")
+        , verdict "short key" (Auth.verifyToken shortKey token)
+        , "constructed: " ++ Describe.describe Auth.Revoked
+        ]
+
+
 main =
-    let
-        token =
-            mint "alice" [] 3600
-    in
-    Io.println
-        (String.join "\n"
-            [ verdict "own key" (Auth.verifyToken signingKey token)
-            , verdict "other key" (Auth.verifyToken otherKey token)
-            , verdict "spliced payload" (Auth.verifyToken signingKey (splice token (mint "mallory" [] 3600)))
-            , verdict "zero lifetime" (Auth.verifyToken signingKey (mint "alice" [] 0))
-            , verdict "future nbf" (Auth.verifyToken signingKey (mint "alice" [ ( "nbf", "4102444800" ) ] 3600))
-            , verdict "not a token" (Auth.verifyToken signingKey "not-a-token")
-            , verdict "short key" (Auth.verifyToken shortKey token)
-            , "constructed: " ++ Describe.describe Auth.Revoked
-            ]
-        )
+    Task.map4 report
+        (mint "alice" [] 3600)
+        (mint "mallory" [] 3600)
+        (mint "alice" [] 0)
+        (mint "alice" [ ( "nbf", "4102444800" ) ] 3600)
+        |> Task.andThen Io.println
+        |> Task.onError (\_ -> Io.println "sign-failed")
