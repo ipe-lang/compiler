@@ -394,7 +394,7 @@ fn toolchain_table(text: &str, base: &Path) -> Result<toml::Table, PinFault> {
 
 /// Whether `name` is a toolchain, component or target name: non-empty, at
 /// most [`NAME_CAP`] bytes, of ASCII letters, digits, `.`, `-`, `_` and `+`.
-fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_CAP
         && name

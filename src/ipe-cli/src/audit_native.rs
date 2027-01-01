@@ -1857,7 +1857,65 @@ struct ToolchainRoots {
     user: Option<crate::env_dir::HomeDir>,
     // The Windows jail exports no toolchain env, so only POSIX reads it.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
-    selector: Option<std::ffi::OsString>,
+    selector: Option<ToolchainSelector>,
+}
+
+/// The operator's `RUSTUP_TOOLCHAIN`, parsed as a toolchain name.
+///
+/// `rustup` also reads a path there, resolved against the working directory:
+/// the host steps and the jail run in different directories over different
+/// binds, so a path could name one compiler on the host and another (the
+/// jail's cwd is the emitted crate, package bytes included) in the jail. Only
+/// a name resolves to one toolchain in both.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolchainSelector(String);
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+impl ToolchainSelector {
+    /// The selection `raw` makes: `None` when unset or empty (`rustup` picks).
+    ///
+    /// # Errors
+    /// [`CliError::PackageAudit`] carrying a [`Check::NativeTier2`]
+    /// [`Rejection`] when `raw` is set to anything but a toolchain name (a
+    /// path, non-UTF-8, or over the name cap).
+    fn parse(raw: Option<std::ffi::OsString>) -> Result<Option<Self>, CliError> {
+        let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        match raw.into_string() {
+            Ok(name) if crate::toolchain::is_toolchain_name(&name) => Ok(Some(Self(name))),
+            Ok(_) | Err(_) => Err(CliError::PackageAudit(Rejection {
+                check: Check::NativeTier2,
+                message: "the operator's `RUSTUP_TOOLCHAIN` is not a toolchain name; the jailed \
+                          build runs in another directory than the host steps, so only a name \
+                          (for example `1.98.1` or `stable`) selects one compiler in both"
+                    .to_owned(),
+            })),
+        }
+    }
+
+    /// The name, as the `RUSTUP_TOOLCHAIN` value.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn as_os_str(&self) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(&self.0)
+    }
 }
 
 #[cfg(any(
@@ -1890,9 +1948,7 @@ impl ToolchainRoots {
                 ".rustup",
             )?,
             user: user_home,
-            selector: ipe_env::registry::RUSTUP_TOOLCHAIN
-                .var_os()
-                .filter(|name| !name.is_empty()),
+            selector: ToolchainSelector::parse(ipe_env::registry::RUSTUP_TOOLCHAIN.var_os())?,
         })
     }
 
@@ -1938,7 +1994,7 @@ pub struct ToolchainHomes {
     env: Vec<(&'static str, CanonicalPath)>,
     /// The operator's `RUSTUP_TOOLCHAIN`, exported beside [`Self::env`].
     #[cfg(not(target_os = "windows"))]
-    selector: Option<std::ffi::OsString>,
+    selector: Option<ToolchainSelector>,
 }
 
 #[cfg(any(
@@ -2028,7 +2084,7 @@ impl ToolchainHomes {
 
     /// The operator's toolchain selection, `None` when `rustup` picks it.
     fn selector(&self) -> Option<&std::ffi::OsStr> {
-        self.selector.as_deref()
+        self.selector.as_ref().map(ToolchainSelector::as_os_str)
     }
 }
 
@@ -4061,7 +4117,8 @@ mod tests {
                     cargo: Some(tool(&link.join("cargo"))),
                     rustup: Some(tool(&link.join("rustup"))),
                     user: Some(user(link)),
-                    selector: chosen.map(OsString::from),
+                    selector: ToolchainSelector::parse(chosen.map(OsString::from))
+                        .expect("a toolchain name parses"),
                 };
                 let toolchain = ToolchainHomes::from_roots(&roots).expect("disjoint homes resolve");
                 let tools = inert_tools();
@@ -4091,6 +4148,42 @@ mod tests {
                     .collect();
                 assert_eq!(named, expected);
             }
+        }
+
+        #[test]
+        fn an_operator_toolchain_that_is_not_a_name_is_refused() {
+            for raw in [
+                "./toolchain",
+                "/opt/rust",
+                "ipe-staged-wrappers/x",
+                "a b",
+                "..\\tc",
+            ] {
+                let got = ToolchainSelector::parse(Some(OsString::from(raw)));
+                assert!(
+                    matches!(
+                        &got,
+                        Err(CliError::PackageAudit(Rejection { check: Check::NativeTier2, message }))
+                            if message.contains("not a toolchain name")
+                    ),
+                    "{raw}: {got:?}"
+                );
+            }
+            let too_long = "a".repeat(129);
+            assert!(ToolchainSelector::parse(Some(OsString::from(too_long))).is_err());
+            assert_eq!(
+                ToolchainSelector::parse(Some(OsString::new())).ok(),
+                Some(None)
+            );
+            assert_eq!(ToolchainSelector::parse(None).ok(), Some(None));
+            assert_eq!(
+                ToolchainSelector::parse(Some(OsString::from("stable-x86_64-unknown-linux-gnu")))
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map(ToolchainSelector::as_os_str),
+                Some(std::ffi::OsStr::new("stable-x86_64-unknown-linux-gnu"))
+            );
         }
 
         #[test]

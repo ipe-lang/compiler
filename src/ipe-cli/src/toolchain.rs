@@ -32,6 +32,7 @@ mod build_rustc;
 mod project_pin;
 
 pub use build_rustc::{BuildRustc, RustcSource, RustcUnresolved};
+pub(crate) use project_pin::is_name as is_toolchain_name;
 pub use project_pin::{
     CRATE_TOOLCHAIN_FILE, CrateToolchain, LEGACY_TOOLCHAIN_FILE, PinFault, PinFile,
 };
