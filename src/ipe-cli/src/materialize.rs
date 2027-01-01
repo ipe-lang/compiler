@@ -22,13 +22,14 @@
 //! reads against the lock, whoever wrote it.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::CliError;
-use crate::dep_library::{LockedIndex, locked_closure};
+use crate::dep_library::{LockedIndex, lock_entries, locked_closure};
 use crate::file_lock::{LockOpen, lock_until, open_lock_file};
 use crate::index::{EntryVersion, IndexEntry};
+use crate::lockfile::Lockfile;
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::{EntryKind, HeldDir};
 use crate::package_name::PackageName;
@@ -353,6 +354,31 @@ fn fetch_one(packages: &HeldDir, dep: &LockedIndex, seams: &Seams<'_>) -> Result
     }
 }
 
+/// Fetch every index pin of `lock` into `.ipe/packages` under `holder`, each
+/// first proven equal to the index record in `index_root`, so no pin is fetched
+/// on the lock's word.
+///
+/// # Errors
+/// Every refusal of [`lock_entries`] and [`approved_version`], and of
+/// [`crate::resolve::fetch_and_verify_index_version_within`].
+pub(crate) fn fetch_approved_lock(
+    holder: &Path,
+    lock: &Lockfile,
+    index_root: &Path,
+) -> Result<(), CliError> {
+    let entry = |name: &PackageName| crate::registry::published_entry(name, index_root);
+    for dep in lock_entries(lock)? {
+        let version = approved_version(&dep, &entry)?;
+        crate::resolve::fetch_and_verify_index_version_within(
+            holder,
+            &dep.name,
+            &version,
+            &PACKAGE_SOURCE,
+        )?;
+    }
+    Ok(())
+}
+
 /// The registry's record of `dep`'s locked version, proven equal to the lock.
 fn approved_version(dep: &LockedIndex, entry: EntryReader<'_>) -> Result<EntryVersion, CliError> {
     let unavailable = |error| {
@@ -419,7 +445,6 @@ pub(crate) fn materialize_through(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::path::Path;
 
     use super::*;
     use crate::project_root::{ScratchRoot, SourceTree};

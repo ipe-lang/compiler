@@ -18,7 +18,9 @@ use crate::project_root::{
 };
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
-use crate::source_snapshot::{BuildRole, Limits, SourceOrigin, SourceSnapshot, TestView};
+use crate::source_snapshot::{
+    BuildRole, ClosureModules, Limits, SourceOrigin, SourceSnapshot, TestView, is_test_entry_module,
+};
 use crate::verb::Verb;
 use crate::{
     Applicability, BTreeMap, Diagnostic, HelpLine, Interner, Path, PathBuf, Suggestion, Write,
@@ -3851,6 +3853,150 @@ pub fn infer_package_capabilities_of(
     })?
 }
 
+/// A value of a package's public API, by dotted module path and name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApiValue {
+    /// The exposed module's dotted path.
+    pub module: String,
+    /// The value's name.
+    pub name: String,
+}
+
+impl std::fmt::Display for ApiValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.module, self.name)
+    }
+}
+
+/// The values the `exposed` modules of `package` export that reach a foreign call.
+///
+/// Each exposed module is linked as its own root: a link holds only the modules
+/// its root imports, so one root would miss an exposed module it does not import.
+///
+/// # Errors
+/// [`CliError::ThreadRefused`] when the OS refused the compile thread;
+/// [`CliError::Pipeline`] when a module does not canonicalise or link;
+/// [`CliError::Usage`] when an exposed module is not one of the set's sources.
+pub fn native_api(
+    package: &PackageSourceSet,
+    exposed: &[String],
+) -> Result<std::collections::BTreeSet<ApiValue>, CliError> {
+    with_sources(package, |db, root| {
+        let mut api = std::collections::BTreeSet::new();
+        for module in exposed {
+            let path: Vec<String> = module.split('.').map(str::to_owned).collect();
+            let linked = link_from(db, root, package, &path)?;
+            let Some(file) = root.files(db).get(&path).copied() else {
+                return Err(CliError::Usage(
+                    text::msg::internal_module_not_in_source_map(),
+                ));
+            };
+            let interface = ipe_db::module_interface(db, root, file)
+                .clone()
+                .map_err(|diag| CliError::Pipeline {
+                    file: PathBuf::from(module),
+                    src: String::new(),
+                    diag: Box::new(diag),
+                })?;
+            let reaching = ipe_canon::reach::foreign_reaching(&linked.module);
+            let interner = ipe_db::Db::interner(db).lock();
+            for (def, reaches) in linked.module.defs.iter().zip(reaching) {
+                let name = def.name().value;
+                if reaches
+                    && interface.path.as_slice() == def.home()
+                    && interface.values.contains(&name)
+                {
+                    api.insert(ApiValue {
+                        module: module.clone(),
+                        name: interner.resolve(name).unwrap_or("?").to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(api)
+    })
+}
+
+/// The values of `api` outside the entry closure of the test program `harness`.
+///
+/// `None` when the test entry module defines no `main`.
+///
+/// # Errors
+/// [`CliError::ThreadRefused`] when the OS refused the compile thread;
+/// [`CliError::Pipeline`] when a module does not canonicalise or link.
+pub fn unreached_api(
+    harness: &PackageSourceSet,
+    api: &std::collections::BTreeSet<ApiValue>,
+) -> Result<Option<std::collections::BTreeSet<ApiValue>>, CliError> {
+    with_sources(harness, |db, root| {
+        let program = link_from(db, root, harness, &["Main".to_owned()])?;
+        let linked = &program.module;
+        let interner = ipe_db::Db::interner(db).lock();
+        let roots = ipe_canon::reach::Roots::Entry;
+        // With no entry the closure would hold every def, covering everything.
+        if roots.entry_def(linked, &interner).is_none() {
+            return Ok(None);
+        }
+        let closure = ipe_canon::reach::EntryClosure::of(linked, &interner, roots);
+        let reached: std::collections::BTreeSet<ApiValue> = closure
+            .defs(linked)
+            .map(|def| ApiValue {
+                module: def
+                    .home()
+                    .iter()
+                    .map(|&segment| interner.resolve(segment).unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join("."),
+                name: interner.resolve(def.name().value).unwrap_or("?").to_owned(),
+            })
+            .collect();
+        Ok(Some(api.difference(&reached).cloned().collect()))
+    })
+}
+
+/// Hand a database holding `package`'s sources to `read`, on a compile thread.
+fn with_sources<T: Send>(
+    package: &PackageSourceSet,
+    read: impl FnOnce(&ipe_db::IpeDatabase, ipe_db::SourceRoot) -> Result<T, CliError> + Send,
+) -> Result<T, CliError> {
+    crate::threads::run_compile(|| {
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(package.deps.scopes().clone());
+        let root = create_source_root(
+            &db,
+            &package.sources,
+            &package.injected,
+            &package.ffi_injected,
+        );
+        read(&db, root)
+    })?
+}
+
+/// Link `package`'s program from the module `entry`.
+fn link_from(
+    db: &ipe_db::IpeDatabase,
+    root: ipe_db::SourceRoot,
+    package: &PackageSourceSet,
+    entry: &[String],
+) -> Result<std::sync::Arc<ipe_db::LinkedProgram>, CliError> {
+    let (Some((path, src)), Some(file)) = (
+        package.sources.get(entry),
+        root.files(db).get(entry).copied(),
+    ) else {
+        return Err(CliError::Usage(
+            text::msg::internal_entry_not_in_source_map(),
+        ));
+    };
+    attribute_canon_errors(db, root, &package.sources, file, path, &package.looked_in)?;
+    ipe_db::linked_program(db, root, file)
+        .clone()
+        .map_err(|diag| CliError::Pipeline {
+            file: path.clone(),
+            src: src.clone(),
+            diag: Box::new(diag),
+        })
+}
+
 /// Every source a package's build and capability inference see, plus its entry modules.
 ///
 /// Sources are the package's own modules plus the compiled-source stdlib closure
@@ -3912,21 +4058,77 @@ impl PackageSourceSet {
     /// or sidecar file is read here.
     ///
     /// # Errors
-    /// The FFI preparation errors of [`ffi::prepare`];
-    /// [`CliError::DependencyNotCompiled`] when the captured manifest declares
-    /// a dependency.
-    pub fn from_snapshot(
+    /// The FFI preparation errors of [`ffi::prepare`].
+    pub(crate) fn from_snapshot(
         snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
         catalog: &ffi::Catalog,
     ) -> Result<Self, CliError> {
-        let deps = snapshot.manifest().compiled_dependencies()?;
-        Ok(Self::assemble_over(
-            snapshot.sources().clone(),
-            snapshot.modules().to_vec(),
-            deps,
-            |sources| ffi::prepare(sources, catalog),
-        )?
-        .searched_in(manifest_looked_in(snapshot.manifest())))
+        let mut sources = snapshot.sources().clone();
+        let mut entries = snapshot.modules().to_vec();
+        let deps = closure.join(&mut sources, &mut entries);
+        Ok(
+            Self::assemble_over(sources, entries, deps, |sources| {
+                ffi::prepare(sources, catalog)
+            })?
+            .searched_in(manifest_looked_in(snapshot.manifest())),
+        )
+    }
+
+    /// The source set of a captured package's own test program, `tests/Main.ipe`.
+    ///
+    /// `None` when the snapshot holds no `tests/Main.ipe`. The universe is the
+    /// one the test program is analysed over: `tests/Main.ipe` is `Main` (a
+    /// `src/Main.ipe` is left out), and every `src/` module and every other
+    /// `tests/` module joins it.
+    ///
+    /// # Errors
+    /// [`CliError::TestsModuleShadowed`] for a `tests/` helper whose module path
+    /// a `src/` module holds; the refusals of
+    /// [`project::PackageSnapshot::test_modules`] and of
+    /// [`PackageSourceSet::from_snapshot`].
+    pub(crate) fn harness_from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
+        catalog: &ffi::Catalog,
+    ) -> Result<Option<Self>, CliError> {
+        let (test_modules, mut test_sources) = snapshot.test_modules()?;
+        if !test_modules
+            .iter()
+            .any(|m| is_test_entry_module(m.module_path()))
+        {
+            return Ok(None);
+        }
+        let mut sources = snapshot.sources().clone();
+        let mut entries: Vec<project::DiscoveredModule> = snapshot
+            .modules()
+            .iter()
+            .filter(|m| !is_test_entry_module(m.module_path()))
+            .cloned()
+            .collect();
+        for module in test_modules {
+            let path = module.module_path().to_vec();
+            let Some((test_file, text)) = test_sources.remove(&path) else {
+                continue;
+            };
+            if !is_test_entry_module(&path)
+                && let Some((src_file, _)) = sources.get(&path)
+            {
+                return Err(CliError::TestsModuleShadowed {
+                    test_file,
+                    src_file: src_file.clone(),
+                });
+            }
+            sources.insert(path, (test_file, text));
+            entries.push(module);
+        }
+        let deps = closure.join(&mut sources, &mut entries);
+        Ok(Some(
+            Self::assemble_over(sources, entries, deps, |sources| {
+                ffi::prepare(sources, catalog)
+            })?
+            .searched_in(TestView::DIR.looked_in()),
+        ))
     }
 
     /// The source set of the test program `view`: its universe as the snapshot holds it, never re-read.
@@ -7309,5 +7511,96 @@ mod fix_tests {
         assert_eq!(fs::read_to_string(&file).unwrap_or_default(), DIAGNOSED);
         assert_eq!(entries(&backups), usize::from(BACKUP_SLOTS));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod native_api_tests {
+    use super::*;
+
+    const INTERFACE: &str = "module Rust.Demo exposing (ping)\n\n\nping : Int -> Int\nping arg0 =\n    Ffi.binding \"demo_ping\" arg0\n";
+    const LIB: &str = "module Lib exposing (pinged, twice, double)\n\nimport Rust.Demo as Demo\n\n\npinged : Int -> Int\npinged n =\n    Demo.ping n\n\n\ntwice : Int -> Int\ntwice n =\n    pinged (pinged n)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n";
+
+    /// A source set of `Lib` over a binding interface, with `main` as `Main`.
+    fn set(main: &str) -> PackageSourceSet {
+        let mut sources = BTreeMap::new();
+        for (module, text) in [("Lib", LIB), ("Main", main)] {
+            sources.insert(
+                vec![module.to_owned()],
+                (PathBuf::from(format!("{module}.ipe")), text.to_owned()),
+            );
+        }
+        let mut set =
+            PackageSourceSet::assemble(sources, Vec::new(), None, project::CompiledDeps::none())
+                .expect("assemble the fixture");
+        let demo = vec!["Rust".to_owned(), "Demo".to_owned()];
+        set.sources.insert(
+            demo.clone(),
+            (PathBuf::from("Rust/Demo.ipe"), INTERFACE.to_owned()),
+        );
+        set.ffi_injected.insert(demo);
+        set
+    }
+
+    fn test_program(used: &str) -> String {
+        format!(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String\nimport Lib\n\n\nmain =\n    Io.println (String.fromInt (Lib.{used} 1))\n"
+        )
+    }
+
+    fn lib_api(set: &PackageSourceSet) -> std::collections::BTreeSet<ApiValue> {
+        native_api(set, &["Lib".to_owned()]).expect("read the exposed API")
+    }
+
+    /// Only the exposed values that reach a binding, through any chain, count.
+    #[test]
+    fn native_api_is_the_exposed_values_reaching_a_binding() {
+        let names: Vec<String> = lib_api(&set(&test_program("double")))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
+    }
+
+    /// An exposed module the first one does not import is still judged.
+    #[test]
+    fn native_api_covers_an_exposed_module_no_other_one_imports() {
+        let mut set = set(&test_program("double"));
+        set.sources.insert(
+            vec!["Alone".to_owned()],
+            (
+                PathBuf::from("Alone.ipe"),
+                "module Alone exposing (one)\n\n\none : Int\none =\n    1\n".to_owned(),
+            ),
+        );
+        let api = native_api(&set, &["Alone".to_owned(), "Lib".to_owned()])
+            .expect("read the exposed API");
+        let names: Vec<String> = api.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
+    }
+
+    /// A test program missing a native value is refused, naming it and the fix.
+    #[test]
+    fn a_test_program_missing_a_native_value_is_refused_by_name() {
+        let harness = set(&test_program("pinged"));
+        let verdict = crate::audit::require_coverage(&lib_api(&harness), &harness);
+        assert!(
+            matches!(
+                &verdict,
+                Err(CliError::PackageAudit(r))
+                    if r.message.contains("`Lib.twice`")
+                        && !r.message.contains("`Lib.pinged`")
+                        && r.message.contains("tests/Main.ipe")
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    /// Reaching a value reaches every native value it calls.
+    #[test]
+    fn a_test_program_reaching_every_native_value_is_accepted() {
+        let harness = set(&test_program("twice"));
+        let verdict = crate::audit::require_coverage(&lib_api(&harness), &harness);
+        assert!(verdict.is_ok(), "{verdict:?}");
     }
 }

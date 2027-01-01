@@ -716,6 +716,26 @@ impl ProjectManifest {
         }
     }
 
+    /// Refuse a dependency a published package cannot carry: only an index
+    /// dependency is the same tree for every reader of the package.
+    ///
+    /// # Errors
+    /// [`CliError::DependencyNotCompiled`] naming the first `depPath` or
+    /// `depGit` dependency.
+    pub fn refuse_unpublishable_dependencies(&self) -> Result<(), CliError> {
+        let unpublishable = self
+            .dependencies
+            .iter()
+            .find(|(_, dep)| !matches!(dep, IpeDep::Index(_)));
+        match unpublishable {
+            None => Ok(()),
+            Some((name, dep)) => Err(CliError::DependencyNotCompiled {
+                name: name.clone(),
+                kind: dep.kind(),
+            }),
+        }
+    }
+
     /// The entry module path the build should compile, derived from `programs`.
     ///
     /// A manifest with no `programs` (or one whose sole/default program does not
@@ -1767,6 +1787,8 @@ pub struct PackageSnapshot {
     lock: crate::lockfile::Lockfile,
     modules: Vec<DiscoveredModule>,
     sources: ModuleSources,
+    /// The kept `tests/` files of the same walk, decoded only by [`Self::test_modules`].
+    test_files: BTreeMap<String, crate::cache::KeptFile>,
     tree: crate::cache::TreeDigest,
     sidecar: crate::ffi::SidecarRustFfi,
 }
@@ -1884,12 +1906,20 @@ impl PackageSnapshot {
             )
         };
         let (tree, kept) = capture.into_parts();
+        let test_files = kept
+            .iter()
+            .filter(|(rel, _)| {
+                strip_src_prefix(rel, &[crate::project_root::TESTS_DIR.to_owned()]).is_some()
+            })
+            .map(|(rel, file)| (rel.clone(), file.clone()))
+            .collect();
         let (modules, sources) = snapshot_modules(&manifest.src_root, &prefix, kept)?;
         Ok(Self {
             manifest,
             lock,
             modules,
             sources,
+            test_files,
             tree,
             sidecar,
         })
@@ -1922,6 +1952,20 @@ impl PackageSnapshot {
     #[must_use]
     pub const fn sources(&self) -> &ModuleSources {
         &self.sources
+    }
+
+    /// The modules under `tests/`, sorted, with their source text, from the same walk.
+    ///
+    /// # Errors
+    /// The refusals [`PackageSnapshot::capture`] gives a source module, applied
+    /// to the `tests/` files.
+    pub fn test_modules(&self) -> Result<(Vec<DiscoveredModule>, ModuleSources), CliError> {
+        let dir = crate::project_root::TESTS_DIR;
+        snapshot_modules(
+            &self.manifest.root.join(dir),
+            &[dir.to_owned()],
+            self.test_files.clone(),
+        )
     }
 
     /// The digest of the walked tree: the one the kept bytes were hashed under.

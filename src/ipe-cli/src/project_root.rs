@@ -39,7 +39,7 @@ pub use tree::{DEFAULT_NAME, ScratchRoot, SourceTree, TreeRefusal};
 /// The directory holding a project's modules.
 pub(crate) const SRC_DIR: &str = "src";
 /// The directory holding a project's test modules.
-const TESTS_DIR: &str = "tests";
+pub(crate) const TESTS_DIR: &str = "tests";
 /// The module a project with no declared program builds.
 const DEFAULT_ENTRY: &str = "Main";
 

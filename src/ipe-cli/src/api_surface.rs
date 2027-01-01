@@ -27,7 +27,9 @@ use crate::package_name::PackageName;
 use crate::project;
 use crate::project_root::{ProjectRoot, RootArg, SourceDir};
 use crate::published_version::PublishedVersion;
-use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot};
+use crate::source_snapshot::{
+    ClosureModules, Limits, SnapshotModule, SourceOrigin, SourceSnapshot,
+};
 
 /// A module path as dot-free segments (`["Lib", "Utils"]`), the key space of a
 /// [`PublicApi`]'s modules.
@@ -674,7 +676,31 @@ pub fn extract_sources(sources: &project::ModuleSources) -> Result<PublicApi, Di
         .map(|(p, (path, _))| project::DiscoveredModule::user(path.clone(), p.clone()))
         .collect();
     let user_modules: BTreeSet<Vec<String>> = sources.keys().cloned().collect();
-    extract_on_compile_stack(sources.clone(), discovered, &user_modules)
+    extract_on_compile_stack(
+        sources.clone(),
+        discovered,
+        &user_modules,
+        project::CompiledDeps::none(),
+    )
+}
+
+/// [`extract_sources`] of a package compiled against its index `closure`, whose
+/// modules are read under their package scopes and never projected.
+///
+/// # Errors
+/// As [`extract_sources`].
+pub(crate) fn extract_compiled(
+    sources: &project::ModuleSources,
+    closure: &ClosureModules,
+) -> Result<PublicApi, DiffError> {
+    let mut prepared = sources.clone();
+    let mut discovered: Vec<project::DiscoveredModule> = sources
+        .iter()
+        .map(|(p, (path, _))| project::DiscoveredModule::user(path.clone(), p.clone()))
+        .collect();
+    let user_modules: BTreeSet<Vec<String>> = sources.keys().cloned().collect();
+    let deps = closure.join(&mut prepared, &mut discovered);
+    extract_on_compile_stack(prepared, discovered, &user_modules, deps)
 }
 
 /// Inject `prepared`'s stdlib closure, then project the public API of
@@ -691,10 +717,12 @@ fn extract_on_compile_stack(
     mut prepared: BTreeMap<Vec<String>, (PathBuf, String)>,
     mut discovered: Vec<project::DiscoveredModule>,
     targets: &BTreeSet<Vec<String>>,
+    deps: project::CompiledDeps,
 ) -> Result<PublicApi, DiffError> {
     crate::threads::run_compile(move || {
         let injected = project::inject_compiled_std_closure(&mut prepared, &mut discovered);
-        let db = ipe_db::IpeDatabase::new();
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(deps.scopes().clone());
         let source_root = crate::create_source_root(&db, &prepared, &injected, &BTreeSet::new());
         extract_from_db(&db, source_root, targets)
     })?
@@ -730,7 +758,7 @@ pub fn extract_stdlib_module(segments: &[String], source: &str) -> Result<Public
     // Project only the target module — its injected dependencies are not part of
     // the surface being documented.
     let target: BTreeSet<Vec<String>> = std::iter::once(segments.to_vec()).collect();
-    extract_on_compile_stack(prepared, discovered, &target)
+    extract_on_compile_stack(prepared, discovered, &target, project::CompiledDeps::none())
 }
 
 /// Project the public API of `user_modules` out of an already-populated database.

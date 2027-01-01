@@ -219,7 +219,9 @@ pub fn run_publish(rest: &[String]) -> Result<(), CliError> {
     //    one consistent index view.
     let audited = crate::audit::run_audit_over(
         snapshot,
-        &crate::audit::AuditOptions::for_publisher(claimed.clone()),
+        &crate::audit::AuditOptions::for_publisher(claimed.clone()).reading_dependencies_from(
+            crate::audit::DependencySource::Project(source_root.to_path_buf()),
+        ),
         blessing.as_ref(),
     )?;
     let entry_version = entry_version_from(draft, &audited);

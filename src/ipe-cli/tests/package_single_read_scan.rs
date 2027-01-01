@@ -9,10 +9,11 @@
 //! non-test items of `src/audit.rs`, `src/audit_native.rs` and
 //! `src/publish.rs`, and the admission functions of
 //! `src/driver/commands_pkg.rs`, and refuses any mention of a working-tree
-//! reader, macro bodies included. No function is exempt. The capture itself is
-//! pinned too: each capture or tree walk may appear only at its one sanctioned
-//! site, once, so a second capture judged beside the first is refused like any
-//! other re-read.
+//! reader or of a filesystem API that could read one, macro bodies included.
+//! Each exempt function is named with the reason it certifies nothing. The
+//! capture itself is pinned too: each capture or tree walk may appear only at
+//! its one sanctioned site, once, so a second capture judged beside the first is
+//! refused like any other re-read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,7 +45,15 @@ const BANNED: &[&str] = &[
     "prepare_ffi",
     "load_catalog",
     "open_cache",
+    "File",
+    "OpenOptions",
+    "read_dir",
+    "read_link",
 ];
+
+/// The only members of an `fs` module a judged function may name; every other
+/// one, and any import of the module, could read the working tree.
+const FS_WRITERS: &[&str] = &["write"];
 
 /// The captures and tree walks of the package, each with the one function it
 /// may appear in and how often there (a definition counts once).
@@ -204,15 +213,26 @@ impl Scan<'_> {
         }
     }
 
-    /// Record a `Type::read` pair when it re-reads the package, and a
-    /// `PackageSnapshot::capture`, when judged.
+    /// Record a `Type::read` or `fs::` reader pair when it re-reads the
+    /// package, and a `PackageSnapshot::capture`, when judged.
     fn pair(&mut self, owner: &str, member: &str) {
-        if member == "read" && BANNED_READS.contains(&owner) && self.judged() {
+        let type_read = member == "read" && BANNED_READS.contains(&owner);
+        let fs_read = owner == "fs" && !FS_WRITERS.contains(&member);
+        if (type_read || fs_read) && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, format!("{owner}::read")));
+            self.reaches.insert((site, format!("{owner}::{member}")));
         }
         if owner == SNAPSHOT && member == "capture" {
             self.capture(format!("{owner}::{member}"));
+        }
+    }
+
+    /// Record an import that names the `fs` module, when judged: an imported
+    /// reader would be called with no `fs::` before it.
+    fn fs_import(&mut self, name: &proc_macro2::Ident) {
+        if name == "fs" && self.judged() {
+            let site = self.site();
+            self.reaches.insert((site, "use fs".to_owned()));
         }
     }
 
@@ -299,7 +319,18 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         visit::visit_path(self, path);
     }
 
+    fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+        self.fs_import(&path.ident);
+        visit::visit_use_path(self, path);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        self.fs_import(&name.ident);
+        visit::visit_use_name(self, name);
+    }
+
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.fs_import(&rename.ident);
         if rename.ident == SNAPSHOT && self.judged() {
             let site = self.site();
             self.reaches
@@ -393,6 +424,11 @@ const ADMISSION: &[&str] = &[
     "admit_against_audit",
 ];
 
+/// Each out-of-line module a whole-file source declares, as the declaring file,
+/// the module, and the module's own file, which is judged whole. Any other
+/// `mod x;` stays refused: its readers would go unscanned.
+const SCANNED_CHILDREN: &[(&str, &str, &str)] = &[("audit.rs", "waivers", "audit/waivers.rs")];
+
 /// The text of `src/<rel>`.
 fn source_of(rel: &str) -> Result<String, String> {
     let path = e2e_support::manifest_dir!().join("src").join(rel);
@@ -416,6 +452,7 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             &["native_tier2", "over_bindings"][..],
             NATIVE_BANNED,
         ),
+        ("audit/waivers.rs", Scope::Whole, &[][..], &[][..]),
         ("publish.rs", Scope::Whole, &["run_publish"][..], &[][..]),
         (
             "driver/commands_pkg.rs",
@@ -424,7 +461,16 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             ADMISSION_BANNED,
         ),
     ] {
-        let found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        let mut found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        for (parent, module, child) in SCANNED_CHILDREN {
+            if *parent == rel {
+                let declared = ("<file>".to_owned(), format!("mod {module}"));
+                assert!(
+                    found.reaches.remove(&declared),
+                    "`{child}` is listed as a child of `{rel}`, which declares no such module"
+                );
+            }
+        }
         refused.extend(
             refusals(&found, required)
                 .into_iter()
@@ -469,6 +515,16 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         "fn regenerate_ffi_bindings() { crate::ffi::project_rust_ffi(root); }\nfn run_audit_over() {}\n",
         "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n",
         "fn run_audit_over() { capture_package(p); }\n",
+        "fn run_audit_over() { std::fs::read(p); }\n",
+        "fn run_audit_over() { std::fs::read_to_string(p); }\n",
+        "fn run_audit_over() { let _ = vec![fs::read(p)]; }\n",
+        "fn run_audit_over() { fs::copy(p, q); }\n",
+        "fn run_audit_over() { std::fs::File::open(p); }\n",
+        "fn run_audit_over() { OpenOptions::new().read(true).open(p); }\n",
+        "fn run_audit_over() { p.read_dir(); }\n",
+        "use std::fs;\nfn run_audit_over() {}\n",
+        "use std::fs::read as slurp;\nfn run_audit_over() { slurp(p); }\n",
+        "use std::{fs as io};\nfn run_audit_over() { io::read(p); }\n",
         "fn run_audit_over() { let _ = vec![PackageSnapshot::capture(root)]; }\n",
         "fn run_audit_over() { Sha256Hex::of_tree_within(root, c); }\n",
         "use crate::project::PackageSnapshot as S;\nfn run_audit_over() { S::capture(root); }\n",
@@ -482,6 +538,11 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
             "refused:\n{source}"
         );
     }
+    let written = "fn run_audit_over() { std::fs::write(&derived, policy); }\n";
+    assert!(
+        refusals(&scan(written, Scope::Whole)?, &["run_audit_over"]).is_empty(),
+        "writing a gate-owned file passes"
+    );
     let sanctioned = "fn run_audit_over() {}\nfn run_publish() { capture_manifest_root(p); }\n\
         fn reprove_tree() { Sha256Hex::of_tree_within(root, c); }\n";
     assert!(

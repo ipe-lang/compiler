@@ -182,14 +182,37 @@ Its checks, in order:
    advisory database. `--advisory-db <dir>` reads another database and
    `--no-advisory-db` skips the check with a warning.
 
-A published library is pure Ipê. One that declares `rustDependencies`,
-`NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
-jail and a library has none. A package with a program that binds native Rust is
-built and exercised inside a jail scoped to its declared capabilities (on Linux,
-macOS, FreeBSD and Windows; any other host refuses rather than pass).
+Native Rust (`rustDependencies`, `NativeFfi` or `FfiRaw`) is built inside a
+jail scoped to the declared capabilities (on Linux, macOS, FreeBSD and Windows;
+any other host refuses rather than pass), from a program the audit emits. A
+package with a program is judged through that program.
 
-For now `audit` and `publish` refuse a package that declares any dependency, so a
-library you publish carries all its code in its own `src/`.
+A library builds no program, so a native-bearing library is judged through its
+own test program. Every exposed value that reaches native code must be used by
+`tests/Main.ipe`, from `main` directly or through a test it runs:
+
+```ipe ipe:skip a library's test program, which imports the library's own module
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String
+import MyLib
+
+
+main =
+    Io.println (String.fromInt (MyLib.nativeCount 1))
+```
+
+The audit refuses a missing `tests/Main.ipe`, and names every exposed value the
+tests do not reach. A package with a program whose exposed values reach native
+code is judged through both. An exposed module with native code cannot be named
+`Main`, the module path the test program takes.
+
+A package may depend on index packages (`dep`). `audit` and `publish` compile it
+against the trees `ipe.lock` pins in `.ipe/packages`, so run `ipe type-check`
+first to fetch them; a missing or changed tree is refused. The index gate trusts
+no submitted lock: it fetches each pin again and refuses one the index does not
+record. A `depPath` or `depGit` dependency cannot be published.
 
 A passing audit is the precondition for a clean publish — if `audit` rejects, the
 index will too, so fix it here first.
@@ -312,7 +335,7 @@ versions. `ipe upgrade` upgrades the `ipe` toolchain, not dependencies.
   the list [above](#audit-before-you-publish): a capability mismatch means your
   `declares` list and `ipe capabilities` disagree; an enforced-semver reject
   means the version does not clear the bump `ipe diff` requires; a supply-chain
-  reject comes from `cargo-deny` or a dependency hash mismatch.
+  reject comes from `cargo-deny`.
 - **The supply-chain check says `cargo-deny` is missing or too old.** Install
   0.19.0 or newer (`cargo install cargo-deny --locked`).
 - **`publish` refuses your source.** The source must be a GitHub repository; set

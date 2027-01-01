@@ -424,7 +424,7 @@ fn walk_from(
 }
 
 /// What a walk keeps of one file whose bytes the caller asked for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeptFile {
     /// The file's bytes, exactly those hashed into the tree digest.
     Bytes(Vec<u8>),
