@@ -1,15 +1,27 @@
 module Main exposing (main)
 
-import Ipe.Io as Io
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
+import Ipe.Io as Io
 
 -- Type-error fixture: `chacha20Decrypt` requires a `Key` in the key position.
 -- Passing a bare `String` where the key belongs must be a compile error.
 
-main =
-    case Crypto.chacha20Decrypt "not-a-key" "ciphertext" of
-        Ok plaintext ->
-            Io.println plaintext
+
+report : Crypto.Ciphertext -> String
+report sealed =
+    case Crypto.chacha20Decrypt "not-a-key" (Crypto.aadFromBytes (Bytes.fromString "ctx")) sealed of
+        Ok _ ->
+            "opened"
 
         Err _ ->
-            Io.println "decrypt-failed"
+            "decrypt-failed"
+
+
+main =
+    case Crypto.ciphertextFromBytes (Bytes.fromString "0123456789012345678901234567") of
+        Just sealed ->
+            Io.println (report sealed)
+
+        Nothing ->
+            Io.println "refused"

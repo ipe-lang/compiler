@@ -505,6 +505,10 @@ shown_leaves! {
     "EmailAddress" => Value;
     "CryptoMac" => Redacted(Reveal);
     "CryptoDigest" => Redacted(Reveal);
+    "CryptoAad" => Redacted(Reveal);
+    "CryptoCiphertext" => Redacted(Reveal);
+    "CryptoPublicKey" => Redacted(Withhold);
+    "CryptoSignature" => Redacted(Reveal);
     "Color" => Value;
     "ColorError" => Value;
     "WcagLevel" => Value;

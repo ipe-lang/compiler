@@ -1,0 +1,100 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+
+-- Known-answer decryption through the Ipê surface. Stored values are
+-- nonce ++ ciphertext ++ tag. Line 1: the NIST CAVP AES-256-GCM vector with
+-- associated data. Line 2: the same value under other associated data.
+-- Line 3: RFC 8439 section 2.8.2. Line 4: 27 bytes are no sealed value.
+
+
+keyOf : String -> Maybe Crypto.Key
+keyOf hex =
+    Maybe.andThen (\bytes -> Crypto.keyFromBytes bytes) (Bytes.fromHex hex)
+
+
+sealedOf : String -> Maybe Crypto.Ciphertext
+sealedOf hex =
+    Maybe.andThen (\bytes -> Crypto.ciphertextFromBytes bytes) (Bytes.fromHex hex)
+
+
+bindingOf : String -> Crypto.Aad
+bindingOf hex =
+    Crypto.aadFromBytes (Maybe.withDefault (Bytes.fromString "bad-hex") (Bytes.fromHex hex))
+
+
+shown : Result Error Bytes -> String
+shown result =
+    case result of
+        Ok plaintext ->
+            Maybe.withDefault (Bytes.toHex plaintext) (Bytes.toString plaintext)
+
+        Err _ ->
+            "refused"
+
+
+aes : String -> String
+aes aadHex =
+    case keyOf "54e352ea1d84bfe64a1011096111fbe7668ad2203d902a01458c3bbd85bfce14" of
+        Just key ->
+            case sealedOf "df7c3bca00396d0c018495d9426e0efc693b7be1f3018db7ddbb7e4dee8257795be6a1164d7e1d2d6cac77a7" of
+                Just sealed ->
+                    shown (Crypto.aesGcmDecrypt key (bindingOf aadHex) sealed)
+
+                Nothing ->
+                    "bad-vector"
+
+        Nothing ->
+            "bad-key"
+
+
+chachaStored : String
+chachaStored =
+    String.concat
+        [ "070000004041424344454647"
+        , "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+        , "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+        , "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+        , "3ff4def08e4b7a9de576d26586cec64b6116"
+        , "1ae10b594f09e26a7e902ecbd0600691"
+        ]
+
+
+chacha : String
+chacha =
+    case keyOf "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" of
+        Just key ->
+            case sealedOf chachaStored of
+                Just sealed ->
+                    shown (Crypto.chacha20Decrypt key (bindingOf "50515253c0c1c2c3c4c5c6c7") sealed)
+
+                Nothing ->
+                    "bad-vector"
+
+        Nothing ->
+            "bad-key"
+
+
+short : String
+short =
+    case sealedOf "000000000000000000000000000000000000000000000000000000" of
+        Just _ ->
+            "accepted"
+
+        Nothing ->
+            "too-short"
+
+
+main =
+    Io.println
+        (String.join "\n"
+            [ aes "7e968d71b50c1f11fd001f3fef49d045"
+            , aes "7e968d71b50c1f11fd001f3fef49d046"
+            , chacha
+            , short
+            ]
+        )

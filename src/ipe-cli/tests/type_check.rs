@@ -198,6 +198,25 @@ fn crypto_verify_slot_roles_are_not_interchangeable() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: `hmacSha1` refuses a `String` in the key role, and its positive
+/// counterpart (`hmacSha1` + `macToBytes` over a `Key`) type-checks, so the
+/// rejection is the type error and not an unknown name.
+#[test]
+fn crypto_hmac_sha1_takes_a_typed_key() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_string_key_to_hmac_sha1_is_type_error.ipe")?;
+    assert!(!ok, "a bare String key for hmacSha1 must NOT type-check");
+    assert!(
+        stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+        "the role-mismatch diagnostic must be shown, got:\n{stderr}"
+    );
+    let (ok, _, stderr) = check_fixture("crypto_mac_to_bytes_ok.ipe")?;
+    assert!(
+        ok,
+        "hmacSha1 over a Key must type-check, got stderr:\n{stderr}"
+    );
+    Ok(())
+}
+
 /// SECURITY: the parsed stored-tag path type-checks. `macFromHex` parses the
 /// stored hex once into a `Mac`, and `verifyHmacSha256` consumes that `Mac`.
 #[test]
@@ -211,6 +230,27 @@ fn crypto_parsed_tag_verify_path_type_checks() -> TestResult {
         stdout.contains("type-checks"),
         "a clean check prints a friendly success message, got:\n{stdout}"
     );
+    Ok(())
+}
+
+/// SECURITY: each AEAD argument has one type, and an encryption is a `Task`.
+/// Every fixture differs from `crypto_typed_key_ok.ipe`, which checks, by one
+/// value in the wrong role.
+#[test]
+fn crypto_aead_wrong_roles_are_type_errors() -> TestResult {
+    for name in [
+        "crypto_bytes_as_ciphertext_is_type_error.ipe",
+        "crypto_bytes_as_aad_is_type_error.ipe",
+        "crypto_string_as_plaintext_is_type_error.ipe",
+        "crypto_encrypt_as_result_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(name)?;
+        assert!(!ok, "{name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{name}: expected a type mismatch, got:\n{stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -285,6 +325,30 @@ fn crypto_digest_and_message_roles_are_not_interchangeable() -> TestResult {
         assert!(
             stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
             "{fixture_name}: the role-mismatch diagnostic must be shown, got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// SECURITY: RSA verification takes a `PublicKey`, `Bytes` and a `Signature`.
+/// Each refused fixture differs from `crypto_verify_rsa_ok.ipe`, which checks,
+/// by one value in the wrong role.
+#[test]
+fn crypto_rsa_verification_roles_are_not_interchangeable() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_verify_rsa_ok.ipe")?;
+    assert!(
+        ok,
+        "the verification path must type-check, got stderr:\n{stderr}"
+    );
+    for name in [
+        "crypto_signature_message_swap_is_type_error.ipe",
+        "crypto_public_key_as_mac_key_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(name)?;
+        assert!(!ok, "{name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{name}: expected a type mismatch, got:\n{stderr}"
         );
     }
     Ok(())

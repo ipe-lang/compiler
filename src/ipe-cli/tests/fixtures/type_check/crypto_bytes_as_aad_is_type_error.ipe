@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: associated data has its own type; `Bytes` in that slot would let
+-- the context and the plaintext trade places.
+
+seal : Crypto.Key -> Bytes -> Bytes -> Task Error Crypto.Ciphertext
+seal key context plaintext =
+    Crypto.chacha20Encrypt key context plaintext
+
+main : Task ()
+main =
+    Io.println "unreachable"

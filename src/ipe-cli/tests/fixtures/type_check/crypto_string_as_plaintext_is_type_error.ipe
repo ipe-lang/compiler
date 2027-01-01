@@ -1,0 +1,15 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: the plaintext is `Bytes`; text is encoded by the caller.
+
+seal : Crypto.Key -> Crypto.Aad -> String -> Task Error Crypto.Ciphertext
+seal key aad plaintext =
+    Crypto.aesGcmEncrypt key aad plaintext
+
+main : Task ()
+main =
+    Io.println "unreachable"

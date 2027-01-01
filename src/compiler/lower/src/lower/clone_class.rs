@@ -194,6 +194,10 @@ pub(super) fn clone_class(env: CloneEnv<'_>, t: &IrType) -> CloneClass {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` wraps a `String` — `Clone` but not `Copy`.
         | IrType::Locale

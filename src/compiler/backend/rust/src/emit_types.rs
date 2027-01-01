@@ -548,6 +548,10 @@ pub fn render_type_at(
         IrType::CryptoKey => "ipe_runtime::crypto_core::Key".to_owned(),
         IrType::CryptoMac => "ipe_runtime::crypto_core::Mac".to_owned(),
         IrType::CryptoDigest => "ipe_runtime::crypto_core::Digest".to_owned(),
+        IrType::CryptoAad => "ipe_runtime::crypto_core::Aad".to_owned(),
+        IrType::CryptoCiphertext => "ipe_runtime::crypto_core::Ciphertext".to_owned(),
+        IrType::CryptoPublicKey => "ipe_runtime::crypto_core::PublicKey".to_owned(),
+        IrType::CryptoSignature => "ipe_runtime::crypto_core::Signature".to_owned(),
         IrType::EmailAddress => "ipe_runtime::email::EmailAddress".to_owned(),
         // `Ipe.Url`'s opaque validated URL — fully-qualified to avoid ambiguity
         // with any user-defined `Url` type.
@@ -1902,6 +1906,10 @@ mod show_pin_agreement {
             IrType::CryptoKey,
             IrType::CryptoMac,
             IrType::CryptoDigest,
+            IrType::CryptoAad,
+            IrType::CryptoCiphertext,
+            IrType::CryptoPublicKey,
+            IrType::CryptoSignature,
             IrType::EmailAddress,
             IrType::Url,
             IrType::UrlRelative,

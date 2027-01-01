@@ -3,9 +3,11 @@
 -- Security notes:
 --
 --   * `constantTimeEqual` runs in constant time.
---   * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
---     random nonce on every call; the nonce is prepended to the ciphertext so
---     decryption can recover it.
+--   * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) draw a fresh
+--     random nonce on every call, so they are `Task`s; no function takes a
+--     nonce.  The nonce travels inside the `Ciphertext`.
+--   * Every encryption binds an `Aad`, the context the value belongs to;
+--     decryption succeeds only under the same `Aad`.
 --   * Key and secret material is never logged.
 --   * Every hash and HMAC is over `Bytes`, never a text encoding: convert a
 --     `String` with `Bytes.fromString`.  A hash returns a `Digest`; read its
@@ -14,7 +16,7 @@
 --     use them only for legacy interop or non-security checksums, never for
 --     passwords, signatures, or MACs.  Prefer `sha256` or `sha512`.
 --   * `Key` and `Mac` separate roles at compile time.  Every key-consuming
---     function — `hmacSha256`, `hmacSha512`, and the AES-GCM and ChaCha20
+--     function — `hmacSha256`, `hmacSha512`, `hmacSha1`, and the AES-GCM and ChaCha20
 --     encrypt and decrypt functions — requires a `Key`; passing a bare `String`
 --     (a message or a password) where a key is expected is a type error.
 --     Build a `Key` with `keyFromString`, `keyFromBytes`, or a password
@@ -28,8 +30,21 @@
 --     time.
 module Ipe.Crypto exposing
     ( sha256, sha512, sha1, md5
-    , rsaSha256Sign, rsaSha256Verify
+    , rsaSha256Sign
+    , PublicKey
+    , publicKeyFromPem
+    , publicKeyFromDer
+    , publicKeyFromCertificate
+    , Signature
+    , signatureFromBytes
+    , verifyRsaSha256
+    , verifyRsaPkcs1Digest
     , constantTimeEqual
+    , Aad
+    , aadFromBytes
+    , Ciphertext
+    , ciphertextFromBytes
+    , ciphertextToBytes
     , aesGcmEncrypt, aesGcmDecrypt
     , chacha20Encrypt, chacha20Decrypt
     , aesKeyFromPassword, chachaKeyFromPassword
@@ -42,9 +57,11 @@ module Ipe.Crypto exposing
     , keyFromString
     , keyFromBytes
     , macToHex
+    , macToBytes
     , macFromHex
     , hmacSha256
     , hmacSha512
+    , hmacSha1
     , verifyHmacSha256
     )
 
@@ -99,7 +116,7 @@ digestToHex = Kernel.kernel "Crypto_digestToHex"
 
 -- ── HMAC ─────────────────────────────────────────────────────────────────────
 --
--- Both functions require a `Key`.  Construct one via `keyFromString` or
+-- Every HMAC function requires a `Key`.  Construct one via `keyFromString` or
 -- `keyFromBytes` at your parse boundary.  Passing a bare `String` where a
 -- `Key` is expected is a compile error, making message-as-key impossible.
 
@@ -110,6 +127,15 @@ hmacSha256 = Kernel.kernel "Crypto_hmacSha256WithKey"
 -- | `hmacSha512 key message` — HMAC-SHA-512.  Returns a typed `Mac`.
 hmacSha512 : Key -> Bytes -> Mac
 hmacSha512 = Kernel.kernel "Crypto_hmacSha512WithKey"
+
+{-| `hmacSha1 key message` — HMAC-SHA-1 (RFC 2104). For HOTP/TOTP
+(RFC 4226/6238) and legacy interop only; prefer `hmacSha256`. HMAC-SHA-1
+stays sound where bare SHA-1 is broken, but it is not for new designs.
+RFC 4226 asks for a key of at least 128 bits (160 recommended). Native
+targets only.
+-}
+hmacSha1 : Key -> Bytes -> Mac
+hmacSha1 = Kernel.kernel "Crypto_hmacSha1"
 
 -- | `verifyHmacSha256 key message mac` — `True` exactly when `mac` is the
 -- HMAC-SHA-256 tag of `message` under `key`.  The tag is recomputed and
@@ -129,12 +155,52 @@ verifyHmacSha256 = Kernel.kernel "Crypto_verifyHmacSha256"
 rsaSha256Sign : String -> String -> Result Error String
 rsaSha256Sign = Kernel.kernel "Crypto_rsaSha256Sign"
 
--- | `rsaSha256Verify publicKey message signature` — `True` exactly when the
--- base64 signature was made for this message by the matching private key. The
--- key is a PEM public key, `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`. A bad
--- key or signature gives `False`.
-rsaSha256Verify : String -> String -> String -> Bool
-rsaSha256Verify = Kernel.kernel "Crypto_rsaSha256Verify"
+-- Verification takes a `PublicKey`, the signed `Bytes` and a `Signature`, so
+-- none of the three can be passed for another. Every `publicKeyFrom*` parser
+-- accepts only an RSA key of 2048 to 4096 bits; anything else is an `Err`.
+
+-- | A public key that verifies signatures. Build one with `publicKeyFromPem`,
+-- `publicKeyFromDer` or `publicKeyFromCertificate`.
+type PublicKey = PublicKey
+
+-- | The raw bytes of a signature. They prove nothing until a verify function
+-- returns `True`.
+type Signature = Signature
+
+-- | A public key from PEM text: `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY`, or
+-- `BEGIN CERTIFICATE` (its subject key, see `publicKeyFromCertificate`). The
+-- text holds exactly one block.
+publicKeyFromPem : String -> Result Error PublicKey
+publicKeyFromPem = Kernel.kernel "Crypto_publicKeyFromPem"
+
+-- | A public key from the DER bytes of a `SubjectPublicKeyInfo`.
+publicKeyFromDer : Bytes -> Result Error PublicKey
+publicKeyFromDer = Kernel.kernel "Crypto_publicKeyFromDer"
+
+-- | The subject public key of a DER X.509 certificate. This reads the key and
+-- decides nothing about the certificate: its signature, issuer, chain, validity
+-- dates, names and revocation are not checked. Use it only for a certificate
+-- you already trust, such as one pinned in your program or fetched over an
+-- authenticated channel.
+publicKeyFromCertificate : Bytes -> Result Error PublicKey
+publicKeyFromCertificate = Kernel.kernel "Crypto_publicKeyFromCertificate"
+
+-- | A signature from its raw bytes. A base64 or hex signature is decoded to
+-- bytes first.
+signatureFromBytes : Bytes -> Signature
+signatureFromBytes = Kernel.kernel "Crypto_signatureFromBytes"
+
+-- | `verifyRsaSha256 key message signature` — `True` exactly when `signature`
+-- is the RSA PKCS#1 v1.5 SHA-256 signature of `message` under the private key
+-- matching `key`.
+verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool
+verifyRsaSha256 = Kernel.kernel "Crypto_verifyRsaSha256"
+
+-- | `verifyRsaPkcs1Digest key digest signature` — `verifyRsaSha256` for a
+-- message you have already hashed. The digest is a `sha256` or `sha512` one;
+-- a `sha1` or `md5` digest is always `False`.
+verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool
+verifyRsaPkcs1Digest = Kernel.kernel "Crypto_verifyRsaPkcs1Digest"
 
 
 -- ── Constant-time comparison ──────────────────────────────────────────────────
@@ -147,28 +213,57 @@ constantTimeEqual = Kernel.kernel "Crypto_constantTimeEqual"
 
 -- ── AEAD symmetric encryption ─────────────────────────────────────────────────
 --
--- Every AEAD entry point requires a typed `Key` in the key role.  A bare
--- `String` (a message, a password, a plaintext) is a compile error where a
--- `Key` is expected, so key/message role confusion is unrepresentable.  A fresh
--- random nonce is generated per call and prepended to the ciphertext.  The key
--- must be exactly 32 raw bytes (`aesKeyFromPassword`/`chachaKeyFromPassword`
--- always derive 32); any other length is refused with an `Err` naming the
--- length.
+-- Each argument has its own type: the `Key`, the `Aad` the value is bound to,
+-- and the plaintext `Bytes` or sealed `Ciphertext`.  A value in the wrong role
+-- is a compile error.  The key must be exactly 32 raw bytes
+-- (`aesKeyFromPassword`/`chachaKeyFromPassword` always derive 32); any other
+-- length is refused with an `Err` naming the length.
+--
+-- Nonces are random, so one key should seal no more than about 2^32 values;
+-- rotate keys before that.
 
--- | `aesGcmEncrypt key plaintext` — AES-256-GCM encrypt with a typed `Key`.
-aesGcmEncrypt : Key -> String -> Result Error String
+-- | The associated data an encryption authenticates without storing: the
+-- context a value belongs to, such as its table, column and row id.
+type Aad = Aad
+
+-- | A sealed value: the nonce, the encrypted bytes and the authentication tag,
+-- at least 28 bytes. Store it with `ciphertextToBytes`.
+type Ciphertext = Ciphertext
+
+-- | The bytes as associated data. Encode the context so that two different
+-- contexts never give the same bytes. The empty bytes bind nothing.
+aadFromBytes : Bytes -> Aad
+aadFromBytes = Kernel.kernel "Crypto_aadFromBytes"
+
+-- | Read a stored sealed value. `Nothing` when the bytes are shorter than a
+-- nonce and a tag (28 bytes). Only decryption tells whether it is authentic.
+ciphertextFromBytes : Bytes -> Maybe Ciphertext
+ciphertextFromBytes = Kernel.kernel "Crypto_ciphertextFromBytes"
+
+-- | The bytes of a sealed value, for storage or transport.
+ciphertextToBytes : Ciphertext -> Bytes
+ciphertextToBytes = Kernel.kernel "Crypto_ciphertextToBytes"
+
+-- | `aesGcmEncrypt key aad plaintext` — AES-256-GCM under a fresh random nonce.
+-- `aad` is authenticated and not stored: pass the same one to decrypt. Fails
+-- when the key is not 32 bytes or the system has no secure random source.
+-- Native targets only.
+aesGcmEncrypt : Key -> Aad -> Bytes -> Task Error Ciphertext
 aesGcmEncrypt = Kernel.kernel "Crypto_aesGcmEncrypt"
 
--- | `aesGcmDecrypt key ciphertext` — AES-256-GCM decrypt with a typed `Key`.
-aesGcmDecrypt : Key -> String -> Result Error String
+-- | `aesGcmDecrypt key aad ciphertext` — open an AES-256-GCM value. A wrong
+-- key, a different `aad` and an altered value all give the same `Err`.
+aesGcmDecrypt : Key -> Aad -> Ciphertext -> Result Error Bytes
 aesGcmDecrypt = Kernel.kernel "Crypto_aesGcmDecrypt"
 
--- | `chacha20Encrypt key plaintext` — ChaCha20-Poly1305 encrypt with a typed `Key`.
-chacha20Encrypt : Key -> String -> Result Error String
+-- | `chacha20Encrypt key aad plaintext` — ChaCha20-Poly1305 under a fresh
+-- random nonce, with the same arguments and failures as `aesGcmEncrypt`.
+chacha20Encrypt : Key -> Aad -> Bytes -> Task Error Ciphertext
 chacha20Encrypt = Kernel.kernel "Crypto_chacha20Encrypt"
 
--- | `chacha20Decrypt key ciphertext` — ChaCha20-Poly1305 decrypt with a typed `Key`.
-chacha20Decrypt : Key -> String -> Result Error String
+-- | `chacha20Decrypt key aad ciphertext` — open a ChaCha20-Poly1305 value, with
+-- the same single failure as `aesGcmDecrypt`.
+chacha20Decrypt : Key -> Aad -> Ciphertext -> Result Error Bytes
 chacha20Decrypt = Kernel.kernel "Crypto_chacha20Decrypt"
 
 
@@ -214,7 +309,7 @@ randomToken = Kernel.kernel "Crypto_randomToken"
 type Key = Key
 
 -- | An opaque message authentication code (HMAC output).  Inspect via
--- `macToHex`; check a tag against a message with `verifyHmacSha256`, which
+-- `macToHex` or `macToBytes`; check a tag against a message with `verifyHmacSha256`, which
 -- recomputes it and compares in constant time.
 type Mac = Mac
 
@@ -234,6 +329,12 @@ keyFromBytes = Kernel.kernel "Key_fromBytes"
 -- | Render a `Mac` as a lowercase hex string for storage or display.
 macToHex : Mac -> String
 macToHex = Kernel.kernel "Mac_toHex"
+
+-- | The raw bytes of a tag (20 for `hmacSha1`, 32 for `hmacSha256`, 64 for
+-- `hmacSha512`), as HOTP truncation reads them. Check a tag with
+-- `verifyHmacSha256`, never with `==` on these bytes.
+macToBytes : Mac -> Bytes
+macToBytes = Kernel.kernel "Mac_toBytes"
 
 -- | Parse a stored hex tag back into a `Mac`: exactly 64 hex digits (an
 -- HMAC-SHA-256 tag) or 128 (HMAC-SHA-512), in upper or lower case.

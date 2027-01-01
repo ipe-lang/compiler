@@ -8874,9 +8874,13 @@ mod tests {
     fn kernel_module_docs_list_their_exported_types() {
         let docs = build_kernel_module_docs().expect("the kernel docs build");
         for (module, name, declaration) in [
+            ("Ipe.Crypto", "Aad", "type Aad"),
+            ("Ipe.Crypto", "Ciphertext", "type Ciphertext"),
             ("Ipe.Crypto", "Digest", "type Digest"),
             ("Ipe.Crypto", "Key", "type Key"),
             ("Ipe.Crypto", "Mac", "type Mac"),
+            ("Ipe.Crypto", "PublicKey", "type PublicKey"),
+            ("Ipe.Crypto", "Signature", "type Signature"),
             ("Ipe.Json.Decode", "Decoder", "type Decoder a"),
             ("Ipe.Json.Encode", "Value", "type Value"),
         ] {

@@ -456,7 +456,7 @@ pub fn jwt_decode_rs256<E: From<String>>(key_pem: String, token: String) -> IpeR
 // be called directly from generated code where the `Err` arm may be
 // discarded — Rust cannot infer `E` in that context. These monomorphic
 // aliases pin `E = IpeError` and are what `naming::kernel_name()` maps the Jwt
-// kernels to, mirroring the `ipe_aes_gcm_encrypt` pattern in `crypto.rs`.
+// kernels to, mirroring the `ipe_aes_gcm_decrypt_key` pattern in `crypto.rs`.
 //
 // SECURITY: only the error message crosses the sink boundary; no key
 // material is included in error text (see the suppressed RSA key detail

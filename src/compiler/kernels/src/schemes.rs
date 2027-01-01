@@ -650,6 +650,27 @@ pub const HTTP_METHOD: TyShape = TyShape::Con(BuiltinTag::HttpMethod, &[]);
 pub const CRYPTO_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoKey, &[]);
 pub const CRYPTO_MAC: TyShape = TyShape::Con(BuiltinTag::CryptoMac, &[]);
 pub const CRYPTO_DIGEST: TyShape = TyShape::Con(BuiltinTag::CryptoDigest, &[]);
+pub const CRYPTO_AAD: TyShape = TyShape::Con(BuiltinTag::CryptoAad, &[]);
+pub const CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::CryptoCiphertext, &[]);
+pub const CRYPTO_PUBLIC_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoPublicKey, &[]);
+pub const CRYPTO_SIGNATURE: TyShape = TyShape::Con(BuiltinTag::CryptoSignature, &[]);
+pub const RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Con(BuiltinTag::Result, &[ERROR, CRYPTO_PUBLIC_KEY]);
+pub const STRING_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&STRING, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&BYTES, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_CRYPTO_SIGNATURE: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE);
+const CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&CRYPTO_SIGNATURE, &BOOL);
+const BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE_TO_BOOL);
+const CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_DIGEST, &CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_PUBLIC_KEY, &BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(
+    &CRYPTO_PUBLIC_KEY,
+    &CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL,
+);
 pub const EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::EmailAddress, &[]);
 pub const CLAIMS: TyShape = TyShape::Con(BuiltinTag::Claims, &[]);
 // The nullary config-tag ADTs, returned by their constructor kernels.
@@ -1322,6 +1343,7 @@ pub const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRY
 pub const BYTES_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&BYTES, &MAYBE_CRYPTO_KEY);
 pub const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
 pub const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
+pub const CRYPTO_MAC_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_MAC, &BYTES);
 pub const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
 pub const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC: TyShape =
     TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC);
@@ -1337,8 +1359,26 @@ pub const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC_TO_BOOL: TyShape =
     TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC_TO_BOOL);
 pub const STRING_TO_STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &STRING_TO_CRYPTO_KEY);
 pub const STRING_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_STRING);
-pub const CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&CRYPTO_KEY, &STRING_TO_RESULT_ERR_STRING);
+// AEAD: `Key -> Aad -> Bytes -> Task Error Ciphertext` and
+// `Key -> Aad -> Ciphertext -> Result Error Bytes`.
+pub const BYTES_TO_CRYPTO_AAD: TyShape = TyShape::Fun(&BYTES, &CRYPTO_AAD);
+pub const MAYBE_CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::Maybe, &[CRYPTO_CIPHERTEXT]);
+pub const BYTES_TO_MAYBE_CRYPTO_CIPHERTEXT: TyShape =
+    TyShape::Fun(&BYTES, &MAYBE_CRYPTO_CIPHERTEXT);
+pub const CRYPTO_CIPHERTEXT_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_CIPHERTEXT, &BYTES);
+pub const TASK_CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::Task, &[CRYPTO_CIPHERTEXT]);
+pub const BYTES_TO_TASK_CRYPTO_CIPHERTEXT: TyShape = TyShape::Fun(&BYTES, &TASK_CRYPTO_CIPHERTEXT);
+pub const AAD_TO_BYTES_TO_TASK_CIPHERTEXT: TyShape =
+    TyShape::Fun(&CRYPTO_AAD, &BYTES_TO_TASK_CRYPTO_CIPHERTEXT);
+pub const CRYPTO_KEY_TO_AAD_TO_BYTES_TO_TASK_CIPHERTEXT: TyShape =
+    TyShape::Fun(&CRYPTO_KEY, &AAD_TO_BYTES_TO_TASK_CIPHERTEXT);
+pub const RESULT_ERR_BYTES: TyShape = TyShape::Con(BuiltinTag::Result, &[ERROR, BYTES]);
+pub const CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_CIPHERTEXT, &RESULT_ERR_BYTES);
+pub const AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_AAD, &CIPHERTEXT_TO_RESULT_ERR_BYTES);
+pub const CRYPTO_KEY_TO_AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_KEY, &AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES);
 // Crypto/Jwt `String -> String -> Result Error String`.
 pub const STRING_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_STRING);

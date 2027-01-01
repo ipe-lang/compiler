@@ -499,6 +499,10 @@ const fn tag_head(tag: BuiltinTag) -> Head<'static> {
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
         | BuiltinTag::CryptoDigest
+        | BuiltinTag::CryptoAad
+        | BuiltinTag::CryptoCiphertext
+        | BuiltinTag::CryptoPublicKey
+        | BuiltinTag::CryptoSignature
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims

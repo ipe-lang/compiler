@@ -4152,6 +4152,10 @@ fn visit_type_nodes(ty: &IrType, visit: &mut impl FnMut(&IrType)) {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -4307,6 +4311,10 @@ const fn ir_type_is_record_shape_leaf(ty: &IrType) -> bool {
             | IrType::CryptoKey
             | IrType::CryptoMac
             | IrType::CryptoDigest
+            | IrType::CryptoAad
+            | IrType::CryptoCiphertext
+            | IrType::CryptoPublicKey
+            | IrType::CryptoSignature
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -4460,6 +4468,10 @@ fn collect_record_shapes(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale`/`Principal`, and the `AuthConfig`/`TokenSource` authed-route
         // descriptors, are opaque handles — no record shape.
@@ -4641,6 +4653,10 @@ fn type_reaches_enum(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is a monomorphic opaque handle — no enum edge.
         | IrType::Locale
@@ -4838,6 +4854,10 @@ fn match_template(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

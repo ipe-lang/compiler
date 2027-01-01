@@ -388,6 +388,14 @@ pub const RSA: PinnedCrate = PinnedCrate {
     default_features: true,
     features: &["sha2"],
 };
+pub const X509_CERT: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "x509-cert",
+        version: "0.2.5",
+    },
+    default_features: false,
+    features: &[],
+};
 // The crates only an on-demand vendored runtime module compiles against: the
 // vendored manifest names each exactly when a `MOD_APPENDS` row declaring a
 // module that uses it is emitted.
@@ -486,6 +494,7 @@ pub const ALL: &[CrateSpec] = &[
     JSONWEBTOKEN,
     URL,
     RSA.spec,
+    X509_CERT.spec,
     REGEX,
     UUID,
     BCRYPT,
@@ -514,6 +523,7 @@ pub const ALL_PINNED: &[PinnedCrate] = &[
     AXUM,
     TOWER_HTTP,
     RSA,
+    X509_CERT,
     SERDE_JSON,
     ARGON2,
     ICU_NORMALIZER,
@@ -537,7 +547,7 @@ mod tests {
             assert!(!spec.name.is_empty(), "empty crate name in ALL");
             assert!(!spec.version.is_empty(), "empty version for {}", spec.name);
         }
-        assert_eq!(ALL.len(), 44, "expected 44 surgery-emitted crate specs");
+        assert_eq!(ALL.len(), 45, "expected 45 surgery-emitted crate specs");
         for pinned in ALL_PINNED {
             assert!(
                 ALL.iter().any(|spec| spec.name == pinned.spec.name),

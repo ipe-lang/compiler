@@ -788,7 +788,12 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoSha1
         | KernelFn::CryptoMd5
         | KernelFn::CryptoRsaSha256Sign
-        | KernelFn::CryptoRsaSha256Verify
+        | KernelFn::CryptoPublicKeyFromPem
+        | KernelFn::CryptoPublicKeyFromDer
+        | KernelFn::CryptoPublicKeyFromCertificate
+        | KernelFn::CryptoSignatureFromBytes
+        | KernelFn::CryptoVerifyRsaSha256
+        | KernelFn::CryptoVerifyRsaPkcs1Digest
         | KernelFn::CryptoConstantTimeEqual
         | KernelFn::CryptoAesGcmEncrypt
         | KernelFn::CryptoAesGcmDecrypt
@@ -1514,11 +1519,16 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoKeyFromString
         | KernelFn::CryptoKeyFromBytes
         | KernelFn::CryptoMacToHex
+        | KernelFn::CryptoMacToBytes
         | KernelFn::CryptoMacFromHex
+        | KernelFn::CryptoAadFromBytes
+        | KernelFn::CryptoCiphertextFromBytes
+        | KernelFn::CryptoCiphertextToBytes
         | KernelFn::CryptoDigestToBytes
         | KernelFn::CryptoDigestToHex
         | KernelFn::CryptoHmacSha256WithKey
         | KernelFn::CryptoHmacSha512WithKey
+        | KernelFn::CryptoHmacSha1
         | KernelFn::CryptoVerifyHmacSha256
         | KernelFn::EmailAddressParse
         | KernelFn::EmailAddressToString

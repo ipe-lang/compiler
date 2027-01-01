@@ -1,0 +1,23 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: a `PublicKey` is not a MAC `Key`. Using a published key as an
+-- HMAC key must be a compile error.
+main : Task ()
+main =
+    case Crypto.publicKeyFromPem "-----BEGIN PUBLIC KEY-----" of
+        Ok key ->
+            let
+                message =
+                    Bytes.fromString "message"
+
+                signature =
+                    Crypto.signatureFromBytes (Bytes.fromString "signature")
+            in
+            Io.println (Crypto.macToHex (Crypto.hmacSha256 key message))
+
+        Err _ ->
+            Io.println "key refused at the boundary"

@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: an encryption draws a fresh nonce, so it is a `Task` and never a
+-- pure value.
+
+seal : Crypto.Key -> Crypto.Aad -> Bytes -> Result Error Crypto.Ciphertext
+seal key aad plaintext =
+    Crypto.aesGcmEncrypt key aad plaintext
+
+main : Task ()
+main =
+    Io.println "unreachable"

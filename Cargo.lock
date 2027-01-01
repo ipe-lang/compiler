@@ -3088,6 +3088,7 @@ dependencies = [
  "web-sys",
  "webpki-roots",
  "wry",
+ "x509-cert",
  "zeroize",
  "zstd",
 ]

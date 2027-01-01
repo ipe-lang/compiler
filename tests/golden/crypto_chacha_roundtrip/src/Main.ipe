@@ -1,27 +1,43 @@
 module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
 import Ipe.Io as Io
-import Ipe.Crypto
+import Ipe.Task as Task
 
--- ChaCha20-Poly1305 round-trip: encrypt then decrypt returns original plaintext.
--- Keys are derived inline (PBKDF2 is deterministic, same inputs → same key).
--- Nonce is random; only "ok" is tested.
+-- ChaCha20-Poly1305 round-trip through the stored form: the sealed value is
+-- written out with `ciphertextToBytes`, read back and opened. The nonce is
+-- random, so only "ok" is printed.
+
+binding : Crypto.Aad
+binding =
+    Crypto.aadFromBytes (Bytes.fromString "users:ssn:1")
+
+
+reread : Crypto.Ciphertext -> String
+reread sealed =
+    case Crypto.ciphertextFromBytes (Crypto.ciphertextToBytes sealed) of
+        Just restored ->
+            opened restored
+
+        Nothing ->
+            "stored-value-refused"
+
+
+opened : Crypto.Ciphertext -> String
+opened sealed =
+    case Crypto.chacha20Decrypt (Crypto.chachaKeyFromPassword "password" "salt") binding sealed of
+        Ok plaintext ->
+            if Bytes.toString plaintext == Just "hello" then
+                "ok"
+
+            else
+                "wrong"
+
+        Err _ ->
+            "decrypt-failed"
+
+
 main =
-    let
-        result =
-            case Crypto.chacha20Encrypt (Crypto.chachaKeyFromPassword "password" "salt") "hello" of
-                Ok ciphertext ->
-                    case Crypto.chacha20Decrypt (Crypto.chachaKeyFromPassword "password" "salt") ciphertext of
-                        Ok plaintext ->
-                            if plaintext == "hello" then
-                                "ok"
-
-                            else
-                                "wrong"
-
-                        Err _ ->
-                            "decrypt-failed"
-
-                Err _ ->
-                    "encrypt-failed"
-    in
-    Io.println result
+    Crypto.chacha20Encrypt (Crypto.chachaKeyFromPassword "password" "salt") binding (Bytes.fromString "hello")
+        |> Task.andThen (\sealed -> Io.println (reread sealed))
