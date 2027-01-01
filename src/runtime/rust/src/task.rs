@@ -60,17 +60,19 @@ fn global_runtime() -> Result<&'static tokio::runtime::Runtime, std::io::Error> 
 /// completion (`Task.parallel` early-cancel drops the losing wrapper future),
 /// so a cancelled FFI call cannot keep producing side effects. `defuse`
 /// disarms after a normal join.
+///
+/// Crate-private: only the task funnel and the TEA loop arm one.
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
-pub struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+pub(crate) struct AbortOnDrop(Option<tokio::task::AbortHandle>);
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 impl AbortOnDrop {
     #[must_use]
-    pub fn new(handle: tokio::task::AbortHandle) -> Self {
+    pub(crate) fn new(handle: tokio::task::AbortHandle) -> Self {
         Self(Some(handle))
     }
 
-    pub fn defuse(mut self) {
+    pub(crate) fn defuse(mut self) {
         self.0 = None;
     }
 }

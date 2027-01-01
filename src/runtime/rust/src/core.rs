@@ -1298,6 +1298,8 @@ pub enum RuntimeTrip {
         /// Why the text reads as no `Int`.
         refusal: IntFieldRefusal,
     },
+    /// `Db.Unsafe.unsafeGetBool` met a field whose text spells no `Bool`.
+    UnreadableBoolField,
 }
 
 /// Why a stored field reads as no `Int`.
@@ -1622,6 +1624,7 @@ impl RuntimeTrip {
             Self::TimeDomain { .. } => "TimeDomain",
             Self::DecimalDomain { .. } => "DecimalDomain",
             Self::UnreadableIntField { .. } => "UnreadableIntField",
+            Self::UnreadableBoolField => "UnreadableBoolField",
         }
     }
 
@@ -1685,6 +1688,9 @@ impl RuntimeTrip {
                     "`Db.Unsafe.unsafeGetInt`: the field is outside the 64-bit Int range"
                 }
             },
+            Self::UnreadableBoolField => {
+                "`Db.Unsafe.unsafeGetBool`: the field does not spell a Bool"
+            }
         }
     }
 
@@ -1730,7 +1736,8 @@ impl RuntimeTrip {
             | Self::NonFiniteToInt { .. }
             | Self::TimeDomain { .. }
             | Self::DecimalDomain { .. }
-            | Self::UnreadableIntField { .. } => {
+            | Self::UnreadableIntField { .. }
+            | Self::UnreadableBoolField => {
                 crate::IpeError::invalid_input(self.message().to_owned())
             }
         }

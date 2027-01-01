@@ -109,7 +109,7 @@ pub(crate) async fn track(
 ) -> axum::response::Response {
     // Gate the console + metrics surface (off / production-auth) before serving.
     let path = req.uri().path().to_string();
-    let method = normalize_method(req.method().as_str());
+    let method = method_label(req.extensions().get());
     if let Some(surface) = super::console::Surface::of_path(&path)
         && let Some(blocked) = super::console::gate_blocked(surface, req.headers())
     {
@@ -165,31 +165,14 @@ pub(crate) async fn track(
     resp
 }
 
-/// Map an HTTP method token to one of a CLOSED set of labels, so the
-/// `ipe_web_requests_total{method=…}` series can never explode in cardinality.
-/// HTTP permits arbitrary extension-method tokens and `req.method()` preserves
-/// the on-wire bytes verbatim, so without this an attacker could mint an
-/// unbounded number of distinct `method` label values against a registry that
-/// never evicts (a memory-DoS). Only the RFC-canonical UPPER-CASE spellings
-/// match; any case-variant (`get`/`Get`) or non-standard token deliberately
-/// buckets to `"other"` — a non-conformant client is not worth a distinct
-/// series, and bounded cardinality outranks label fidelity. Returns a
-/// `&'static str` so the labelling path stays zero-allocation (no `to_uppercase`
-/// — case-folding would allocate per request for zero cardinality benefit, since
-/// every variant already collapses to one arm here).
-fn normalize_method(method: &str) -> &'static str {
-    match method {
-        "GET" => "GET",
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "PATCH" => "PATCH",
-        "HEAD" => "HEAD",
-        "OPTIONS" => "OPTIONS",
-        "TRACE" => "TRACE",
-        "CONNECT" => "CONNECT",
-        _ => "other",
-    }
+/// The method label of the listener's parse `url`, one of a CLOSED set, so
+/// `ipe_web_requests_total{method=…}` can never explode in cardinality.
+///
+/// A request with no listener parse is refused by the router it reaches, and
+/// is labeled `"other"`, never read a second time from the wire.
+fn method_label(url: Option<&crate::server::StrictUrl>) -> &'static str {
+    url.and_then(|url| url.method().routable())
+        .map_or("other", crate::http_method::HttpMethod::as_str)
 }
 
 /// A rendered route label as recorded into the telemetry rings / federation
@@ -340,18 +323,12 @@ mod tests {
         assert!(b.contains("status=\"200\""), "{b}");
     }
 
-    #[test]
-    fn normalize_method_buckets_unknown_and_case_variants() {
-        // Canonical methods pass through verbatim.
-        assert_eq!(super::normalize_method("GET"), "GET");
-        assert_eq!(super::normalize_method("POST"), "POST");
-        assert_eq!(super::normalize_method("CONNECT"), "CONNECT");
-        // Case variants of a known method are non-canonical → bucketed.
-        assert_eq!(super::normalize_method("get"), "other");
-        assert_eq!(super::normalize_method("Get"), "other");
-        // Arbitrary extension-method token / empty → bucketed (cardinality guard).
-        assert_eq!(super::normalize_method("FOOBAR"), "other");
-        assert_eq!(super::normalize_method(""), "other");
+    /// The method label comes from the listener's parse alone: a request
+    /// without one is labeled `other`, whatever its wire method says.
+    #[tokio::test]
+    async fn a_request_without_the_listener_parse_is_labeled_other() {
+        serve_at(crate::web::MountContext::Root, "/unparsed-method-probe").await;
+        assert!(logged("other /unparsed-method-probe"));
     }
 
     // Regression: a panicking handler must become a 500 (not an unwound, dropped

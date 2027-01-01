@@ -1697,7 +1697,7 @@ impl RequestRejection {
 
     /// The fixed refusal answered for this rejection, with the response
     /// security headers.
-    fn refused(self) -> axum::response::Response {
+    pub(crate) fn refused(self) -> axum::response::Response {
         use axum::response::IntoResponse;
         with_security_headers(
             self.status_and_reason().into_response(),
@@ -1920,12 +1920,20 @@ pub enum Spelling {
 pub(crate) struct StrictUrl {
     #[cfg(feature = "web")]
     spelling: Spelling,
+    #[cfg(feature = "web")]
+    method: WireMethod,
     path: crate::encoding::RequestPath,
     query: Arc<HashMap<String, String>>,
     headers: Arc<crate::http_header::RequestHeaders>,
 }
 
 impl StrictUrl {
+    /// The request method as the listener parsed it, the one reading of it.
+    #[cfg(feature = "web")]
+    pub(crate) const fn method(&self) -> WireMethod {
+        self.method
+    }
+
     /// Whether the client sent the canonical spelling of its path.
     #[cfg(feature = "web")]
     pub(crate) const fn spelling(&self) -> Spelling {
@@ -1959,6 +1967,8 @@ impl StrictUrl {
         Some(Self {
             #[cfg(feature = "web")]
             spelling: self.spelling,
+            #[cfg(feature = "web")]
+            method: self.method,
             path: self.path.below(base)?,
             query: Arc::clone(&self.query),
             headers: Arc::clone(&self.headers),
@@ -2439,11 +2449,12 @@ fn existence_probe(request: axum::extract::Request) -> axum::extract::Request {
 /// authority-form `CONNECT` target names no path, so it is answered `404`.
 async fn unroutable_method(
     mut request: axum::extract::Request,
+    method: WireMethod,
     allow: AllowOracle,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
     use axum::response::IntoResponse;
     if request.uri().path().starts_with('/') {
-        if let Err(rejection) = canonicalise(&mut request) {
+        if let Err(rejection) = canonicalise(&mut request, method) {
             return Ok(rejection.refused());
         }
         if let Some(methods) = allow.methods_at(request).await {
@@ -2480,17 +2491,17 @@ where
         let refuse = |rejection: RequestRejection| {
             Either::Left(Either::Left(std::future::ready(Ok(rejection.refused()))))
         };
-        match WireMethod::parse(request.method().as_str()).map(WireMethod::routable) {
-            Err(_) => return refuse(RequestRejection::MethodNotImplemented),
-            Ok(None) => {
-                return Either::Left(Either::Right(Box::pin(unroutable_method(
-                    request,
-                    self.allow.clone(),
-                ))));
-            }
-            Ok(Some(_)) => {}
+        let Ok(method) = WireMethod::parse(request.method().as_str()) else {
+            return refuse(RequestRejection::MethodNotImplemented);
+        };
+        if method.routable().is_none() {
+            return Either::Left(Either::Right(Box::pin(unroutable_method(
+                request,
+                method,
+                self.allow.clone(),
+            ))));
         }
-        match canonicalise(&mut request) {
+        match canonicalise(&mut request, method) {
             Ok(()) => Either::Right(self.inner.call(request)),
             Err(rejection) => refuse(rejection),
         }
@@ -2582,14 +2593,18 @@ fn work_cancelled() -> axum::response::Response {
 }
 
 /// Parse `request`'s URL and headers once, respell its path canonically and
-/// record the parse as its [`StrictUrl`] extension.
+/// record the parse, with its already-parsed `method`, as its [`StrictUrl`]
+/// extension.
 ///
 /// # Errors
 ///
 /// `BadRequest` for a malformed path or query, a path whose canonical
 /// spelling exceeds the URL component ceiling, or headers with no one reading
 /// ([`crate::http_header::RequestHeaders::parse`]).
-fn canonicalise(request: &mut axum::extract::Request) -> Result<(), RequestRejection> {
+fn canonicalise(
+    request: &mut axum::extract::Request,
+    #[cfg_attr(not(feature = "web"), allow(unused_variables))] method: WireMethod,
+) -> Result<(), RequestRejection> {
     let headers = crate::http_header::RequestHeaders::parse(request.headers())
         .map_err(|_| RequestRejection::BadRequest)?;
     let uri = request.uri();
@@ -2608,6 +2623,8 @@ fn canonicalise(request: &mut axum::extract::Request) -> Result<(), RequestRejec
     request.extensions_mut().insert(StrictUrl {
         #[cfg(feature = "web")]
         spelling,
+        #[cfg(feature = "web")]
+        method,
         path,
         query: Arc::new(query),
         headers: Arc::new(headers),
@@ -9380,7 +9397,8 @@ mod tests {
                 .uri(uri)
                 .body(axum::body::Body::empty())
                 .expect("test request builds");
-            assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
+            let get = WireMethod::Routable(HttpMethod::Get);
+            assert!(canonicalise(&mut wire, get).is_ok(), "{uri} parses");
             assert!(
                 matches!(
                     build_request(
@@ -9966,6 +9984,8 @@ mod tests {
             wire.extensions_mut().insert(StrictUrl {
                 #[cfg(feature = "web")]
                 spelling: Spelling::Canonical,
+                #[cfg(feature = "web")]
+                method: WireMethod::Routable(HttpMethod::Get),
                 path: crate::encoding::RequestPath::parse(parsed).expect("the path parses"),
                 query: Arc::new(HashMap::new()),
                 headers: Arc::new(
@@ -10547,7 +10567,8 @@ mod tests {
                 .header(axum::http::header::ORIGIN, "https://evil.example")
                 .body(axum::body::Body::empty())
                 .expect("test request builds");
-            assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
+            let get = WireMethod::Routable(HttpMethod::Get);
+            assert!(canonicalise(&mut wire, get).is_ok(), "{uri} parses");
             let built = build_request(
                 wire,
                 &pattern,
