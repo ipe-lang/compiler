@@ -750,9 +750,16 @@ mod tests {
             ("#![cfg(not(test))]", false),
             ("#![cfg(any(test, unix))]", false),
         ] {
-            let scratch = planted(&sources(), "lsp.rs", &format!("{attribute}\n{call}"));
-            let found = name_breaches(&scratch);
+            let source = format!("{attribute}\n{call}");
+            let found = name_breaches(&planted(&sources(), "planted_scope.rs", &source));
             assert_eq!(found.is_empty(), exempt, "{attribute}: {found:#?}");
+            // A non-fetching reader is held to the rule whatever gates it.
+            let read = name_breaches(&planted(&sources(), "lsp/planted_scope.rs", &source));
+            assert!(
+                read.iter()
+                    .any(|breach| breach.starts_with("lsp/planted_scope.rs")),
+                "{attribute}: {read:#?}"
+            );
         }
     }
 }

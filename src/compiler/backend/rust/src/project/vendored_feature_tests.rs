@@ -1487,8 +1487,9 @@ fn dependency_splice_targets_the_main_table() {
 const RUNTIME_CARGO_TOML: &str = include_str!("../../../../../runtime/rust/Cargo.toml");
 
 /// One augmenter whose promoted surface must enable what the same runtime
-/// feature enables: the runtime feature, the augmenter, and each feature the
-/// vendored build reaches another way, with why.
+/// feature enables: the runtime feature, the augmenter, and each feature or
+/// optional dependency the vendored build reaches another way or never names,
+/// with why.
 type MirroredSurface = (
     &'static str,
     fn(&str) -> DResult<String>,
@@ -1499,11 +1500,18 @@ type MirroredSurface = (
 const MIRRORED: &[MirroredSurface] = &[(
     "webview",
     webview_cargo_toml,
-    &[(
-        "encoding",
-        "the webview augmenter leaves `encoding` to the runtime projection, \
-         which promotes it with the `encoding` / `bundle_route` module append",
-    )],
+    &[
+        (
+            "encoding",
+            "the webview augmenter leaves `encoding` to the runtime projection, \
+             which promotes it with the `encoding` / `bundle_route` module append",
+        ),
+        (
+            "serde_urlencoded",
+            "only the runtime crate's clippy-ban path probe names it, and no \
+             vendored source does (`exempted_dependencies_are_named_by_no_vendored_source`)",
+        ),
+    ],
 )];
 
 /// A manifest's `[features]` table: each feature and the names it lists.
@@ -1648,8 +1656,8 @@ fn vendored_gated_features() -> BTreeSet<String> {
 /// names it), and each feature the augmenter switches on that the runtime
 /// selection does not. The same holds for the optional dependencies the
 /// vendored manifest declares: each one the runtime selection turns on (other
-/// than through an exempt feature) is on in the vendored build, and each one
-/// the augmenter turns on the runtime selection turns on.
+/// than through an exempt feature) is on in the vendored build unless `exempt`
+/// names it, and each one the augmenter turns on the runtime selection turns on.
 fn mirror_drift(
     feature: &str,
     runtime: &str,
@@ -1700,12 +1708,14 @@ fn mirror_drift(
         }
     }
     for (name, _) in exempt {
-        if after.contains(*name) || !runtime_on.contains(*name) {
+        let vendored_on = after.contains(*name) || after_deps.contains(*name);
+        let runtime_has = runtime_on.contains(*name) || runtime_all_deps.contains(*name);
+        if vendored_on || !runtime_has {
             drift.push(format!("{feature}: stale exemption {name:?}"));
         }
     }
     for name in runtime_deps.intersection(&optional) {
-        if !after_deps.contains(name) {
+        if !after_deps.contains(name) && !exempt.iter().any(|(e, _)| e == name) {
             drift.push(format!(
                 "{feature}: the runtime turns on dependency {name:?}, the vendored build leaves it off"
             ));
@@ -1758,6 +1768,68 @@ fn webview_edges_mirror_the_runtime_manifest() {
          feature it stands for; mirror the runtime edges in templates/Cargo.toml \
          and its augmenter:\n{}",
         drift.join("\n")
+    );
+}
+
+/// An exempted optional dependency is one no vendored source names: a vendored
+/// module that starts naming it needs the edge, not the exemption.
+#[test]
+fn exempted_dependencies_are_named_by_no_vendored_source() {
+    let optional = optional_deps(RUNTIME_CARGO_TOML).expect("the runtime manifest parses");
+    let root = runtime_src();
+    let mut sources: Vec<(String, String)> = rust_files(&root)
+        .into_iter()
+        .map(|rel| (rel.to_string_lossy().replace('\\', "/"), rel))
+        .filter(|(rel_s, _)| {
+            !REPLACED.contains(&rel_s.as_str()) && !EXCLUDED.iter().any(|(f, _)| f == rel_s)
+        })
+        .map(|(rel_s, rel)| {
+            let src = std::fs::read_to_string(root.join(rel)).expect("runtime source must read");
+            (rel_s, src)
+        })
+        .collect();
+    sources.push(("RUNTIME_MOD_RS".to_owned(), RUNTIME_MOD_RS.to_owned()));
+    sources.push(("RUNTIME_CONFIG_RS".to_owned(), RUNTIME_CONFIG_RS.to_owned()));
+    sources.extend(mod_rs_appends());
+    for (feature, _, exempt) in MIRRORED {
+        for (name, _) in exempt.iter().filter(|(name, _)| optional.contains(*name)) {
+            let ident = name.replace('-', "_");
+            let naming: Vec<&str> = sources
+                .iter()
+                .filter(|(_, src)| src.contains(&ident))
+                .map(|(rel, _)| rel.as_str())
+                .collect();
+            assert!(
+                naming.is_empty(),
+                "{feature}: exempt dependency {name:?} is named by {naming:?}"
+            );
+        }
+    }
+}
+
+/// An exempt dependency is left off without drift; an exemption the vendored
+/// build turns on, or the runtime never does, is drift.
+#[test]
+fn a_stale_dependency_exemption_is_refused() {
+    const RUNTIME: &str = "[features]\na = [\"dep:x\"]\n";
+    const BASE: &str = "[features]\ndefault = []\na = []\n";
+    const DEPS: &str = "[dependencies]\nx = { version = \"1\", optional = true }\n\
+                        y = { version = \"1\", optional = true }\n";
+    let gated: BTreeSet<String> = ["a"].map(str::to_owned).into();
+    let check = |edges: &str, exempt: &[(&str, &str)]| {
+        let vendored = format!("[features]\ndefault = [\"a\"]\na = [{edges}]\n{DEPS}");
+        mirror_drift("a", RUNTIME, BASE, &vendored, exempt, &gated).expect("fixtures parse")
+    };
+    assert_eq!(check("", &[("x", "")]), Vec::<String>::new());
+    assert_eq!(
+        check("\"dep:x\"", &[("x", "")]),
+        ["a: stale exemption \"x\""],
+        "the vendored build turns it on"
+    );
+    assert_eq!(
+        check("\"dep:x\"", &[("y", "")]),
+        ["a: stale exemption \"y\""],
+        "the runtime never turns it on"
     );
 }
 
