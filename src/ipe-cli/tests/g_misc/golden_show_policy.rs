@@ -67,8 +67,11 @@ fn every_shown_leaf_renders_through_its_row() {
         !stderr.contains(DSN_PASSWORD),
         "the DSN password reached stderr:\n{stderr}"
     );
+    assert!(
+        stderr.lines().any(|l| l == "task: <Ipe.Task.Task>"),
+        "`Debug.log` renders the Task through its row:\n{stderr}"
+    );
     for line in [
-        "task: <Ipe.Task.Task>",
         "bytes: <5 bytes>",
         "holds bytes: HoldsBytes <5 bytes>",
         "regex: <redacted>",
