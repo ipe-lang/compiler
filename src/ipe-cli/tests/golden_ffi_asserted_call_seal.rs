@@ -7,8 +7,8 @@
 //! the `ipe_asserted` shim region (exact carriers, `catch_unwind`, no
 //! coercion), and the app compiles against it. The refusal tests prove the
 //! fail-closed edges: an inspected target whose carrier has no exact Ipê
-//! match is refused naming the real carrier, and a misplaced use is refused
-//! with IPE-N0038. The `IPE_E2E=1` gate then proves THE SEAL end to end: the
+//! match is refused naming the real carrier, a target the inspection does not
+//! report is refused, and a misplaced use is refused with IPE-N0038. The `IPE_E2E=1` gate then proves THE SEAL end to end: the
 //! emitted crate builds against a real foreign crate and RUNS — a valid
 //! asserted call round-trips values, and a panicking foreign call comes back
 //! as a typed `Err`, never an escaping unwind.
@@ -25,15 +25,13 @@ use ipe::RootFixture;
 use ipe::project_root::SourceTree;
 use ipe_ffi::driver::{FfiCache, install_from_inspection};
 
-/// Seed the project's FFI cache with an inspection for a crate `tm` whose
-/// surface exercises both checker arms: `shift` is inspected with exact `i64`
-/// carriers (compile-time check passes), `clamped` is inspected with `u32`
-/// carriers (the exact-carrier refusal), and `hidden_double` / `boom` are NOT
-/// in the inspection (the over-drop case the escape hatch exists for — rustc
-/// is the checker of record).
+/// Seed the project's FFI cache with an inspection for a crate `tm`: `shift`,
+/// `hidden_double` and `boom` are inspected with exact `i64` carriers, and
+/// `clamped` with `u32` carriers (the exact-carrier refusal).
 fn seed_ffi_cache(project_root: &Path) -> bool {
     let cache = FfiCache::at_project_root(project_root);
     let doc = serde_json::json!({
+        "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         "pkg": "tm",
         "name": "tm",
         "version": "0.1.0",
@@ -49,6 +47,18 @@ fn seed_ffi_cache(project_root: &Path) -> bool {
                 "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "u32"}],
                 "results": [{"name": "", "type": "Int", "rustType": "u32"}],
                 "effect": "pure"
+            },
+            {
+                "name": "hidden_double",
+                "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "i64"}],
+                "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                "effect": "pure"
+            },
+            {
+                "name": "boom",
+                "params": [{"name": "n", "type": "Int", "ipeType": "Int", "rustType": "i64"}],
+                "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                "effect": "pure"
             }
         ],
         "constants": [
@@ -63,9 +73,8 @@ fn seed_ffi_cache(project_root: &Path) -> bool {
     install_from_inspection(&cache, &doc.to_string()).is_ok()
 }
 
-/// The fixture program: three asserted definitions — one against an inspected
-/// symbol, two against uninspected ones — threaded so the printed output
-/// proves the round-trip AND the panic→`Err` fold.
+/// The fixture program: three asserted definitions, threaded so the printed
+/// output proves the round-trip AND the panic→`Err` fold.
 const MAIN_IPE: &str = "module Main exposing (main)\n\
     import Ipe.Io as Io\n\
     import Ipe.String as String\n\
@@ -236,6 +245,37 @@ fn a_clamp_requiring_assertion_is_refused() {
     );
 }
 
+/// A target the inspection does not report is refused: nothing else can
+/// guarantee the emitted crate builds.
+#[test]
+fn an_uninspected_target_is_refused() {
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let main = "module Main exposing (main)\n\
+            import Ipe.Io as Io\n\
+        import Rust.Ffi\n\n\
+        ghost : Int -> Result Error Int\n\
+        ghost =\n\
+        \x20   Rust.Ffi.call \"tm::not_inspected\"\n\n\
+        main =\n\
+        \x20   case ghost 1 of\n\
+        \x20       Ok _ -> Io.println \"ok\"\n\
+        \x20       Err _ -> Io.println \"err\"\n";
+    let fixture = ffi_fixture(main);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ffi_asserted_uninspected_out");
+    e2e_support::scratch::fresh(&out);
+    let err = ipe::build_fixture(&fixture, &out, &runtime)
+        .expect_err("an uninspected target must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("IPE-F4414") && msg.contains("Main.ipe:7:"),
+        "the refusal must point at the refused definition's call: {msg}"
+    );
+    assert!(
+        msg.contains("not among the crate's inspected"),
+        "the refusal must say the target is uninspected: {msg}"
+    );
+}
+
 /// A `Rust.Ffi.call` buried inside a larger expression is refused with the
 /// teachable IPE-N0038 — never silently ignored, never a confusing miss.
 #[test]
@@ -327,9 +367,8 @@ fn analysis_entrypoints_accept_an_asserted_program() {
 
 /// SEAL proof under `IPE_E2E=1`: the emitted crate builds against a REAL
 /// foreign crate and runs. `shift`/`hidden_double` round-trip values through
-/// actual foreign code (`hidden_double` was never inspected — the rustc
-/// checker of record accepted the assertion), and `boom` panics inside the
-/// crate — surfacing as a typed `Err`, proven by the printed branch.
+/// actual foreign code, and `boom` panics inside the crate — surfacing as a
+/// typed `Err`, proven by the printed branch.
 #[test]
 fn asserted_call_emitted_crate_builds_and_runs() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
@@ -344,9 +383,7 @@ fn asserted_call_emitted_crate_builds_and_runs() {
         panic!("asserted-call fixture must build, got: {err}")
     }
 
-    // The real foreign crate: `hidden_double` and `boom` exist here but were
-    // never inspected — exactly the over-dropped-symbol case the escape hatch
-    // is for.
+    // The real foreign crate, matching the seeded inspection.
     let tmp = scratch("ipec_ffi_asserted_call_e2e");
     let tm_dir = tmp.join("tm");
     fs::create_dir_all(tm_dir.join("src")).expect("mkdir tm");
@@ -554,6 +591,7 @@ fn const_read_emitted_crate_builds_and_runs() {
 /// crate's own opaque `Client` (the same nominal in every seeded crate).
 fn client_crate_doc(crate_name: &str) -> serde_json::Value {
     serde_json::json!({
+        "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         "pkg": crate_name,
         "name": crate_name,
         "version": "0.1.0",
@@ -711,12 +749,13 @@ fn same_named_opaques_emitted_crate_builds_and_runs() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A `define` nominal used as an asserted carrier is imported from its home
-/// crate's module.
+/// A `define` nominal is a type of the app itself, so no inspected foreign
+/// function takes it: asserting one over an uninspected target is refused.
 #[test]
-fn a_define_nominal_asserted_carrier_is_accepted() {
+fn a_define_nominal_over_an_uninspected_target_is_refused() {
     let runtime = e2e_support::require_runtime().into_path_buf();
     let doc = serde_json::json!({
+        "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         "pkg": "td", "name": "td", "version": "0.1.0",
         "functions": [{
             "name": "blob_new", "effect": "pure", "isStructCtor": true,
@@ -745,11 +784,12 @@ fn a_define_nominal_asserted_carrier_is_accepted() {
     );
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ffi_asserted_define_out");
     e2e_support::scratch::fresh(&out);
-    let built = ipe::build_fixture(&fixture, &out, &runtime);
+    let err = ipe::build_fixture(&fixture, &out, &runtime)
+        .expect_err("an uninspected target must be refused");
+    let msg = err.to_string();
     assert!(
-        built.is_ok(),
-        "a define-nominal asserted carrier must build: {:?}",
-        built.err().map(|e| e.to_string())
+        msg.contains("IPE-F4414") && msg.contains("not among the crate's inspected"),
+        "the refusal must say the target is uninspected: {msg}"
     );
 }
 
@@ -791,9 +831,9 @@ fn a_local_alias_carrier_is_refused() {
 }
 
 /// Two definitions in two modules asserting different signatures for one
-/// path are refused at the second definition, naming the first one's file.
+/// path: the one the inspection contradicts is refused at its own site.
 #[test]
-fn a_conflict_across_modules_names_both_definitions() {
+fn a_mismatched_second_definition_is_refused_at_its_own_site() {
     let runtime = e2e_support::require_runtime().into_path_buf();
     let main = "module Main exposing (main)\n\
         import Ipe.Io as Io\n\
@@ -822,8 +862,8 @@ fn a_conflict_across_modules_names_both_definitions() {
         "the refusal must point at the second definition's call: {msg}"
     );
     assert!(
-        msg.contains("Main.ipe:8 "),
-        "the refusal must name the first definition's file and line: {msg}"
+        msg.contains("exact-carrier"),
+        "the refusal must name the carrier rule: {msg}"
     );
     assert!(
         !msg.contains("Rust.Ffi.ipe"),

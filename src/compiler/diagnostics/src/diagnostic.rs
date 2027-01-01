@@ -935,12 +935,15 @@ pub enum NameError {
         name: Box<str>,
         replacement: Box<str>,
     },
-    /// An asserted foreign call (`Rust.Ffi.call`) is malformed at its use
-    /// site: applied to a non-literal path, referenced without application,
+    /// An asserted foreign call (`callee` names the spelling written) is
+    /// malformed at its use site: applied to a non-literal path, referenced without application,
     /// carrying an invalid Rust path, or placed anywhere other than the whole
     /// body of an annotated top-level definition. `cause` names the specific
     /// rule broken. [IPE-N0038]
-    AssertedCallMalformed { cause: AssertedCallRefusal },
+    AssertedCallMalformed {
+        callee: AssertedCallee,
+        cause: AssertedCallRefusal,
+    },
     /// A `CustomElement down up` boundary type parameter is not a plain, closed,
     /// concrete value type — the SEAL. Every value crossing the Ipê↔JS seam is
     /// encoded down / decoded up as canonical JSON, so a boundary parameter must
@@ -1314,6 +1317,28 @@ pub enum AssertedCallee {
     RustConst,
 }
 
+impl AssertedCallee {
+    /// The name the call site writes.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Call => "Rust.Ffi.call",
+            Self::RustFn => "Rust.fn",
+            Self::RustConst => "Rust.const",
+        }
+    }
+
+    /// The accepted body of a definition using this spelling.
+    #[must_use]
+    pub const fn accepted_shape(self) -> &'static str {
+        match self {
+            Self::Call => "Rust.Ffi.call \"<crate>::<function>\"",
+            Self::RustFn => "Rust.fn \"<crate>\" \"<function>\"",
+            Self::RustConst => "Rust.const \"<crate>\" \"<constant>\"",
+        }
+    }
+}
+
 /// Why an IPE-N0038 asserted call is refused.
 ///
 /// Carried by [`NameError::AssertedCallMalformed`] and rendered in one place,
@@ -1326,12 +1351,12 @@ pub enum AssertedCallRefusal {
     NoAnnotation,
     /// The call is only part of the definition's body.
     NotWholeBody,
-    /// `Rust.Ffi.call` is referenced without being applied.
+    /// The spelling is referenced without being applied.
     BareReference,
     /// `Rust.Ffi.call` is applied to no arguments at all.
     NoArguments,
     /// The call does not take the literal arguments its spelling names a path with.
-    PathArity(AssertedCallee),
+    PathArity,
     /// A path argument is not a string literal.
     NonLiteralArgument,
     /// The path the literals spell breaks a path rule.

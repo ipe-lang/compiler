@@ -333,7 +333,10 @@ pub fn scan_module(
             let malformed = |span: ipe_diagnostics::Span, cause: AssertedCallRefusal| {
                 ipe_diagnostics::Diagnostic::Name {
                     span,
-                    msg: ipe_diagnostics::NameError::AssertedCallMalformed { cause },
+                    msg: ipe_diagnostics::NameError::AssertedCallMalformed {
+                        callee: which,
+                        cause,
+                    },
                 }
             };
             if !v.patterns.is_empty() {
@@ -354,10 +357,11 @@ pub fn scan_module(
         }
         // Not the accepted whole-body shape: any asserted-call spelling
         // anywhere inside this body is misplaced.
-        if let Some(span) = find_asserted_use(&v.body, interner) {
+        if let Some((span, callee)) = find_asserted_use(&v.body, interner) {
             return Err(ipe_diagnostics::Diagnostic::Name {
                 span,
                 msg: ipe_diagnostics::NameError::AssertedCallMalformed {
+                    callee,
                     cause: AssertedCallRefusal::NotWholeBody,
                 },
             });
@@ -390,11 +394,6 @@ pub fn classify_asserted_callee(
     }
 }
 
-/// Whether `callee` names either asserted-call surface.
-fn is_asserted_callee(callee: &ipe_syntax::Expr, interner: &ipe_intern::Interner) -> bool {
-    classify_asserted_callee(callee, interner).is_some()
-}
-
 /// How many leading string-literal arguments a spelling consumes as its path:
 /// one for `Rust.Ffi.call`, two for `Rust.fn`.
 #[must_use]
@@ -423,7 +422,7 @@ pub fn read_asserted_path(
         ipe_syntax::Expr_::Str(raw) => Ok(raw.clone()),
         _ => Err((e.span, AssertedCallRefusal::NonLiteralArgument)),
     };
-    let wrong_arity = || (callee_span, AssertedCallRefusal::PathArity(which));
+    let wrong_arity = || (callee_span, AssertedCallRefusal::PathArity);
     let (path, path_span) = match which {
         AssertedCallee::Call => {
             let [path_expr] = args else {
@@ -447,14 +446,15 @@ pub fn read_asserted_path(
     path.map_err(|defect| (path_span, AssertedCallRefusal::Path(defect)))
 }
 
-/// The span of the first `Rust.Ffi.call` reference anywhere in `expr`, if any.
+/// The span and spelling of the first asserted-call reference anywhere in
+/// `expr`, if any.
 fn find_asserted_use(
     expr: &ipe_syntax::Expr,
     interner: &ipe_intern::Interner,
-) -> Option<ipe_diagnostics::Span> {
+) -> Option<(ipe_diagnostics::Span, AssertedCallee)> {
     use ipe_syntax::Expr_;
-    if is_asserted_callee(expr, interner) {
-        return Some(expr.span);
+    if let Some(which) = classify_asserted_callee(expr, interner) {
+        return Some((expr.span, which));
     }
     match &expr.value {
         Expr_::Call(callee, args) => find_asserted_use(callee, interner)
@@ -520,14 +520,14 @@ mod tests {
     };
 
     /// The typed cause of the asserted-call refusal of `src`'s scan.
-    fn refused_cause(src: &str) -> Option<AssertedCallRefusal> {
+    fn refused_cause(src: &str) -> Option<(AssertedCallee, AssertedCallRefusal)> {
         let mut interner = ipe_intern::Interner::new();
         let module = ipe_parse::parse_module(src, &mut interner).ok()?;
         match super::scan_module(&module, &interner) {
             Err(ipe_diagnostics::Diagnostic::Name {
-                msg: ipe_diagnostics::NameError::AssertedCallMalformed { cause },
+                msg: ipe_diagnostics::NameError::AssertedCallMalformed { callee, cause },
                 ..
-            }) => Some(cause),
+            }) => Some((callee, cause)),
             _ => None,
         }
     }
@@ -536,35 +536,55 @@ mod tests {
     #[test]
     fn each_refused_shape_names_its_cause() {
         let module = |body: &str| format!("module Main exposing (main)\n\n{body}");
-        for (body, cause) in [
+        for (body, callee, cause) in [
             (
                 "main : Int -> Int\nmain n =\n    Rust.Ffi.call \"tm::shift\"\n",
+                AssertedCallee::Call,
                 AssertedCallRefusal::TakesParameters,
             ),
             (
                 "main =\n    Rust.Ffi.call \"tm::shift\"\n",
+                AssertedCallee::Call,
                 AssertedCallRefusal::NoAnnotation,
             ),
             (
                 "main : Int\nmain =\n    Rust.Ffi.call \"tm::shift\" 1\n",
-                AssertedCallRefusal::PathArity(AssertedCallee::Call),
+                AssertedCallee::Call,
+                AssertedCallRefusal::PathArity,
             ),
             (
                 "main : Int\nmain =\n    Rust.fn \"tm\"\n",
-                AssertedCallRefusal::PathArity(AssertedCallee::RustFn),
+                AssertedCallee::RustFn,
+                AssertedCallRefusal::PathArity,
+            ),
+            (
+                "main : Int\nmain =\n    Rust.const \"tm\"\n",
+                AssertedCallee::RustConst,
+                AssertedCallRefusal::PathArity,
+            ),
+            (
+                "main : Int\nmain =\n    show (Rust.const \"tm\" \"LIMIT\")\n",
+                AssertedCallee::RustConst,
+                AssertedCallRefusal::NotWholeBody,
             ),
             (
                 "main : Int\nmain =\n    Rust.Ffi.call path\n",
+                AssertedCallee::Call,
                 AssertedCallRefusal::NonLiteralArgument,
             ),
             (
                 "main : Int\nmain =\n    Rust.Ffi.call \"shift\"\n",
+                AssertedCallee::Call,
                 AssertedCallRefusal::Path(AssertedPathDefect::NoCrateSeparator {
                     raw: "shift".to_owned(),
                 }),
             ),
         ] {
-            assert_eq!(refused_cause(&module(body)), Some(cause), "{body}");
+            assert_eq!(
+                refused_cause(&module(body)),
+                Some((callee, cause)),
+                "{body}"
+            );
         }
     }
 

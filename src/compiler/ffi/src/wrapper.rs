@@ -20,60 +20,63 @@ use std::collections::BTreeSet;
 
 use ipe_kernels::Capability;
 
-use crate::diag::{Diagnostic, SourceDefect};
+use crate::diag::{Diagnostic, SourceDefect, WireDefect};
 use crate::naming::RustIdent;
+use crate::pkginfo::WrapperCratePath;
 
-/// A validated, package-jailed relative path to a local wrapper Cargo crate.
+/// The wrapper-crate path a `[rust.wrapper]` table declares.
 ///
-/// The ONLY form that can name a wrapper crate: a non-empty relative path with
-/// no leading `/`, no `..` component, and every character inside the safe set
-/// `[A-Za-z0-9._/-]`. A value of this type is, by existence, confined to the
-/// package tree, so no path an author writes can reach a crate outside the
-/// project or splice a metacharacter into an argv / a `path = "…"` TOML value.
+/// The acceptance rule for wrapper crate paths is [`WrapperCratePath`]'s
+/// (non-empty, no control character, no `..` segment on either separator), the
+/// same rule an installed crate is loaded back under. A declaration adds one
+/// requirement: the path is relative to the package root (no leading `/` or
+/// `\`, no drive prefix). [`WrapperCratePath::jail`] then proves the directory
+/// sits inside the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WrapperPath(String);
+pub struct WrapperPath(WrapperCratePath);
 
 impl WrapperPath {
     /// Validate and wrap a wrapper-crate path relative to the package root.
     ///
     /// # Errors
     ///
-    /// `IPE-F4411` when the path is empty, absolute, escapes the package via a
-    /// `..` component, or carries a character outside `[A-Za-z0-9._/-]`.
+    /// `IPE-F4411` when the path is empty, not package-relative, carries a
+    /// `..` segment, or carries a control character.
     pub fn parse(s: &str) -> Result<Self, Diagnostic> {
         let reject = |defect: SourceDefect| Diagnostic::SourceRejected {
             source: s.to_owned(),
             defect,
         };
-        if s.is_empty() || s.starts_with('/') {
-            return Err(reject(SourceDefect::WrapperPathEscapes {
-                got: s.to_owned(),
-            }));
+        let escapes = || reject(SourceDefect::WrapperPathEscapes { got: s.to_owned() });
+        if s.is_empty() || is_rooted(s) {
+            return Err(escapes());
         }
-        let charset_ok = s
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
-        if !charset_ok {
-            return Err(reject(SourceDefect::WrapperPathCharsetIllegal {
+        match WrapperCratePath::parse(s) {
+            Ok(path) => Ok(Self(path)),
+            Err(WireDefect::WrapperPathTraversal { .. }) => Err(escapes()),
+            Err(_) => Err(reject(SourceDefect::WrapperPathControlChar {
                 got: s.to_owned(),
-            }));
+            })),
         }
-        // A `..` SEGMENT escapes the package; a dot inside a name (`a..b`,
-        // `my.crate`) is a plain filename character and stays. Splitting on `/`
-        // isolates the escape to a whole segment.
-        if s.split('/').any(|seg| seg == "..") {
-            return Err(reject(SourceDefect::WrapperPathEscapes {
-                got: s.to_owned(),
-            }));
-        }
-        Ok(Self(s.to_owned()))
     }
 
     /// The validated relative path.
     #[must_use]
     pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The path under the shared rule, ready to jail under the project root.
+    #[must_use]
+    pub const fn crate_path(&self) -> &WrapperCratePath {
         &self.0
     }
+}
+
+/// Whether `s` starts with a path separator or a drive prefix, on any platform.
+fn is_rooted(s: &str) -> bool {
+    s.starts_with(['/', '\\'])
+        || matches!(s.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 /// A fully-validated `[rust.wrapper]` declaration.
@@ -220,20 +223,35 @@ mod tests {
     }
 
     #[test]
-    fn an_absolute_path_is_refused_at_decode() {
-        let r = WrapperPath::parse("/etc/passwd");
-        assert!(matches!(
-            r,
-            Err(Diagnostic::SourceRejected {
-                defect: SourceDefect::WrapperPathEscapes { .. },
-                ..
-            })
-        ));
+    fn a_rooted_path_is_refused_at_decode() {
+        for rooted in [
+            "",
+            "/etc/passwd",
+            "\\server\\share",
+            "\\\\?\\C:\\w",
+            "C:\\w",
+            "c:w",
+        ] {
+            let r = WrapperPath::parse(rooted);
+            assert!(
+                matches!(
+                    r,
+                    Err(Diagnostic::SourceRejected {
+                        defect: SourceDefect::WrapperPathEscapes { .. },
+                        ..
+                    })
+                ),
+                "{rooted:?} must be refused"
+            );
+        }
     }
 
+    /// A `..` segment is refused where a path is declared and where it is
+    /// loaded back.
     #[test]
-    fn a_dotdot_escape_is_refused_at_decode() {
-        for escape in ["../evil", "wrappers/../../etc", ".."] {
+    fn a_dotdot_escape_is_refused_at_both_boundaries() {
+        for escape in ["../evil", "wrappers/../../etc", "..", "w\\..\\x"] {
+            assert!(WrapperCratePath::parse(escape).is_err(), "{escape:?}");
             let r = WrapperPath::parse(escape);
             assert!(
                 matches!(
@@ -249,27 +267,42 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_inside_a_filename_is_not_an_escape() {
-        // A `.` that is part of a segment name (never a whole `..` segment) is a
-        // legal filename character.
-        let ok = WrapperPath::parse("my.wrapper/sub.dir").expect("parses");
-        assert_eq!(ok.as_str(), "my.wrapper/sub.dir");
-    }
-
-    #[test]
-    fn a_metacharacter_in_the_path_is_refused() {
-        for bad in ["a b", "a;rm -rf", "a$(x)", "a\"b", "a\nb"] {
+    fn a_control_character_is_refused_at_both_boundaries() {
+        for bad in ["a\nb", "a\0b", "a\u{85}b"] {
+            assert!(WrapperCratePath::parse(bad).is_err(), "{bad:?}");
             let r = WrapperPath::parse(bad);
             assert!(
                 matches!(
                     r,
                     Err(Diagnostic::SourceRejected {
-                        defect: SourceDefect::WrapperPathCharsetIllegal { .. },
+                        defect: SourceDefect::WrapperPathControlChar { .. },
                         ..
                     })
                 ),
                 "{bad:?} must be refused"
             );
+        }
+    }
+
+    /// A relative path the loader accepts is accepted where it is declared,
+    /// unchanged.
+    #[test]
+    fn a_relative_path_the_loader_accepts_is_accepted_at_declaration() {
+        for ok in [
+            "wrappers/engine",
+            "./vendor/w",
+            "my.wrapper/sub.dir",
+            "..a/b..",
+            "caf\u{e9}/w",
+            "c++/w",
+            "pkg@1/w",
+            "w (copy)",
+            "a\"b",
+            "a;$(x)",
+        ] {
+            assert!(WrapperCratePath::parse(ok).is_ok(), "{ok:?}");
+            let parsed = WrapperPath::parse(ok).ok();
+            assert_eq!(parsed.as_ref().map(WrapperPath::as_str), Some(ok), "{ok:?}");
         }
     }
 

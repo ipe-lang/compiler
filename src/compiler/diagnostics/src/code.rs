@@ -426,8 +426,8 @@ code! {
     IPE_N0035 = "IPE-N0035", "Cmd / Sub imported from a different shape than the app's", "IPE-N0035";
     /// a removed surface binding is used; `ipe fix` can migrate the call site
     IPE_N0036 = "IPE-N0036", "a removed standard-library surface is still being called", "IPE-N0036";
-    /// an asserted foreign call (`Rust.Ffi.call`) is malformed at its use site
-    IPE_N0038 = "IPE-N0038", "an asserted foreign call (Rust.Ffi.call) is malformed", "IPE-N0038";
+    /// an asserted foreign call (`Rust.fn`, `Rust.const`, `Rust.Ffi.call`) is malformed at its use site
+    IPE_N0038 = "IPE-N0038", "an asserted foreign call is malformed", "IPE-N0038";
     /// a `CustomElement` boundary type parameter is not a plain, closed, concrete
     /// value type — the SEAL rejects it before it can cross the Ipê↔JS seam
     IPE_N0039 = "IPE-N0039", "a CustomElement boundary type parameter is not a plain, closed value type", "IPE-N0039";
@@ -772,7 +772,7 @@ code! {
     /// no runtime jail can be established around the emitted app, or a jailed run failed
     IPE_F4413 = "IPE-F4413", "no runtime jail can be established around the emitted app", "IPE-F4413";
     /// an author-asserted foreign call (`Rust.Ffi.call`) was refused
-    IPE_F4414 = "IPE-F4414", "an author-asserted foreign call (Rust.Ffi.call) was refused", "IPE-F4414";
+    IPE_F4414 = "IPE-F4414", "an author-asserted foreign call was refused", "IPE-F4414";
     /// a crate being added needs a system library that is not installed
     IPE_F4415 = "IPE-F4415", "a crate being added needs a system library that is not installed", "IPE-F4415";
     /// a foreign crate cannot take its module slug

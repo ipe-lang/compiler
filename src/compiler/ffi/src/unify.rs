@@ -332,8 +332,9 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            inspected_free_fns: std::collections::BTreeMap::new(),
-            inspected_consts: std::collections::BTreeMap::new(),
+            asserted_surface: crate::driver::AssertedSurface::Recorded(
+                crate::driver::RecordedFacts::default(),
+            ),
             slug,
         }
     }

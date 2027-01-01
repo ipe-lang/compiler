@@ -357,11 +357,10 @@ impl DeclaredFfi {
                     .and_then(|pkg| ipe_ffi::driver::FfiSlug::of(&pkg).ok())
             })
             .collect();
-        let wrapper = rust_ffi.wrapper.as_ref().and_then(|wrapper| {
-            ipe_ffi::pkginfo::WrapperCratePath::parse(wrapper.path().as_str())
-                .and_then(|path| path.jail(project_root))
-                .ok()
-        });
+        let wrapper = rust_ffi
+            .wrapper
+            .as_ref()
+            .and_then(|wrapper| wrapper.path().crate_path().jail(project_root).ok());
         Self { slugs, wrapper }
     }
 
@@ -2399,8 +2398,10 @@ fn prepare_wrapper(
     let relay =
         |diag: &ipe_ffi::diag::Diagnostic| CliError::Usage(crate::text::Message::relay(diag));
     let project_root = cache.project_root().map_err(|diag| relay(&diag))?;
-    let jailed = ipe_ffi::pkginfo::WrapperCratePath::parse(rel)
-        .and_then(|path| path.jail(project_root))
+    let jailed = manifest
+        .path()
+        .crate_path()
+        .jail(project_root)
         .map_err(|defect| {
             relay(&ipe_ffi::diag::Diagnostic::WireMalformed {
                 context: format!("wrapper crate `{rel}`"),
@@ -6154,8 +6155,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6203,8 +6205,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6709,8 +6712,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps,
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -7134,8 +7138,9 @@ mod tests {
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: Vec::new(),
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)

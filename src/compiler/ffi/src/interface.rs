@@ -22,7 +22,7 @@ use crate::emit::{
     wrapper_ipe_signature,
 };
 use crate::pkginfo::{FnInfo, PkgInfo};
-use crate::transparency::TransparentType;
+use crate::transparency::{TransparencyError, TransparentType};
 
 /// One binding included in the interface module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1017,19 +1017,13 @@ impl DefineAdmission<'_> {
     fn representation(
         &self,
         nominal: &str,
-        classify: impl FnOnce() -> Result<TransparentType, String>,
-    ) -> Result<TransparentType, String> {
+        classify: impl FnOnce() -> Result<TransparentType, TransparencyError>,
+    ) -> Result<TransparentType, TransparencyError> {
         if self.define_refs.contains(nominal) {
-            return Err(
-                "another define surface holds it as an opaque handle — a seam the \
-                 conversion glue does not cover"
-                    .to_owned(),
-            );
+            return Err(TransparencyError::HeldByDefineSurface);
         }
         if self.path_map.contains_key(nominal) || self.poisoned.contains(nominal) {
-            return Err(
-                "an inspected foreign type of the crate claims the same nominal".to_owned(),
-            );
+            return Err(TransparencyError::ClaimedByImport);
         }
         classify()
     }
@@ -1041,7 +1035,7 @@ impl DefineAdmission<'_> {
     fn surface_define(
         &mut self,
         nominal: &str,
-        classify: impl FnOnce() -> Result<TransparentType, String>,
+        classify: impl FnOnce() -> Result<TransparentType, TransparencyError>,
     ) -> Option<TransparentResult> {
         match self.representation(nominal, classify) {
             Ok(t) => {

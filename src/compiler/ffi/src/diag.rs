@@ -282,6 +282,15 @@ pub enum AssertedDefect {
     /// A `()` parameter beside other parameters (it is legal only as the sole
     /// parameter of a zero-argument target).
     UnitParamNotSole,
+    /// The crate's inspection reports no crate-top-level function at the
+    /// path, so nothing guarantees the emitted shim builds.
+    TargetNotInspected,
+    /// The crate's cached inspection was not written at the current
+    /// inspection schema, so none of its facts is trusted.
+    InspectionOutdated {
+        /// The crate segment of the asserted path.
+        crate_ident: String,
+    },
     /// The target is inspected and its signature cannot carry an asserted
     /// call (non-pure effect, no return value, or a receiver).
     InspectedShapeUnsupported {
@@ -346,6 +355,8 @@ pub enum InspectedShapeReason {
     NoReturnValue,
     /// The inspection declares no Rust type for a parameter or the result.
     UndeclaredRustType,
+    /// A recorded type was chosen for a generic parameter or an `impl Trait`.
+    SubstitutedGeneric,
 }
 
 impl fmt::Display for InspectedShapeReason {
@@ -359,6 +370,10 @@ impl fmt::Display for InspectedShapeReason {
             Self::UndeclaredRustType => f.write_str(
                 "the inspection declares no Rust type for a parameter or the result, \
                  so the assertion cannot be checked against it",
+            ),
+            Self::SubstitutedGeneric => f.write_str(
+                "it is generic or takes `impl Trait`, so the inspection records no \
+                 declared Rust signature to check against",
             ),
         }
     }
@@ -415,6 +430,19 @@ impl fmt::Display for AssertedDefect {
             Self::UnitParamNotSole => write!(
                 f,
                 "`()` is legal only as the single parameter of a zero-argument target"
+            ),
+            Self::TargetNotInspected => write!(
+                f,
+                "the target is not among the crate's inspected top-level functions, \
+                 so the assertion cannot be checked — use the inspected import \
+                 (`import Rust.<Crate>`); an item the inspection does not report \
+                 cannot be asserted"
+            ),
+            Self::InspectionOutdated { crate_ident } => write!(
+                f,
+                "the cached inspection of crate `{crate_ident}` predates the facts an \
+                 asserted call is checked against — run `ipe rust add {crate_ident}` \
+                 to inspect it again"
             ),
             Self::InspectedShapeUnsupported { reason } => write!(
                 f,
@@ -511,17 +539,15 @@ pub enum SourceDefect {
         /// The offending version requirement.
         got: String,
     },
-    /// A `[rust.wrapper]` path that is absolute, empty, or escapes the package
-    /// root (a `..` component or a leading `/`). Only a package-jailed relative
-    /// path may name a local wrapper crate.
+    /// A `[rust.wrapper]` path that is empty, rooted (a leading separator or
+    /// drive prefix), or carries a `..` segment. Only a relative path inside
+    /// the package may name a local wrapper crate.
     WrapperPathEscapes {
         /// The offending path.
         got: String,
     },
-    /// A `[rust.wrapper]` path carrying a character outside the safe set
-    /// `[A-Za-z0-9._/-]` — every path segment must be a plain relative
-    /// directory name so nothing breaks out of an argv or a TOML value.
-    WrapperPathCharsetIllegal {
+    /// A `[rust.wrapper]` path carrying a control character.
+    WrapperPathControlChar {
         /// The offending path.
         got: String,
     },
@@ -570,11 +596,11 @@ impl fmt::Display for SourceDefect {
             Self::WrapperPathEscapes { got } => write!(
                 f,
                 "wrapper crate path {got:?} must be a non-empty relative path inside \
-                 the package (no leading `/`, no `..` component)"
+                 the package (no leading `/` or `\\`, no drive prefix, no `..` segment)"
             ),
-            Self::WrapperPathCharsetIllegal { got } => write!(
+            Self::WrapperPathControlChar { got } => write!(
                 f,
-                "wrapper crate path {got:?} has characters outside [A-Za-z0-9._/-]"
+                "wrapper crate path {got:?} must not contain a control character"
             ),
             Self::WrapperExposeEmpty => f.write_str(
                 "[rust.wrapper] declares no `expose` symbols — a wrapper that binds \
