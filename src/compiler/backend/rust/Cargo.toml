@@ -47,6 +47,13 @@ dlmalloc = { version = "0.2", features = ["global"] }
 mimalloc = { version = "0.1", default-features = false }
 rust_decimal = { version = "1", features = ["serde"] }
 
+# `build.rs` refuses to build on any disagreement between the kernel table and
+# the runtime source (`kernels/agreement/runtime_agreement.rs`).
+[build-dependencies]
+ipe_env = { path = "../../env" }
+ipe_kernels = { path = "../../kernels" }
+syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
+
 [dev-dependencies]
 ipe-test-temp = { path = "../../../../tools/test-temp" }
 # The const-fold conformance test calls the REAL runtime string builders
