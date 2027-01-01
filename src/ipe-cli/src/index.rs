@@ -1451,6 +1451,9 @@ pub const MAX_ENTRY_VERSIONS: usize = 1024;
 ///   The established source is the baseline's first published version's source
 ///   (on first publish, the submitted entry's own first version fixes it); a
 ///   version pointing elsewhere is a name-squat and is refused.
+/// - **Publisher continuity** — a published package keeps the baseline's
+///   publisher, and an attested PR author must be the publisher the entry
+///   declares; an ownership transfer is a curator edit, never a publisher PR.
 /// - **One new version** — the submission holds exactly one version absent from
 ///   the baseline (a first publish included), so that version's semver
 ///   predecessor is a published one and one admission certifies one release.
@@ -1570,6 +1573,35 @@ pub fn admission_precheck<'a>(
                 )));
             }
         }
+    }
+
+    // Publisher continuity: a published package keeps its publisher; an
+    // ownership transfer is a curator edit, never a publisher PR.
+    if let Some(published) = baseline
+        && published.publisher != submitted.publisher
+    {
+        return Err(CliError::Usage(
+            crate::text::msg::index_entry_publisher_changed(
+                &submitted.name,
+                &submitted.publisher,
+                &published.publisher,
+            ),
+        ));
+    }
+
+    // Publisher binding: when the admission workflow attests the PR author, that
+    // author must be the publisher the entry declares (first publish included),
+    // so no account submits under another's name.
+    if let Some(actor) = attested
+        && submitted.publisher != actor.as_str()
+    {
+        return Err(CliError::Usage(
+            crate::text::msg::index_entry_publisher_not_attested(
+                &submitted.name,
+                &submitted.publisher,
+                &actor.as_str(),
+            ),
+        ));
     }
 
     sole_new_version(submitted, &baseline_by_version).map_err(|refusal| {

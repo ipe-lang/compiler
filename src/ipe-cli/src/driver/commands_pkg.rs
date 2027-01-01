@@ -3008,9 +3008,9 @@ fn read_installer_tag(tag_file: Option<&mut crate::scratch::ScratchFile>) -> Opt
 ///
 /// Checks the latest published release, then installs it when a newer one is
 /// available (and confirmed). `--dry-run` shows what would run without touching
-/// anything; `--check` reports only and never installs; `--yes`/`-y` or a
-/// non-TTY stdout skips the prompt; `--plain`/`--json` emit machine output and
-/// never prompt. `--check --exit-code` signals 10 (available), 0 (up-to-date),
+/// anything; `--check` reports only and never installs; `--yes`/`-y` skips the
+/// prompt, and without it a non-TTY stdout refuses rather than installs;
+/// `--plain`/`--json` emit machine output and never prompt or install. `--check --exit-code` signals 10 (available), 0 (up-to-date),
 /// or 2 (feed unreachable) via the process exit code.
 ///
 /// The installer (`install.sh`) exits with code 2 when it finds no prebuilt
@@ -3237,16 +3237,17 @@ fn run_upgrade_binary(
     }
 
     // Available + not --check: confirm then install.
-    let stdout_is_tty = stdout.is_terminal();
-    let should_prompt = fmt == cli_args::OutputFormat::Human && stdout_is_tty && !yes;
-    let confirmed = if should_prompt {
-        use std::io::Write as _;
-        crate::screen::prompt(&format!("{}{} ", style::GUTTER, text::upgrade_confirm()));
-        let _ = crate::progress::Door::Stdout.flush();
-        crate::prompt_reply::read_stdin_yes_no().consents(true, false)
-    } else {
-        // Non-TTY stdout or --yes: treat as confirmed.
-        yes || !stdout_is_tty
+    let confirmed = match upgrade_consent(yes, stdout.is_terminal()) {
+        UpgradeConsent::Given => true,
+        UpgradeConsent::Ask => {
+            use std::io::Write as _;
+            crate::screen::prompt(&format!("{}{} ", style::GUTTER, text::upgrade_confirm()));
+            let _ = crate::progress::Door::Stdout.flush();
+            crate::prompt_reply::read_stdin_yes_no().consents(true, false)
+        }
+        UpgradeConsent::Refused => {
+            return Err(CliError::Usage(text::msg::upgrade_needs_yes()));
+        }
     };
 
     if !confirmed {
@@ -3264,6 +3265,26 @@ fn run_upgrade_binary(
         )
         .emit();
     Ok(())
+}
+
+/// How `ipe upgrade` gets consent to run the remote installer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeConsent {
+    /// `--yes` was given.
+    Given,
+    /// A person is at the terminal: ask.
+    Ask,
+    /// No `--yes` and no terminal to ask on: refuse, never assume consent.
+    Refused,
+}
+
+/// The consent rule: only `--yes` or a terminal answer installs.
+const fn upgrade_consent(yes: bool, stdout_is_tty: bool) -> UpgradeConsent {
+    match (yes, stdout_is_tty) {
+        (true, _) => UpgradeConsent::Given,
+        (false, true) => UpgradeConsent::Ask,
+        (false, false) => UpgradeConsent::Refused,
+    }
 }
 
 /// After an up-to-date `ipe upgrade` in a project, one line when its `AGENTS.md` is not this ipe's guide.
@@ -7230,6 +7251,17 @@ mod upgrade_agents_tests {
                 "{given:?} is an agents upgrade, got {parsed:?}"
             );
         }
+    }
+
+    /// Only `--yes` or a terminal answer installs: no terminal and no `--yes`
+    /// refuses instead of assuming consent.
+    #[test]
+    fn upgrade_without_yes_or_terminal_is_refused() {
+        assert_eq!(upgrade_consent(false, false), UpgradeConsent::Refused);
+        assert_eq!(upgrade_consent(false, true), UpgradeConsent::Ask);
+        assert_eq!(upgrade_consent(true, false), UpgradeConsent::Given);
+        assert_eq!(upgrade_consent(true, true), UpgradeConsent::Given);
+        assert!(text::upgrade_needs_yes().contains("--yes"));
     }
 
     /// Without `--agents` the flags keep their binary-upgrade meaning.

@@ -871,7 +871,8 @@ pub struct SessionEntry<Model, Msg> {
     /// returned when the entry drops.
     pub(crate) charge: budget::Charge,
     /// The session's in-flight Cmd budget, shared with its driver: a Cmd holds
-    /// one of its units from its start until its Msg is queued.
+    /// one of its units from its start until its Msg is queued or its session
+    /// ends.
     pub(crate) cmds: Arc<budget::SessionCmds>,
     /// The `Ipe.Ffi.Js` port life this session's publication opened, written
     /// under this entry's lock. An attach binds its sink only into this life;
@@ -1471,6 +1472,28 @@ async fn session_closed(
         .await
         .ok()
         .and_then(|liveness| liveness.closed())
+}
+
+/// A session's liveness as one of its Cmds sees it.
+///
+/// It reads ended once the session is closed or its entry, which owns the
+/// closer, is gone: the explicit close and the entry's drop both end it.
+#[cfg(feature = "web")]
+#[derive(Clone, Debug)]
+pub(crate) struct SessionEnd(tokio::sync::watch::Receiver<Liveness>);
+
+#[cfg(feature = "web")]
+impl SessionEnd {
+    /// The end of the session `liveness` belongs to.
+    #[must_use]
+    pub(crate) fn of(liveness: &SessionLiveness) -> Self {
+        Self(liveness.closer.subscribe())
+    }
+
+    /// Resolve once the session is closed or its entry is gone.
+    pub(crate) async fn ended(&mut self) {
+        let _ = session_closed(&mut self.0).await;
+    }
 }
 
 /// The one frame a closed session's stream ends with: `closed`, its data the
@@ -3041,7 +3064,11 @@ const fn finished_line<M>(
     finished: &Result<cmd_admission::Delivery, tokio::sync::mpsc::error::SendError<M>>,
 ) -> Option<&'static str> {
     match finished {
-        Ok(cmd_admission::Delivery::Delivered | cmd_admission::Delivery::Cancelled) => None,
+        Ok(
+            cmd_admission::Delivery::Delivered
+            | cmd_admission::Delivery::Cancelled
+            | cmd_admission::Delivery::SessionEnded,
+        ) => None,
         Err(_) => Some("run_cmd: session msg channel closed; dropping Perform result"),
     }
 }
@@ -6017,7 +6044,9 @@ mod handlers {
         // warn (see event_handler). The cap is far above any legitimate burst of
         // user-driven events, and at least the session's Cmd ceiling.
         let (msg_tx, msg_rx) = mpsc::channel::<Msg>(MSG_QUEUE_CAP);
-        let cmds = Arc::new(budget::SessionCmds::new());
+        // Every Cmd the session starts ends with it: closed, or its entry gone.
+        let liveness = SessionLiveness::new(scope.clone());
+        let cmds = Arc::new(budget::SessionCmds::ending_with(SessionEnd::of(&liveness)));
         // The session's Cmd tasks deliver a trip or a panic to this one owner,
         // which the driver holds; a fresh budget's sink has no other.
         let Ok(cmd_ends) = cmds.ends().owner() else {
@@ -6046,7 +6075,7 @@ mod handlers {
             history: history_init,
             #[cfg(feature = "debugger")]
             debug_cursor: None,
-            liveness: SessionLiveness::new(scope.clone()),
+            liveness,
             charge,
             cmds: Arc::clone(&cmds),
             port_life: None,
@@ -23797,6 +23826,10 @@ mod shutdown_work_tests {
         );
         assert_eq!(
             finished_line::<i64>(&Ok(cmd_admission::Delivery::Delivered)),
+            None
+        );
+        assert_eq!(
+            finished_line::<i64>(&Ok(cmd_admission::Delivery::SessionEnded)),
             None
         );
     }

@@ -9,12 +9,15 @@
 //!
 //! Every admitted Cmd is also one unit of shutdown work: a Cmd still running
 //! when the shutdown closes is cancelled before the pools it may use close.
+//! It also races its session's end: a Cmd still running when its session is
+//! closed or its entry is gone is cancelled, so no unit outlives its session.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::SendError;
 
+use super::SessionEnd;
 use super::budget::{CmdPermit, OverBudget, PROCESS_CMD_BUDGET, SESSION_CMD_CEILING, SessionCmds};
 use crate::LimitRefusal;
 use crate::server::shutdown::{self, WORK_CEILING, WorkFull, WorkGuard};
@@ -32,11 +35,13 @@ pub enum Admit<M> {
 }
 
 /// A started `Perform` body, the permit it holds until its Msg is handed over,
-/// and the shutdown work unit that cancels it once the shutdown closes.
+/// the shutdown work unit that cancels it once the shutdown closes, and the
+/// end of the session that cancels it once the session ends.
 pub struct AdmittedCmd<M> {
     fut: PerformFuture<M>,
     permit: CmdPermit,
     work: WorkGuard,
+    session: SessionEnd,
 }
 
 /// What [`AdmittedCmd::finish`] did with the Cmd.
@@ -46,6 +51,9 @@ pub enum Delivery {
     Delivered,
     /// The shutdown cancelled the Cmd; no Msg was produced.
     Cancelled,
+    /// Its session was closed or its entry is gone; the Cmd was dropped and
+    /// no Msg was produced.
+    SessionEnded,
 }
 
 /// Whether a Cmd refused at the work ceiling was logged yet.
@@ -77,6 +85,7 @@ fn admit_under<M>(
             fut: body.run(),
             permit,
             work,
+            session: cmds.session_end(),
         }),
         Err(WorkFull) => {
             drop(permit);
@@ -128,9 +137,10 @@ const fn refusal_log(why: OverBudget) -> &'static str {
 impl<M: Send> AdmittedCmd<M> {
     /// Run the Cmd to its Msg and hand the Msg to `tx`, then return the unit.
     ///
-    /// The shutdown's cancel races both the body and the send, and is polled
-    /// first: a Cmd cancelled before its first poll never starts its body.
-    /// A cancelled Cmd drops its body and hands nothing over.
+    /// The shutdown's cancel, then the session's end, race both the body and
+    /// the send, and are polled first: a Cmd cancelled or whose session ended
+    /// before its first poll never starts its body. A cancelled Cmd drops its
+    /// body and hands nothing over.
     ///
     /// # Errors
     ///
@@ -140,10 +150,12 @@ impl<M: Send> AdmittedCmd<M> {
             fut,
             permit,
             mut work,
+            mut session,
         } = self;
         let delivered = tokio::select! {
             biased;
             () = work.cancelled() => Ok(Delivery::Cancelled),
+            () = session.ended() => Ok(Delivery::SessionEnded),
             sent = async {
                 let msg = fut.await;
                 tx.send(msg).await.map(|()| Delivery::Delivered)
@@ -176,6 +188,7 @@ mod tests {
     use super::*;
     use crate::tea::{IpeCmd, cmd_perform};
     use crate::web::budget::{Budget, Cmds, PROCESS_CMD_BUDGET};
+    use crate::web::{CloseReason, Liveness, SessionLiveness};
     use crate::{
         IpeError, IpeResult, IpeTask, ipe_error_kind, ipe_error_kind_name, ipe_error_message,
     };
@@ -404,6 +417,110 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst), "the body is dropped");
         assert_eq!(cmds.used(), Cmds::new(0), "the unit returns");
         assert!(rx.try_recv().is_err(), "the queue gets nothing");
+    }
+
+    /// How a running endless Cmd ends once `end` ends its session: dropped,
+    /// its unit returned, the session queue handed nothing.
+    async fn session_end_cancels(end: impl FnOnce(SessionLiveness)) {
+        let liveness = SessionLiveness::default();
+        let cmds = SessionCmds::ending_with(SessionEnd::of(&liveness));
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel::<Msg>(4);
+        let admitted = endless(&started, &dropped).map(|body| admit(body, &cmds));
+        assert!(
+            matches!(admitted, Some(Admit::Run(_))),
+            "an open session admits the Cmd"
+        );
+        let Some(Admit::Run(cmd)) = admitted else {
+            return;
+        };
+        let running =
+            crate::threads::raw_for_tests::spawn(async move { cmd.finish(&tx).await.ok() });
+        until_started(&started, 1).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1, "the body runs");
+        end(liveness);
+        let finished = tokio::time::timeout(Duration::from_secs(5), running).await;
+        assert!(
+            matches!(finished, Ok(Ok(Some(Delivery::SessionEnded)))),
+            "the session's end cancels the Cmd: {finished:?}"
+        );
+        assert!(dropped.load(Ordering::SeqCst), "the body is dropped");
+        assert_eq!(cmds.used(), Cmds::new(0), "the unit returns");
+        assert!(rx.try_recv().is_err(), "the queue gets nothing");
+    }
+
+    /// A closed session ends its pending Cmd and returns its unit.
+    #[tokio::test]
+    async fn a_closed_session_ends_a_pending_cmd_and_returns_its_unit() {
+        session_end_cancels(|liveness| {
+            assert!(
+                liveness
+                    .closer
+                    .send(Liveness::Closed(CloseReason::Ended))
+                    .is_ok()
+            );
+            drop(liveness);
+        })
+        .await;
+    }
+
+    /// A session whose entry is dropped without a close ends its Cmds too.
+    #[tokio::test]
+    async fn a_dropped_entry_ends_its_cmds() {
+        session_end_cancels(drop).await;
+    }
+
+    /// A Cmd whose session closed before its first poll never starts its body.
+    #[tokio::test]
+    async fn a_session_closed_before_first_poll_never_starts_the_body() {
+        let liveness = SessionLiveness::default();
+        let cmds = SessionCmds::ending_with(SessionEnd::of(&liveness));
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(1));
+        let (tx, mut rx) = mpsc::channel::<Msg>(4);
+        let admitted = gated(&started, &gate).map(|body| admit(body, &cmds));
+        assert!(
+            matches!(admitted, Some(Admit::Run(_))),
+            "an open session admits the Cmd"
+        );
+        let Some(Admit::Run(cmd)) = admitted else {
+            return;
+        };
+        assert!(
+            liveness
+                .closer
+                .send(Liveness::Closed(CloseReason::Revoked))
+                .is_ok()
+        );
+        assert_eq!(cmd.finish(&tx).await.ok(), Some(Delivery::SessionEnded));
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "the body is never polled"
+        );
+        assert!(rx.try_recv().is_err(), "there is no Msg");
+        assert_eq!(cmds.used(), Cmds::new(0), "the permit is returned");
+    }
+
+    /// A ready Cmd of an open session still delivers its Msg.
+    #[tokio::test]
+    async fn a_body_ready_before_the_close_delivers() {
+        let liveness = SessionLiveness::default();
+        let cmds = SessionCmds::ending_with(SessionEnd::of(&liveness));
+        let (tx, mut rx) = mpsc::channel::<Msg>(4);
+        let admitted = ready(7).map(|body| admit(body, &cmds));
+        assert!(
+            matches!(admitted, Some(Admit::Run(_))),
+            "an open session admits the Cmd"
+        );
+        let Some(Admit::Run(cmd)) = admitted else {
+            return;
+        };
+        assert_eq!(cmd.finish(&tx).await.ok(), Some(Delivery::Delivered));
+        assert_eq!(rx.recv().await, Some(Msg::Done(7)));
+        assert_eq!(cmds.used(), Cmds::new(0));
+        drop(liveness);
     }
 
     /// A Cmd admitted once the shutdown is closing never polls its body.

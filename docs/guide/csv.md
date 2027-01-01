@@ -145,7 +145,7 @@ Two env vars tune CSV limits at runtime. Use `ipe doc <VAR>` for the full entry.
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `IPE_CSV_MAX_ROWS` | 10000000 (10 M) | Maximum rows parsed from a single CSV input. |
-| `IPE_CSV_SANITIZE_FORMULAS` | unset (false) | Prefix formula-injection characters in output to block spreadsheet injection. |
+| `IPE_CSV_SANITIZE_FORMULAS` | on | Prefix formula-injection characters in output to block spreadsheet injection; `off` keeps output byte-exact for a parse/encode round trip. |
 
 See the [**CSV** subsystem](https://github.com/ipe-lang/compiler/blob/main/docs/reference/env.md#csv) in the
 environment variable reference.
