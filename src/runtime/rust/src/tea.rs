@@ -699,6 +699,32 @@ pub(crate) enum RunningSource {
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 const SOURCE_ROLE: &str = "subscription source";
 
+/// Start a loop-owned task that `ends` answers for.
+///
+/// Its trip or panic, or a refused start, is delivered to the owner of `ends`.
+/// Dropping the returned guard stops it; `None` when the start was refused.
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+fn start_answered<F>(
+    role: &'static str,
+    body: F,
+    ends: &crate::threads::TripSink,
+) -> Option<crate::task::AbortOnDrop>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match crate::threads::spawn_task(role, crate::threads::TaskScope::Caller, body) {
+        Ok(started) => {
+            let stop = crate::task::AbortOnDrop::new(started.abort_handle());
+            started.detach(crate::threads::Detached::IpeOwned(ends.clone()));
+            Some(stop)
+        }
+        Err(refused) => {
+            ends.end(crate::threads::OwnerEnd::Refused(refused));
+            None
+        }
+    }
+}
+
 /// Start `task` inside every scope the caller runs in.
 ///
 /// The body runs Ipê code, so its trip or panic, or a refused start, is
@@ -711,21 +737,13 @@ pub(crate) fn start_source(task: SourceTask, ends: &crate::threads::TripSink) ->
         SourceTask::Detached(body) => (body, false),
         SourceTask::Idle => return RunningSource::Untracked,
     };
-    match crate::threads::spawn_task(SOURCE_ROLE, crate::threads::TaskScope::Caller, body) {
-        Ok(started) => {
-            let stop = crate::task::AbortOnDrop::new(started.abort_handle());
-            started.detach(crate::threads::Detached::IpeOwned(ends.clone()));
-            if tracked {
-                RunningSource::Tracked { _task: stop }
-            } else {
-                stop.defuse();
-                RunningSource::Untracked
-            }
-        }
-        Err(refused) => {
-            ends.end(crate::threads::OwnerEnd::Refused(refused));
+    match start_answered(SOURCE_ROLE, body, ends) {
+        Some(stop) if tracked => RunningSource::Tracked { _task: stop },
+        Some(stop) => {
+            stop.defuse();
             RunningSource::Untracked
         }
+        None => RunningSource::Untracked,
     }
 }
 
@@ -739,7 +757,7 @@ type TickMsgs<M> = std::sync::Arc<std::sync::Mutex<Vec<M>>>;
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 struct NativeEvery<M> {
     msgs: TickMsgs<M>,
-    _task: Option<crate::threads::TaskHandle<()>>,
+    _task: Option<crate::task::AbortOnDrop>,
 }
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
@@ -812,18 +830,7 @@ impl<M: Clone + Send + 'static, S: SubSink<M>> SubRuntime<M, S> {
                     }
                 }
             };
-            let started = crate::threads::spawn_task(
-                "Sub.every timer",
-                crate::threads::TaskScope::Caller,
-                ticker,
-            );
-            let task = match started {
-                Ok(task) => Some(task),
-                Err(refused) => {
-                    ends.end(crate::threads::OwnerEnd::Refused(refused));
-                    None
-                }
-            };
+            let task = start_answered("Sub.every timer", ticker, ends);
             NativeEvery { msgs, _task: task }
         });
         self.sources.clear();
@@ -2460,6 +2467,42 @@ mod sub_reconcile_tests {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
+    /// A sink whose delivery crashes the task that calls it.
+    #[derive(Clone)]
+    struct PanickingSink;
+
+    impl SubSink<Tick> for PanickingSink {
+        #[allow(clippy::panic, clippy::manual_async_fn)] // the ticker's own crash
+        fn deliver(&self, _msg: Tick) -> impl std::future::Future<Output = bool> + Send {
+            async { panic!("ticker crash") }
+        }
+
+        fn emit(&self, _msg: Tick) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crashed_ticker_ends_its_owner() {
+        let ends = crate::threads::TripSink::new();
+        let mut subs = SubRuntime::new(PanickingSink, ends.clone());
+        subs.reconcile(every(100, Tick::A));
+        let end = match ends.owner() {
+            Ok(owner) => tokio::time::timeout(Duration::from_secs(10), owner.ended())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        assert!(
+            matches!(
+                end,
+                Some(crate::threads::OwnerEnd::Panicked {
+                    role: "Sub.every timer",
+                    ..
+                })
+            ),
+            "{end:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn re_evaluating_faster_than_the_interval_still_ticks() {
         let (mut subs, mut rx) = runtime();
@@ -2932,15 +2975,14 @@ mod source_spawn_scan_tests {
     /// funnel, its stdin reader thread, the source closure the loop and
     /// `sub_map` invoke (a binding named `spawn`), and the one service task a
     /// socket runs on, which runs no user code. Sorted.
-    const ADMITTED_SPAWNS: [(&str, &str, &str); 13] = [
+    const ADMITTED_SPAWNS: [(&str, &str, &str); 12] = [
         ("tea.rs", "add", "spawn"),
         ("tea.rs", "add", "spawn"),
         ("tea.rs", "apply", "spawn"),
         ("tea.rs", "apply", "spawn"),
-        ("tea.rs", "apply", "spawn_task"),
         ("tea.rs", "console_app", "spawn_named"),
+        ("tea.rs", "start_answered", "spawn_task"),
         ("tea.rs", "start_cmd", "spawn_task"),
-        ("tea.rs", "start_source", "spawn_task"),
         ("tea.rs", "sub_map_arc", "spawn"),
         ("tea.rs", "sub_map_arc", "spawn"),
         ("tea.rs", "sub_map_rc", "spawn"),
@@ -3288,7 +3330,7 @@ mod source_spawn_scan_tests {
             .map(|(name, _)| name)
             .collect();
         assert!(
-            scoped.contains(&"start_source") && scoped.contains(&"apply"),
+            scoped.contains(&"start_answered"),
             "the loop starts sources and timers through the task funnel: {scoped:?}"
         );
 
@@ -3400,9 +3442,26 @@ fn by_not_test() { tokio::spawn(async {}); }
         );
     }
 
-    /// The crate root re-exports one task guard: a second `AbortOnDrop` reached
-    /// through `pub use tea::*` makes the root name ambiguous and stops this
-    /// from compiling.
-    const _ROOT_TASK_GUARD: fn(tokio::task::AbortHandle) -> crate::AbortOnDrop =
-        crate::AbortOnDrop::new;
+    /// One task abort guard, crate-private: nothing outside the runtime arms
+    /// or stops a task.
+    #[test]
+    fn the_runtime_declares_one_crate_private_abort_guard() {
+        let declared: Vec<(String, String)> = runtime_sources()
+            .iter()
+            .flat_map(|(file, src)| {
+                production(&code_only(src))
+                    .lines()
+                    .filter(|line| line.contains("struct AbortOnDrop"))
+                    .map(|line| (file.clone(), line.trim().to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            matches!(
+                declared.as_slice(),
+                [(file, line)] if file == "task.rs" && line.starts_with("pub(crate) struct")
+            ),
+            "{declared:?}"
+        );
+    }
 }

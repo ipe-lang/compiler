@@ -8,7 +8,7 @@ rem
 rem   install.bat
 rem
 rem   set IPE_INSTALL_DIR=C:\tools\ipe   install somewhere else
-rem   set IPE_VERSION=v0.2.3             install a specific release
+rem   set IPE_VERSION=ipe-v0.2.3         install a specific release
 rem
 rem The PowerShell body below the marker line is copied to a temp .ps1 and run.
 set "IPE_BAT=%~f0"
@@ -27,7 +27,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ASCII-only file: every non-ASCII glyph is built from a code point.
 $Repo = 'ipe-lang/compiler'
 $Artifact = 'ipe-windows-x64.zip'
-$MinCargo = [version]'1.85.0'
+$MinCargo = [version]'1.98.1'
 $MaxBytes = 512MB
 $Ipe = 'Ip' + [string][char]0x00EA
 $Ell = [string][char]0x2026

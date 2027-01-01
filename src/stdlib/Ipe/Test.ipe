@@ -1,15 +1,32 @@
--- | Ipe.Test — lightweight in-process test framework.
+-- | `Ipe.Test` — write tests as ordinary Ipê values.
 --
--- Build a `Test` with `test name thunk`, group tests with `suite`, and
--- decide each one with an assertion (`equal`, `ok`, `expectErr`, `isTrue`, …)
--- that yields a `TestResult`. `fuzz` checks a property on many values drawn
--- by an `Ipe.Test.Fuzz` fuzzer and reports the smallest failing one. `run`
--- evaluates a list of tests into
--- `( name, result )` pairs; `summarise` prints the report and yields whether
--- every test passed; `runMain` does both and exits non-zero on a failure, so
--- it can be a test program's `main`.
-
-
+-- A test is a name and a function returning a `TestResult`. Group tests with
+-- `suite`, decide each one with an assertion (`equal`, `notEqual`, `ok`,
+-- `err`, `expectErr`, `isTrue`, `isFalse`), and make `runMain` the program's
+-- `main`: it prints each failure and the pass count, and exits with status 1
+-- when any test fails. A project's tests live in `tests/Main.ipe` and run with
+-- `ipe test`.
+--
+-- `fuzz` checks a property on many values drawn by an `Ipe.Test.Fuzz` fuzzer
+-- and reports the smallest failing one. To do `runMain`'s two steps apart,
+-- `run` evaluates a list of tests into `( name, result )` pairs, and
+-- `summarise` prints the report and yields whether every test passed.
+--
+-- ```ipe
+-- import Ipe.Test as Test exposing (Test)
+--
+-- tests : List Test
+-- tests =
+--     [ Test.suite "arithmetic"
+--         [ Test.test "adds" (\_ -> Test.equal 4 (2 + 2))
+--         , Test.test "compares" (\_ -> Test.isTrue (3 > 2))
+--         ]
+--     ]
+--
+-- main : Task Error ()
+-- main =
+--     Test.runMain tests
+-- ```
 module Ipe.Test exposing
     ( Test, TestResult(..)
     , test, suite
@@ -34,22 +51,29 @@ import Ipe.Test.Fuzz as Fuzz exposing (Fuzzer)
 
 
 -- ─── Types ───────────────────────────────────────────────────────────────────
+-- | A single test or a named group of tests; build one with `test` or `suite`.
 type Test
     = Leaf String (() -> TestResult)
     | Suite String (List Test)
 
 
+-- | The outcome of one test: `Passed`, or `Failed` with the reason.
 type TestResult
     = Passed
     | Failed String
 
 
 -- ─── Builders ────────────────────────────────────────────────────────────────
+-- | `test name thunk` — a single test. `thunk` runs when the test does and
+-- returns the outcome of an assertion, as in
+-- `test "adds" (\_ -> equal 4 (2 + 2))`.
 test : String -> (() -> TestResult) -> Test
 test name thunk =
     Leaf name thunk
 
 
+-- | `suite name tests` — group tests under `name`. A failure is reported as
+-- `name > test name`, and suites may nest.
 suite : String -> List Test -> Test
 suite name items =
     Suite name items
@@ -72,7 +96,7 @@ type alias FuzzOptions =
 --         (\bytes -> Test.equal bytes (List.reverse (List.reverse bytes)))
 fuzz : Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzz fuzzer name property =
-    fuzzLeaf { runs = 100, seed = Nothing } (\value -> errorToString value) fuzzer name property
+    fuzzLeaf { runs = 100, seed = Nothing } (\value -> stringify value) fuzzer name property
 
 
 -- | `fuzzWith options fuzzer name property` — `fuzz` with the number of runs
@@ -80,11 +104,11 @@ fuzz fuzzer name property =
 -- the test, naming the range.
 fuzzWith : FuzzOptions -> Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzzWith options fuzzer name property =
-    fuzzLeaf options (\value -> errorToString value) fuzzer name property
+    fuzzLeaf options (\value -> stringify value) fuzzer name property
 
 
 -- The property test both `fuzz` and `fuzzWith` build. Each passes
--- `errorToString` itself, so the value type owes a text rendering at the
+-- `stringify` itself, so the value type owes a text rendering at the
 -- caller's type, the one `Test.equal` prints with.
 fuzzLeaf : FuzzOptions -> (a -> String) -> Fuzzer a -> String -> (a -> TestResult) -> Test
 fuzzLeaf options show fuzzer name property =
@@ -112,16 +136,25 @@ fuzzOutcome failure =
 
 
 -- ─── Assertions ──────────────────────────────────────────────────────────────
+-- | A passing result, for a check that no assertion expresses.
 pass : TestResult
 pass =
     Passed
 
 
+-- | `fail reason` — a failing result that reports `reason`.
 fail : String -> TestResult
 fail msg =
     Failed msg
 
 
+-- | `equal expected actual` — pass when the two values are equal. The value you
+-- expect comes first; a failure reads `expected <expected> but got <actual>`.
+--
+-- ```ipe
+-- equal 4 (List.sum [ 1, 3 ]) --> Passed
+-- equal 3 4 --> Failed "expected 3 but got 4"
+-- ```
 equal : equatable -> equatable -> TestResult
 equal expected actual =
     if expected == actual then
@@ -130,21 +163,24 @@ equal expected actual =
     else
         Failed
             ("expected "
-                ++ errorToString expected
+                ++ stringify expected
                 ++ " but got "
-                ++ errorToString actual
+                ++ stringify actual
             )
 
 
+-- | `notEqual unexpected actual` — pass when the two values differ; a failure
+-- reports the value both sides had.
 notEqual : equatable -> equatable -> TestResult
 notEqual expected actual =
     if expected /= actual then
         Passed
 
     else
-        Failed ("expected inequality but both were " ++ errorToString actual)
+        Failed ("expected inequality but both were " ++ stringify actual)
 
 
+-- | `ok result` — pass when `result` is `Ok`; a failure reports the error.
 ok : Result e a -> TestResult
 ok result =
     case result of
@@ -152,9 +188,11 @@ ok result =
             Passed
 
         Err e ->
-            Failed ("expected Ok but got Err " ++ errorToString e)
+            Failed ("expected Ok but got Err " ++ stringify e)
 
 
+-- | `err result` — pass when `result` is `Err`; a failure reports the `Ok`
+-- value. Use `expectErr` to also check the kind of error.
 err : Result e a -> TestResult
 err result =
     case result of
@@ -162,7 +200,7 @@ err result =
             Passed
 
         Ok v ->
-            Failed ("expected Err but got Ok " ++ errorToString v)
+            Failed ("expected Err but got Ok " ++ stringify v)
 
 
 -- | Render an `ErrorKind` as its stable variant name (`"Io"`, `"Network"`, …).
@@ -197,10 +235,11 @@ expectErr expected result =
                 ("expected Err "
                     ++ kindName expected
                     ++ " but got Ok "
-                    ++ errorToString v
+                    ++ stringify v
                 )
 
 
+-- | `isTrue b` — pass when `b` is `True`.
 isTrue : Bool -> TestResult
 isTrue b =
     case b of
@@ -211,6 +250,7 @@ isTrue b =
             Failed "expected True but got False"
 
 
+-- | `isFalse b` — pass when `b` is `False`.
 isFalse : Bool -> TestResult
 isFalse b =
     case b of
@@ -222,11 +262,14 @@ isFalse b =
 
 
 -- ─── Runner ──────────────────────────────────────────────────────────────────
+-- | `run tests` — run every test and return each full name with its outcome,
+-- without printing anything.
 run : List Test -> List ( String, TestResult )
 run tests =
     runWithPrefix "" tests
 
 
+-- | `runWithPrefix prefix tests` — `run`, with `prefix` before every name.
 runWithPrefix : String -> List Test -> List ( String, TestResult )
 runWithPrefix prefix tests =
     List.concat
@@ -258,11 +301,20 @@ reasonBreak =
     "\n          "
 
 
+-- The text every assertion prints a value with. A value type owes this
+-- rendering at the caller's type.
+stringify : a -> String
+stringify =
+    Kernel.kernel "Error_toString"
+
+
 println : String -> Task Error ()
 println =
     Kernel.kernel "Io_println"
 
 
+-- | `summarise results` — print each failure and the pass count, and return
+-- `True` when every test passed.
 summarise : List ( String, TestResult ) -> Task Error Bool
 summarise results =
     do
@@ -299,6 +351,8 @@ summarise results =
         Task.succeed (failCount == 0)
 
 
+-- | `runMain tests` — run the tests, print the report, and exit with status 0
+-- when all pass and 1 otherwise. Use it as a test program's `main`.
 runMain : List Test -> Task Error ()
 runMain tests =
     Task.andThen

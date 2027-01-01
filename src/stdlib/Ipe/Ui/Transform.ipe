@@ -1,12 +1,12 @@
--- | Ipe.Ui.Transform — typed transform and opacity properties for animation keyframes.
+-- | Ipe.Ui.Transform — transform and opacity properties for animation keyframes.
 --
--- Each builder returns a `Prop` value that the animation renderer lowers to one
--- CSS property:value pair inside a `@keyframes` block. Multiple transform
--- helpers on the same keyframe are merged into a single `transform:` rule
--- (e.g. `translateY(10px) scale(0.95)`); `opacity` emits as a separate property.
+-- Each function returns a `Prop` that becomes one CSS declaration inside a
+-- `@keyframes` block. Several transforms on the same keyframe are merged into
+-- one `transform:` rule (such as `translateY(10px) scale(0.95)`); `opacity` is
+-- a separate declaration.
 --
--- Use these helpers inside `Ui.animate` keyframes only — they produce `Prop`
--- values, not `Attribute msg` values, and have no effect on a plain element.
+-- A `Prop` is only usable inside `Ui.animate` keyframes; it is not an
+-- `Attribute msg` and has no effect on a plain element.
 module Ipe.Ui.Transform exposing
     ( translateX
     , translateY

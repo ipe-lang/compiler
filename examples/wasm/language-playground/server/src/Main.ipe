@@ -5,6 +5,7 @@ import Ipe.Http.Server as Server
 import Ipe.Http.Server exposing (Handler)
 import Ipe.Json.Decode as Json
 import Ipe.Json.Encode as Encode
+import Ipe.Result as Result
 import Ipe.String as String
 import Ipe.Task as Task
 import Runner
@@ -27,7 +28,7 @@ main =
 
 handleRun : Handler
 handleRun req =
-    case Json.decodeString (Json.field "rust" Json.string) (Server.body req) of
+    case Json.decodeString (Json.field "rust" Json.string) (Result.withDefault "" (Server.body req)) of
         Err _ ->
             Task.succeed
                 (Server.json (runResponse False False "Malformed request: expected {\"rust\": String}."))

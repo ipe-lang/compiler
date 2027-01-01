@@ -14,6 +14,7 @@ pub mod builtins;
 pub mod custom_element_gate;
 pub mod decoder_pipeline_gate;
 mod env;
+mod form_fields;
 pub mod link;
 pub mod module_classify;
 pub mod name_index;
@@ -24,6 +25,7 @@ mod resolve;
 mod scope;
 pub mod shape_runtime;
 pub mod shape_source;
+mod stdlib_exports;
 pub mod target_gate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -906,6 +908,7 @@ mod tests {
                     module,
                     member,
                     suggestions,
+                    ..
                 },
             ..
         }) = err
@@ -957,6 +960,29 @@ mod tests {
             suggestions.names().any(|s| s == "Ipe.Crypto"),
             "should suggest `Ipe.Crypto`, got {suggestions:?}"
         );
+    }
+
+    /// A missing local module is never answered with a module that merely
+    /// looks like its last segment.
+    #[test]
+    fn a_missing_local_module_suggests_no_unrelated_module() {
+        let catalog = ["Db.Migrations", "Ipe.Browser.Vibration", "Ipe.List"];
+        let suggested = |typed: &str| -> Vec<String> {
+            crate::resolve::module_suggestions(typed, catalog.into_iter())
+                .iter()
+                .map(|hit| hit.target().to_string())
+                .collect()
+        };
+        // Three edits from the leaf `Vibration`, none from `Db.Migrations`.
+        assert_eq!(suggested("Migrations"), ["Db.Migrations"]);
+        // Two edits from a leaf reached only by skipping its parents.
+        assert!(
+            suggested("Vibraten").is_empty(),
+            "{:?}",
+            suggested("Vibraten")
+        );
+        assert_eq!(suggested("Lis"), ["Ipe.List"]);
+        assert_eq!(suggested("Ipe.Lsit"), ["Ipe.List"]);
     }
 
     /// An `import` of a project module no source declares names the project
@@ -1933,20 +1959,19 @@ mod tests {
     #[test]
     fn let_forward_reference_rejects_cleanly() {
         // `y = x` before `x = 2`: with sequential scoping `x` is not yet bound
-        // and there is no outer `x`, so it resolves to nothing — a clean
-        // ValueNotFound, never a miscompile.
+        // and there is no outer `x`, so the use is refused where it stands.
         let err = canon_err(
             "module Main exposing (v)\nv : Int\nv =\n    let\n        y = x\n        x = 2\n    in\n    y\n",
         );
         assert!(
             matches!(
-                err,
+                &err,
                 Some(Diagnostic::Name {
-                    msg: NameError::ValueNotFound { .. },
+                    msg: NameError::LetUsedBeforeBound { name, .. },
                     ..
-                })
+                }) if &**name == "x"
             ),
-            "forward reference must reject as ValueNotFound, got {err:?}"
+            "forward reference must reject as LetUsedBeforeBound, got {err:?}"
         );
     }
 
@@ -3500,6 +3525,30 @@ mod tests {
             find_def(&m, &i, "Wrap").is_some(),
             "a record alias with only non-function-embedding fields keeps its ctor"
         );
+    }
+
+    #[test]
+    fn record_alias_past_the_depth_ceiling_has_no_ctor() {
+        // 63 fields: the constructor is exactly as deep as the ceiling. One
+        // field more and it could never be typed, so none is synthesised.
+        for (width, has_ctor) in [(63_usize, true), (64, false), (65, false)] {
+            let fields = (0..width)
+                .map(|k| format!("f{k} : Int"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let src = format!(
+                "module Main exposing (main)\ntype alias Wide =\n    {{ {fields} }}\n\nmain = 0\n"
+            );
+            let mut i = Interner::new();
+            let m = canon_ok(&mut i, &src);
+            assert!(m.is_some(), "{width} fields: module must canonicalise");
+            let Some(m) = m else { return };
+            assert_eq!(
+                find_def(&m, &i, "Wide").is_some(),
+                has_ctor,
+                "{width} fields"
+            );
+        }
     }
 
     #[test]

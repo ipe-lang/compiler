@@ -299,13 +299,19 @@ pub fn set_target_dir_env(cmd: &mut Command, dir: &Path) {
     cmd.env(TARGET_DIR_VAR, dir);
 }
 
-/// Removes `cmd`'s target-directory variable.
+/// Cargo's environment form of the `build.target-dir` config key.
+const CONFIG_TARGET_DIR_VAR: &str = "CARGO_BUILD_TARGET_DIR";
+
+/// Clears every ambient choice of `cmd`'s target directory.
 ///
 /// The child then resolves its own default (e.g. `ipe`'s per-invocation
-/// scratch build directory under its cache base) instead of inheriting this
-/// process's ambient `CARGO_TARGET_DIR`.
+/// scratch build directory under its cache base): this process's
+/// `CARGO_TARGET_DIR` is removed, and a `build.target-dir` in any cargo config
+/// file is overridden with the working directory's own `target`, which `ipe`
+/// reads as no pin.
 pub fn clear_target_dir_env(cmd: &mut Command) {
     cmd.env_remove(TARGET_DIR_VAR);
+    cmd.env(CONFIG_TARGET_DIR_VAR, "target");
 }
 
 /// The threads of this process that hold an [`IsolatedTarget`].

@@ -1,6 +1,6 @@
 # Browser ports
 
-`Ipe.Js` is the typed transport across the Ipê↔JS seam — ports. A port carries an
+`Ipe.Ffi.Js` is the typed transport across the Ipê↔JS seam — ports. A port carries an
 imperative effect or out-of-band data that has no place in the view tree
 (streaming, analytics, handing off to hand-written JS). It is not a new language
 construct: outbound is an ordinary `Cmd msg` (`Js.send`), inbound an ordinary
@@ -10,7 +10,7 @@ construct: outbound is an ordinary `Cmd msg` (`Js.send`), inbound an ordinary
 
 Three knots.
 
-- **One discipline governs every value crossing the seam: a concrete-ADT SEAL.**
+- **One rule governs every value crossing the seam, the *seal*: it is concrete.**
   Only a closed, declared, monomorphic value type may cross — primitives, records,
   tuples, `List`/`Set`/`Maybe`/`Dict`/`Result`, and user ADTs transitively over
   those. A function, an effect carrier, a view value, an open row, a type
@@ -34,7 +34,7 @@ Three knots.
 
 ## Four port shapes
 
-The same SEAL governs four transport shapes, chosen by the interaction:
+The same seal governs four transport shapes, chosen by the interaction:
 
 - **`send : a -> Cmd msg`** — a fire-and-forget outbound effect.
 - **`subscribe : Decoder a -> (a -> msg) -> Sub msg`** — a free-broadcast inbound
@@ -90,13 +90,12 @@ subscriptions _model =
 ```
 
 Building it (`ipe dev build`) compiles the app — reaching a built binary means both
-`ipe` accepted the program and the emitted Rust compiled, which is the seal for a
-port program: a seal-legal payload lowers to the shared transport with no
-per-port adapter.
+`ipe` accepted the program and the emitted Rust compiled. A seal-legal payload
+lowers to the shared transport with no per-port adapter.
 
 ## The why
 
-The concrete-ADT SEAL is [make invalid states unrepresentable][principles] at the
+The seal is [make invalid states unrepresentable][principles] at the
 trust boundary: a function, an open row, or a `Secret` crossing to attacker
 territory has no representation, so the whole class of "leaked a capability or a
 credential over a port" cannot be written. The inbound decoder being total and
@@ -111,7 +110,7 @@ transitions you deliberately exposed.
 
 ## References
 
-- **Per-symbol reference:** `ipe doc Ipe.Js` — `send` (outbound one-shot effect),
+- **Per-symbol reference:** `ipe doc Ipe.Ffi.Js` — `send` (outbound one-shot effect),
   `subscribe` (guarded inbound stream), `request` (correlated one-shot), and the
   session ops `openSession` / `sessionFrames` / `sendToSession` / `closeSession`
   (a correlated bounded stream). A module whose reachable code uses a port

@@ -4,6 +4,24 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Package` — the fields of a `package.ipe` project manifest.
+
+A `package.ipe` binds one value, `package : Package`, to a record. Every
+field is plain data: text, a `Bool`, a list, a choice from a fixed set, or a
+record of these. No field may hold a function or a `Task`, so the toolchain
+reads a manifest without running anything, even before the dependencies are
+resolved.
+
+The record type-checks against this module: a value of the wrong type (such
+as `database = "sqlite"` where a `Database` is wanted) is a type error, and a
+misspelt choice (`Postgress`) is a name error.
+
+A library is a package without a program: it holds pure Ipê under `src/` and
+lists the modules it offers in `exposedModules`. Another project depends on it
+with `dep` (from the package index, added by `ipe add`) or `depPath` (a local
+directory). To create, publish and use one, see
+`ipe doc guide:getting-started-packages` and `ipe doc guide:publishing`.
+
 ## `Package`
 
 The whole manifest. Only `name` is strictly required; every other field
@@ -17,17 +35,16 @@ inside it. An installable `web served` app (`installable` in
 
 The security capabilities a package declares and pre-accepts.
 
-`declares` is the set of effects the author asserts the program exercises
-(verified against the compiler's inferred set). `accepts` is a durable,
-reviewable pre-acceptance of a disclosed risk — today only `Unsafe`, whose
-presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly built
-project never re-prompts.
+`declares` is the set of capabilities the author says the package uses; a
+published package's set must equal the inferred one. `accepts` grants, ahead
+of `ipe release`, each `Unsafe` import and each `JsPort` axis the program and
+its dependencies use; native code is granted by `NativeFfi` in `declares`. A
+dependency's own grants never count.
 
 ## `Program`
 
-One named build target: an entry module file (relative to the source root)
-and a declared `Shape`. A declared shape is validated against the compiler's
-inferred shape, never used to override it.
+One named build target: a name and an entry module file (relative to the
+source root). The program's shape is the type of the entry's `main`.
 
 ## `Dependency`
 
@@ -35,7 +52,7 @@ One Ipê dependency: its name and its source. Constructed with the `dep` /
 `depGit` / `depGitRev` / `depPath` builders so a dependency's source is
 exactly one of index / git / path, never a bag of optional keys.
 
-No dependency is compiled yet. A package that declares one is refused by
+Index and path dependencies are compiled. A git dependency is refused by
 every compiling command (`ipe type-check`, `ipe dev build`, `ipe test`,
 `ipe lint`), with an error naming the dependency and its kind; `ipe fmt` and
 `ipe add` keep working. Each name appears once in `dependencies`.
@@ -54,11 +71,6 @@ The source of a `Dependency`: index by semver requirement, a git repository
 ## `Database`
 
 The SQL driver the emitted project targets. Defaults to `Sqlite`.
-
-## `Shape`
-
-The declared shape of a program's entry: a `Web` server, a `WebView`
-desktop app, a `Terminal` app, or a plain `Program`.
 
 ## `Allocator`
 
@@ -94,6 +106,9 @@ A local Rust-crate wrapper binding. `NoWrapper` (the default) declares none.
 A wrapper's package-jailed local path, the functions it exposes, and the
 capabilities the wrapper is granted.
 
+`path` is relative to the package root and names a directory inside it, with
+no `..` segment and no control character.
+
 ## `Build`
 
 The build settings. Every field defaults to its unset value when omitted:
@@ -116,7 +131,8 @@ lowercase host of `a-z 0-9 -` labels (each 1 to 63 bytes, not starting or
 ending with `-`, at most 253 bytes in all) and an optional `:port` (1 to
 65535, no leading zero, never `:443`), with nothing after it. An IP address,
 a `user@` part, a `*` wildcard, uppercase and non-ASCII are refused. At most
-16 origins are listed, each once.
+16 origins are listed, each once. An `Ipe.Http` request from the bundle to
+any other origin is blocked.
 
 `frameOrigins` lists the origins a served web page trusts to frame: a frame
 of a listed origin keeps that origin, a frame of any other origin stays
@@ -127,7 +143,8 @@ Listing any origin makes `frame-src` and `object-src` exactly the list, adds
 `Permissions-Policy` features to the listed origins. At most 16 origins are
 listed, each once, within a 6144-byte header budget. An omitted or empty
 list trusts no frame. A non-empty list is refused when `ships` names a
-desktop, Android or iOS shell.
+desktop, Android or iOS shell. It applies to the `Html.iframe` frames of a
+`Web.tea` or `Web.embed` page.
 
 ## `Ship`
 
@@ -262,7 +279,10 @@ required; each is 1 to 128 bytes of `A-Z a-z 0-9 : _ . -`.
 Configuration for the browser host.
 
 `basePath` is the URL path the client bundle is served at: the `web client`
-host, static hosts, and mobile shells all serve the bundle under it. Use
+host, static hosts, and mobile shells all serve the bundle under it. The
+client also routes under it: it reads its page from the address-bar path
+below `basePath`, hands `req.path` that relative path, and writes every page
+link and history entry under `basePath`. Use
 `"/"` (or `""`) for the root and `"/app"` when the client lives at a sub-path
 behind a reverse proxy. Any other value is one or more `/segment` parts, each
 made only of the bytes `A-Z a-z 0-9 - . _ ~`, with no trailing `/`, no empty,

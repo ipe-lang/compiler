@@ -6,15 +6,15 @@ pub(crate) fn main_doc_codec() -> IpeCodecCodec<RecAuthorBody> {
         enc: {
             let __ipe_fn: ::std::sync::Arc<
                 dyn Fn(RecAuthorBody) -> JsonVal + Send + Sync + 'static,
-            > = ::std::sync::Arc::new(move |__u_codec_rec_4026639940: RecAuthorBody| -> JsonVal {
+            > = ::std::sync::Arc::new(move |__u_codec_rec_4026531844: RecAuthorBody| -> JsonVal {
                 json_enc_object(vec![
                     (
                         "author".to_string(),
-                        json_enc_string((__u_codec_rec_4026639940.clone()).author.clone()),
+                        json_enc_string((&__u_codec_rec_4026531844).author.clone()),
                     ),
                     (
                         "body".to_string(),
-                        json_enc_string((__u_codec_rec_4026639940).body.clone()),
+                        json_enc_string((__u_codec_rec_4026531844).body.clone()),
                     ),
                 ])
             });
@@ -104,15 +104,15 @@ pub(crate) fn main_share_codec() -> IpeCodecCodec<RecDocRefMember> {
         enc: {
             let __ipe_fn: ::std::sync::Arc<
                 dyn Fn(RecDocRefMember) -> JsonVal + Send + Sync + 'static,
-            > = ::std::sync::Arc::new(move |__u_codec_rec_4026691588: RecDocRefMember| -> JsonVal {
+            > = ::std::sync::Arc::new(move |__u_codec_rec_4026531893: RecDocRefMember| -> JsonVal {
                 json_enc_object(vec![
                     (
                         "doc_ref".to_string(),
-                        json_enc_string((__u_codec_rec_4026691588.clone()).docRef.clone()),
+                        json_enc_string((&__u_codec_rec_4026531893).docRef.clone()),
                     ),
                     (
                         "member".to_string(),
-                        json_enc_string((__u_codec_rec_4026691588).member.clone()),
+                        json_enc_string((__u_codec_rec_4026531893).member.clone()),
                     ),
                 ])
             });
@@ -333,10 +333,7 @@ pub(crate) fn main_mask_codec() -> IpeCodecCodec<RecOwnerSsn> {
                 dyn Fn(RecOwnerSsn) -> JsonVal + Send + Sync + 'static,
             > = ::std::sync::Arc::new(move |d: RecOwnerSsn| -> JsonVal {
                 json_enc_object(vec![
-                    (
-                        "owner".to_string(),
-                        json_enc_string((d.clone()).owner.clone()),
-                    ),
+                    ("owner".to_string(), json_enc_string((&d).owner.clone())),
                     (
                         "ssn".to_string(),
                         crate::main_encode_maybe_string((d).ssn.clone()),

@@ -210,6 +210,7 @@ mod tests {
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules,
         }
     }

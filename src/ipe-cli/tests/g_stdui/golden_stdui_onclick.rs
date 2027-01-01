@@ -83,7 +83,7 @@ fn onclick_in_non_view_fn_propagates_m_bottom_up() {
     );
     // The wrapping div structure from ui_layout must exist.
     assert!(
-        html.contains("display:flex"),
+        html.contains("display:flex;flex-direction:column;height:100vh"),
         "stdui_onclick: ui_layout must emit flex container\n--- actual ---\n{html}"
     );
 

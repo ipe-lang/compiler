@@ -32,7 +32,7 @@ use crate::package_name::PackageName;
 use crate::published_version::PublishedVersion;
 
 /// The lockfile's filename at a project root.
-pub const LOCKFILE_NAME: &str = "ipe.lock";
+pub const LOCKFILE_NAME: &str = ipe_watch::scope::LOCK_FILE;
 
 /// Why `ipe.lock` cannot record or admit a dependency.
 ///
@@ -516,6 +516,7 @@ impl Lockfile {
     /// [`CliError::Resolve`] if a name, source URL, rev, or sha256 is malformed.
     pub fn read(project_root: &Path) -> Result<Self, CliError> {
         let text = match crate::io_bounded::read_named_in(
+            crate::PathRole::Project,
             project_root,
             &[LOCKFILE_NAME],
             crate::io_bounded::SMALL_FILE_CAP,
@@ -553,6 +554,23 @@ impl Lockfile {
             Err(e) if held::read_miss(&e) == ReadMiss::Absent => {
                 Ok((Self::default(), JudgedLock::Absent))
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read the `ipe.lock` of the held project directory `project`.
+    ///
+    /// The read path of [`Lockfile::read_judged`] without the judgement: opened
+    /// through `project` without following a link and under
+    /// [`crate::io_bounded::SMALL_FILE_CAP`]; a missing lockfile is an empty one.
+    ///
+    /// # Errors
+    /// As [`Lockfile::read_judged`].
+    pub(crate) fn read_held(project: &HeldDir) -> Result<Self, CliError> {
+        let name = project.entry(OsStr::new(LOCKFILE_NAME))?;
+        match project.read_file_capped(&name, crate::io_bounded::SMALL_FILE_CAP) {
+            Ok(text) => Self::from_text(&text),
+            Err(e) if held::read_miss(&e) == ReadMiss::Absent => Ok(Self::default()),
             Err(e) => Err(e),
         }
     }
@@ -618,6 +636,15 @@ impl Lockfile {
             }
             Err(_) => false,
         }
+    }
+
+    /// The entry locked under `name`, if any.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&LockedDep> {
+        self.packages
+            .binary_search_by(|p| p.name.as_str().cmp(name))
+            .ok()
+            .and_then(|at| self.packages.get(at))
     }
 
     /// The locked dependencies, sorted by name.
@@ -874,7 +901,7 @@ mod tests {
 
     /// Hold the project directory `root`.
     fn held(root: &Path) -> HeldDir {
-        HeldDir::open_following(root)
+        HeldDir::open_following(root, crate::PathRole::Project)
             .expect("open the project directory")
             .expect("the project directory exists")
     }
@@ -1418,6 +1445,45 @@ mod tests {
                 })
             ),
             "a symlinked lockfile is refused: {read:?}"
+        );
+    }
+
+    /// The held read admits an absent lock as empty and a written one as written; `get` finds by name.
+    #[test]
+    fn read_held_reads_the_lock_through_the_held_root() {
+        let root = temp_dir("read-held");
+        let project = held(&root);
+        let empty = Lockfile::read_held(&project);
+        let mut lock = Lockfile::default();
+        lock.upsert(dep("http-extras", "1.2.0"));
+        lock.upsert(dep("aaa-first", "0.1.0"));
+        lock.write_over(&project, JudgedLock::Absent)
+            .expect("write the lock");
+        let read = Lockfile::read_held(&project);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(empty.expect("absent lock"), Lockfile::default());
+        let read = read.expect("read the lock");
+        assert_eq!(read, lock);
+        assert_eq!(
+            read.get("http-extras").map(|d| d.version.to_string()),
+            Some("1.2.0".to_owned())
+        );
+        assert!(read.get("http").is_none(), "a prefix is never a match");
+    }
+
+    /// The held read refuses a link at `ipe.lock` by name.
+    #[cfg(unix)]
+    #[test]
+    fn read_held_refuses_a_linked_lock() {
+        let root = temp_dir("read-held-link");
+        let shared = root.join("shared.lock");
+        std::fs::write(&shared, "").expect("write the link target");
+        std::os::unix::fs::symlink(&shared, root.join(LOCKFILE_NAME)).expect("link ipe.lock");
+        let read = Lockfile::read_held(&held(&root));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(read, Err(CliError::SourceRefused { .. })),
+            "a linked lock is refused: {read:?}"
         );
     }
 

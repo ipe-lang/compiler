@@ -25,6 +25,8 @@ use ipe::watch::{WatchEvent, WatchHandle, WatchOptions};
 
 use e2e_support::wait_for;
 
+mod support;
+
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// The supervisor's listener relocation var `ipe dev watch` places its child with.
@@ -352,6 +354,65 @@ fn watch_rebuild_on_save_swaps_the_running_binary() -> Result<(), BoxError> {
     assert!(
         wait_for_body(port, "v2", Duration::from_mins(2)),
         "warm rebuild must swap the running binary to serve v2"
+    );
+
+    stop_and_join(&handle, join)
+}
+
+/// Write the `depPath` library `s-lib` at `lib_dir`, whose exposed `Lib.greeting` is `greeting`.
+fn write_library(lib_dir: &Path, greeting: &str) -> Result<(), BoxError> {
+    let src_dir = lib_dir.join("src");
+    std::fs::create_dir_all(&src_dir)
+        .map_err(|e| -> BoxError { format!("mkdir {}: {e}", src_dir.display()).into() })?;
+    std::fs::write(
+        lib_dir.join("package.ipe"),
+        "module Package exposing (package)\n\n\npackage =\n    \
+         { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n",
+    )
+    .map_err(|e| -> BoxError { format!("write library package.ipe: {e}").into() })?;
+    std::fs::write(
+        src_dir.join("Lib.ipe"),
+        format!("module Lib exposing (greeting)\n\n\ngreeting : String\ngreeting =\n    \"{greeting}\"\n"),
+    )
+    .map_err(|e| -> BoxError { format!("write Lib.ipe: {e}").into() })
+}
+
+/// A save inside a `depPath` library's `src/`, outside the project root, rebuilds and swaps the running binary.
+#[test]
+fn watch_rebuilds_on_a_library_save() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping (set IPE_E2E=1 to run)");
+        return Ok(());
+    }
+    let (ipe_dir, out_dir) = fresh_dirs("library_save")?;
+    let lib_dir = ipe_dir.with_file_name("s-lib");
+    write_library(&lib_dir, "v1")?;
+    write_main(
+        &ipe_dir,
+        &server_fixture("v0")
+            .replace("(Server.text \"v0\")", "(Server.text Lib.greeting)")
+            .replace("import Ipe.Task\n", "import Ipe.Task\nimport Lib\n"),
+    )?;
+    std::fs::write(
+        ipe_dir.join("package.ipe"),
+        "module Package exposing (package)\n\n\npackage =\n    \
+         { name = \"watch-fixture\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+    )
+    .map_err(|e| -> BoxError { format!("write package.ipe: {e}").into() })?;
+
+    let sink = EventSink::default();
+    let port = 19154;
+    let (join, handle) = start_watch(&ipe_dir, &out_dir, port, &sink);
+
+    assert!(
+        wait_for_body(port, "v1", Duration::from_mins(4)),
+        "initial cold build+spawn must serve the library's v1"
+    );
+
+    write_library(&lib_dir, "v2")?;
+    assert!(
+        wait_for_body(port, "v2", Duration::from_mins(2)),
+        "a library save must rebuild and swap the running binary to serve v2"
     );
 
     stop_and_join(&handle, join)
@@ -687,6 +748,65 @@ fn operator_port_vars_never_relocate_a_watched_child() -> Result<(), BoxError> {
         operator_refused && operator_free,
         "nothing may listen on the operator port under watch \
          (refused {operator_refused}, free {operator_free})"
+    );
+    Ok(())
+}
+
+/// `ipe dev watch` links the runtime one-shot builds share under `IPE_HOME`,
+/// never a private copy beside the emitted crate.
+///
+/// The manifest is written before cargo builds anything, so the session is
+/// stopped as soon as it names a runtime.
+#[cfg(unix)]
+#[test]
+fn a_watch_generation_links_the_shared_runtime() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping (set IPE_E2E=1 to run)");
+        return Ok(());
+    }
+    let (ipe_dir, out_dir) = fresh_dirs("shared_runtime")?;
+    write_main(
+        &ipe_dir,
+        "module Main exposing (main)\n\nimport Ipe.Io\n\nmain = Io.println \"watched\"\n",
+    )?;
+    let base = ipe_test_temp::temp_root().join(format!("watch_shared_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home)?;
+
+    let mut cmd = std::process::Command::new(support::ipe_bin());
+    cmd.arg("dev")
+        .arg("watch")
+        .arg(&ipe_dir)
+        .arg("--out")
+        .arg(&out_dir)
+        .env("IPE_HOME", &home)
+        .env_remove("IPE_RUNTIME_DIR")
+        .env_remove("IPE_RUNTIME_VENDORED")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    e2e_support::target::set_target_dir_env(&mut cmd, &base.join("target"));
+    let mut watch = cmd.spawn()?;
+
+    let manifest_path = out_dir.join("rust").join("Cargo.toml");
+    let shared = home.join("runtime").join("shared-");
+    let shared = shared.to_string_lossy();
+    let mut manifest = String::new();
+    let named = wait_for(Duration::from_secs(240), || {
+        manifest = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+        manifest.contains(&*shared) || manifest.contains("ipe_runtime_dep")
+    });
+    let _ = watch.kill();
+    let _ = watch.wait();
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        named,
+        "watch wrote no manifest naming a runtime:\n{manifest}"
+    );
+    assert!(
+        manifest.contains(&*shared),
+        "watch must link the shared runtime under IPE_HOME:\n{manifest}"
     );
     Ok(())
 }

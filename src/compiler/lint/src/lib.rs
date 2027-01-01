@@ -43,7 +43,7 @@ pub use config_file::{
 pub use directive::DirectiveError;
 pub use finding::{Finding, Fix, Severity};
 pub use registry::{Fixability, RULES, RuleInfo, is_known, lookup};
-pub use render::{LineRole, render_finding, render_finding_lines};
+pub use render::{render_finding, render_finding_lines};
 pub use resolved::{Resolution, Resolved, ResolvedNames};
 pub use rules::prim_param;
 pub use rules::unused_imports::RULE as UNUSED_IMPORTS;
@@ -700,6 +700,15 @@ mod tests {
             ["-- ipe-lint: allow adjacent-bools — a URL path"],
             "the refusal spans the whole comment"
         );
+    }
+
+    /// A ` -- ` reason leaves the suppression in force and reports nothing.
+    #[test]
+    fn a_marked_reason_suppresses_the_listed_rule() {
+        let src = adjacent_bools_under("-- ipe-lint: allow adjacent-bools -- a URL path");
+        for rule in ["adjacent-bools", "unknown-suppression"] {
+            assert!(findings_of(&src, rule).is_empty(), "{rule}");
+        }
     }
 
     /// A directive spelled inside a `{- -}` block comment is commented-out text.

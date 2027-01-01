@@ -80,7 +80,18 @@ fn head_rev(repo: &Path) -> String {
 fn fixture_source(tag: &str) -> PathBuf {
     let repo = temp_dir(&format!("source-{tag}"));
     git(&repo, &["init", "--quiet"]);
-    std::fs::write(repo.join("lib.ipe"), "module Lib\nvalue = 42\n").expect("write lib");
+    std::fs::write(
+        repo.join("package.ipe"),
+        "module Package exposing (package)\n\npackage =\n    { name = \"http-extras\", \
+         version = \"1.2.0\", exposedModules = [ \"HttpExtras\" ] }\n",
+    )
+    .expect("write manifest");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(
+        repo.join("src").join("HttpExtras.ipe"),
+        "module HttpExtras\nvalue = 42\n",
+    )
+    .expect("write lib");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "--quiet", "-m", "seed"]);
     repo
@@ -106,7 +117,7 @@ fn fixture_index(
     std::fs::create_dir_all(&packages).expect("packages dir");
     let entry = format!(
         "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"{version}\"\n\
-         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = [\"network\"]\n",
+         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = [\"network\"]\ndeps = []\n",
         head_rev(source),
     );
     std::fs::write(packages.join(format!("{name}.toml")), entry).expect("write entry");
@@ -148,6 +159,7 @@ fn version(v: &str, source: &str, rev: &str) -> EntryVersion {
             .expect("valid rev"),
         sha256: Sha256Hex::parse(&fixture_name("pkg"), VALID_SHA).expect("valid digest"),
         capabilities: BTreeSet::new(),
+        deps: ipe::index::IndexDeps::none(),
         signature: None,
     }
 }
@@ -182,7 +194,7 @@ fn schema_accepts_a_well_formed_entry() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
          source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"network\"]\n"
+         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"network\"]\ndeps = []\n"
     );
     let path = write_entry("ok", "pkg", &body);
     let parsed = index::validate_entry_file(&path).expect("a valid entry is accepted");
@@ -206,7 +218,7 @@ fn schema_denies_a_bad_sha256() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-             sha256 = \"{bad}\"\ncapabilities = []\n"
+             sha256 = \"{bad}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("bad-sha", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("a bad sha256 must be denied");
@@ -221,7 +233,7 @@ fn schema_denies_a_bad_sha256() {
 fn schema_denies_an_absent_sha256() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-         source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\ncapabilities = []\n"
+         source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\ncapabilities = []\ndeps = []\n"
     );
     let path = write_entry("no-sha", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("an absent sha256 must be denied");
@@ -240,7 +252,7 @@ fn schema_denies_an_unpinned_rev() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{bad}\"\n\
-             sha256 = \"{VALID_SHA}\"\ncapabilities = []\n"
+             sha256 = \"{VALID_SHA}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("bad-rev", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("an unpinned rev must be denied");
@@ -258,7 +270,7 @@ fn schema_denies_an_injection_source() {
     for bad in ["ext::sh -c touch/**/pwned", "-oProxyCommand=evil", "fd::9"] {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{bad}\"\nrev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\n"
+             source = \"{bad}\"\nrev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\ndeps = []\n"
         );
         let path = write_entry("inj-src", "pkg", &body);
         let err =
@@ -274,7 +286,7 @@ fn schema_denies_an_injection_source() {
 fn schema_denies_a_missing_publisher() {
     let body = format!(
         "[[version]]\nversion = \"1.0.0\"\nsource = \"https://example.invalid/pkg\"\n\
-         rev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\n"
+         rev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\ndeps = []\n"
     );
     let path = write_entry("no-pub", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("a missing publisher must be denied");
@@ -294,7 +306,7 @@ fn schema_denies_an_unknown_capability() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
          source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"telepathy\"]\n"
+         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"telepathy\"]\ndeps = []\n"
     );
     let path = write_entry("bad-cap", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("an unknown capability must be denied");
@@ -341,7 +353,7 @@ fn schema_denies_build_metadata() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"{raw}\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-             sha256 = \"{VALID_SHA}\"\ncapabilities = []\n"
+             sha256 = \"{VALID_SHA}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("build-metadata", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("build metadata must be denied");
@@ -520,7 +532,7 @@ fn precheck_denies_a_reserved_blessed_reset_going_backwards() {
     let result = index::admission_precheck(&submitted, Some(&baseline), Some(&attested(BLESSED)));
     let msg = match &result {
         Err(err) => format!("{err}"),
-        Ok(()) => String::new(),
+        Ok(_) => String::new(),
     };
     assert!(
         msg.contains("not above the greatest published version 0.0.0-smoke.2"),
@@ -550,7 +562,7 @@ fn reserved_reset(claimed: &str, attestation: Option<&AttestedActor>) -> Result<
         claimed,
         vec![version("0.0.0-smoke.3", src, VALID_REV)],
     );
-    index::admission_precheck(&submitted, Some(&baseline), attestation)
+    index::admission_precheck(&submitted, Some(&baseline), attestation).map(|_| ())
 }
 
 #[test]
@@ -630,6 +642,55 @@ fn precheck_denies_a_reserved_blessed_rewrite() {
     let err = index::admission_precheck(&submitted, Some(&baseline), Some(&attested(BLESSED)))
         .expect_err("rewriting a reserved+blessed version must still be denied");
     assert!(format!("{err}").contains("immutable"), "{err}");
+}
+
+#[test]
+fn precheck_denies_an_update_that_rewrites_the_publisher() {
+    // Same source, a faithful new version, but the recorded owner is rewritten:
+    // a publisher PR never transfers ownership.
+    let src = "https://example.invalid/pkg";
+    let baseline = entry_with_publisher("pkg", "tester", vec![version("1.0.0", src, VALID_REV)]);
+    let submitted = entry_with_publisher(
+        "pkg",
+        "attacker",
+        vec![
+            version("1.0.0", src, VALID_REV),
+            version("1.1.0", src, VALID_REV),
+        ],
+    );
+    let err = index::admission_precheck(&submitted, Some(&baseline), None)
+        .expect_err("a rewritten publisher must be denied");
+    let msg = format!("{err}");
+    assert!(msg.contains("published publisher is `tester`"), "{msg}");
+    // Attested as the new claim does not launder the transfer either.
+    let err = index::admission_precheck(&submitted, Some(&baseline), Some(&attested("attacker")))
+        .expect_err("an attested rewrite must still be denied");
+    assert!(format!("{err}").contains("published publisher"), "{err}");
+}
+
+#[test]
+fn precheck_denies_an_entry_whose_publisher_is_not_the_attested_author() {
+    let src = "https://example.invalid/pkg";
+    // Update: baseline and submission agree on `tester`, the PR author is not tester.
+    let baseline = entry("pkg", vec![version("1.0.0", src, VALID_REV)]);
+    let submitted = entry(
+        "pkg",
+        vec![
+            version("1.0.0", src, VALID_REV),
+            version("1.1.0", src, VALID_REV),
+        ],
+    );
+    let err = index::admission_precheck(&submitted, Some(&baseline), Some(&attested("attacker")))
+        .expect_err("an update by another account must be denied");
+    assert!(format!("{err}").contains("opened by `attacker`"), "{err}");
+    // First publish under someone else's name.
+    let first = entry("pkg", vec![version("1.0.0", src, VALID_REV)]);
+    let err = index::admission_precheck(&first, None, Some(&attested("attacker")))
+        .expect_err("a first publish under another's name must be denied");
+    assert!(format!("{err}").contains("opened by `attacker`"), "{err}");
+    // Control: the declared publisher submitting its own update passes.
+    index::admission_precheck(&submitted, Some(&baseline), Some(&attested("tester")))
+        .expect("the declared publisher's own update passes");
 }
 
 // ── ephemeral local git index E2E: resolve + verify, then tamper ────────────
@@ -752,8 +813,10 @@ fn audit_entry_rejects_a_package_that_fails_the_tier1_audit() {
         .args(["package", "audit-entry"])
         .arg(&entry_path)
         .envs(server.client_env())
-        // No `--index`: an isolated (empty) baseline, so the version is "new" and
-        // fully audited, and the enforced-semver check has no predecessor to fetch.
+        // An empty checkout as the baseline, so the version is "new" and fully
+        // audited, and the enforced-semver check has no predecessor to fetch.
+        .arg("--index")
+        .arg(temp_dir("audit-tier1-baseline"))
         .env("IPE_REGISTRY_URL", "")
         .output()
         .expect("ipe runs");
@@ -848,11 +911,16 @@ fn pushed_package(tag: &str) -> (PathBuf, PathBuf) {
 
 /// `ipe package publish --dry-run` in `pkg`, air-gapped.
 fn publish_dry_run(pkg: &Path) -> std::process::Output {
+    // An empty index checkout: a first publish. With no checkout and no
+    // registry the published versions are unknown, which publish refuses.
+    let index = pkg.with_file_name("index");
+    std::fs::create_dir_all(&index).expect("empty index checkout");
     Command::new(ipe_bin())
         .args(["package", "publish", "--dry-run"])
         .current_dir(pkg)
         // Air-gap the run: an empty registry URL disables the Pages fast-path.
         .env("IPE_REGISTRY_URL", "")
+        .env("IPE_INDEX_DIR", index)
         .output()
         .expect("ipe runs")
 }
@@ -873,7 +941,7 @@ fn publish_dry_run_computes_a_correct_entry_offline() {
             "remote",
             "set-url",
             "origin",
-            "https://example.invalid/pkg.git",
+            "https://github.com/example/pkg.git",
         ],
     );
 
@@ -901,7 +969,7 @@ fn publish_dry_run_computes_a_correct_entry_offline() {
         "the dry-run touches no network:\n{stdout}"
     );
     assert!(
-        stdout.contains("https://example.invalid/pkg.git"),
+        stdout.contains("https://github.com/example/pkg.git"),
         "the network origin is the recorded source:\n{stdout}"
     );
 
@@ -987,6 +1055,9 @@ fn audit_entry_refuses_capabilities_other_than_the_audited_set() {
         .args(["package", "audit-entry"])
         .arg(&entry_path)
         .envs(server.client_env())
+        // An empty checkout as the baseline: the version is "new".
+        .arg("--index")
+        .arg(temp_dir("lying-caps-baseline"))
         .env("IPE_REGISTRY_URL", "")
         .output()
         .expect("ipe runs");

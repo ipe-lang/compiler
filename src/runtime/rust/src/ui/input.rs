@@ -10,7 +10,7 @@ use super::helpers::{
     ui_spacing_,
 };
 use crate::core::IpeMaybe;
-use crate::html::RADIO_GROUP_MARKER;
+use crate::html::RuntimeMarker;
 use std::sync::Arc;
 
 // ---- Label + LabelPosition --------------------------------------------------
@@ -129,7 +129,10 @@ fn is_layout_attr<M>(attr: &Attribute<M>) -> bool {
 fn is_form_attr<M>(attr: &Attribute<M>) -> bool {
     matches!(
         attr,
-        Attribute::AttrAttribute(_, _) | Attribute::AttrEvent(_) | Attribute::AttrDescribe(_)
+        Attribute::AttrAttribute(_, _)
+            | Attribute::AttrMarker(..)
+            | Attribute::AttrEvent(_)
+            | Attribute::AttrDescribe(_)
     )
 }
 
@@ -548,8 +551,8 @@ fn radio_group<M: Clone + Send + Sync + 'static>(
         ] {
             out.push(Attribute::AttrStyle(k.to_owned(), v.to_owned()));
         }
-        out.push(Attribute::AttrAttribute(
-            RADIO_GROUP_MARKER.to_owned(),
+        out.push(Attribute::AttrMarker(
+            RuntimeMarker::RadioGroup,
             String::new(),
         ));
         out
@@ -692,7 +695,8 @@ mod tests {
             HtmlAttribute::Attr(..)
             | HtmlAttribute::BoolAttr(..)
             | HtmlAttribute::EventAttr(_)
-            | HtmlAttribute::NoAttr => None,
+            | HtmlAttribute::NoAttr
+            | HtmlAttribute::Marker(..) => None,
             #[cfg(feature = "web-core")]
             HtmlAttribute::PageHref(_) => None,
         })
@@ -706,7 +710,9 @@ mod tests {
         attrs.iter().any(|a| match a {
             HtmlAttribute::Attr(k, _) => k == name,
             HtmlAttribute::BoolAttr(k, on) => k == name && *on,
-            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr => false,
+            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr | HtmlAttribute::Marker(..) => {
+                false
+            }
             #[cfg(feature = "web-core")]
             HtmlAttribute::PageHref(_) => false,
         })
@@ -1206,6 +1212,9 @@ mod tests {
         assert_eq!(names.get(2), names.get(3), "{names:?}");
         assert_ne!(names.first(), names.get(2), "{names:?}");
         let markup = crate::html::render_html(&html);
-        assert!(!markup.contains(RADIO_GROUP_MARKER), "{markup}");
+        assert!(
+            !markup.contains(RuntimeMarker::RadioGroup.name()),
+            "{markup}"
+        );
     }
 }

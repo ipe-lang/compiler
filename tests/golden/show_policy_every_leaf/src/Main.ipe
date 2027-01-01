@@ -3,6 +3,7 @@ module Main exposing (main)
 import Ipe.Bytes as Bytes
 import Ipe.Char as Char
 import Ipe.Db.Dsn as Dsn exposing (Dsn)
+import Ipe.Debug as Debug
 import Ipe.Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.Regex as Regex
@@ -10,6 +11,7 @@ import Ipe.Result as Result exposing (Result(..))
 import Ipe.Set as Set
 import Ipe.String as String
 import Ipe.Task as Task exposing (Task)
+import Ipe.Test as Test exposing (TestResult(..))
 
 
 -- Every constructible leaf renders through its own show row: a `Value` leaf
@@ -41,12 +43,27 @@ task =
     Task.succeed 1
 
 
+wrap : a -> Result () a
+wrap value =
+    Ok value
+
+
+render : a -> String
+render value =
+    case Test.err (wrap value) of
+        Failed reason ->
+            String.replace "expected Err but got Ok " "" reason
+
+        Passed ->
+            ""
+
+
 regexLines : List String
 regexLines =
     case Regex.compile "a+b" of
         Ok re ->
-            [ "regex: " ++ errorToString re
-            , "holds regex: " ++ errorToString (HoldsRegex re)
+            [ "regex: " ++ render re
+            , "holds regex: " ++ render (HoldsRegex re)
             ]
 
         Err _ ->
@@ -57,8 +74,8 @@ dsnLines : List String
 dsnLines =
     case Dsn.parse "postgres://reader:hunter2SENTINEL@db.example.com:5432/appdb" of
         Ok dsn ->
-            [ "dsn: " ++ errorToString dsn
-            , "holds dsn: " ++ errorToString (HoldsDsn dsn)
+            [ "dsn: " ++ render dsn
+            , "holds dsn: " ++ render (HoldsDsn dsn)
             ]
 
         Err _ ->
@@ -66,17 +83,20 @@ dsnLines =
 
 
 main =
-    Io.println
-        (String.join "\n"
-            ([ "char: " ++ errorToString (Char.fromCode 120)
-             , "set: " ++ errorToString (Set.fromList [ 3, 1, 2 ])
-             , "bytes: " ++ errorToString bytes
-             , "task: " ++ errorToString task
-             , "record: " ++ errorToString held
-             , "holds bytes: " ++ errorToString (HoldsBytes bytes)
-             , "holds char: " ++ errorToString (HoldsChar (Char.fromCode 120))
-             ]
-                ++ regexLines
-                ++ dsnLines
+    Debug.log "task" task
+        |> Task.andThen
+            (\_ ->
+                Io.println
+                    (String.join "\n"
+                        ([ "char: " ++ render (Char.fromCode 120)
+                         , "set: " ++ render (Set.fromList [ 3, 1, 2 ])
+                         , "bytes: " ++ render bytes
+                         , "record: " ++ render held
+                         , "holds bytes: " ++ render (HoldsBytes bytes)
+                         , "holds char: " ++ render (HoldsChar (Char.fromCode 120))
+                         ]
+                            ++ regexLines
+                            ++ dsnLines
+                        )
+                    )
             )
-        )

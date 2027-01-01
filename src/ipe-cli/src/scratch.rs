@@ -4,8 +4,120 @@
 //! directory under a verified base, files opened `O_EXCL` + `O_NOFOLLOW`, and
 //! typed refusals. Read what an external writer wrote through
 //! [`ScratchFile::read_all`], never by re-opening the path.
+//!
+//! [`gate_scratch`] is the stricter scratch an admission gate runs its
+//! unjailed children in.
+
+use std::io;
 
 pub use ipe_sandbox::scratch::{LeafName, ScratchDir, ScratchFile};
+
+#[cfg(unix)]
+use ipe_sandbox::scratch::{
+    ChainEntry, GroupWritePosture, Identity, ScratchRefusal, chain_entry, current_identity,
+    holding_verdict,
+};
+
+use crate::CliError;
+
+/// A private scratch directory no other local user can steer a child from.
+///
+/// cargo and rustup read configuration and toolchain files from every ancestor
+/// of their working directory, so a gate child runs only under a directory
+/// whose whole chain up to `/` only the effective user or root can write. The
+/// leaf lives under the per-user cache base, never the OS temp root, and is
+/// removed on drop.
+///
+/// # Errors
+/// [`CliError::CacheHomeUnknown`] when no cache base resolves, and
+/// [`CliError::Io`] when the leaf cannot be created, or naming the first
+/// directory on its chain another user can write.
+#[cfg(unix)]
+pub fn gate_scratch(label: &str) -> Result<ScratchDir, CliError> {
+    let base = crate::resolve::default_cache_base()?
+        .join("ipe")
+        .join("gate");
+    let scratch = ScratchDir::new_under(&base, label)
+        .map_err(|e| CliError::io(crate::PathRole::Cache, &base, e))?;
+    prove_gate_chain(scratch.path(), current_identity(), chain_entry).map_err(|refused| {
+        let dir = refused.dir.clone();
+        CliError::io(crate::PathRole::Cache, &dir, refused.into_io())
+    })?;
+    Ok(scratch)
+}
+
+/// Off Unix a scratch chain carries no owner or mode bits to prove, so the gate
+/// refuses.
+///
+/// # Errors
+/// Always: [`CliError::Io`], or [`CliError::CacheHomeUnknown`].
+#[cfg(not(unix))]
+pub fn gate_scratch(_label: &str) -> Result<ScratchDir, CliError> {
+    let base = crate::resolve::default_cache_base()?;
+    Err(CliError::io(
+        crate::PathRole::Cache,
+        &base,
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the package audit runs on Linux and macOS: this host cannot prove its scratch \
+             directory private",
+        ),
+    ))
+}
+
+/// The first directory on a gate scratch's chain that fails the proof.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct GateChainRefusal {
+    /// The directory.
+    dir: std::path::PathBuf,
+    /// The violated condition, `None` when the directory cannot be inspected.
+    cause: Option<ScratchRefusal>,
+}
+
+#[cfg(unix)]
+impl GateChainRefusal {
+    /// This refusal as the I/O error naming the remedy.
+    fn into_io(self) -> io::Error {
+        let message = match self.cause {
+            Some(ScratchRefusal::WritableByOthers) => format!(
+                "other users can write this directory, so they could plant cargo or toolchain \
+                 configuration the gate would read; run `chmod go-w {}`, or set XDG_CACHE_HOME \
+                 to a directory under your home that only you can write",
+                self.dir.display()
+            ),
+            Some(cause) => format!(
+                "the gate scratch cannot sit below this directory: {cause}; set XDG_CACHE_HOME \
+                 to a directory under your home that only you can write"
+            ),
+            None => "the gate scratch cannot be proven private: this directory cannot be \
+                     inspected"
+                .to_owned(),
+        };
+        io::Error::new(io::ErrorKind::PermissionDenied, message)
+    }
+}
+
+/// Prove every directory of `canonical`, itself included, up to `/`: owned by
+/// the effective user or root, never writable by others (sticky or not), and
+/// group-writable only by the user's own private group.
+#[cfg(unix)]
+fn prove_gate_chain(
+    canonical: &std::path::Path,
+    who: Identity,
+    mut facts_of: impl FnMut(&std::path::Path) -> io::Result<ChainEntry>,
+) -> Result<(), GateChainRefusal> {
+    for dir in canonical.ancestors() {
+        let verdict = facts_of(dir).map_or(Err(None), |entry| {
+            holding_verdict(entry.facts, who, GroupWritePosture::PrivateGroup).map_err(Some)
+        });
+        verdict.map_err(|cause| GateChainRefusal {
+            dir: dir.to_path_buf(),
+            cause,
+        })?;
+    }
+    Ok(())
+}
 
 /// The watcher mirrors the atomic-replace sibling suffix (it cannot depend on
 /// the sandbox crate); the build breaks the instant the two drift.
@@ -55,6 +167,100 @@ mod tests {
             assert!(seen.insert(name.clone()), "duplicate scratch name: {name}");
             // path is removed on drop — verified by raii_cleanup below
         }
+    }
+
+    /// The invoking user of the synthetic chains, in its private group.
+    #[cfg(unix)]
+    const ME: Identity = Identity {
+        euid: 1000,
+        egid: 1000,
+    };
+
+    /// Prove `dir` over synthetic `(path, owner, group, mode)` directories; an
+    /// unlisted directory is root-owned `0755`.
+    #[cfg(unix)]
+    fn prove(dir: &str, dirs: &[(&str, u32, u32, u32)]) -> Result<(), GateChainRefusal> {
+        prove_gate_chain(std::path::Path::new(dir), ME, |path| {
+            let (owner, group, mode) = dirs
+                .iter()
+                .find(|(p, ..)| std::path::Path::new(p) == path)
+                .map_or((0, 0, 0o755), |&(_, o, g, m)| (o, g, m));
+            Ok(ChainEntry {
+                facts: ipe_sandbox::scratch::EntryFacts {
+                    kind: ipe_sandbox::scratch::EntryKind::Directory,
+                    owner,
+                    group,
+                    mode,
+                },
+                id: ipe_sandbox::scratch::DirId { dev: 1, ino: 1 },
+            })
+        })
+    }
+
+    /// A directory writable by a shared group above the scratch refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_ancestor_refuses_the_gate_scratch() {
+        for shared in [("/srv", 1000, 100, 0o775), ("/srv", 0, 0, 0o775)] {
+            assert_eq!(
+                prove(
+                    "/srv/me/leaf",
+                    &[("/srv/me/leaf", 1000, 1000, 0o700), shared]
+                ),
+                Err(GateChainRefusal {
+                    dir: std::path::PathBuf::from("/srv"),
+                    cause: Some(ScratchRefusal::WritableByOthers),
+                })
+            );
+        }
+    }
+
+    /// Sticky does not excuse a world-writable ancestor: another user can
+    /// still create a `.cargo` there. A directory another user owns refuses
+    /// too.
+    #[cfg(unix)]
+    #[test]
+    fn a_sticky_world_writable_ancestor_refuses() {
+        assert_eq!(
+            prove(
+                "/shared/leaf",
+                &[
+                    ("/shared/leaf", 1000, 1000, 0o700),
+                    ("/shared", 0, 0, 0o1777)
+                ]
+            ),
+            Err(GateChainRefusal {
+                dir: std::path::PathBuf::from("/shared"),
+                cause: Some(ScratchRefusal::WritableByOthers),
+            })
+        );
+        assert_eq!(
+            prove("/home/eve/leaf", &[("/home/eve", 1001, 1001, 0o755)]),
+            Err(GateChainRefusal {
+                dir: std::path::PathBuf::from("/home/eve"),
+                cause: Some(ScratchRefusal::ForeignOwner),
+            })
+        );
+    }
+
+    /// Root- and self-owned directories, the user's private group included,
+    /// are accepted.
+    #[cfg(unix)]
+    #[test]
+    fn an_owned_private_chain_is_accepted() {
+        assert_eq!(
+            prove(
+                "/home/me/.cache/ipe/gate/leaf",
+                &[
+                    ("/home/me", 1000, 1000, 0o700),
+                    ("/home/me/.cache", 1000, 1000, 0o775),
+                    ("/home/me/.cache/ipe", 1000, 1000, 0o700),
+                    ("/home/me/.cache/ipe/gate", 1000, 1000, 0o700),
+                    ("/home/me/.cache/ipe/gate/leaf", 1000, 1000, 0o700),
+                ]
+            ),
+            Ok(())
+        );
     }
 
     /// `ScratchDir` is removed on drop.

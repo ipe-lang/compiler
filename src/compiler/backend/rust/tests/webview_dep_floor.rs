@@ -30,6 +30,7 @@ fn webview_program(interner: &mut Interner) -> Program {
     let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -88,9 +89,9 @@ fn emit_webview_dep_cargo_toml() -> String {
     let mut interner = Interner::new();
     let program = webview_program(&mut interner);
     RustBackend::new(&interner)
-        .with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        .with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
         .emit(&program)
         .expect("emit must succeed for a body-free webview dep-model program")
         .cargo_toml
@@ -261,9 +262,9 @@ fn an_http_method_mention_pulls_no_http_client() {
         );
         let toml = without_comments(
             &RustBackend::new(&interner)
-                .with_runtime_dep(Some(RuntimeDep {
-                    content: RuntimeContentId::from_digest_bytes([0; 16]),
-                }))
+                .with_runtime_dep(Some(RuntimeDep::bundled(
+                    RuntimeContentId::from_digest_bytes([0; 16]),
+                )))
                 .emit(&named)
                 .expect("emit must succeed for a body-free program naming `HttpMethod`")
                 .cargo_toml,

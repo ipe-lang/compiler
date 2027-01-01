@@ -4,6 +4,18 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Html.Attributes` — the attributes of `Ipe.Html` elements.
+
+Each function builds one attribute: `class "card"`, `href target`,
+`checked True`. Values are escaped when the page is rendered. For an
+attribute with no function of its own, use
+`attribute "<name>" "<value>"`, or `boolAttribute` for one that is present or
+absent.
+
+Form attributes: `method` takes a `Method` (`Get` or `Post`), the only two
+methods an HTML form submits with, and `action` takes the same `LinkTarget`
+an `href` takes, so a form posts only to a target `linkTarget` accepted.
+
 ## `attribute`
 
 ```ipe
@@ -171,6 +183,9 @@ autocomplete : String -> Attribute msg
 
 ## `Method`
 
+The HTTP method an HTML form submits with. A browser sends a form only as
+`GET` or `POST`, so any other method has no `Method` value to build.
+
 ## `method`
 
 ```ipe
@@ -255,6 +270,8 @@ action, so its render never moves focus.
 tabindex : Int -> Attribute msg
 ```
 
+`tabindex n` — the `tabindex` attribute, rendered as its decimal string.
+
 ## `rows`
 
 ```ipe
@@ -265,6 +282,12 @@ rows : Int -> Attribute msg
 string.
 
 ## `Role`
+
+The WAI-ARIA role vocabulary — a closed sum over the roles an author sets on
+an element. An invalid or misspelled role is unrepresentable: there is no
+`Role` value for it, so `role (Buton)` is a type error, not a silent ship.
+Prefer a semantic element (`<nav>`, `<main>`, `<button>`) where one exists;
+reach for `role` when overriding an element's implicit semantics.
 
 ## `role`
 
@@ -308,6 +331,10 @@ validation, and if so how.
 ariaLabel : String -> Attribute msg
 ```
 
+`ariaLabel s` — a short accessible name for an element that has no visible
+text label (an icon-only control, a graphic). The name a screen reader
+announces.
+
 ## `ariaLabelledby`
 
 ```ipe
@@ -340,6 +367,9 @@ ariaControls : String -> Attribute msg
 ```ipe
 ariaHidden : Bool -> Attribute msg
 ```
+
+`ariaHidden on` — hides an element (and its subtree) from assistive tech
+when `True`, e.g. a purely decorative icon whose meaning is carried elsewhere.
 
 ## `ariaExpanded`
 
@@ -378,6 +408,8 @@ ariaRequired : Bool -> Attribute msg
 ```ipe
 ariaPressed : AriaTristate -> Attribute msg
 ```
+
+`ariaPressed state` — a toggle button's pressed state (on/off/mixed).
 
 ## `ariaModal`
 
@@ -441,6 +473,8 @@ ariaHaspopup : AriaHaspopup -> Attribute msg
 ```ipe
 ariaValuemin : Int -> Attribute msg
 ```
+
+`ariaValuemin n` — the minimum value of a range widget (slider, spinbutton).
 
 ## `ariaValuemax`
 

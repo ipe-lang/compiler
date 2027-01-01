@@ -1,0 +1,14 @@
+pem: true
+der: true
+certificate: true
+sha256 digest: true
+sha512 digest: true
+sha1 digest: false
+tampered signature: false
+changed message: false
+other key: false
+empty signature: false
+same signature bytes: true
+weak key: refused
+unreadable key: refused
+bare key as certificate: refused

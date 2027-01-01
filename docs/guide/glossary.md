@@ -70,7 +70,7 @@ program's state — one value describing everything the program currently knows.
 
 In [The Elm Architecture](the-elm-architecture.md), the type listing every event
 a program can respond to. Each constructor is one kind of event; the interface
-emits `Msg` values, and [`update`](#the-elm-architecture) turns each into the
+emits `Msg` values, and [`update`](the-elm-architecture.md) turns each into the
 next [`Model`](#model).
 
 ## pure function
@@ -94,8 +94,8 @@ value", `Result` says why. See [`Ipe.Result`](https://github.com/ipe-lang/compil
 
 ## shape
 
-Which kind of program an entry point produces — Web, WebView, Terminal, or
-Program. The compiler infers the shape from the function `main` is bound to.
+Which kind of program an entry point produces — Web, Tui, Cli, Worker, or a
+plain script. The compiler infers the shape from the function `main` is bound to.
 
 ## string interpolation
 

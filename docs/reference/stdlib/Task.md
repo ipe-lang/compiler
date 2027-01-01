@@ -19,8 +19,8 @@ concurrency (`sequence`, `parallel`), deferral (`lazy`), iteration (`loop`,
 `exponentialBackoff` and the `with*` refinements, applied by `retryWith`). Two
 or more chained `andThen` steps read best as a `do` block.
 
-The Task guide (`ipe doc guide:task`) walks the mental model and a worked
-example; this module is the per-symbol reference.
+The Task guide (`ipe doc guide:task`) walks the mental model. In the examples
+here, `task --> Ok x` (or `Err e`) shows what the task settles to when run.
 
 ## `succeed`
 
@@ -32,8 +32,8 @@ succeed : a -> Task Error a
 starting point of a pipeline, and the way a pure value enters the task world.
 
 ```ipe
-succeed 1 --> Task Error Int
-succeed "ready" --> Task Error String
+succeed 1 --> Ok 1
+succeed "ready" --> Ok "ready"
 ```
 
 ## `fail`
@@ -46,7 +46,7 @@ fail : Error -> Task Error a
 downstream `map`/`andThen` steps are skipped until an `onError` handles it.
 
 ```ipe
-(\err -> fail err) --> Error -> Task Error a
+(\err -> fail err) --> fail
 ```
 
 ## `map`
@@ -59,8 +59,8 @@ map : (a -> b) -> Task Error a -> Task Error b
 channel untouched. `f` runs only if the task succeeds.
 
 ```ipe
-map (\n -> n + 1) (succeed 1) --> Task Error Int
-map String.fromInt (succeed 42) --> Task Error String
+map (\n -> n + 1) (succeed 1) --> Ok 2
+map String.fromInt (succeed 42) --> Ok "42"
 ```
 
 ## `map2`
@@ -75,7 +75,7 @@ effects never fire. Use when effect order matters even though the values are
 independent — for concurrency use `parallel`.
 
 ```ipe
-map2 (\a b -> a + b) (succeed 2) (succeed 3) --> Task Error Int
+map2 (\a b -> a + b) (succeed 2) (succeed 3) --> Ok 5
 ```
 
 ## `map3`
@@ -88,7 +88,7 @@ map3 : (a -> b -> c -> d) -> Task Error a -> Task Error b -> Task Error c -> Tas
 function; effects run in argument order.
 
 ```ipe
-map3 (\a b c -> a + b + c) (succeed 1) (succeed 2) (succeed 3) --> Task Error Int
+map3 (\a b c -> a + b + c) (succeed 1) (succeed 2) (succeed 3) --> Ok 6
 ```
 
 ## `map4`
@@ -101,7 +101,7 @@ map4 : (a -> b -> c -> d -> e) -> Task Error a -> Task Error b -> Task Error c -
 function; effects run in argument order.
 
 ```ipe
-map4 (\a b c d -> a + b + c + d) (succeed 1) (succeed 2) (succeed 3) (succeed 4) --> Task Error Int
+map4 (\a b c d -> a + b + c + d) (succeed 1) (succeed 2) (succeed 3) (succeed 4) --> Ok 10
 ```
 
 ## `map5`
@@ -114,7 +114,7 @@ map5 : (a -> b -> c -> d -> e -> f) -> Task Error a -> Task Error b -> Task Erro
 function; effects run in argument order.
 
 ```ipe
-map5 (\a b c d e -> a + b + c + d + e) (succeed 1) (succeed 2) (succeed 3) (succeed 4) (succeed 5) --> Task Error Int
+map5 (\a b c d e -> a + b + c + d + e) (succeed 1) (succeed 2) (succeed 3) (succeed 4) (succeed 5) --> Ok 15
 ```
 
 ## `andThen`
@@ -128,7 +128,7 @@ produce the following task. This is sequencing: each step may depend on the
 previous result. Two or more `andThen` chains read best as a `do` block.
 
 ```ipe
-andThen (\n -> succeed (n * 2)) (succeed 5) --> Task Error Int
+andThen (\n -> succeed (n * 2)) (succeed 5) --> Ok 10
 ```
 
 ## `attempt`
@@ -142,7 +142,7 @@ into a message. The Task-to-`Cmd` bridge that fires a task from a TEA `update`;
 pairs with `Cmd.perform`.
 
 ```ipe
-attempt (\result -> result) (succeed 1) --> Cmd (Result Error Int)
+attempt (\result -> result) (succeed 1) --> Cmd.perform (succeed 1) (\result -> result)
 ```
 
 ## `mapError`
@@ -155,7 +155,7 @@ mapError : (Error -> Error) -> Task Error a -> Task Error a
 untouched. Use it to translate a low-level error into one your caller expects.
 
 ```ipe
-mapError (\err -> err) (succeed 5) --> Task Error Int
+mapError (\err -> err) (succeed 5) --> Ok 5
 ```
 
 ## `onError`
@@ -169,7 +169,7 @@ produce a fallback task; a success passes straight through. This is the task-lev
 `catch`: recover, retry, or re-raise with a better error.
 
 ```ipe
-onError (\err -> succeed 0) (succeed 5) --> Task Error Int
+onError (\err -> succeed 0) (succeed 5) --> Ok 5
 ```
 
 ## `fromResult`
@@ -182,7 +182,7 @@ fromResult : Result Error a -> Task Error a
 `Err` a failure. The bridge from pure fallible code into a task pipeline.
 
 ```ipe
-fromResult (Ok 3) --> Task Error Int
+fromResult (Ok 3) --> Ok 3
 ```
 
 ## `andThenResult`
@@ -196,7 +196,7 @@ andThenResult : (a -> Result Error b) -> Task Error a -> Task Error b
 chain without wrapping each step in `fromResult`.
 
 ```ipe
-andThenResult (\n -> Ok (n + 1)) (succeed 5) --> Task Error Int
+andThenResult (\n -> Ok (n + 1)) (succeed 5) --> Ok 6
 ```
 
 ## `sequence`
@@ -209,7 +209,7 @@ sequence : List (Task Error a) -> Task Error (List a)
 results into a list in order. The first failure short-circuits the rest.
 
 ```ipe
-sequence [ succeed 1, succeed 2, succeed 3 ] --> Task Error (List Int)
+sequence [ succeed 1, succeed 2, succeed 3 ] --> Ok [ 1, 2, 3 ]
 ```
 
 ## `parallel`
@@ -223,7 +223,7 @@ in the original order. Latency is the slowest task, not the sum. The first
 failure short-circuits.
 
 ```ipe
-parallel [ succeed 1, succeed 2, succeed 3 ] --> Task Error (List Int)
+parallel [ succeed 1, succeed 2, succeed 3 ] --> Ok [ 1, 2, 3 ]
 ```
 
 ## `lazy`
@@ -237,7 +237,7 @@ lazy : (() -> Task Error a) -> Task Error a
 definition, or to avoid constructing a task that a branch may never take.
 
 ```ipe
-lazy (\_ -> succeed 1) --> Task Error Int
+lazy (\_ -> succeed 1) --> Ok 1
 ```
 
 ## `Step`
@@ -264,8 +264,8 @@ or record with a function component, or a type applied to one such as
 `Maybe (Int -> Int)`) is refused (IPE-L0114).
 
 ```ipe
-loop 10 0 (\n -> if n >= 3 then succeed (Done n) else succeed (Continue (n + 1))) --> Task Error Int
-loop 2 0 (\n -> if n >= 3 then succeed (Done n) else succeed (Continue (n + 1))) --> Task Error Int
+loop 10 0 (\n -> if n >= 3 then succeed (Done n) else succeed (Continue (n + 1))) --> Ok 3
+loop 2 0 (\n -> if n >= 3 then succeed (Done n) else succeed (Continue (n + 1))) --> Err err
 ```
 
 ## `BackoffStrategy`
@@ -302,7 +302,7 @@ every error.  Takes a typed `Ipe.Duration` for the delay (unit named at the call
 site); the raw milliseconds are unwrapped for the runtime policy kernel.
 
 ```ipe
-linearBackoff 3 (Duration.millis 200) --> RetryPolicy Error
+(linearBackoff 3 (Duration.millis 200)).baseMs --> 200
 ```
 
 ## `exponentialBackoff`
@@ -317,7 +317,7 @@ attempt (`base * 2^(attempt-1)`); retries on every error.  Takes a typed
 milliseconds are unwrapped for the runtime policy kernel.
 
 ```ipe
-exponentialBackoff 5 (Duration.millis 100) --> RetryPolicy Error
+(exponentialBackoff 5 (Duration.millis 100)).maxAttempts --> 5
 ```
 
 ## `withJitter`
@@ -331,7 +331,7 @@ withJitter : RetryPolicy e -> RetryPolicy e
 Already-jittered strategies are unchanged.
 
 ```ipe
-withJitter (exponentialBackoff 5 (Duration.millis 100)) --> RetryPolicy Error
+withJitter (withJitter (exponentialBackoff 5 (Duration.millis 100))) --> withJitter (exponentialBackoff 5 (Duration.millis 100))
 ```
 
 ## `retryOn`
@@ -344,7 +344,7 @@ retryOn : (e -> Bool) -> RetryPolicy e -> RetryPolicy e
 retries only on the errors `pred` selects.
 
 ```ipe
-retryOn (\err -> True) (exponentialBackoff 3 (Duration.millis 100)) --> RetryPolicy Error
+(retryOn (\err -> True) (exponentialBackoff 3 (Duration.millis 100))).maxAttempts --> 3
 ```
 
 ## `withRetryOn`
@@ -357,7 +357,7 @@ withRetryOn : (e -> Bool) -> RetryPolicy e -> RetryPolicy e
 a more pipeline-friendly name.
 
 ```ipe
-withRetryOn (\err -> True) (exponentialBackoff 3 (Duration.millis 100)) --> RetryPolicy Error
+withRetryOn (\err -> True) (exponentialBackoff 3 (Duration.millis 100)) --> retryOn (\err -> True) (exponentialBackoff 3 (Duration.millis 100))
 ```
 
 ## `defaultRetryPolicy`
@@ -371,7 +371,7 @@ exponential back-off with jitter, retry on all errors. Refine it with the `with*
 combinators.
 
 ```ipe
-withMaxAttempts 5 defaultRetryPolicy --> RetryPolicy e
+withMaxAttempts 5 defaultRetryPolicy --> withMaxAttempts 5 (withJitter defaultRetryPolicy)
 ```
 
 ## `withMaxAttempts`
@@ -383,7 +383,7 @@ withMaxAttempts : Int -> RetryPolicy e -> RetryPolicy e
 `withMaxAttempts n policy` — set the maximum number of attempts.
 
 ```ipe
-withMaxAttempts 4 (exponentialBackoff 3 (Duration.millis 100)) --> RetryPolicy Error
+withMaxAttempts 4 (exponentialBackoff 3 (Duration.millis 100)) --> exponentialBackoff 4 (Duration.millis 100)
 ```
 
 ## `withBaseMs`
@@ -397,7 +397,7 @@ withBaseMs : Duration -> RetryPolicy e -> RetryPolicy e
 for the runtime policy kernel.
 
 ```ipe
-withBaseMs (Duration.millis 250) (exponentialBackoff 3 (Duration.millis 100)) --> RetryPolicy Error
+withBaseMs (Duration.millis 250) (exponentialBackoff 3 (Duration.millis 100)) --> exponentialBackoff 3 (Duration.millis 250)
 ```
 
 ## `retryWith`
@@ -411,6 +411,6 @@ it fails. The task succeeds on the first attempt that settles `Ok`; it fails wit
 the last error once the attempts are exhausted.
 
 ```ipe
-retryWith defaultRetryPolicy (succeed 1) --> Task Error Int
+retryWith defaultRetryPolicy (succeed 1) --> Ok 1
 ```
 

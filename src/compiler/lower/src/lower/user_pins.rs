@@ -524,7 +524,8 @@ mod tests {
             .with_show()
             .with_static()
             .with_send()
-            .with_sync();
+            .with_sync()
+            .with_form_target();
         assert!(met.met_by_unit());
         let unmet: [fn(BoundSet) -> BoundSet; 6] = [
             BoundSet::with_add,
@@ -661,7 +662,8 @@ mod tests {
             .with_hash()
             .with_static()
             .with_send()
-            .with_sync();
+            .with_sync()
+            .with_form_target();
         assert!(met.met_by_json());
         let unmet: [fn(BoundSet) -> BoundSet; 10] = [
             BoundSet::with_ord,

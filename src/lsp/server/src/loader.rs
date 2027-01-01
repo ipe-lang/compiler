@@ -48,6 +48,9 @@ pub struct LoadedProject {
     /// The driver names it exactly as `ipe lint` does for the same project,
     /// so the editor and the batch linter configure one set of rules.
     pub lint_config_dir: PathBuf,
+    /// The dependency module of each library module in `files`, the scopes
+    /// every import is judged against exactly as the build judges it.
+    pub scopes: ipe_db::PackageScopes,
 }
 
 /// Which user modules of a [`LoadedProject`] it is the checking universe of.
@@ -170,7 +173,9 @@ impl fmt::Display for LoadError {
 }
 
 /// Resolves the project that contains an opened document.
-pub trait ProjectLoader {
+///
+/// `Sync`: the request loop, on its own thread, borrows the caller's loader.
+pub trait ProjectLoader: Sync {
     /// Resolve the project containing `open_file`.
     ///
     /// `workspace_roots` are the editor's workspace folders, in the order the

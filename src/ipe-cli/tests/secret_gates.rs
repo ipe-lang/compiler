@@ -176,3 +176,14 @@ fn io_read_secret_used_as_string_is_rejected() {
         ipe_diagnostics::IPE_T0001,
     );
 }
+
+/// `Auth.login conn email aString`: the password position is `Secret`, so a
+/// bare `String` is refused with `IPE-T0001` before any Rust is emitted.
+#[test]
+fn auth_login_with_a_string_password_is_rejected() {
+    assert_gate(
+        "secret_auth_login_string_rejected",
+        "secret_auth_login_string_rejected_emit",
+        ipe_diagnostics::IPE_T0001,
+    );
+}

@@ -167,12 +167,22 @@ dropRight 9 "hi" --> ""
 toInt : String -> Maybe Int
 ```
 
-`toInt s` — parse `s` as a decimal integer; `Nothing` if not valid.
+`toInt s` — parse `s` as a decimal `Int`, or `Nothing`.
+
+It reads an optional `-`, then the digits `0` to `9`. Anything else is
+`Nothing`: empty text, surrounding spaces (apply `trim` first to accept padded
+input), a leading `+`, a `0x` prefix, a `_` separator, a decimal point, or a
+number outside the `Int` range. It never wraps.
 
 ```ipe
 toInt "42" --> Just 42
-toInt "-7" --> Just -7
+toInt "-7" --> Just (-7)
+toInt "4 2" --> Nothing
+toInt "0x1F" --> Nothing
+toInt "9223372036854775808" --> Nothing
 toInt "abc" --> Nothing
+toInt " 7" --> Nothing
+toInt "+7" --> Nothing
 ```
 
 ## `toFloat`
@@ -181,12 +191,23 @@ toInt "abc" --> Nothing
 toFloat : String -> Maybe Float
 ```
 
-`toFloat s` — parse `s` as a floating-point number; `Nothing` if not valid.
+`toFloat s` — parse `s` as a `Float`, or `Nothing`.
+
+It reads an optional `-`, decimal digits with an optional point and exponent
+(`.5`, `1e3`), and the words `inf`, `infinity`, and `nan` in any case. The one
+leading `+` it accepts is in `"+Inf"`, which `fromFloat` writes for positive
+infinity, so text `fromFloat` wrote reads back. Surrounding spaces are
+`Nothing`. A number too large for a `Float` is `Nothing`; one too small reads
+as zero. A `0x` prefix or a `_` separator is `Nothing`.
 
 ```ipe
 String.toFloat "3.14" --> Just 3.14
-String.toFloat "-0.5" --> Just -0.5
+String.toFloat "-0.5" --> Just (-0.5)
+String.toFloat "1e3" --> Just 1000.0
+String.toFloat "1e400" --> Nothing
 String.toFloat "abc" --> Nothing
+String.toFloat " 1.5" --> Nothing
+String.toFloat "+1.5" --> Nothing
 ```
 
 ## `toUpper`
@@ -221,7 +242,13 @@ toLower "Café" --> "café"
 trim : String -> String
 ```
 
-`trim s` — remove leading and trailing whitespace.
+`trim s` — remove leading and trailing white space.
+
+White space means the characters with the Unicode `White_Space` property: space,
+tab, line breaks, no-break space (U+00A0), ideographic space (U+3000) and the
+other Unicode spaces. The byte order mark (U+FEFF) and the zero width space
+(U+200B) are not white space. `trimStart`, `trimEnd` and `words` use this same
+set.
 
 ```ipe
 trim "  hello  " --> "hello"
@@ -235,7 +262,7 @@ trim "no space" --> "no space"
 trimStart : String -> String
 ```
 
-`trimStart s` — remove leading whitespace only.
+`trimStart s` — remove leading white space only (the set `trim` removes).
 
 ```ipe
 trimStart "  hello  " --> "hello  "
@@ -248,7 +275,7 @@ trimStart "  hi" --> "hi"
 trimEnd : String -> String
 ```
 
-`trimEnd s` — remove trailing whitespace only.
+`trimEnd s` — remove trailing white space only (the set `trim` removes).
 
 ```ipe
 trimEnd "  hello  " --> "  hello"
@@ -479,7 +506,8 @@ isUrl "not a url" --> False
 words : String -> List String
 ```
 
-`words s` — split `s` into words on whitespace boundaries.
+`words s` — split `s` into words on runs of white space (the set `trim`
+removes).
 
 ```ipe
 words "hello world" --> [ "hello", "world" ]

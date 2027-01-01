@@ -1053,7 +1053,7 @@ fn android_entry_name(entry: AndroidEntry) -> String {
 /// derives, never *introduce* one.
 ///
 /// # Errors
-/// [`CliError::ProjectRefused`] carrying the `IPE-P0001` refusal when any override
+/// [`CliError::ProjectRefused`] carrying the `IPE-E0019` refusal when any override
 /// permission has no backing accepted axis.
 pub fn reconcile_override(
     accepts: &BTreeSet<Capability>,
@@ -1365,7 +1365,7 @@ mod tests {
             "an override is project state: {err:?}"
         );
         let msg = err.to_string();
-        assert!(msg.contains("IPE-P0001"), "carries the code: {msg}");
+        assert!(msg.contains("IPE-E0019"), "carries the code: {msg}");
         assert!(
             msg.contains("NSCameraUsageDescription"),
             "names the smuggled permission: {msg}"
@@ -1917,7 +1917,7 @@ mod tests {
         // The derivation runs from a real project's `package.ipe` through the
         // actual manifest reader — proving the accept-set the reader produces is
         // exactly the input `derive_permissions` consumes. `geo-clipboard`
-        // accepts `JsPort Geolocation`, `JsPort Clipboard`, `JsPort Raw`; only
+        // accepts `JsPort Geolocation` and `JsPort Clipboard`; only
         // geolocation carries an OS permission.
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/shapes/web/geo-clipboard/package.ipe");
@@ -1951,7 +1951,7 @@ mod tests {
         assert_eq!(
             names.len(),
             2,
-            "only the two location permissions; clipboard/raw add nothing: {names:?}"
+            "only the two location permissions; clipboard adds nothing: {names:?}"
         );
     }
 }

@@ -1,11 +1,25 @@
 //! Ipe.Basics kernels: modBy, compare, the numerics (`negate`, `abs`,
-//! `toFloat`) and errorToString.
+//! `toFloat`) and `Error.toString`.
 //!
 //! The one `i64 -> f64` cast is `int_to_float`; any other precision-losing
 //! cast in this module is a clippy error.
 #![deny(clippy::cast_precision_loss)]
 
 use crate::core::{IntOp, RuntimeTrip, trip};
+
+/// The bound of a generic form handler's payload: a submitted form decodes into
+/// it. Without a web build no form is ever submitted, so every type meets it.
+#[cfg(feature = "web-core")]
+pub trait FormTarget: serde::de::DeserializeOwned {}
+#[cfg(feature = "web-core")]
+impl<T: serde::de::DeserializeOwned> FormTarget for T {}
+
+/// The bound of a generic form handler's payload: a submitted form decodes into
+/// it. Without a web build no form is ever submitted, so every type meets it.
+#[cfg(not(feature = "web-core"))]
+pub trait FormTarget {}
+#[cfg(not(feature = "web-core"))]
+impl<T> FormTarget for T {}
 
 /// Ipê `modBy : Int -> Int -> Int` — floored modulo, result takes the divisor's sign.
 ///
@@ -265,8 +279,8 @@ pub fn int_to_float(n: i64) -> f64 {
 
 // ── end Basics numerics ──────────────────────────────────────────────
 
-/// Ipê `errorToString : a -> String` — universal Ipê stringifier.
-/// Used by `Ipe.Test.debugShow` and friends to render any Ipê value into a
+/// Ipê `Error.toString` — universal Ipê stringifier.
+/// Used by the `Ipe.Test` assertions to render any Ipê value into a
 /// diagnostic string. Backed by the total `IpeStringify` trait: a `String`
 /// renders UNQUOTED (`hi`, not `"hi"`), scalars render as their display form,
 /// and slices/tuples/maps use space-separated layout. Every codegen-emitted
@@ -379,7 +393,7 @@ mod tests {
     // Vec renders space-separated (`[1 2 3]`, NOT `[1, 2, 3]`).
     #[test]
     fn test_error_to_string_vec() {
-        assert_eq!(basics_error_to_string(vec![1i64, 2, 3]), "[1 2 3]");
+        assert_eq!(basics_error_to_string(vec![1i64, 2, 3]), "[ 1, 2, 3 ]");
     }
 
     // ── negate (IpeNegate) ─────────────────────────────────────────────

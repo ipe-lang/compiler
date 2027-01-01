@@ -21,14 +21,16 @@
 //!      `ServerPendingStream::serve`s: open a bounded mpsc channel, register
 //!      the sender under a stream id, spawn the handler driving a
 //!      `StreamWriter(id)`, and return the response whose body streams the
-//!      channel (`Body::from_stream`). The head is committed when this
-//!      response is returned, before the first chunk, as SSE requires. A
-//!      refused head answers 500 and the handler never runs.
+//!      channel (`Body::from_stream`). The head is held until the handler
+//!      first emits, finishes, waits or ends, and is sent before the first
+//!      chunk, as SSE requires. A refused head answers 500 and the handler
+//!      never runs.
 //!
 //!   3. `emit chunk writer` resolves the id → sender and `send(chunk).await`s
 //!      (bounded → backpressure). `finish writer` drops the sender (ends the
-//!      stream). `withContentType` is a no-op once the head is committed (which
-//!      it always is by the time the handler runs — set the type via `stream`).
+//!      stream). `withContentType` sets the content type of a head still held
+//!      and fails once it is sent, so it comes before the handler emits or
+//!      waits.
 //!
 //! `StreamWriter` is bridged (runtimeOpaqueTypes) so the runtime can construct
 //! it and the stdlib's `case writer of StreamWriter raw` lowers onto it.
@@ -66,9 +68,53 @@ struct PendingHandler {
     credentials: crate::server::ChannelCredentials,
 }
 
-fn stream_senders() -> &'static Mutex<HashMap<i64, tokio::sync::mpsc::Sender<String>>> {
-    static R: OnceLock<Mutex<HashMap<i64, tokio::sync::mpsc::Sender<String>>>> = OnceLock::new();
+/// The content type a released head takes over the one it was built with.
+type ReleasedHead = tokio::sync::oneshot::Receiver<Option<axum::http::HeaderValue>>;
+
+/// A streamed response's head while it can still change.
+struct HeldHead {
+    content_type: Option<axum::http::HeaderValue>,
+    release: tokio::sync::oneshot::Sender<Option<axum::http::HeaderValue>>,
+}
+
+/// A served stream as its writer reaches it. Dropping it releases the head, so
+/// no way of ending a stream leaves its response unsent.
+struct OpenStream {
+    chunks: tokio::sync::mpsc::Sender<String>,
+    /// `None` once the head was released.
+    held_head: Option<HeldHead>,
+}
+
+impl OpenStream {
+    /// Let the response head be sent; later calls do nothing.
+    fn release_head(&mut self) {
+        if let Some(head) = self.held_head.take() {
+            // The receiver is gone only when the request was abandoned.
+            let _ = head.release.send(head.content_type);
+        }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.release_head();
+    }
+}
+
+fn stream_senders() -> &'static Mutex<HashMap<i64, OpenStream>> {
+    static R: OnceLock<Mutex<HashMap<i64, OpenStream>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Release the head of stream `id`, when it is still open.
+fn release_head(id: i64) {
+    let mut streams = stream_senders()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(open) = streams.get_mut(&id) {
+        open.release_head();
+    }
+    drop(streams);
 }
 
 static NEXT_STREAM_ID: AtomicI64 = AtomicI64::new(1);
@@ -89,6 +135,10 @@ const AFTER_RESPONSE: &str = "Server.Stream.stream: called after its response wa
 const MINT_EXHAUSTED: &str = "Server.Stream.stream: ticket mint exhausted";
 const ENTROPY_UNAVAILABLE: &str = "Server.Stream.stream: entropy unavailable";
 const CLIENT_DISCONNECTED: &str = "server.stream emit: client disconnected";
+const CONTENT_TYPE_REFUSED: &str =
+    "Server.Stream.withContentType: the content type is not a header value";
+const HEAD_SENT: &str = "Server.Stream.withContentType: the response head is already sent; \
+     call it before the handler emits or waits";
 
 /// The refusal of a request registering one stream past the ceiling.
 fn too_many_streams() -> String {
@@ -271,6 +321,15 @@ fn register(handler: ErasedStreamHandler) -> Result<StreamTicket, IpeError> {
     Ok(ticket)
 }
 
+/// `content_type`, or the binary default for an empty one.
+fn content_type_or_default(content_type: String) -> String {
+    if content_type.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        content_type
+    }
+}
+
 /// Ipe.Http.Server.Stream.stream
 ///   : String -> (StreamWriter -> Task Error ()) -> Task Error Response
 ///
@@ -296,11 +355,7 @@ where
             let _ = task.await;
         }) as Pin<Box<dyn Future<Output = ()> + Send>>
     });
-    let ct = if content_type.is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        content_type
-    };
+    let ct = content_type_or_default(content_type);
     Box::pin(async move {
         // Registered when the task runs, inside the request it answers, so the
         // handler is captured with that request's table and credentials.
@@ -329,8 +384,11 @@ pub fn server_stream_emit<E: From<String> + crate::FromUnavailable + Send + 'sta
         let sender = stream_senders()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .cloned();
+            .get_mut(&id)
+            .map(|open| {
+                open.release_head();
+                open.chunks.clone()
+            });
         match sender {
             Some(tx) => match tx.send(chunk).await {
                 Ok(()) => IpeResult::Ok(()),
@@ -359,15 +417,47 @@ pub fn server_stream_finish<E: From<String> + Send + 'static>(
     })
 }
 
+/// Set the content type of stream `id` while its head is held.
+///
+/// # Errors
+///
+/// `InvalidInput` for a value no header carries (non-ASCII, or a CR, LF or
+/// other control byte than a tab), and once the head is sent.
+fn set_content_type(id: i64, content_type: String) -> Result<(), IpeError> {
+    let value = crate::server::parse_content_type(&content_type_or_default(content_type))
+        .ok_or_else(|| IpeError::invalid_input(CONTENT_TYPE_REFUSED.to_owned()))?;
+    let mut streams = stream_senders()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(head) = streams
+        .get_mut(&id)
+        .and_then(|open| open.held_head.as_mut())
+    else {
+        return Err(IpeError::invalid_input(HEAD_SENT.to_owned()));
+    };
+    head.content_type = Some(value);
+    drop(streams);
+    Ok(())
+}
+
 /// Ipe.Http.Server.Stream.withContentType : String -> StreamWriter -> Task Error ()
-/// Best-effort: the head is already committed by the time the handler runs in
-/// this model (axum sends headers when the streaming Response is returned), so
-/// this is a no-op. Set the Content-Type via the `stream` argument instead.
-pub fn server_stream_with_content_type<E: From<String> + Send + 'static>(
-    _ct: String,
-    _writer: StreamWriter,
+///
+/// Sets the response's `Content-Type`, over the one `stream` was given and any
+/// header the response carries. The head is sent once the handler emits,
+/// finishes or waits, so this comes first; afterwards, or for a value no header
+/// carries, the task fails `InvalidInput`. An empty value means
+/// `application/octet-stream`, as for `stream`.
+pub fn server_stream_with_content_type<E: crate::FromIpeError + Send + 'static>(
+    content_type: String,
+    writer: StreamWriter,
 ) -> IpeTask<E, ()> {
-    Box::pin(async move { IpeResult::Ok(()) })
+    let StreamWriter::StreamWriter(id) = writer;
+    Box::pin(async move {
+        match set_content_type(id, content_type) {
+            Ok(()) => IpeResult::Ok(()),
+            Err(refusal) => IpeResult::Err(E::from_ipe_error(refusal)),
+        }
+    })
 }
 
 /// What a response body is to its request's stream table.
@@ -424,10 +514,14 @@ pub fn claim_streaming_sentinel(body: &str, streams: RequestStreams) -> ServerSt
 impl ServerPendingStream {
     /// Serve the stream under `head`, which the shared response assembler built.
     ///
+    /// The response is returned once the handler releases its head: at its
+    /// first emit, finish or wait, or when it ends. A content type the handler
+    /// set by then replaces the head's.
+    ///
     /// Opens the bounded channel, registers its sender under a fresh stream id,
     /// spawns the handler driving a `StreamWriter(id)`, and returns the response
-    /// whose body streams the channel. The head is committed when the response
-    /// is returned, before the first chunk, as SSE requires.
+    /// whose body streams the channel. The head is sent before the first chunk,
+    /// as SSE requires.
     ///
     /// A body opened under the credentials the request bound ends on a
     /// coalesced revocation and at the earliest deadline; the body ends and its
@@ -442,15 +536,25 @@ impl ServerPendingStream {
     /// handler lives no longer than its body, save that a body the drain ends
     /// leaves it to the grace.
     #[must_use]
-    pub fn serve(self, head: ServerResponseHead) -> axum::response::Response {
+    pub async fn serve(self, head: ServerResponseHead) -> axum::response::Response {
         use axum::response::IntoResponse;
-        match self.open(crate::server::shutdown::drain()) {
-            Ok(body) => head.into_response(axum::body::Body::from_stream(body)),
-            Err(refused) => refused.into_response(),
+        let (released, body) = match self.open(crate::server::shutdown::drain()) {
+            Ok(opened) => opened,
+            Err(refused) => return refused.into_response(),
+        };
+        // A stream that ended without releasing its head set no content type.
+        let head = match released.await.ok().flatten() {
+            Some(content_type) => head.with_content_type(content_type),
+            None => Ok(head),
+        };
+        match head {
+            Ok(head) => head.into_response(axum::body::Body::from_stream(body)),
+            Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
-    /// Spawn the handler under `drain` and return the body that streams it.
+    /// Spawn the handler under `drain` and return the release of its head and
+    /// the body that streams it.
     ///
     /// # Errors
     ///
@@ -460,7 +564,10 @@ impl ServerPendingStream {
         self,
         drain: crate::server::shutdown::Drain,
     ) -> Result<
-        impl futures_util::Stream<Item = Result<String, std::io::Error>> + Send + 'static,
+        (
+            ReleasedHead,
+            impl futures_util::Stream<Item = Result<String, std::io::Error>> + Send + 'static,
+        ),
         axum::http::StatusCode,
     > {
         let Self {
@@ -483,15 +590,25 @@ impl ServerPendingStream {
                 break n;
             }
         };
+        let (release, released) = tokio::sync::oneshot::channel();
         stream_senders()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
+            .insert(
+                id,
+                OpenStream {
+                    chunks: tx,
+                    held_head: Some(HeldHead {
+                        content_type: None,
+                        release,
+                    }),
+                },
+            );
         let slot = StreamSlot(id);
         let Ok(handler) = spawn_stream_handler(handler, credentials, slot, work) else {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
         };
-        Ok(stream_body(rx, gate, drain, live, handler))
+        Ok((released, stream_body(rx, gate, drain, live, handler)))
     }
 }
 
@@ -532,13 +649,32 @@ fn spawn_stream_handler(
         ),
         async move {
             let id = slot.0;
-            let _ = work
-                .unless_cancelled(credentials.scoped(|| handler(StreamWriter::StreamWriter(id))))
+            let _ =
+                work.unless_cancelled(credentials.scoped(|| {
+                    releasing_head_on_wait(id, handler(StreamWriter::StreamWriter(id)))
+                }))
                 .await;
             drop(work);
             drop(slot);
         },
     )
+}
+
+/// `run`, releasing the head of stream `id` the first time it waits, so a
+/// handler that waits for its first chunk never holds the response back.
+fn releasing_head_on_wait(
+    id: i64,
+    mut run: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> impl Future<Output = ()> + Send {
+    let mut held = true;
+    std::future::poll_fn(move |cx| {
+        let polled = run.as_mut().poll(cx);
+        if held && polled.is_pending() {
+            held = false;
+            release_head(id);
+        }
+        polled
+    })
 }
 
 /// A running stream handler: aborted when dropped, joined when its body ends.
@@ -765,7 +901,13 @@ mod tests {
         stream_senders()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
+            .insert(
+                id,
+                OpenStream {
+                    chunks: tx,
+                    held_head: None,
+                },
+            );
         let task = spawn_stream_handler(
             handler,
             crate::server::ChannelCredentials::of_request(),
@@ -844,7 +986,7 @@ mod tests {
         };
         let opened = pending.open(armed.drain());
         assert!(opened.is_ok(), "a serving owner opens the stream");
-        let Ok(body) = opened else {
+        let Ok((_released, body)) = opened else {
             return;
         };
         let budget = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1100,7 +1242,13 @@ mod tests {
         stream_senders()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
+            .insert(
+                id,
+                OpenStream {
+                    chunks: tx,
+                    held_head: None,
+                },
+            );
         let writer = StreamWriter::StreamWriter(id);
         let sent = server_stream_emit::<IpeError>("a".to_owned(), writer).await;
         assert_eq!(refusal(sent), None);
@@ -1114,6 +1262,80 @@ mod tests {
         assert_eq!(
             refusal(gone),
             Some((IpeErrorKind::Unavailable, CLIENT_DISCONNECTED.to_owned()))
+        );
+    }
+
+    /// An open stream whose head is still held, and that head's release.
+    fn held_stream() -> (StreamWriter, ReleasedHead) {
+        let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(STREAM_CHAN_BUFFER);
+        let (release, released) = tokio::sync::oneshot::channel();
+        stream_senders()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                id,
+                OpenStream {
+                    chunks: tx,
+                    held_head: Some(HeldHead {
+                        content_type: None,
+                        release,
+                    }),
+                },
+            );
+        (StreamWriter::StreamWriter(id), released)
+    }
+
+    /// `withContentType` refuses a value that could split or add a header, and
+    /// keeps nothing of it.
+    #[tokio::test]
+    async fn with_content_type_refuses_a_value_no_header_can_carry() {
+        let (writer, mut released) = held_stream();
+        for refused in [
+            "text/plain\r\nSet-Cookie: sid=forged",
+            "text/plain\n",
+            "text/plain\r",
+            "text/\0plain",
+            "text/\u{7f}",
+            "text/\u{1b}",
+            "text/\u{e9}",
+        ] {
+            let outcome =
+                server_stream_with_content_type::<IpeError>(refused.to_owned(), writer).await;
+            assert_eq!(
+                refusal(outcome),
+                Some((IpeErrorKind::InvalidInput, CONTENT_TYPE_REFUSED.to_owned())),
+                "{refused:?}"
+            );
+        }
+        let StreamWriter::StreamWriter(id) = writer;
+        release_head(id);
+        assert!(matches!(released.try_recv(), Ok(None)));
+        drop(StreamSlot(id));
+    }
+
+    /// The content type set before the head is released travels with it; after
+    /// that `withContentType` fails instead of doing nothing.
+    #[tokio::test]
+    async fn with_content_type_is_refused_once_the_head_is_sent() {
+        let (writer, mut released) = held_stream();
+        let StreamWriter::StreamWriter(id) = writer;
+        let set = server_stream_with_content_type::<IpeError>("text/csv".to_owned(), writer).await;
+        assert_eq!(refusal(set), None);
+        release_head(id);
+        assert!(matches!(released.try_recv(), Ok(Some(ref value)) if value == "text/csv"));
+        let late =
+            server_stream_with_content_type::<IpeError>("text/html".to_owned(), writer).await;
+        assert_eq!(
+            refusal(late),
+            Some((IpeErrorKind::InvalidInput, HEAD_SENT.to_owned()))
+        );
+        drop(StreamSlot(id));
+        let gone =
+            server_stream_with_content_type::<IpeError>("text/html".to_owned(), writer).await;
+        assert_eq!(
+            refusal(gone),
+            Some((IpeErrorKind::InvalidInput, HEAD_SENT.to_owned()))
         );
     }
 }

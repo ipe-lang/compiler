@@ -757,7 +757,7 @@ fn markdown_builds_and_runs() {
         out.stdout
     );
     assert!(
-        out.stdout.contains("font-weight"),
+        out.stdout.contains("font-weight:700"),
         "rendered HTML must carry bold styling (font-weight) for **bold**:\n{}",
         out.stdout
     );

@@ -1,11 +1,11 @@
--- AN ASSERTED FOREIGN CALL (RUST.FFI.CALL) IS MALFORMED --- test.ipe
+-- AN ASSERTED FOREIGN CALL IS MALFORMED ------------------- test.ipe
 
 I can't read this `Rust.Ffi.call` — it isn't in the one shape I accept.
 
  --> test.ipe:3:1
   |
 3 | main = Rust.Ffi.call "bad::shape" 42
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this `Rust.Ffi.call` is malformed: the body must be exactly `Rust.Ffi.call "<crate>::<fn>"`. The one accepted shape is a top-level annotated definition whose whole body is `Rust.Ffi.call "<crate>::<function>"`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this `Rust.Ffi.call` is malformed: it must be applied to exactly one string-literal path. The one accepted shape is a top-level annotated definition whose whole body is `Rust.Ffi.call "<crate>::<function>"`
   |
 
 IPE-N0038 · run `ipe doc IPE-N0038`

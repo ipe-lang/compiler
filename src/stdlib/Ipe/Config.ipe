@@ -5,8 +5,10 @@
 -- / `andThen`; run via `decodeToml` / `decodeYaml` / `decodeJson`
 -- or `loadFromFile` (which detects the format by extension).
 --
--- Shape mirrors `Ipe.Json.Decode` — code that already does
--- JSON decoding gets a consistent vocabulary for TOML and YAML.
+-- A `Config` decoder is a `Json.Decode` decoder: every combinator here is
+-- the `Ipe.Json.Decode` one under a second name, so TOML and YAML share one
+-- vocabulary and one behaviour with JSON. Only `decodeToml`, `decodeYaml`,
+-- `decodeJson` and `loadFromFile` are specific to this module.
 --
 -- Example:
 --
@@ -59,7 +61,7 @@
 -- and join them with `Config.map2`.
 module Ipe.Config exposing
     ( Decoder
-    , string, int, float, bool
+    , string, int, float, bool, value
     , nullable
     , field, at
     , list, index, keyValuePairs, dict
@@ -88,19 +90,29 @@ type Decoder a
 
 
 string : Decoder String
-string = Kernel.kernel "Config_string"
+string = Kernel.kernel "JsonDec_string"
 
 
+-- | `int` decodes a whole number in the 64-bit `Int` range.  A number written
+-- with a decimal point or an exponent (`1000.0`, `1e3`) decodes when it is
+-- whole and its magnitude is below `2^53`.  A fraction, a number outside the
+-- `Int` range and a larger number in that form are decode errors, each with its
+-- own message.
 int : Decoder Int
-int = Kernel.kernel "Config_int"
+int = Kernel.kernel "JsonDec_int"
 
 
 float : Decoder Float
-float = Kernel.kernel "Config_float"
+float = Kernel.kernel "JsonDec_float"
 
 
 bool : Decoder Bool
-bool = Kernel.kernel "Config_bool"
+bool = Kernel.kernel "JsonDec_bool"
+
+
+-- | Take the value at this position as it is, as a `Value`.
+value : Decoder Value
+value = Kernel.kernel "JsonDec_value"
 
 
 -- ─── Field accessors ───────────────────────────────────────────────
@@ -110,117 +122,118 @@ bool = Kernel.kernel "Config_bool"
 -- level.  Fails if the field is missing or its value doesn't
 -- match `decoder`.
 field : String -> Decoder a -> Decoder a
-field = Kernel.kernel "Config_field"
+field = Kernel.kernel "JsonDec_field"
 
 
 -- | `at path decoder` — drill into nested fields.  `at ["db",
 -- "host"] string` is equivalent to `field "db" (field "host"
 -- string)`.
 at : List String -> Decoder a -> Decoder a
-at = Kernel.kernel "Config_at"
+at = Kernel.kernel "JsonDec_at"
 
 
 -- | `nullable decoder` — like `decoder`, but `Nothing` on null /
 -- missing.
 nullable : Decoder a -> Decoder (Maybe a)
-nullable = Kernel.kernel "Config_nullable"
+nullable = Kernel.kernel "JsonDec_nullable"
 
 
 -- ─── Collections ───────────────────────────────────────────────────
 
 
 list : Decoder a -> Decoder (List a)
-list = Kernel.kernel "Config_list"
+list = Kernel.kernel "JsonDec_list"
 
 
 -- | `index n decoder` — decode the n-th element of an array. Fails on
 -- out-of-bounds or non-array input.
 index : Int -> Decoder a -> Decoder a
-index = Kernel.kernel "Config_index"
+index = Kernel.kernel "JsonDec_index"
 
 
 -- | `keyValuePairs decoder` — decode every entry of an object into a list of
--- `(key, value)` pairs, applying `decoder` to each value.
+-- `(key, value)` pairs in document order, applying `decoder` to each value.
 keyValuePairs : Decoder a -> Decoder (List ( String, a ))
-keyValuePairs = Kernel.kernel "Config_keyValuePairs"
+keyValuePairs = Kernel.kernel "JsonDec_keyValuePairs"
 
 
 -- | `dict decoder` — decode an object into a `Dict String a`, applying
--- `decoder` to each value.
+-- `decoder` to each value. A `Dict` is walked in sorted key order.
 dict : Decoder a -> Decoder (Dict String a)
-dict = Kernel.kernel "Config_dict"
+dict = Kernel.kernel "JsonDec_dict"
 
 
 -- ─── Combinators ───────────────────────────────────────────────────
 
 
 succeed : a -> Decoder a
-succeed = Kernel.kernel "Config_succeed"
+succeed = Kernel.kernel "JsonDec_succeed"
 
 
 fail : String -> Decoder a
-fail = Kernel.kernel "Config_fail"
+fail = Kernel.kernel "JsonDec_fail"
 
 
 map : (a -> b) -> Decoder a -> Decoder b
-map = Kernel.kernel "Config_map"
+map = Kernel.kernel "JsonDec_map"
 
 
 andThen : (a -> Decoder b) -> Decoder a -> Decoder b
-andThen = Kernel.kernel "Config_andThen"
+andThen = Kernel.kernel "JsonDec_andThen"
 
 
 -- | `oneOf decoders` — try each decoder in order, returning the first that
 -- succeeds. Fails (with the last branch's error) if none match. Load-bearing
 -- for decoding unions / heterogeneous shapes.
 oneOf : List (Decoder a) -> Decoder a
-oneOf = Kernel.kernel "Config_oneOf"
+oneOf = Kernel.kernel "JsonDec_oneOf"
 
 
 -- | `map2`..`map8` — combine 2..8 decoders over the SAME value with an N-ary
 -- function; the first failing decoder short-circuits. Load-bearing for record
--- decoding. Each shares the runtime `decode_mapN` (a captured `Decoder` cannot
--- be forwarded through a Rust closure — IPE-L0126 — so these are kernels, not
--- pure `andThen`/`map` compositions).
+-- decoding.
 map2 : (a -> b -> c) -> Decoder a -> Decoder b -> Decoder c
-map2 = Kernel.kernel "Config_map2"
+map2 = Kernel.kernel "JsonDec_map2"
 
 
 map3 : (a -> b -> c -> d) -> Decoder a -> Decoder b -> Decoder c -> Decoder d
-map3 = Kernel.kernel "Config_map3"
+map3 = Kernel.kernel "JsonDec_map3"
 
 
 map4 : (a -> b -> c -> d -> e) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e
-map4 = Kernel.kernel "Config_map4"
+map4 = Kernel.kernel "JsonDec_map4"
 
 
 map5 : (a -> b -> c -> d -> e -> f) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f
-map5 = Kernel.kernel "Config_map5"
+map5 = Kernel.kernel "JsonDec_map5"
 
 
 map6 : (a -> b -> c -> d -> e -> f -> g) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder g
-map6 = Kernel.kernel "Config_map6"
+map6 = Kernel.kernel "JsonDec_map6"
 
 
 map7 : (a -> b -> c -> d -> e -> f -> g -> h) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder g -> Decoder h
-map7 = Kernel.kernel "Config_map7"
+map7 = Kernel.kernel "JsonDec_map7"
 
 
 map8 : (a -> b -> c -> d -> e -> f -> g -> h -> i) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder g -> Decoder h -> Decoder i
-map8 = Kernel.kernel "Config_map8"
+map8 = Kernel.kernel "JsonDec_map8"
 
 
 -- | `maybe decoder` — succeed with `Just` when `decoder` matches, else `Nothing`
 -- (never fails). Unlike `nullable` (which only tolerates null/missing), `maybe`
 -- catches ANY decode failure.
 maybe : Decoder a -> Decoder (Maybe a)
-maybe = Kernel.kernel "Config_maybe"
+maybe = Kernel.kernel "JsonDec_maybe"
 
 
 -- ─── Entry points ──────────────────────────────────────────────────
 
 
 -- | Run a decoder against a TOML document.
+--
+-- A float `inf` or `nan` is refused with its position: every number a decoder
+-- reads is finite.
 decodeToml : String -> Decoder a -> Result Error a
 decodeToml = Kernel.kernel "Config_decodeToml"
 
@@ -245,6 +258,10 @@ decodeYaml = Kernel.kernel "Config_decodeYaml"
 
 -- | Run a decoder against a JSON document.  Alias for
 -- `Ipe.Json.Decode.decodeString` from the Config namespace.
+--
+-- The whole document is parsed before the decoder runs, so a number outside
+-- the 64-bit float range, such as `1e1000`, is refused with its position even
+-- in a field no decoder reads.
 decodeJson : String -> Decoder a -> Result Error a
 decodeJson = Kernel.kernel "Config_decodeJson"
 

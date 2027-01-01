@@ -6,12 +6,14 @@
 //! over the one `PackageSnapshot` the gate captured. A working-tree reader
 //! called beside it would judge bytes the snapshot never saw, so a file swapped
 //! mid-gate could change one verdict and not another. This scan parses the
-//! non-test items of `src/audit.rs` and `src/publish.rs`, and the admission
-//! functions of `src/driver/commands_pkg.rs`, and refuses any mention of a
-//! working-tree reader, macro bodies included. Each exempt function is named
-//! with the reason it certifies nothing. The capture itself is pinned too: each
-//! capture or tree walk may appear only at its one sanctioned site, once, so a
-//! second capture judged beside the first is refused like any other re-read.
+//! non-test items of `src/audit.rs`, `src/audit_native.rs` and
+//! `src/publish.rs`, and the admission functions of
+//! `src/driver/commands_pkg.rs`, and refuses any mention of a working-tree
+//! reader or of a filesystem API that could read one, macro bodies included.
+//! Each exempt function is named with the reason it certifies nothing. The
+//! capture itself is pinned too: each capture or tree walk may appear only at
+//! its one sanctioned site, once, so a second capture judged beside the first is
+//! refused like any other re-read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +40,20 @@ const BANNED: &[&str] = &[
     "scan_foreign_defines",
     "read_source_tree",
     "read_beneath",
+    "refuse_sidecar_rust_ffi",
+    "project_rust_ffi",
+    "prepare_ffi",
+    "load_catalog",
+    "open_cache",
+    "File",
+    "OpenOptions",
+    "read_dir",
+    "read_link",
 ];
+
+/// The only members of an `fs` module a judged function may name; every other
+/// one, and any import of the module, could read the working tree.
+const FS_WRITERS: &[&str] = &["write"];
 
 /// The captures and tree walks of the package, each with the one function it
 /// may appear in and how often there (a definition counts once).
@@ -66,6 +81,49 @@ const CAPTURE_NAMES: &[&str] = &[
 /// non-UTF-8 path names another directory.
 const ADMISSION_BANNED: &[&str] = &["run_audit_as", "to_string_lossy"];
 
+/// Identifiers refused only in the native tier: it judges the wrapper Rust
+/// derived from the snapshot, so it names no on-disk FFI cache, and it reads a
+/// wrapper crate only where [`NATIVE_ADMITTED`] says.
+const NATIVE_BANNED: &[&str] = &[
+    "FFI_CACHE_COMPONENTS",
+    "FFI_CACHE_REL",
+    "read_wrapper_crate",
+];
+
+/// The native tier's sanctioned sites, each with the one function it may appear
+/// in and exactly how often there. The tier writes and removes its own scratch
+/// and resolves paths; its one working-tree read is the held read of each
+/// wrapper crate it copies into the scratch before the jailed build.
+const NATIVE_ADMITTED: &[(&str, &str, usize)] = &[
+    ("create_at", "OpenOptions", 1),
+    ("create_at", "fs::OpenOptions", 1),
+    ("drop", "fs::remove_file", 1),
+    ("native_tier2_over", "fs::create_dir_all", 1),
+    ("native_tier2_over", "fs::remove_dir_all", 1),
+    ("stage_wrapper_copies", "fs::canonicalize", 3),
+    ("stage_wrapper_copies", "fs::create_dir", 1),
+    ("stage_wrapper_copies", "fs::remove_dir_all", 1),
+    ("stage_wrapper_copies", "read_wrapper_crate", 1),
+];
+
+/// Take the `admitted` sites out of `found`; a row met any other number of
+/// times, a stale one included, is refused.
+fn admit(found: &mut Scan<'_>, admitted: &[(&str, &str, usize)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (site, name, count) in admitted {
+        let met = found
+            .reaches
+            .remove(&((*site).to_owned(), (*name).to_owned()))
+            .unwrap_or(0);
+        if met != *count {
+            out.push(format!(
+                "`{name}` {met}x in `{site}` (admitted exactly {count}x)"
+            ));
+        }
+    }
+    out
+}
+
 /// The captured snapshot's type: a second name for it would hide a capture
 /// from [`CAPTURES`], so an alias of it is refused.
 const SNAPSHOT: &str = "PackageSnapshot";
@@ -77,18 +135,6 @@ fn names_snapshot(ty: &syn::Type) -> bool {
 
 /// `Type::read` paths that re-read the package from disk.
 const BANNED_READS: &[&str] = &["PackageSourceSet", "Lockfile"];
-
-/// Functions that may read the working tree, each with why it certifies nothing.
-const EXEMPT: &[(&str, &str)] = &[
-    (
-        "disclose_package",
-        "`ipe doc`'s disclosure: a documentation surface that admits nothing",
-    ),
-    (
-        "regenerate_ffi_bindings",
-        "writes the generated FFI bindings the build then reads from the snapshot's set",
-    ),
-];
 
 /// Whether `meta` holds only under `cfg(test)`.
 fn test_only(meta: &Meta) -> bool {
@@ -149,7 +195,7 @@ fn item_attrs(item: &syn::Item) -> &[Attribute] {
 /// Which functions of a source the scan judges.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
-    /// Every non-test item but the [`EXEMPT`] functions.
+    /// Every non-test item.
     Whole,
     /// Only the named functions.
     Only(&'a [&'a str]),
@@ -162,8 +208,8 @@ struct Scan<'a> {
     also_banned: &'a [&'a str],
     /// The enclosing function names, innermost last.
     fns: Vec<String>,
-    /// Each banned reader met, with the function it sits in.
-    reaches: BTreeSet<(String, String)>,
+    /// Each banned reader met, with the function it sits in, counted.
+    reaches: BTreeMap<(String, String), usize>,
     /// The functions defined.
     defined: BTreeSet<String>,
     /// Each capture-family mention, with the function it sits in, counted.
@@ -182,10 +228,7 @@ impl Scan<'_> {
     /// Whether the visitor's current position is judged.
     fn judged(&self) -> bool {
         match self.scope {
-            Scope::Whole => !self
-                .fns
-                .iter()
-                .any(|name| EXEMPT.iter().any(|(exempt, _)| exempt == name)),
+            Scope::Whole => true,
             Scope::Only(names) => self.fns.iter().any(|name| names.contains(&name.as_str())),
         }
     }
@@ -194,11 +237,16 @@ impl Scan<'_> {
     fn name(&mut self, name: &str) {
         if (BANNED.contains(&name) || self.also_banned.contains(&name)) && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, name.to_owned()));
+            self.reach(site, name.to_owned());
         }
         if CAPTURE_NAMES.contains(&name) {
             self.capture(name.to_owned());
         }
+    }
+
+    /// Count one banned reader at `site`.
+    fn reach(&mut self, site: String, what: String) {
+        *self.reaches.entry((site, what)).or_insert(0) += 1;
     }
 
     /// Count one capture-family mention when judged.
@@ -209,15 +257,26 @@ impl Scan<'_> {
         }
     }
 
-    /// Record a `Type::read` pair when it re-reads the package, and a
-    /// `PackageSnapshot::capture`, when judged.
+    /// Record a `Type::read` or `fs::` reader pair when it re-reads the
+    /// package, and a `PackageSnapshot::capture`, when judged.
     fn pair(&mut self, owner: &str, member: &str) {
-        if member == "read" && BANNED_READS.contains(&owner) && self.judged() {
+        let type_read = member == "read" && BANNED_READS.contains(&owner);
+        let fs_read = owner == "fs" && !FS_WRITERS.contains(&member);
+        if (type_read || fs_read) && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, format!("{owner}::read")));
+            self.reach(site, format!("{owner}::{member}"));
         }
         if owner == SNAPSHOT && member == "capture" {
             self.capture(format!("{owner}::{member}"));
+        }
+    }
+
+    /// Record an import that names the `fs` module, when judged: an imported
+    /// reader would be called with no `fs::` before it.
+    fn fs_import(&mut self, name: &proc_macro2::Ident) {
+        if name == "fs" && self.judged() {
+            let site = self.site();
+            self.reach(site, "use fs".to_owned());
         }
     }
 
@@ -266,7 +325,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             && matches!(self.scope, Scope::Whole)
         {
             let site = self.site();
-            self.reaches.insert((site, format!("mod {}", module.ident)));
+            self.reach(site, format!("mod {}", module.ident));
         }
         visit::visit_item(self, item);
     }
@@ -304,11 +363,21 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         visit::visit_path(self, path);
     }
 
+    fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+        self.fs_import(&path.ident);
+        visit::visit_use_path(self, path);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        self.fs_import(&name.ident);
+        visit::visit_use_name(self, name);
+    }
+
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.fs_import(&rename.ident);
         if rename.ident == SNAPSHOT && self.judged() {
             let site = self.site();
-            self.reaches
-                .insert((site, format!("use {SNAPSHOT} as {}", rename.rename)));
+            self.reach(site, format!("use {SNAPSHOT} as {}", rename.rename));
         }
         visit::visit_use_rename(self, rename);
     }
@@ -316,8 +385,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
         if names_snapshot(&item.ty) && self.judged() {
             let site = self.site();
-            self.reaches
-                .insert((site, format!("type {} = {SNAPSHOT}", item.ident)));
+            self.reach(site, format!("type {} = {SNAPSHOT}", item.ident));
         }
         visit::visit_item_type(self, item);
     }
@@ -354,7 +422,7 @@ fn scan_banning<'a>(
         scope,
         also_banned,
         fns: Vec::new(),
-        reaches: BTreeSet::new(),
+        reaches: BTreeMap::new(),
         defined: BTreeSet::new(),
         captures: BTreeMap::new(),
     };
@@ -366,7 +434,7 @@ fn scan_banning<'a>(
 fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = found
         .reaches
-        .iter()
+        .keys()
         .map(|(site, name)| {
             format!("`{name}` in `{site}`: a working-tree read beside the snapshot")
         })
@@ -393,10 +461,15 @@ fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
 /// The admission functions of `commands_pkg.rs` the scan judges.
 const ADMISSION: &[&str] = &[
     "run_audit_entry",
-    "certify_versions",
+    "certify_version",
     "audit_version",
     "admit_against_audit",
 ];
+
+/// Each out-of-line module a whole-file source declares, as the declaring file,
+/// the module, and the module's own file, which is judged whole. Any other
+/// `mod x;` stays refused: its readers would go unscanned.
+const SCANNED_CHILDREN: &[(&str, &str, &str)] = &[("audit.rs", "waivers", "audit/waivers.rs")];
 
 /// The text of `src/<rel>`.
 fn source_of(rel: &str) -> Result<String, String> {
@@ -415,6 +488,13 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             &["run_audit_over", "capture_package", "disclose_package"][..],
             &[][..],
         ),
+        (
+            "audit_native.rs",
+            Scope::Whole,
+            &["native_tier2", "over_bindings"][..],
+            NATIVE_BANNED,
+        ),
+        ("audit/waivers.rs", Scope::Whole, &[][..], &[][..]),
         ("publish.rs", Scope::Whole, &["run_publish"][..], &[][..]),
         (
             "driver/commands_pkg.rs",
@@ -423,23 +503,33 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             ADMISSION_BANNED,
         ),
     ] {
-        let found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        let mut found = scan_banning(&source_of(rel)?, scope, also_banned)?;
+        for (parent, module, child) in SCANNED_CHILDREN {
+            if *parent == rel {
+                let declared = ("<file>".to_owned(), format!("mod {module}"));
+                assert!(
+                    found.reaches.remove(&declared).is_some(),
+                    "`{child}` is listed as a child of `{rel}`, which declares no such module"
+                );
+            }
+        }
+        if rel == "audit_native.rs" {
+            refused.extend(
+                admit(&mut found, NATIVE_ADMITTED)
+                    .into_iter()
+                    .map(|line| format!("{rel}: {line}")),
+            );
+        }
         refused.extend(
             refusals(&found, required)
                 .into_iter()
                 .map(|line| format!("{rel}: {line}")),
         );
     }
-    let exempt: Vec<String> = EXEMPT
-        .iter()
-        .map(|(name, why)| format!("`{name}`: {why}"))
-        .collect();
     assert!(
         refused.is_empty(),
         "every verdict of the package gate is computed over the one captured snapshot; \
-         no working-tree reader may appear outside tests and these exemptions:\n{}\n\
-         refused:\n{}",
-        exempt.join("\n"),
+         no working-tree reader may appear outside tests:\n{}",
         refused.join("\n")
     );
     Ok(())
@@ -468,7 +558,22 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         "fn run_audit_over() { crate::resolve::verify_lockfile_hashes(root); }\n",
         "fn run_audit_over() { crate::driver::read_package_modules(m); }\n",
         "fn run_audit_over() { crate::driver::build_project_into(m); }\n",
+        "fn run_audit_over() { crate::ffi::refuse_sidecar_rust_ffi(root); }\n",
+        "fn run_audit_over() { crate::ffi::prepare_ffi(&mut s, Some(m)); }\n",
+        "fn run_audit_over() { crate::ffi::load_catalog(c, f, root); }\n",
+        "fn regenerate_ffi_bindings() { crate::ffi::project_rust_ffi(root); }\nfn run_audit_over() {}\n",
+        "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n",
         "fn run_audit_over() { capture_package(p); }\n",
+        "fn run_audit_over() { std::fs::read(p); }\n",
+        "fn run_audit_over() { std::fs::read_to_string(p); }\n",
+        "fn run_audit_over() { let _ = vec![fs::read(p)]; }\n",
+        "fn run_audit_over() { fs::copy(p, q); }\n",
+        "fn run_audit_over() { std::fs::File::open(p); }\n",
+        "fn run_audit_over() { OpenOptions::new().read(true).open(p); }\n",
+        "fn run_audit_over() { p.read_dir(); }\n",
+        "use std::fs;\nfn run_audit_over() {}\n",
+        "use std::fs::read as slurp;\nfn run_audit_over() { slurp(p); }\n",
+        "use std::{fs as io};\nfn run_audit_over() { io::read(p); }\n",
         "fn run_audit_over() { let _ = vec![PackageSnapshot::capture(root)]; }\n",
         "fn run_audit_over() { Sha256Hex::of_tree_within(root, c); }\n",
         "use crate::project::PackageSnapshot as S;\nfn run_audit_over() { S::capture(root); }\n",
@@ -482,16 +587,16 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
             "refused:\n{source}"
         );
     }
+    let written = "fn run_audit_over() { std::fs::write(&derived, policy); }\n";
+    assert!(
+        refusals(&scan(written, Scope::Whole)?, &["run_audit_over"]).is_empty(),
+        "writing a gate-owned file passes"
+    );
     let sanctioned = "fn run_audit_over() {}\nfn run_publish() { capture_manifest_root(p); }\n\
         fn reprove_tree() { Sha256Hex::of_tree_within(root, c); }\n";
     assert!(
         refusals(&scan(sanctioned, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "one capture at its sanctioned site passes"
-    );
-    let exempt = "fn disclose_package() { parse_manifest(p); }\nfn run_audit_over() {}\n";
-    assert!(
-        refusals(&scan(exempt, Scope::Whole)?, &["run_audit_over"]).is_empty(),
-        "a named exemption is out of scope"
     );
     let in_tests =
         "fn run_audit_over() {}\n#[cfg(test)]\nmod tests { fn t() { parse_manifest(p); } }\n";
@@ -499,6 +604,39 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         refusals(&scan(in_tests, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "test-only code is out of scope"
     );
+    Ok(())
+}
+
+/// An admitted site passes at exactly its count in its own function; one more
+/// of it, the same reader elsewhere, another reader beside it, or a stale row
+/// is refused.
+#[test]
+fn an_admitted_native_site_admits_nothing_more() -> Result<(), String> {
+    const ADMITTED: &[(&str, &str, usize)] = &[("stage", "read_wrapper_crate", 1)];
+    let judged = |source: &str| -> Result<Vec<String>, String> {
+        let mut found = scan_banning(source, Scope::Whole, NATIVE_BANNED)?;
+        let mut out = admit(&mut found, ADMITTED);
+        out.extend(refusals(&found, &[]));
+        Ok(out)
+    };
+    assert!(
+        judged("fn stage() { crate::ffi::read_wrapper_crate(p); }\n")?.is_empty(),
+        "the admitted held read passes"
+    );
+    for source in [
+        "fn stage() { read_wrapper_crate(p); read_wrapper_crate(q); }\n",
+        "fn stage() { read_wrapper_crate(p); }\nfn other() { read_wrapper_crate(p); }\n",
+        "fn stage() { read_wrapper_crate(p); std::fs::read(p); }\n",
+        "fn stage() {}\n",
+    ] {
+        assert!(!judged(source)?.is_empty(), "refused:\n{source}");
+    }
+    Ok(())
+}
+
+/// The scoped scans judge only their named functions, and refuse a planted read in each.
+#[test]
+fn a_planted_read_in_a_scoped_function_is_refused() -> Result<(), String> {
     let admission =
         "fn audit_version() { Lockfile::read(root); }\nfn unrelated() { parse_manifest(p); }\n";
     let found = scan(admission, Scope::Only(&["audit_version"]))?;
@@ -515,6 +653,17 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         let found = scan_banning(source, Scope::Only(ADMISSION), ADMISSION_BANNED)?;
         assert!(
             !refusals(&found, &["audit_version"]).is_empty(),
+            "refused:\n{source}"
+        );
+    }
+    for source in [
+        "fn over_bindings() { open_project_dir(role, root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS); }\n",
+        "fn over_bindings() { let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL); }\n",
+        "fn over_bindings() { crate::ffi::read_source_tree(role, cache, at, select, cap, rule); }\n",
+    ] {
+        let found = scan_banning(source, Scope::Whole, NATIVE_BANNED)?;
+        assert!(
+            !refusals(&found, &["over_bindings"]).is_empty(),
             "refused:\n{source}"
         );
     }

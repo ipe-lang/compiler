@@ -24,7 +24,10 @@ use semver::Version;
 
 use crate::CliError;
 use crate::api_surface::{DiffError, ModuleApi, PublicApi, extract_tree};
+use crate::machine_output::{MachineOutput, MachineStatus};
+use crate::project::PackageSnapshot;
 use crate::published_version::PublishedVersion;
+use crate::source_snapshot::ClosureModules;
 use crate::text;
 
 /// Whether a public-API delta breaks existing users.
@@ -444,29 +447,38 @@ pub fn check_semver_bump(
     report(&old_api, &new_api, old_version, new_version).map_err(DiffError::from)
 }
 
-/// [`check_semver_bump`] with the new side given as the captured module `new_sources` of `new_root`.
+/// Check the bump from the package at `old_tree` to the captured `new_sources`,
+/// each compiled against its index closure.
 ///
 /// The new API is extracted from exactly the text a caller judged (a
 /// [`crate::project::PackageSnapshot`]'s sources), never from a re-read of
-/// `new_root`, which only names the tree in a diagnostic.
+/// `new_root`, which only names the tree in a diagnostic. The old tree is
+/// captured once, and `old_closure` reads the dependencies it pins.
 ///
 /// # Errors
-/// As [`check_semver_bump`]; [`DiffError::Empty`] when `new_sources` holds no module.
-pub fn check_semver_bump_over(
+/// As [`check_semver_bump`]; [`DiffError::Empty`] when `new_sources` holds no
+/// module; the capture and `old_closure` refusals.
+pub(crate) fn check_semver_bump_over(
     old_tree: &Path,
+    old_closure: impl FnOnce(&PackageSnapshot) -> Result<ClosureModules, CliError>,
     new_root: &Path,
     new_sources: &crate::project::ModuleSources,
+    new_closure: &ClosureModules,
     old_version: &Version,
     new_version: &Version,
-) -> Result<SemverReport, DiffError> {
+) -> Result<SemverReport, CliError> {
     if new_sources.is_empty() {
         return Err(DiffError::Empty {
             path: new_root.to_path_buf(),
-        });
+        }
+        .into());
     }
-    let old_api = extract_tree(old_tree)?;
-    let new_api = crate::api_surface::extract_sources(new_sources)?;
-    report(&old_api, &new_api, old_version, new_version).map_err(DiffError::from)
+    let old = PackageSnapshot::capture(old_tree)?;
+    let closure = old_closure(&old)?;
+    let old_api = crate::api_surface::extract_compiled(old.sources(), &closure)?;
+    let new_api = crate::api_surface::extract_compiled(new_sources, new_closure)?;
+    report(&old_api, &new_api, old_version, new_version)
+        .map_err(|overflow| DiffError::from(overflow).into())
 }
 
 /// Build the [`SemverReport`] for two already-extracted APIs + versions.
@@ -557,22 +569,25 @@ const fn compat_word(compatibility: Compatibility) -> &'static str {
     }
 }
 
-/// The `--json` record of `report`, one line, every string escaped by
-/// [`crate::cli_args::json::string`].
-fn report_json(report: &SemverReport) -> String {
+/// The `--json` record of `report`: one `ipe.cli.diff/1` envelope reporting
+/// `status`, every string escaped by [`crate::cli_args::json::string`].
+fn report_json(report: &SemverReport, status: MachineStatus) -> String {
     use crate::cli_args::json;
     let changes: Vec<String> = report
         .changes
         .iter()
         .map(|c| json::string(c.to_string().trim()))
         .collect();
-    format!(
-        "{{\"compatibility\":{},\"required\":{},\"floor\":{},\"changes\":[{}]}}\n",
-        json::string(compat_word(report.magnitude.compatibility())),
-        json::string(report.required.as_str()),
-        json::string(&report.floor.to_string()),
-        changes.join(","),
-    )
+    let payload = json::object(&[
+        (
+            "compatibility",
+            json::string(compat_word(report.magnitude.compatibility())),
+        ),
+        ("required", json::string(report.required.as_str())),
+        ("floor", json::string(&report.floor.to_string())),
+        ("changes", json::array(&changes)),
+    ]);
+    MachineOutput::report(status, "ipe.cli.diff/1", "diff", payload).render_json()
 }
 
 /// Render `report` in the requested [`OutputFormat`] and print it to stdout.
@@ -582,9 +597,13 @@ fn report_json(report: &SemverReport) -> String {
 /// - `--plain`: one flush-left record per line. A `change\t<description>` row per
 ///   change, then a `bump\t<compat>\t<required>\t<floor>` verdict row, so
 ///   `grep`/`awk` slice the table.
-/// - `--json`: `{"compatibility": "…", "required": "…", "floor": "…",
-///   "changes": ["…", …]}`, a stable object.
-fn print_report(report: &SemverReport, format: crate::cli_args::OutputFormat) {
+/// - `--json`: one envelope reporting `status`, its payload
+///   `{"compatibility": "…", "required": "…", "floor": "…", "changes": ["…", …]}`.
+fn print_report(
+    report: &SemverReport,
+    format: crate::cli_args::OutputFormat,
+    status: MachineStatus,
+) {
     use crate::cli_args::OutputFormat::{Human, Json, Plain};
     let compat = compat_word(report.magnitude.compatibility());
     let required = report.required.as_str();
@@ -602,7 +621,10 @@ fn print_report(report: &SemverReport, format: crate::cli_args::OutputFormat) {
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &out);
         }
         Json => {
-            crate::screen::emit_machine(crate::screen::Stream::Stdout, &report_json(report));
+            crate::screen::emit_machine(
+                crate::screen::Stream::Stdout,
+                &report_json(report, status),
+            );
         }
         Human => {
             use std::fmt::Write as _;
@@ -714,6 +736,10 @@ fn run_diff_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<(), Cl
 
     match check {
         None => {
+            // Both trees are read first, so a bad path is refused before any
+            // note about it.
+            let old_api = extract_tree(&old_tree)?;
+            let new_api = extract_tree(&new_tree)?;
             // Report mode: the required bump depends on the predecessor's release
             // line, so it is measured from `<old>`'s declared version. The
             // proposed version is unknown here, so `satisfied` is not reported.
@@ -729,20 +755,21 @@ fn run_diff_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<(), Cl
                     Version::new(0, 0, 0)
                 }
             };
-            let old_api = extract_tree(&old_tree)?;
-            let new_api = extract_tree(&new_tree)?;
             let rep =
                 report(&old_api, &new_api, &predecessor, &predecessor).map_err(DiffError::from)?;
-            print_report(&rep, format);
+            print_report(&rep, format, MachineStatus::Ok);
             Ok(())
         }
         Some((old_v, new_v)) => {
             let old_version = parse_version(&old_v)?;
             let new_version = parse_version(&new_v)?;
             let rep = check_semver_bump(&old_tree, &new_tree, &old_version, &new_version)?;
-            print_report(&rep, format);
+            print_report(&rep, format, MachineStatus::of(rep.satisfied));
             if rep.satisfied {
                 Ok(())
+            } else if format == crate::cli_args::OutputFormat::Json {
+                // The record is the verdict; nothing more is written.
+                Err(CliError::DiagnosticJsonEmitted)
             } else {
                 Err(CliError::SemverRejected {
                     required: rep.required.as_str().to_owned(),
@@ -800,6 +827,15 @@ fn parse_version(raw: &str) -> Result<Version, CliError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_missing_tree_is_refused_before_any_note() {
+        let mut notices = Vec::new();
+        let args = ["no-such-old".to_owned(), "no-such-new".to_owned()];
+        let result = run_diff_with(&args, &mut |m| notices.push(m.to_owned()));
+        assert!(result.is_err());
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
     /// A change whose text holds a combining mark, a control, or a bidi
     /// override still yields a `--json` record that parses back to it.
     #[test]
@@ -815,14 +851,15 @@ mod tests {
             floor: Version::new(1, 2, 0),
             satisfied: true,
         };
-        let json = report_json(&report);
+        let json = report_json(&report, MachineStatus::Ok);
         assert!(!json.contains('\u{202e}'), "U+202E reached the record raw");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-        let field = |key: &str| parsed.get(key).and_then(serde_json::Value::as_str);
+        let payload = parsed.get("payload").expect("an enveloped record");
+        let field = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
         assert_eq!(field("compatibility"), Some("compatible"));
         assert_eq!(field("required"), Some("minor"));
         assert_eq!(field("floor"), Some("1.2.0"));
-        let change = parsed
+        let change = payload
             .get("changes")
             .and_then(|changes| changes.get(0))
             .and_then(serde_json::Value::as_str)

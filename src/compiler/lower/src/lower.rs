@@ -20,12 +20,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipe_canon::ast as canon;
 use ipe_canon::reach::Roots;
 use ipe_diagnostics::{
-    CalleeDemand, DResult, Diagnostic, Feature, GenericAppEntryReach, InterceptContext, Located,
-    LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    CalleeDemand, DResult, Diagnostic, ElementRefusal, Feature, GenericAppEntryReach,
+    InterceptContext, Located, LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect, UnmetLeaf,
 };
 use ipe_intern::{Interner, Symbol, SynthStem};
+use ipe_ir::auto_traits::{AutoTrait, EffectCarrier, EffectDemand, held_effect};
 use ipe_ir::free_vars::{
-    mentions_free, pat_bound_symbols, pat_moves_nested_part, pat_moves_scrutinee,
+    mentions_free, pat_bound_symbols, pat_has_str_guard_slot, pat_moves_nested_part,
 };
 use ipe_ir::let_inline::{inlined_let_body, let_value_is_inlined};
 use ipe_ir::once_closure::{CaptureScope, ClosureKind};
@@ -33,11 +35,11 @@ use ipe_ir::{
     AppSurface, ArgumentErasure, Arm, BinOp, BoundSet, CallPin, Callee, Capability, EnumDef,
     EnumPayloadTable, Expr, Func, FuncId, IrType, KernelFn, Match, ModPath, Module, OnFormKind,
     Pat, Program, RowParam, RuntimeModule, ServedListener, ServedListenerKind, ServedPort,
-    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant,
-    fun_value_arc_promotable, ir_type_has_effect_carrier, ir_type_holds, ir_type_is_serde,
-    is_dispatch_free, is_irrefutable,
+    SharedAlts, SliceOwnership, TypeDef, UserPin, Variant, WebCapability, field_read_moves,
+    fun_value_arc_promotable, heads_slice, ir_type_holds, ir_type_is_serde, is_dispatch_free,
+    is_irrefutable,
 };
-use ipe_kernels::{FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
+use ipe_kernels::{ElementCapability, FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
 use ipe_types::{
     EmittedHeads, RowTail, SignatureWildcards, SolvedTypes, Ty, TyBounds, ty_is_ground,
 };
@@ -45,6 +47,7 @@ use ipe_types::{
 mod capture_rewrite;
 mod clone_class;
 mod generic_syms;
+mod head_kind;
 mod instance_bounds;
 mod ir_type_mentions;
 mod record_shapes;
@@ -62,6 +65,7 @@ use clone_class::{
     rewrite_multiuse_clones, slice_element_alias_refusal, slice_ownership,
 };
 use generic_syms::{default_generics_to_unit, signature_generics};
+use head_kind::{Container, HeadKind, container_ir};
 #[cfg(test)]
 use ir_type_mentions::expr_type_mentions;
 use ir_type_mentions::{
@@ -69,7 +73,7 @@ use ir_type_mentions::{
     ir_type_mentions_cache_handle, ir_type_mentions_csv, ir_type_mentions_decimal,
     ir_type_mentions_email, ir_type_mentions_http, ir_type_mentions_http_stream,
     ir_type_mentions_json, ir_type_mentions_locale, ir_type_mentions_secret,
-    ir_type_mentions_server, ir_type_mentions_sqlvalue, ir_type_mentions_url,
+    ir_type_mentions_server, ir_type_mentions_sqlvalue, ir_type_mentions_tea, ir_type_mentions_url,
     program_type_mentions,
 };
 use record_shapes::{
@@ -81,12 +85,13 @@ use record_shapes::{
     is_http_request_shape, is_process_run_in_pty_cfg_canon_shape, is_process_run_in_pty_cfg_shape,
     is_process_run_with_cfg_canon_shape, is_process_run_with_cfg_shape,
     is_server_response_canon_shape, is_server_response_shape, is_websocket_cfg_canon_shape,
-    is_websocket_cfg_shape, ty_is_int,
+    is_websocket_cfg_shape, nominal_record_fields, ty_is_int,
 };
 use signature_bounds::apply_signature_shape_bounds;
 use ty_templates::{
-    GroundTy, argument_vars, canon_type_contains_record_key_set, generic_binding_breaks_clone,
-    match_signature_template, ty_contains_fun, ty_contains_record_key_set, ty_fields_mention_var,
+    GroundTy, argument_vars, canon_type_contains_record_key_set, fn_refusing_params,
+    generic_binding_breaks_clone, match_signature_template, ty_contains_fun,
+    ty_contains_record_key_set, ty_fields_mention_var, ty_fills_fn_refusing_param,
     ty_has_fun_in_derive_carrier,
 };
 use ui_msg_slots::OpenVarUse;
@@ -422,8 +427,8 @@ enum AppRole {
 
 /// The app shape whose admissibility gate judges each role of a surface's app, if one does.
 ///
-/// Mirrors the backend's gates: every app-shaped surface gates its Model;
-/// only the Web and Tui loops gate their Msg; a worker or script has no gate.
+/// A worker or script has no gate. Which shapes gate their Msg is
+/// [`ipe_diagnostics::AppShape::gates_msg`].
 #[derive(Clone, Copy)]
 struct AppRoleGates {
     model: Option<ipe_diagnostics::AppShape>,
@@ -434,12 +439,16 @@ impl AppRoleGates {
     const fn of(surface: ipe_kernels::AppSurface) -> Self {
         use ipe_diagnostics::AppShape;
         use ipe_kernels::AppSurface;
-        let (model, msg) = match surface {
-            AppSurface::Web => (Some(AppShape::Web), Some(AppShape::Web)),
-            AppSurface::WebView => (Some(AppShape::WebView), Some(AppShape::WebView)),
-            AppSurface::Tui => (Some(AppShape::Tui), Some(AppShape::Tui)),
-            AppSurface::Cli => (Some(AppShape::Cli), None),
-            AppSurface::Worker | AppSurface::Script => (None, None),
+        let model = match surface {
+            AppSurface::Web => Some(AppShape::Web),
+            AppSurface::WebView => Some(AppShape::WebView),
+            AppSurface::Tui => Some(AppShape::Tui),
+            AppSurface::Cli => Some(AppShape::Cli),
+            AppSurface::Worker | AppSurface::Script => None,
+        };
+        let msg = match model {
+            Some(app) if app.gates_msg() => Some(app),
+            _ => None,
         };
         Self { model, msg }
     }
@@ -456,6 +465,34 @@ fn app_entry_name(kernel: KernelFn) -> Box<str> {
 struct SchemeHeads<'h> {
     builtins: &'h ipe_types::Builtins,
     interner: &'h Interner,
+}
+
+/// The demander named by a capture demand of an emitted closure.
+const CLOSURE_DEMANDER: &str = "a function value";
+
+/// Every scheme variable `shape` mentions as a value.
+fn scheme_shape_vars(shape: &ipe_kernels::TyShape, out: &mut BTreeSet<u8>) {
+    use ipe_kernels::TyShape;
+    match shape {
+        TyShape::Var(v) => {
+            out.insert(*v);
+        }
+        TyShape::Fun(arg, res) => {
+            scheme_shape_vars(arg, out);
+            scheme_shape_vars(res, out);
+        }
+        TyShape::Con(_, items) | TyShape::Tuple(items) => {
+            for item in *items {
+                scheme_shape_vars(item, out);
+            }
+        }
+        TyShape::Record { fields, .. } => {
+            for (_, field) in *fields {
+                scheme_shape_vars(field, out);
+            }
+        }
+        TyShape::Unit => {}
+    }
 }
 
 /// The solved type scheme variable `var` is instantiated to, found by walking `shape` alongside `solved`.
@@ -532,12 +569,9 @@ enum DecoderEntry {
     Value,
 }
 
-/// Whether `kernel` is one of the three `succeed` decoder kernels.
+/// Whether `kernel` is one of the two `succeed` decoder kernels.
 const fn is_decoder_succeed(kernel: KernelFn) -> bool {
-    matches!(
-        kernel,
-        KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed
-    )
+    matches!(kernel, KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
 }
 
 /// The decoder family of a `succeed` kernel; `None` for every other kernel.
@@ -545,7 +579,6 @@ const fn succeed_family(kernel: KernelFn) -> Option<ipe_diagnostics::DecodeFamil
     use ipe_diagnostics::DecodeFamily;
     match kernel {
         KernelFn::JsonDecSucceed => Some(DecodeFamily::JsonDecode),
-        KernelFn::ConfigSucceed => Some(DecodeFamily::Config),
         KernelFn::DbDecSucceed => Some(DecodeFamily::DbDecode),
         _ => None,
     }
@@ -650,7 +683,7 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
             IrType::Generic(g) | IrType::RowGeneric(g) => {
                 seen.insert((*g, slot == DecoderSlot::Payload));
             }
-            IrType::Decoder(inner) => walk(inner, DecoderSlot::Payload, seen),
+            IrType::Decoder { 0: inner, .. } => walk(inner, DecoderSlot::Payload, seen),
             IrType::Fun(params, ret)
             | IrType::SharedFun(params, ret)
             | IrType::FnOnceChain(params, ret) => {
@@ -683,44 +716,226 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
         .collect()
 }
 
-/// Collect into `out` every part of `site` the generic `target` of `sig` is instantiated with.
+/// What a reference's solved type instantiates one callee generic with.
+#[derive(Default)]
+struct GenericSites {
+    /// Every type the generic takes.
+    types: Vec<IrType>,
+    /// The first runtime struct met by a generic record template or row variable of the callee.
+    ///
+    /// The emitted generic takes a synthesised struct (or its field witnesses),
+    /// never a runtime struct, so such a reference cannot build.
+    folded: Option<IrType>,
+}
+
+/// Collect into `out` every type the generic `target` of `sig` is instantiated with at `site`.
 ///
-/// Walks `sig` alongside `site` through the shapes they share: the three
-/// function carriers pair with one another, every other shape through
-/// [`ipe_ir::paired_children`]. `false` when `target` sits under a `sig`
-/// shape `site` does not share.
-fn generic_instances<'s>(
-    sig: &'s IrType,
+/// Walks `sig` alongside `site` through the shapes they share. A function pairs
+/// with a function on any carrier, argument by argument along the whole curried
+/// arrow spine however lowering grouped it, so a generic result instantiated
+/// with a function takes the site's remaining arrows ([`arrow_rest`]). A record
+/// pairs field by field, also with a site whose shape lowering folded to a
+/// runtime struct ([`nominal_record_fields`]). Every other shape pairs through
+/// [`ipe_ir::paired_children`]. `false` when `target` sits under a `sig` shape
+/// `site` does not share; a caller must refuse it, since the instance is then
+/// unproven.
+fn generic_instances(
+    interner: &Interner,
+    sig: &IrType,
     target: Symbol,
-    site: &'s IrType,
-    out: &mut Vec<&'s IrType>,
+    site: &IrType,
+    out: &mut GenericSites,
 ) -> bool {
     if !ir_type_mentions_generic(sig, target) {
         return true;
     }
     if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
-        out.push(site);
+        if matches!(sig, IrType::RowGeneric(_)) && nominal_record_fields(site, interner).is_some() {
+            out.folded.get_or_insert_with(|| site.clone());
+        }
+        out.types.push(site.clone());
         return true;
     }
     match (sig, site) {
         (IrType::Record(a), IrType::Record(b)) => a.iter().all(|(field, ca)| {
             b.get(field)
-                .is_some_and(|cb| generic_instances(ca, target, cb, out))
+                .is_some_and(|cb| generic_instances(interner, ca, target, cb, out))
         }),
+        (IrType::Record(a), _) => nominal_record_fields(site, interner).is_some_and(|fields| {
+            let aligned = a.len() == fields.len()
+                && a.iter().all(|(field, ca)| {
+                    let name = interner.resolve(*field);
+                    fields
+                        .iter()
+                        .find(|(n, _)| Some(*n) == name)
+                        .is_some_and(|(_, cb)| generic_instances(interner, ca, target, cb, out))
+                });
+            // Only a struct of the template's own shape is a folded instance; any
+            // other site is a shape mismatch, which the caller reports as a bug.
+            if aligned {
+                out.folded.get_or_insert_with(|| site.clone());
+            }
+            aligned
+        }),
+        // A nullary function is its own shape, on any carrier.
         (
             IrType::Fun(pa, ra) | IrType::SharedFun(pa, ra) | IrType::FnOnceChain(pa, ra),
             IrType::Fun(pb, rb) | IrType::SharedFun(pb, rb) | IrType::FnOnceChain(pb, rb),
-        ) => {
-            pa.len() == pb.len()
-                && pa
+        ) if pa.is_empty() && pb.is_empty() => generic_instances(interner, ra, target, rb, out),
+        _ if arrow_step(sig).is_some() && arrow_step(site).is_some() => {
+            let (sig_args, sig_ret) = arrow_spine(sig);
+            let (site_args, _) = arrow_spine(site);
+            site_args.len() >= sig_args.len()
+                && sig_args
                     .iter()
-                    .zip(pb)
-                    .all(|(ca, cb)| generic_instances(ca, target, cb, out))
-                && generic_instances(ra, target, rb, out)
+                    .zip(&site_args)
+                    .all(|(ca, cb)| generic_instances(interner, ca, target, cb, out))
+                && arrow_rest(site, sig_args.len())
+                    .is_some_and(|rest| generic_instances(interner, sig_ret, target, &rest, out))
         }
-        _ => ipe_ir::paired_children(sig, site)
-            .is_some_and(|mut pairs| pairs.all(|(ca, cb)| generic_instances(ca, target, cb, out))),
+        _ => ipe_ir::paired_children(sig, site).is_some_and(|mut pairs| {
+            pairs.all(|(ca, cb)| generic_instances(interner, ca, target, cb, out))
+        }),
     }
+}
+
+/// A union's generic record field whose names and concrete field types a runtime struct has.
+struct FoldedCtorTemplate<'a> {
+    union: &'a EnumDef,
+    /// The record field type, naming the union's type parameters.
+    record: &'a IrType,
+    /// The runtime struct the record becomes at some instance.
+    folded: IrType,
+}
+
+/// Every node of `ty`: itself, its record fields and its positional children.
+fn ir_type_nodes(ty: &IrType) -> Vec<&IrType> {
+    let mut pending = vec![ty];
+    let mut nodes = Vec::new();
+    while let Some(node) = pending.pop() {
+        nodes.push(node);
+        if let IrType::Record(fields) = node {
+            pending.extend(fields.values());
+        } else if let Some(pairs) = ipe_ir::paired_children(node, node) {
+            pending.extend(pairs.map(|(child, _)| child));
+        }
+    }
+    nodes
+}
+
+/// The generic record fields of `types_ir` that a runtime struct can instantiate.
+fn folded_ctor_templates<'a>(
+    interner: &Interner,
+    types_ir: &'a [TypeDef],
+) -> Vec<FoldedCtorTemplate<'a>> {
+    let mut templates = Vec::new();
+    for TypeDef::Enum(union) in types_ir {
+        let generic = |ty: &IrType| {
+            union
+                .type_params
+                .iter()
+                .any(|param| ir_type_mentions_generic(ty, *param))
+        };
+        for field in union.variants.iter().flat_map(|variant| &variant.fields) {
+            for record in ir_type_nodes(field) {
+                let IrType::Record(fields) = record else {
+                    continue;
+                };
+                if !generic(record) {
+                    continue;
+                }
+                for folded in record_shapes::FOLDED_STRUCTS {
+                    let matches = nominal_record_fields(&folded, interner).is_some_and(|nominal| {
+                        nominal.len() == fields.len()
+                            && fields.iter().all(|(name, ty)| {
+                                let name = interner.resolve(*name);
+                                nominal.iter().any(|(n, nominal_ty)| {
+                                    Some(*n) == name && (generic(ty) || ty == nominal_ty)
+                                })
+                            })
+                    });
+                    if matches {
+                        templates.push(FoldedCtorTemplate {
+                            union,
+                            record,
+                            folded,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    templates
+}
+
+/// The union and runtime struct of the first template that some union instance in `ty` folds.
+fn folded_ctor_instance<'a>(
+    interner: &Interner,
+    templates: &'a [FoldedCtorTemplate<'_>],
+    ty: &IrType,
+) -> Option<(Symbol, &'a IrType)> {
+    ir_type_nodes(ty).into_iter().find_map(|node| {
+        let IrType::Enum { home, name, args } = node else {
+            return None;
+        };
+        templates
+            .iter()
+            .filter(|t| t.union.home == *home && t.union.name == *name)
+            .find(|t| {
+                t.union.type_params.iter().zip(args).all(|(param, arg)| {
+                    let mut sites = GenericSites::default();
+                    generic_instances(interner, t.record, *param, &t.folded, &mut sites)
+                        && sites.types.iter().all(|taken| taken == arg)
+                })
+            })
+            .map(|t| (*name, &t.folded))
+    })
+}
+
+/// The arguments and result of `ty`, if it is a function of at least one argument on any carrier.
+fn arrow_step(ty: &IrType) -> Option<(&[IrType], &IrType)> {
+    match ty {
+        IrType::Fun(params, ret)
+        | IrType::SharedFun(params, ret)
+        | IrType::FnOnceChain(params, ret)
+            if !params.is_empty() =>
+        {
+            Some((params, ret))
+        }
+        _ => None,
+    }
+}
+
+/// Every argument of `ty`'s curried arrow spine, and the type it ends in.
+fn arrow_spine(mut ty: &IrType) -> (Vec<&IrType>, &IrType) {
+    let mut args = Vec::new();
+    while let Some((params, ret)) = arrow_step(ty) {
+        args.extend(params);
+        ty = ret;
+    }
+    (args, ty)
+}
+
+/// The type left of `ty`'s arrow spine after its first `taken` arguments.
+///
+/// A split inside one grouped arrow keeps that arrow's carrier. `None` when the
+/// spine has fewer than `taken` arguments.
+fn arrow_rest(mut ty: &IrType, mut taken: usize) -> Option<IrType> {
+    while taken > 0 {
+        let (params, ret) = arrow_step(ty)?;
+        if taken < params.len() {
+            let remaining = params.get(taken..)?.to_vec();
+            let ret = Box::new(ret.clone());
+            return Some(match ty {
+                IrType::SharedFun(..) => IrType::SharedFun(remaining, ret),
+                IrType::FnOnceChain(..) => IrType::FnOnceChain(remaining, ret),
+                _ => IrType::Fun(remaining, ret),
+            });
+        }
+        taken = taken.saturating_sub(params.len());
+        ty = ret;
+    }
+    Some(ty.clone())
 }
 
 /// The type parameters of `defs`, as `(home, enum, position)`, whose argument a decoder's payload holds.
@@ -750,7 +965,7 @@ fn decoder_held_enum_params<'d>(
                     out.insert((def.home.clone(), def.name, position));
                 }
             }
-            IrType::Decoder(inner) => walk(inner, true, def, held, out),
+            IrType::Decoder { 0: inner, .. } => walk(inner, true, def, held, out),
             IrType::Enum { home, name, args } => {
                 for (position, arg) in args.iter().enumerate() {
                     let arg_held = under || held.contains(&(home.clone(), *name, position));
@@ -789,6 +1004,102 @@ fn decoder_held_enum_params<'d>(
     held
 }
 
+/// The `(home, enum, position)` of every enum type parameter that is the result
+/// of a function a payload holds, directly or through another enum's such
+/// parameter.
+///
+/// A function type is flat: `a -> b -> c` is one closure of two arguments.
+/// Binding such a parameter to a function type merges the two arrows in every
+/// value, while the generic Rust declaration keeps them apart, so no emitted
+/// value can fill the payload.
+///
+/// A fixpoint over the declarations: each round marks at least one new
+/// parameter or stops, so it runs at most once per declared parameter.
+fn codomain_enum_params<'d>(
+    defs: impl IntoIterator<Item = &'d EnumDef>,
+) -> BTreeSet<(ModPath, Symbol, usize)> {
+    fn walk(
+        ty: &IrType,
+        result: bool,
+        def: &EnumDef,
+        held: &BTreeSet<(ModPath, Symbol, usize)>,
+        out: &mut BTreeSet<(ModPath, Symbol, usize)>,
+    ) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                if result && let Some(position) = def.type_params.iter().position(|p| p == g) {
+                    out.insert((def.home.clone(), def.name, position));
+                }
+            }
+            IrType::Fun(params, ret)
+            | IrType::SharedFun(params, ret)
+            | IrType::FnOnceChain(params, ret) => {
+                for param in params {
+                    walk(param, false, def, held, out);
+                }
+                walk(ret, true, def, held, out);
+            }
+            IrType::Enum { home, name, args } => {
+                for (position, arg) in args.iter().enumerate() {
+                    let arg_result = held.contains(&(home.clone(), *name, position));
+                    walk(arg, arg_result, def, held, out);
+                }
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, false, def, held, out);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, false, def, held, out);
+                    }
+                }
+            }
+        }
+    }
+    let defs: Vec<&EnumDef> = defs.into_iter().collect();
+    let rounds = defs.iter().map(|d| d.type_params.len()).sum::<usize>();
+    let mut held = BTreeSet::new();
+    for _ in 0..=rounds {
+        let mut next = held.clone();
+        for def in &defs {
+            for field in def.variants.iter().flat_map(|v| v.fields.iter()) {
+                walk(field, false, def, &held, &mut next);
+            }
+        }
+        if next.len() == held.len() {
+            break;
+        }
+        held = next;
+    }
+    held
+}
+
+/// Whether `ty` applies an enum to a function type at a position `held` names
+/// ([`codomain_enum_params`]).
+fn applies_codomain_param_to_function(
+    ty: &IrType,
+    held: &BTreeSet<(ModPath, Symbol, usize)>,
+) -> bool {
+    match ty {
+        IrType::Enum { home, name, args } => args.iter().enumerate().any(|(position, arg)| {
+            (matches!(
+                arg,
+                IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+            ) && held.contains(&(home.clone(), *name, position)))
+                || applies_codomain_param_to_function(arg, held)
+        }),
+        IrType::Record(fields) => fields
+            .values()
+            .any(|field| applies_codomain_param_to_function(field, held)),
+        other => ipe_ir::paired_children(other, other).is_some_and(|mut children| {
+            children.any(|(child, _)| applies_codomain_param_to_function(child, held))
+        }),
+    }
+}
+
 /// Whether a value of `ty` holds a function on any carrier.
 fn ir_type_holds_function(ty: &IrType) -> bool {
     match ty {
@@ -806,12 +1117,14 @@ fn ir_type_holds_function(ty: &IrType) -> bool {
 /// against the callee's signature ([`generic_instances`]); an instance that
 /// is a function would cross from the decoder's `FnOnce` chain to another
 /// carrier. Fail-closed: a released generic with no readable instance is
-/// refused too, and an instance naming no lowered callee is a compiler bug.
+/// refused too; an instance naming no lowered callee, or not sharing its
+/// signature's shape, is a compiler bug.
 ///
 /// Runs before [`instance_bounds::check_user_instances`], whose `Clone`
 /// demand on every generic would otherwise refuse the same reference with the
 /// less specific IPE-L0164.
 fn reject_user_decoder_function_release(
+    interner: &Interner,
     funcs: &[Func],
     instances: &std::collections::HashMap<FuncId, Vec<CalleeInstance>>,
 ) -> Result<(), (FuncId, Diagnostic)> {
@@ -846,23 +1159,27 @@ fn reject_user_decoder_function_release(
                 )))
                 .collect();
             for target in released {
-                let mut found: Vec<&IrType> = Vec::new();
+                let mut found = GenericSites::default();
                 for (sig, site) in &slots {
                     if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site
+                        && !generic_instances(interner, sig, target, site, &mut found)
                     {
-                        let mut here = Vec::new();
-                        if generic_instances(sig, target, site, &mut here) {
-                            found.extend(here);
-                        }
+                        return Err((
+                            caller.id,
+                            bug(
+                                "ipe_lower::reject_user_decoder_function_release",
+                                "a callee instance does not share its callee's signature shape",
+                            ),
+                        ));
                     }
                 }
-                let releases_fn = found.iter().any(|ty| {
+                let releases_fn = found.types.iter().any(|ty| {
                     matches!(
                         ty,
                         IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
                     )
                 });
-                if found.is_empty() || releases_fn {
+                if found.types.is_empty() || releases_fn {
                     return Err((
                         caller.id,
                         unsupported(instance.span, Feature::DecoderFunctionPayload),
@@ -874,54 +1191,12 @@ fn reject_user_decoder_function_release(
     Ok(())
 }
 
-/// The `Maybe a` type carries exactly one argument; an arity-1 guard cleared it,
-/// so a missing first argument here is an unreachable internal invariant.
-fn maybe_arg_bug() -> Diagnostic {
-    bug(
-        "ipe_lower::ir_type",
-        "Maybe applied without its element type",
-    )
-}
-
-/// The `Result e a` type carries exactly two arguments; an arity-2 guard cleared
-/// them, so a missing argument here is an unreachable internal invariant.
-fn result_arg_bug() -> Diagnostic {
-    bug(
-        "ipe_lower::ir_type",
-        "Result applied without its error/success types",
-    )
-}
-
 /// The `List a` type carries exactly one argument; an arity-1 guard cleared it,
 /// so a missing element type here is an unreachable internal invariant.
 fn list_arg_bug() -> Diagnostic {
     bug(
         "ipe_lower::ir_type",
         "List applied without its element type",
-    )
-}
-
-/// The `Dict k v` type carries exactly two arguments; an arity-2 guard cleared
-/// them, so a missing argument here is an unreachable internal invariant.
-fn dict_arg_bug() -> Diagnostic {
-    bug(
-        "ipe_lower::ir_type",
-        "Dict applied without its key/value types",
-    )
-}
-
-/// The `Set a` type carries exactly one argument; an arity-1 guard cleared it,
-/// so a missing element type here is an unreachable internal invariant.
-fn set_arg_bug() -> Diagnostic {
-    bug("ipe_lower::ir_type", "Set applied without its element type")
-}
-
-/// `Task Error a` carries two arguments in a user annotation (Error, a); an
-/// arity guard cleared that, so a missing argument is an internal invariant.
-fn task_arg_bug() -> Diagnostic {
-    bug(
-        "ipe_lower::ir_type",
-        "Task applied without its success type",
     )
 }
 
@@ -3767,7 +4042,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         IrType::Task(inner)
         | IrType::Maybe(inner)
         | IrType::List(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::Set(inner)
@@ -3854,6 +4129,10 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is non-parametric — no type var.
         | IrType::Locale
@@ -3876,7 +4155,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
 /// it carries must be `Send + 'static` too. `None` for every other type.
 const fn ir_type_send_carrier_payload(ty: &IrType) -> Option<&IrType> {
     match ty {
-        IrType::Cmd(inner) | IrType::Sub(inner) | IrType::Decoder(inner) => Some(inner),
+        IrType::Cmd(inner) | IrType::Sub(inner) | IrType::Decoder { 0: inner, .. } => Some(inner),
         _ => None,
     }
 }
@@ -3910,7 +4189,7 @@ fn ir_type_generic_in_send_carrier(ty: &IrType, tv: Symbol) -> bool {
 /// structural-walk shape of [`body_boxes_generic_callback`] (the `'static`
 /// callback obligation) rather than the kernel-on-param matchers.
 fn ir_type_generic_in_decoder(ty: &IrType, tv: Symbol) -> bool {
-    ir_type_generic_in_carrier(ty, tv, |t| matches!(t, IrType::Decoder(_)))
+    ir_type_generic_in_carrier(ty, tv, |t| matches!(t, IrType::Decoder { .. }))
 }
 
 /// Does the type variable `tv` appear INSIDE a `Cmd` / `Sub` payload anywhere in `ty`?
@@ -3942,7 +4221,7 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         IrType::Task(inner)
         | IrType::Maybe(inner)
         | IrType::List(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::Set(inner)
@@ -4018,6 +4297,10 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -4072,7 +4355,7 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         // run-through discipline), and a boxed function value is its own
         // `Send + Sync` carrier. Second, the nullary leaves + non-parametric
         // carriers mention no tvar at all. Both yield `false`.
-        IrType::Decoder(_)
+        IrType::Decoder { .. }
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
@@ -4143,6 +4426,10 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -4174,9 +4461,7 @@ fn body_succeeds_on_bare_var(expr: &Expr) -> bool {
         Expr::Call { callee, args, .. } => {
             let hit_here = matches!(
                 callee,
-                Callee::Kernel(
-                    KernelFn::ConfigSucceed | KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed
-                )
+                Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
             ) && matches!(args.first(), Some(Expr::Var(_) | Expr::CloneVar(_)));
             hit_here || args.iter().any(body_succeeds_on_bare_var)
         }
@@ -4621,7 +4906,7 @@ fn closure_captures_bare_generic(
         } => {
             recur(locally_bound, value) || {
                 let mut inner = locally_bound.clone();
-                collect_ir_pat_syms(binder, &mut inner);
+                inner.extend(binder.binders());
                 recur(&inner, body)
             }
         }
@@ -4629,7 +4914,7 @@ fn closure_captures_bare_generic(
             recur(locally_bound, m.scrutinee())
                 || m.arms().iter().any(|arm| {
                     let mut inner = locally_bound.clone();
-                    collect_ir_pat_syms(&arm.pat, &mut inner);
+                    inner.extend(arm.pat.binders());
                     arm.guard.as_ref().is_some_and(|g| recur(&inner, g)) || recur(&inner, &arm.body)
                 })
         }
@@ -4676,50 +4961,6 @@ fn closure_captures_bare_generic(
         | Expr::CustomElementRef { .. }
         | Expr::Char(_)
         | Expr::Unit => false,
-    }
-}
-
-/// Collect all variable-binding symbols from an IR [`Pat`] into `out`.
-///
-/// Only [`Pat::Var`] and [`Pat::Alias`] introduce new bindings; structural
-/// patterns ([`Pat::Ctor`], [`Pat::Tuple`], [`Pat::Record`]) recurse into their
-/// sub-patterns. Used by [`closure_captures_bare_generic`] to track which
-/// symbols a match-arm pattern binds, so the arm body's references to those
-/// symbols are not counted as free captures.
-fn collect_ir_pat_syms(pat: &Pat, out: &mut BTreeSet<Symbol>) {
-    match pat {
-        Pat::Var(s) => {
-            out.insert(*s);
-        }
-        Pat::Alias(inner, name) => {
-            out.insert(*name);
-            collect_ir_pat_syms(inner, out);
-        }
-        Pat::Ctor { args, .. } => {
-            for a in args {
-                collect_ir_pat_syms(a, out);
-            }
-        }
-        Pat::Tuple(items) => {
-            for item in items {
-                collect_ir_pat_syms(item, out);
-            }
-        }
-        Pat::Record(fields) => {
-            for (_, p) in fields {
-                collect_ir_pat_syms(p, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for h in prefix {
-                collect_ir_pat_syms(h, out);
-            }
-            if let Some(t) = rest {
-                collect_ir_pat_syms(t, out);
-            }
-        }
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
     }
 }
 
@@ -5296,39 +5537,6 @@ fn arg_forwarded_binders(arg: &Expr, out: &mut Vec<Symbol>) {
     }
 }
 
-/// Every [`Symbol`] a pattern binds, appended to `out`. Used to seed a local
-/// binder with the caller tvars its bound value data-flow-derives from (a
-/// `case … of Just q -> …` arm, an irrefutable `let (a, b) = …` destructure).
-fn pat_binder_syms(pat: &Pat, out: &mut Vec<Symbol>) {
-    match pat {
-        Pat::Var(s) => out.push(*s),
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
-        Pat::Alias(inner, s) => {
-            out.push(*s);
-            pat_binder_syms(inner, out);
-        }
-        Pat::Ctor { args, .. } | Pat::Tuple(args) => {
-            for p in args {
-                pat_binder_syms(p, out);
-            }
-        }
-        Pat::Record(fields) => {
-            for (_, p) in fields {
-                pat_binder_syms(p, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for p in prefix {
-                pat_binder_syms(p, out);
-            }
-            if let Some(p) = rest.as_deref() {
-                pat_binder_syms(p, out);
-            }
-        }
-    }
-}
-
 /// Attribute each `let`/`case`-bound LOCAL binder in `body` back to the caller
 /// tvars its bound value data-flow-derives from, extending `derived` in place.
 ///
@@ -5402,7 +5610,7 @@ fn collect_local_derived_tvars(
             let tvars = value_tvars(value, derived);
             if !tvars.is_empty() {
                 let mut binders: Vec<Symbol> = Vec::new();
-                pat_binder_syms(binder, &mut binders);
+                binder.push_binders(&mut binders);
                 for b in binders {
                     derived.entry(b).or_default().extend(tvars.iter().copied());
                 }
@@ -5416,7 +5624,7 @@ fn collect_local_derived_tvars(
             for arm in m.arms() {
                 if !tvars.is_empty() {
                     let mut binders: Vec<Symbol> = Vec::new();
-                    pat_binder_syms(&arm.pat, &mut binders);
+                    arm.pat.push_binders(&mut binders);
                     for b in binders {
                         derived.entry(b).or_default().extend(tvars.iter().copied());
                     }
@@ -5664,6 +5872,10 @@ fn propagate_call_site_bounds(
                         if !(gbound.has_sync() || gbound.has_send() || gbound.has_static()) {
                             continue;
                         }
+                        // This walk over-approximates which caller generic
+                        // reaches the callee's, so it forwards only the bounds
+                        // every emitted type holds.
+                        let obligation = gbound.auto_traits();
                         // A callee generic riding this position only behind a
                         // function arrow or an opaque carrier (`Bool -> msg`)
                         // is instantiated by the mirrored slot of the argument's
@@ -5681,9 +5893,9 @@ fn propagate_call_site_bounds(
                                 })
                                 .unwrap_or_else(|| caller_tvars.clone());
                             for tv in obliged {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                             continue;
@@ -5697,9 +5909,9 @@ fn propagate_call_site_bounds(
                                 continue;
                             };
                             for tv in tvs {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(*tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                         }
@@ -5736,7 +5948,7 @@ fn propagate_call_site_bounds(
                     for tv in
                         instance_tvars(callee_param_tys, callee_ret, *g, instance, &caller_tvars)
                     {
-                        oblige_auto_traits(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
+                        oblige_propagated(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
                     }
                 }
             }
@@ -5770,9 +5982,9 @@ fn propagate_call_site_bounds(
                         continue;
                     }
                     for caller_tv in aligned_caller_tvars(sig_ret, *g, &caller_ret) {
-                        oblige_auto_traits(
+                        oblige_propagated(
                             add.entry(caller_tv).or_insert(BoundSet::UNBOUNDED),
-                            *gbound,
+                            gbound.auto_traits(),
                         );
                     }
                 }
@@ -5794,7 +6006,7 @@ fn propagate_call_site_bounds(
             for (tv, bounds) in slots {
                 if let Some(extra) = add.get(&tv) {
                     let before = *bounds;
-                    oblige_auto_traits(bounds, *extra);
+                    oblige_propagated(bounds, *extra);
                     if *bounds != before {
                         changed = true;
                     }
@@ -6036,17 +6248,23 @@ fn instance_tvars(
     out
 }
 
-/// Fold `from`'s auto-trait and lifetime bits (`Sync`/`Send`/`'static`) into `slot`.
-const fn oblige_auto_traits(slot: &mut BoundSet, from: BoundSet) {
-    if from.has_sync() {
-        *slot = slot.with_sync();
-    }
-    if from.has_send() {
-        *slot = slot.with_send();
-    }
-    if from.has_static() {
-        *slot = slot.with_static();
-    }
+/// The runtime-bridged enum `(module, name)` names, if any.
+fn runtime_bridged_enum(
+    interner: &Interner,
+    module: &[Symbol],
+    name: Symbol,
+) -> Option<ipe_ir::RuntimeBridgedEnum> {
+    let name = interner.resolve(name)?;
+    let home = module
+        .iter()
+        .map(|s| interner.resolve(*s))
+        .collect::<Option<Vec<&str>>>()?;
+    ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+}
+
+/// Fold the bounds of `from` a caller inherits ([`BoundSet::propagated`]) into `slot`.
+const fn oblige_propagated(slot: &mut BoundSet, from: BoundSet) {
+    *slot = slot.with_all_of(from.propagated());
 }
 
 /// The lowered type of a call argument, when the argument or the binder it names records one.
@@ -6097,7 +6315,7 @@ fn record_pat_site_types(
     site_types: &mut std::collections::HashMap<Symbol, Option<IrType>>,
 ) {
     let mut binders: Vec<Symbol> = Vec::new();
-    pat_binder_syms(pat, &mut binders);
+    pat.push_binders(&mut binders);
     for b in binders {
         record_site_type(site_types, b, None);
     }
@@ -6839,9 +7057,8 @@ fn reject_fn_value_reuse(
 /// consume only when a by-value slot moves a part out, as decided by
 /// [`PartialMove::of_pattern`] — the same classifier [`nonclone_read_after_move`]
 /// uses. A slot over a field in `copy_fields` copies it; a wildcard binds
-/// nothing; a nested string literal is matched through a hidden by-value slot
-/// and moves its part. A `Match` counts one consume when ANY arm's pattern
-/// moves a part.
+/// nothing; a nested string literal is matched through a hidden slot that
+/// borrows. A `Match` counts one consume when ANY arm's pattern moves a part.
 #[allow(clippy::too_many_lines)] // exhaustive IR match; every arm is structurally required
 fn count_value_consumes(sym: Symbol, copy_fields: &BTreeSet<Symbol>, expr: &Expr) -> usize {
     match expr {
@@ -7019,12 +7236,11 @@ fn base_move_consumes(sym: Symbol, copy_fields: &BTreeSet<Symbol>, record: &Expr
 
 /// Which parts of the non-`Clone` binding a pattern match has moved out.
 ///
-/// A `match sym { .. }` / `let <pat> = sym;` binds by value, so every by-value
-/// slot of the pattern — a named binder or the hidden slot a nested string
-/// literal is matched through — moves its part out of `sym` (a partial move),
-/// except a slot over a `Copy` record field, which copies it. A later read of
-/// a moved part, or of `sym` as a whole, observes a moved value (E0382); a read
-/// of an untouched or copied record field stays sound.
+/// A `match sym { .. }` / `let <pat> = sym;` binds by value, so every named
+/// binder of the pattern moves its part out of `sym` (a partial move), except
+/// one over a `Copy` record field, which copies it. A later read of a moved
+/// part, or of `sym` as a whole, observes a moved value (E0382); a read of an
+/// untouched or copied record field stays sound.
 #[derive(Clone, Default, PartialEq, Eq)]
 enum PartialMove {
     /// No pattern has moved any part of the binding.
@@ -7040,11 +7256,10 @@ enum PartialMove {
 impl PartialMove {
     /// The parts `pat` moves out of a by-value scrutinee.
     ///
-    /// The by-value slots are the ones the emitter creates
-    /// ([`pat_moves_scrutinee`]); a slot over a record field in `copy_fields`
-    /// copies the field rather than moving it.
+    /// Only a named binder moves ([`pat_moves_nested_part`]); a binder over a
+    /// record field in `copy_fields` copies the field rather than moving it.
     fn of_pattern(pat: &Pat, copy_fields: &BTreeSet<Symbol>) -> Self {
-        if !pat_moves_scrutinee(pat) {
+        if !pat_moves_nested_part(pat) {
             return Self::Intact;
         }
         match pat {
@@ -7188,10 +7403,9 @@ impl<'a> NonCloneMoveState<'a> {
 /// left-to-right position stays accepted.
 ///
 /// A `Match` scrutinee or `Destructure` value of bare `sym` is matched by
-/// value: each by-value slot of the pattern (a binder, or the hidden slot of a
-/// nested string literal) moves its part out. A later read of a moved
-/// record field, or of `sym` whole, is the same hazard; a read of a field the
-/// pattern left untouched stays accepted.
+/// value: each named binder of the pattern moves its part out. A later read of
+/// a moved record field, or of `sym` whole, is the same hazard; a read of a
+/// field the pattern left unbound stays accepted.
 ///
 /// A binder of a record field whose type in `ir_ty` proves `Copy` copies the
 /// field instead of moving it, so a later read of that field stays accepted.
@@ -7215,7 +7429,8 @@ fn nonclone_read_after_move(env: CloneEnv<'_>, sym: Symbol, ir_ty: &IrType, expr
 /// when its type embeds an effect carrier; as a list length probe
 /// or index clone base it is a whole borrow; as a `Match` scrutinee or a
 /// `Destructure` value it is a whole borrow followed by the pattern's partial
-/// move. Every other occurrence of `sym` moves it. `Update` field values run
+/// move. A closure that mentions `sym` moves it, and its body is walked from an
+/// owned `sym` of its own. Every other occurrence of `sym` moves it. `Update` field values run
 /// before the base move (`emit_update` binds them to temporaries first).
 /// Branch alternatives each continue from the pre-branch state and merge
 /// conservatively.
@@ -7227,8 +7442,15 @@ fn nonclone_move_walk(sym: Symbol, expr: &Expr, state: &mut NonCloneMoveState<'_
                 state.read_whole(true);
             }
         }
-        Expr::Lambda { .. } | Expr::SharedLambda { .. } | Expr::OnceLambda { .. } => {
+        // The closure takes `sym` into its environment, so its body answers to
+        // the same rule: a second move inside it observes a moved value.
+        Expr::Lambda { body, .. }
+        | Expr::SharedLambda { body, .. }
+        | Expr::OnceLambda { body, .. } => {
             if lambda_body_refs_sym(sym, expr) {
+                let mut inner = NonCloneMoveState::new(state.copy_fields, state.payloads);
+                nonclone_move_walk(sym, body, &mut inner);
+                state.hazard |= inner.hazard;
                 state.read_whole(true);
             }
         }
@@ -7238,7 +7460,7 @@ fn nonclone_move_walk(sym: Symbol, expr: &Expr, state: &mut NonCloneMoveState<'_
             field_ty,
         } => {
             if is_bare_sym(sym, record) {
-                if ir_type_has_effect_carrier(field_ty, state.payloads) {
+                if field_read_moves(field_ty, state.payloads) {
                     state.move_field(*field);
                 } else {
                     state.read_field(*field);
@@ -8339,7 +8561,7 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Set(_)
         | IrType::WebRoute(_)
         | IrType::Ui { .. }
@@ -8395,6 +8617,10 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -8531,6 +8757,8 @@ enum LocalFnCarrier {
     Stored(Vec<IrType>, IrType),
     /// A parameter holding a function under a `Maybe`/`Result` payload, on its declared type.
     Param(IrType),
+    /// A def parameter that is itself a function, read on its declared direct carrier.
+    DirectParam(IrType),
 }
 
 /// Whether the lowered type `ty` holds an `Arc` function anywhere.
@@ -8582,6 +8810,14 @@ enum CarrierRole {
     Built,
     /// A local whose carrier a binder promotion after its scope may still change.
     Deferred,
+    /// A def parameter that is itself a function, read on the direct carrier at every join.
+    ///
+    /// An unpromoted parameter is on `Box`. A binder promotion that moves it
+    /// onto `Arc` shims each of its non-callee reads outside storage back
+    /// onto `Box` ([`fn_read_shim`]), and a join branch is no storage
+    /// position, so a join reads it on its declared type either way. A
+    /// kernel plan defers to the promotion, as for [`Self::Deferred`].
+    DirectParam,
 }
 
 impl CarrierRole {
@@ -8589,6 +8825,8 @@ impl CarrierRole {
     fn of_join(branches: &[Carried]) -> Self {
         if branches.iter().any(|b| b.role == Self::Deferred) {
             Self::Deferred
+        } else if branches.iter().any(|b| b.role == Self::DirectParam) {
+            Self::DirectParam
         } else if branches.iter().all(|b| b.role == Self::Built) {
             Self::Built
         } else {
@@ -8627,6 +8865,17 @@ impl Carried {
     const fn emitted(&self) -> Option<&IrType> {
         match self.role {
             CarrierRole::Typed => self.ty.as_ref(),
+            CarrierRole::Built | CarrierRole::Deferred | CarrierRole::DirectParam => None,
+        }
+    }
+
+    /// The carrier type the value is emitted on as a join branch, when it is known.
+    ///
+    /// [`Self::emitted`], plus a [`CarrierRole::DirectParam`] read, whose
+    /// carrier is settled at every join.
+    const fn join_emitted(&self) -> Option<&IrType> {
+        match self.role {
+            CarrierRole::Typed | CarrierRole::DirectParam => self.ty.as_ref(),
             CarrierRole::Built | CarrierRole::Deferred => None,
         }
     }
@@ -8947,6 +9196,10 @@ const fn tag_carrier(tag: ipe_kernels::BuiltinTag) -> TagCarrier {
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
         | BuiltinTag::CryptoDigest
+        | BuiltinTag::CryptoAad
+        | BuiltinTag::CryptoCiphertext
+        | BuiltinTag::CryptoPublicKey
+        | BuiltinTag::CryptoSignature
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims
@@ -9633,12 +9886,20 @@ enum NestedTail {
     Rest(NestedBinder),
 }
 
+/// One element of a nested list pattern.
+enum NestedElem {
+    /// A name or a wildcard.
+    Bind(NestedBinder),
+    /// A literal, tested by the arm guard against the element.
+    Literal(Expr),
+}
+
 /// The flattened shape of a SUPPORTABLE list / cons sub-pattern nested inside a
 /// constructor payload, for the Class 4 item C2 desugaring. `prefix`
-/// holds one binder per leading element; `tail` records whether the pattern is
+/// holds one entry per leading element; `tail` records whether the pattern is
 /// closed (exact length) or open (a rest binder).
 struct FlatNestedList {
-    prefix: Vec<NestedBinder>,
+    prefix: Vec<NestedElem>,
     tail: NestedTail,
 }
 
@@ -9650,12 +9911,14 @@ impl FlatNestedList {
         matches!(self.tail, NestedTail::Closed)
     }
 
-    /// Does any head element or the open tail bind a name?
-    fn binds_any(&self) -> bool {
-        self.prefix
-            .iter()
-            .any(|b| matches!(b, NestedBinder::Named(_)))
-            || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
+    /// Does any part copy out of the list: a name to bind or a literal to test?
+    fn reads_elements(&self) -> bool {
+        self.prefix.iter().any(|e| {
+            matches!(
+                e,
+                NestedElem::Bind(NestedBinder::Named(_)) | NestedElem::Literal(_)
+            )
+        }) || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
     }
 }
 
@@ -9663,7 +9926,7 @@ impl FlatNestedList {
 fn unresolved_nested_cons_elem() -> Diagnostic {
     bug(
         "ipe_lower::desugar_ctor_nested_special_args",
-        "a nested list binds a head element but its element type was not resolved",
+        "a nested list reads a head element but its element type was not resolved",
     )
 }
 
@@ -9679,26 +9942,106 @@ const fn nested_cons_ownership_refusal(own: SliceOwnership, span: Span) -> DResu
     }
 }
 
+/// `List.drop dropped list` — the tail of `list` after its first `dropped` elements.
+fn list_drop_call(dropped: usize, list: Symbol) -> Expr {
+    Expr::Call {
+        callee: Callee::Kernel(KernelFn::ListDrop),
+        args: vec![
+            Expr::Int(i64::try_from(dropped).unwrap_or(i64::MAX)),
+            Expr::Var(list),
+        ],
+        pin: CallPin::None,
+        on_form: OnFormKind::NotForm,
+    }
+}
+
+/// Wrap `body` in one `let` per binding, the first binding outermost.
+fn prepend_lets(bindings: Vec<(Symbol, Expr)>, body: Expr) -> Expr {
+    bindings
+        .into_iter()
+        .rev()
+        .fold(body, |body, (name, value)| Expr::Let {
+            name,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+}
+
 /// The ownership gates of one list arm head at `span` over `prefix`.
 ///
 /// Under [`SliceOwnership::OwnedMove`] each element moves out of the owned view,
 /// so an element alias whose inner binds a name would own its part twice and is
-/// refused (IPE-L0135).
+/// refused (IPE-L0135). The owned view has no guard slot for a string literal
+/// in an element, so that is refused too (IPE-L0116).
 fn owned_slice_refusal(own: SliceOwnership, prefix: &[Pat], span: Span) -> DResult<()> {
     match own {
         SliceOwnership::BorrowClone => Ok(()),
-        SliceOwnership::OwnedMove => slice_element_alias_refusal(prefix, span),
+        SliceOwnership::OwnedMove => {
+            if prefix.iter().any(pat_has_str_guard_slot) {
+                return Err(unsupported(span, Feature::NestedCtorDiscrimination));
+            }
+            slice_element_alias_refusal(prefix, span)
+        }
     }
 }
 
-/// Classify a single list-element / tail sub-pattern as a plain binder for the
-/// C2 desugaring: a `PVar` / `PAnything`. Any refutable sub-pattern is
-/// `None` (the whole nested list is then not desugarable).
+/// Whether an arm guard can take part in the arm set's coverage.
+///
+/// rustc ignores guarded arms when it checks a `match` for exhaustiveness. A
+/// string-literal test (`binder == "lit"`) never takes part in coverage:
+/// `String` is open to the exhaustiveness check (IPE-T0010), so the arms
+/// without one already cover every value. A list-length test can, so an arm
+/// set holding one needs a trailing catch-all. Any other guard shape counts
+/// as one that can.
+fn guard_can_cover(guard: &Expr) -> bool {
+    match guard {
+        Expr::BinOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => guard_can_cover(lhs) || guard_can_cover(rhs),
+        Expr::BinOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        } => !matches!((lhs.as_ref(), rhs.as_ref()), (Expr::Var(_), Expr::Str(_))),
+        // A list-length check, or a shape no arm desugaring builds: fail closed.
+        _ => true,
+    }
+}
+
+/// Classify a list tail sub-pattern as a plain binder for the C2 desugaring.
+/// Any refutable sub-pattern is `None`.
 const fn nested_simple_binder(p: &canon::Pattern) -> Option<NestedBinder> {
     match &p.value {
         canon::Pattern_::PVar(s) => Some(NestedBinder::Named(*s)),
-        canon::Pattern_::PAnything => Some(NestedBinder::Wildcard),
+        canon::Pattern_::PAnything | canon::Pattern_::PDebugAnything | canon::Pattern_::PUnit => {
+            Some(NestedBinder::Wildcard)
+        }
         _ => None,
+    }
+}
+
+/// Classify a list element sub-pattern for the C2 desugaring: a binder, or a
+/// literal the arm guard tests. Any other shape is `None` (the whole nested
+/// list is then not desugarable).
+fn nested_elem(p: &canon::Pattern) -> Option<NestedElem> {
+    match &p.value {
+        canon::Pattern_::PInt(n) => Some(NestedElem::Literal(Expr::Int(*n))),
+        canon::Pattern_::PBool(b) => Some(NestedElem::Literal(Expr::Bool(*b))),
+        canon::Pattern_::PChar(c) => Some(NestedElem::Literal(Expr::Char(c.clone()))),
+        canon::Pattern_::PStr(s) => Some(NestedElem::Literal(Expr::Str(s.clone()))),
+        canon::Pattern_::PVar(_)
+        | canon::Pattern_::PAnything
+        | canon::Pattern_::PDebugAnything
+        | canon::Pattern_::PUnit => nested_simple_binder(p).map(NestedElem::Bind),
+        canon::Pattern_::PTuple(_)
+        | canon::Pattern_::PRecord(_)
+        | canon::Pattern_::PCtor { .. }
+        | canon::Pattern_::PList(_)
+        | canon::Pattern_::PCons(_, _)
+        | canon::Pattern_::PAlias(_, _)
+        | canon::Pattern_::POr(_) => None,
     }
 }
 
@@ -10222,6 +10565,12 @@ struct KernelUsage {
     /// The inbound listener the reached serving kernels open, folded on the
     /// same visit as [`Self::caps`] and only while collecting capabilities.
     served: ServedListener,
+    /// A web host entry is reached; collected with [`Self::served`].
+    web_host: bool,
+    /// A port listener is reached; collected with [`Self::served`].
+    port_listener: bool,
+    /// A web app is mounted on a server route; collected with [`Self::served`].
+    mounts_app: bool,
 }
 
 impl KernelUsage {
@@ -10268,7 +10617,8 @@ impl KernelUsage {
             && self.async_runtime
     }
 
-    /// Fold the listener one serving kernel opens into [`Self::served`].
+    /// Fold the listener one serving kernel opens into [`Self::served`], and
+    /// note the facts [`program_serves_page_scan`] reads.
     ///
     /// `args` is the saturated call's argument list, or `None` for a reified
     /// kernel value (an eta or partial use), whose port is never a literal.
@@ -10278,13 +10628,20 @@ impl KernelUsage {
         if !self.collect_caps {
             return;
         }
+        self.mounts_app |= k.mounts_web_app();
         let port = match k.def().serves {
             None => return,
-            Some(ServedListenerKind::WebHost) => ServedPort::WebDefault,
-            Some(ServedListenerKind::ServerPortArg) => match args.and_then(<[Expr]>::first) {
-                Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
-                _ => ServedPort::ServerDynamic,
-            },
+            Some(ServedListenerKind::WebHost) => {
+                self.web_host = true;
+                ServedPort::WebDefault
+            }
+            Some(ServedListenerKind::ServerPortArg) => {
+                self.port_listener = true;
+                match args.and_then(<[Expr]>::first) {
+                    Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
+                    _ => ServedPort::ServerDynamic,
+                }
+            }
         };
         self.served = self.served.with(port);
     }
@@ -10725,6 +11082,10 @@ impl ProgramShapeTag {
             | BuiltinTag::CryptoKey
             | BuiltinTag::CryptoMac
             | BuiltinTag::CryptoDigest
+            | BuiltinTag::CryptoAad
+            | BuiltinTag::CryptoCiphertext
+            | BuiltinTag::CryptoPublicKey
+            | BuiltinTag::CryptoSignature
             | BuiltinTag::EmailAddress
             | BuiltinTag::Principal
             | BuiltinTag::Claims
@@ -11756,16 +12117,14 @@ fn pat_matches_sqlvalue(pat: &Pat, enums: &[Symbol]) -> bool {
 /// kernel-callee visits, with the family-flag early-exit disabled so the scan is
 /// exhaustive over the reachable kernels rather than stopping once the flags
 /// saturate.
-pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
+pub fn program_capabilities_scan(program: &Program, interner: &Interner) -> BTreeSet<Capability> {
     // Every function the lowered program still holds is scanned: the emitted
     // binary's program was already pruned to its entry-reachable set, and a
     // program lowered without that prune keeps its whole API as the honest
     // superset.
-    let mut caps = body_capabilities(
-        program
-            .modules
-            .iter()
-            .flat_map(|m| m.funcs.iter().map(|f| &f.body)),
+    let mut caps = func_capabilities(
+        program.modules.iter().flat_map(|m| m.funcs.iter()),
+        interner,
     );
     // `unsafe` is import-derived, not kernel-tagged: the signal is that the
     // program imported an `Ipe.<M>.Unsafe` submodule, so it comes from the
@@ -11775,26 +12134,54 @@ pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
     }
     // Each disclosed web axis is import-derived too — a reserved `Ipe.Browser.<Api>`
     // import (union-folded across every linked module), not a kernel visit. This is
-    // the specific `js-port:<axis>` axis; the raw `Js.send`/`Js.subscribe` kernels
-    // add the `:raw` floor separately through the kernel scan above.
+    // the specific `js-port:<axis>` axis. A `Js.*` kernel call adds `:raw` only
+    // from a function outside the reserved browser modules (see
+    // [`func_capabilities`]).
     for w in &program.imported_web_capabilities {
         caps.insert(Capability::JsPort(*w));
     }
     caps
 }
 
-/// The kernel-derived capabilities of `bodies`: each visited kernel's
+/// The kernel-derived capabilities of `funcs`: each visited kernel's
 /// [`KernelFn::capability`], plus [`Capability::NativeFfi`] for any `Rust.`
 /// crossing and [`Capability::FfiRaw`] for an author-asserted one.
 ///
+/// A `Js.*` kernel discloses `js-port:raw` from its row. Inside a function whose
+/// home is a reserved `Ipe.Browser.<Api>` module ([`browser_axis_of_home`]) that
+/// disclosure is the module's own axis instead: the port there is the
+/// characterised one the reviewed stdlib module speaks. Everywhere else it stays
+/// `raw`, so a hand-rolled port in app or dependency code is never covered by a
+/// characterised grant.
+///
 /// Import-derived capabilities are not visible in a body; callers add them.
-fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Capability> {
+fn func_capabilities<'a>(
+    funcs: impl Iterator<Item = &'a Func>,
+    interner: &Interner,
+) -> BTreeSet<Capability> {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
     };
-    for body in bodies {
-        scan_kernel_usage(body, &mut usage);
+    let mut characterised: BTreeMap<WebCapability, KernelUsage> = BTreeMap::new();
+    for f in funcs {
+        let target = browser_axis_of_home(&f.home, interner).map_or(&mut usage, |axis| {
+            characterised.entry(axis).or_insert_with(|| KernelUsage {
+                collect_caps: true,
+                ..KernelUsage::default()
+            })
+        });
+        scan_kernel_usage(&f.body, target);
+    }
+    for (axis, scoped) in characterised {
+        usage.ffi |= scoped.ffi;
+        usage.ffi_asserted |= scoped.ffi_asserted;
+        usage
+            .caps
+            .extend(scoped.caps.into_iter().map(|cap| match cap {
+                Capability::JsPort(WebCapability::Raw) => Capability::JsPort(axis),
+                other => other,
+            }));
     }
     if usage.ffi {
         usage.caps.insert(Capability::NativeFfi);
@@ -11805,6 +12192,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
     usage.caps
 }
 
+/// The web axis a function's `home` speaks for: `Some` only when every segment
+/// resolves and the path names a reserved `Ipe.Browser.<Api>` module (or one of
+/// its submodules) in the [`WebCapability::for_browser_module`] table.
+///
+/// The reserved `Ipe` namespace is refused to user and dependency sources at
+/// discovery (IPE-N0025), so only a compiled-in stdlib module can carry such a
+/// home. An unresolvable segment yields `None`, keeping the `raw` disclosure.
+fn browser_axis_of_home(home: &ModPath, interner: &Interner) -> Option<WebCapability> {
+    let segments = home
+        .0
+        .iter()
+        .map(|sym| interner.resolve(*sym))
+        .collect::<Option<Vec<&str>>>()?;
+    WebCapability::for_browser_module(&segments)
+}
+
 /// The inbound listener a lowered program opens: the join over every serving
 /// kernel its held functions reach.
 ///
@@ -11812,6 +12215,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
 /// exactly the functions the emitted binary keeps.
 #[must_use]
 pub fn program_served_scan(program: &Program) -> ServedListener {
+    held_usage(program).served
+}
+
+/// Whether a lowered program serves a web page.
+///
+/// It does when its held functions reach a web host entry, or both a port
+/// listener and a mounted web app. Linking the `web` runtime is not enough: a
+/// `PubSub` publish links it and serves no page.
+#[must_use]
+pub fn program_serves_page_scan(program: &Program) -> bool {
+    let usage = held_usage(program);
+    usage.web_host || (usage.port_listener && usage.mounts_app)
+}
+
+/// The capability-collecting scan over every function `program` holds.
+fn held_usage(program: &Program) -> KernelUsage {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
@@ -11823,7 +12242,7 @@ pub fn program_served_scan(program: &Program) -> ServedListener {
     {
         scan_kernel_usage(body, &mut usage);
     }
-    usage.served
+    usage
 }
 
 /// What a set of root modules reaches in a lowered program.
@@ -11866,7 +12285,7 @@ pub fn capabilities_reached_from(
     let ids = reachable_from_seeds(funcs.clone(), seeds);
     let live = funcs.filter(|f| ids.contains(&f.id));
     ReachedCapabilities {
-        capabilities: body_capabilities(live.clone().map(|f| &f.body)),
+        capabilities: func_capabilities(live.clone(), interner),
         reached_homes: live.map(|f| f.home.clone()).collect(),
     }
 }
@@ -11881,6 +12300,18 @@ pub const fn unsupported(span: Span, feature: Feature) -> Diagnostic {
     Diagnostic::Lower {
         span,
         msg: LowerError::Unsupported(feature),
+    }
+}
+
+/// The IPE-L0134 refusal of `kernel` over a function-carrying element.
+fn function_element_refused(span: Span, kernel: KernelFn, reason: ElementRefusal) -> Diagnostic {
+    let def = kernel.def();
+    Diagnostic::Lower {
+        span,
+        msg: LowerError::FunctionElementRefused {
+            kernel: format!("{}.{}", def.qualifier, def.name).into_boxed_str(),
+            reason,
+        },
     }
 }
 
@@ -12454,7 +12885,7 @@ const fn non_entry_main_type_name(ret: &IrType) -> MainRetName {
         IrType::Fun(..) | IrType::SharedFun(..) => MainRetName::Bare("function"),
         IrType::Cmd(_) => MainRetName::Bare("Cmd"),
         IrType::Sub(_) => MainRetName::Bare("Sub"),
-        IrType::Decoder(_) => MainRetName::Bare("Decoder"),
+        IrType::Decoder { .. } => MainRetName::Bare("Decoder"),
         _ => MainRetName::Phrase("value that is not a `Task`"),
     }
 }
@@ -12483,7 +12914,7 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::Record(_) => "record",
         IrType::Dict(_, _) => "Dict",
         IrType::Set(_) => "Set",
-        IrType::Decoder(_) => "Decoder",
+        IrType::Decoder { .. } => "Decoder",
         IrType::Db => "Db",
         IrType::Fun(_, _) | IrType::SharedFun(_, _) | IrType::FnOnceChain(_, _) => "function",
         IrType::Generic(_) => "generic",
@@ -12527,6 +12958,10 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::CryptoKey => "Key",
         IrType::CryptoMac => "Mac",
         IrType::CryptoDigest => "Digest",
+        IrType::CryptoAad => "Aad",
+        IrType::CryptoCiphertext => "Ciphertext",
+        IrType::CryptoPublicKey => "PublicKey",
+        IrType::CryptoSignature => "Signature",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",
@@ -12847,7 +13282,9 @@ fn rewrite_var_free_occurrences(
 /// named-enum variant payloads from `payloads` included — is descended exactly
 /// as every other held-value predicate descends it.
 fn ir_type_contains_decoder(ty: &IrType, payloads: &EnumPayloadTable) -> bool {
-    ir_type_holds(ty, payloads, &|t: &IrType| matches!(t, IrType::Decoder(_)))
+    ir_type_holds(ty, payloads, &|t: &IrType| {
+        matches!(t, IrType::Decoder { .. })
+    })
 }
 
 /// Rebuild `pat` with every bound name EXCEPT `keep` erased to
@@ -13011,6 +13448,9 @@ pub struct Lowerer<'a> {
     /// ([`decoder_held_enum_params`]), filled with [`Self::enum_param_use`]:
     /// an application of one to a function is refused (IPE-L0114).
     decoder_held_params: BTreeSet<(ModPath, Symbol, usize)>,
+    /// The union parameters a payload holds as a function result
+    /// ([`codomain_enum_params`]).
+    codomain_params: BTreeSet<(ModPath, Symbol, usize)>,
     /// The constructors of those transparent unions, keyed `(home, ctor)` —
     /// the one `Rust.*` constructor set a user program may legitimately
     /// construct and match.
@@ -13260,6 +13700,9 @@ pub struct Lowerer<'a> {
     /// carrier. Recorded by [`Self::reject_unmet_kernel_bounds`]; one left
     /// when its def is lowered is refused (IPE-L0164).
     pending_shared_fns: std::cell::RefCell<Vec<PendingSharedFn>>,
+    /// Auto-trait bounds the emitted crate places on values holding an effect
+    /// carrier; becomes [`Program::effect_demands`].
+    effect_demands: std::cell::RefCell<Vec<EffectDemand>>,
     /// The solved type of each call head whose span is its call's own, keyed
     /// like the region map. The region map holds one type per span, the
     /// call's result, so the head's instance is rebuilt from the call's
@@ -15527,6 +15970,7 @@ impl<'a> Lowerer<'a> {
             enum_derivable: BTreeMap::new(),
             enum_param_use: ipe_ir::EnumParamUse::default(),
             decoder_held_params: BTreeSet::new(),
+            codomain_params: BTreeSet::new(),
             transparent_ffi_ctors,
             eta_params,
             eta_base: Cell::new(0),
@@ -15563,6 +16007,7 @@ impl<'a> Lowerer<'a> {
             recorded_bounds: std::cell::RefCell::new(BTreeMap::new()),
             callee_instances: std::cell::RefCell::new(Vec::new()),
             pending_shared_fns: std::cell::RefCell::new(Vec::new()),
+            effect_demands: std::cell::RefCell::new(Vec::new()),
             span_shared_heads: std::cell::RefCell::new(BTreeMap::new()),
             toplevel_fn_aliases: std::cell::RefCell::new(BTreeMap::new()),
             local_string_literals: std::cell::RefCell::new(BTreeMap::new()),
@@ -15774,7 +16219,9 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(IrType::Fun(out, Box::new(Self::map_ir_generics(*ret, f)?)))
             }
-            IrType::Decoder(inner) => Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?)),
+            IrType::Decoder { 0: inner, .. } => {
+                Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?))
+            }
             IrType::Cmd(inner) => Ok(IrType::Cmd(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Sub(inner) => Ok(IrType::Sub(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Enum { home, name, args } => {
@@ -15895,6 +16342,10 @@ impl<'a> Lowerer<'a> {
             | IrType::CryptoKey
             | IrType::CryptoMac
             | IrType::CryptoDigest
+            | IrType::CryptoAad
+            | IrType::CryptoCiphertext
+            | IrType::CryptoPublicKey
+            | IrType::CryptoSignature
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -16017,7 +16468,7 @@ impl<'a> Lowerer<'a> {
 
     /// Record the solved type of `callee` when it heads a call sharing its span.
     ///
-    /// A desugared call (`a |= b` to `Ipe.Parser.ignore a b`) gives its head
+    /// A desugared call (a `do` bind to `Task.andThen`) gives its head
     /// the call's own span, so the region map's entry there is the call's
     /// result and the head's instantiation is lost. The type checker equates
     /// the head with `arg_1 -> ... -> arg_n -> result`, so that arrow, built
@@ -17952,6 +18403,8 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_lines)] // the module-assembly tail is one linear pass
     pub fn run(mut self, roots: Roots) -> Result<Program, (Diagnostic, Vec<Symbol>)> {
         let mut types_ir: Vec<TypeDef> = Vec::with_capacity(self.m.unions.len());
+        // The name span of each entry of `types_ir`, in the same order.
+        let mut union_spans: Vec<Span> = Vec::with_capacity(self.m.unions.len());
         for u in &self.m.unions {
             // `Ipe.Cache`'s opaque `type Cache k v = Cache Int` is backed
             // by the NON-generic runtime enum `IpeCacheHandle { Cache(i64) }` —
@@ -17985,6 +18438,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             types_ir.push(TypeDef::Enum(def));
+            union_spans.push(u.name_span);
         }
         let prelude_enums = self.synthetic_prelude_enums();
         self.decoder_held_params = decoder_held_enum_params(
@@ -17996,6 +18450,30 @@ impl<'a> Lowerer<'a> {
                 })
                 .chain(prelude_enums.iter()),
         );
+        self.codomain_params = codomain_enum_params(
+            types_ir
+                .iter()
+                .map(|td| {
+                    let TypeDef::Enum(def) = td;
+                    def
+                })
+                .chain(prelude_enums.iter()),
+        );
+        // A declaration is lowered before the set above exists, so its payloads
+        // are checked here.
+        for (TypeDef::Enum(def), &at) in types_ir.iter().zip(&union_spans) {
+            if def
+                .variants
+                .iter()
+                .flat_map(|v| v.fields.iter())
+                .any(|field| applies_codomain_param_to_function(field, &self.codomain_params))
+            {
+                return Err((
+                    unsupported(at, Feature::FnCarrierConflict),
+                    def.home.0.clone(),
+                ));
+            }
+        }
         // A parameter no field uses, directly or through a used parameter of
         // another enum, carries nothing: erase it from every declaration here
         // and, through `enum_param_use`, from every application lowered after.
@@ -18061,7 +18539,7 @@ impl<'a> Lowerer<'a> {
                         pending.span,
                         app_entry_name(pending.kernel),
                         CalleeDemand::Copies,
-                        "function".into(),
+                        UnmetLeaf::from("function"),
                     ),
                     def.home().to_vec(),
                 ));
@@ -18096,6 +18574,8 @@ impl<'a> Lowerer<'a> {
             }
             funcs.push(func);
         }
+        self.reject_fn_in_generic_ctor_field()?;
+        self.reject_folded_ctor_template(&types_ir)?;
         // Externally-invoked roots besides `main` that dead-function elimination
         // must keep (see [`backend_invoked_roots`]).
         let export_roots = backend_invoked_roots(&funcs.iter(), self.interner);
@@ -18113,18 +18593,30 @@ impl<'a> Lowerer<'a> {
         propagate_call_site_bounds(&mut funcs, &callee_instances);
         // Every reference instantiates its callee's generics with types that
         // meet their finalized bounds, or is refused (IPE-L0164).
-        reject_user_decoder_function_release(&funcs, &callee_instances)
+        let home_of = |id: FuncId| {
+            usize::try_from(id.as_raw())
+                .ok()
+                .and_then(|idx| self.m.defs.get(idx))
+                .map(|def| def.home().to_vec())
+                .unwrap_or_default()
+        };
+        let mut instance_demands = Vec::new();
+        reject_user_decoder_function_release(self.interner, &funcs, &callee_instances)
             .and_then(|()| {
-                instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
+                instance_bounds::check_user_instances(
+                    &funcs,
+                    &callee_instances,
+                    self.clone_env(),
+                    &mut instance_demands,
+                )
             })
-            .map_err(|(id, d)| {
-                let home = usize::try_from(id.as_raw())
-                    .ok()
-                    .and_then(|idx| self.m.defs.get(idx))
-                    .map(|def| def.home().to_vec())
-                    .unwrap_or_default();
-                (d, home)
-            })?;
+            .map_err(|(id, d)| (d, home_of(id)))?;
+        self.effect_demands
+            .borrow_mut()
+            .extend(instance_demands.into_iter().map(|(id, mut demand)| {
+                demand.home = ModPath(home_of(id));
+                demand
+            }));
         // Pins settle against the final signatures: only rendered entries stay,
         // and a `JsonVal` reading on a bound `JsonVal` cannot meet is refused.
         user_pins::settle_user_pins(&mut funcs, |id| {
@@ -18309,10 +18801,12 @@ impl<'a> Lowerer<'a> {
             types_ir.extend(self.synthetic_prelude_enums().map(TypeDef::Enum));
         }
 
-        // detect whether any TEA kernel call is present. The backend uses
-        // this flag to append `pub mod tea; pub use tea::*;` to mod.rs and to
-        // add `IpeCmd<M>` / `IpeSub<M>` type aliases.
-        let uses_tea = kernel_usage.tea;
+        // detect whether any TEA kernel call is present, OR any emittable type
+        // position names a `tea` type (`Cmd` / `Sub` / a shape app). The
+        // backend uses this flag to append `pub mod tea; pub use tea::*;` to
+        // mod.rs and to add `IpeCmd<M>` / `IpeSub<M>` type aliases.
+        let uses_tea = kernel_usage.tea
+            || program_type_mentions(&funcs, &records, &types_ir, &ir_type_mentions_tea);
 
         // detect whether any Ipe.Http.Server kernel call is present, OR any
         // emittable type position references a server type (a `Response` record
@@ -18531,7 +19025,7 @@ impl<'a> Lowerer<'a> {
         let uses_url = kernel_usage.url
             || program_type_mentions(&funcs, &records, &types_ir, &ir_type_mentions_url);
 
-        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.WebView usage.
+        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / webview usage.
         // TUI runtime files (tui/app.rs, tui/layout.rs, tui/focus.rs) import
         // `super::super::ui` and `super::super::html` unconditionally, so
         // `uses_ui` must be true whenever `uses_tui_shape` is true — even when the
@@ -18673,6 +19167,7 @@ impl<'a> Lowerer<'a> {
             // union-folded across every linked module. The scan reads it to
             // disclose each `js-port:<axis>`.
             imported_web_capabilities: self.m.imported_web_capabilities.clone(),
+            effect_demands: self.effect_demands.take(),
         };
         // The pass fact of every parameter is decided once over the whole
         // program and re-proven at lowering exit; `borrow::run` verifies.
@@ -18998,12 +19493,7 @@ impl<'a> Lowerer<'a> {
         module: &[Symbol],
         name: Symbol,
     ) -> Option<ipe_ir::RuntimeBridgedEnum> {
-        let name = self.interner.resolve(name)?;
-        let home = module
-            .iter()
-            .map(|s| self.interner.resolve(*s))
-            .collect::<Option<Vec<&str>>>()?;
-        ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+        runtime_bridged_enum(self.interner, module, name)
     }
 
     /// Is `u` a foreign opaque type declared by a driver-generated FFI
@@ -19045,18 +19535,11 @@ impl<'a> Lowerer<'a> {
                 .ir_type_from_ty_json(ty, lhs.span)
                 .map_err(|_| strict)?,
         };
-        match instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered) {
-            instance_bounds::Supply::Unmet { demand, leaf } => {
-                let operator = if matches!(op, BinOp::Neq) { "/=" } else { "==" };
-                Err(instance_bounds::callee_bound_unmet(
-                    span,
-                    operator.into(),
-                    demand,
-                    leaf,
-                ))
-            }
-            instance_bounds::Supply::Met | instance_bounds::Supply::Forwarded => Ok(()),
-        }
+        let operator =
+            || -> Box<str> { Box::from(if matches!(op, BinOp::Neq) { "/=" } else { "==" }) };
+        instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered)
+            .refusal(span, operator)
+            .map_or(Ok(()), Err)
     }
 
     /// The clone-classification context for this module.
@@ -19738,7 +20221,7 @@ impl<'a> Lowerer<'a> {
                                 .reject_generic_app_entries_in(body, &row_vars)
                                 .and_then(|()| {
                                     self.with_binders(&param_scope, || {
-                                        self.with_param_binders(&params, patterns, || {
+                                        self.with_def_param_binders(&params, patterns, || {
                                             self.lower_returned_body(body, &ret)
                                         })
                                     })
@@ -19919,13 +20402,14 @@ impl<'a> Lowerer<'a> {
                 // with a single check.
                 if !row_params.is_empty() {
                     // A row field is read only through its witness getter, which
-                    // borrows; a move-only effect-carrier field (`Task` / `Cmd` /
-                    // `Sub`, or a type embedding one) has no `Clone` to turn that
-                    // borrow into a value, so the signature fails closed here.
+                    // borrows; a move-only field (`field_read_moves`: an effect
+                    // carrier, a shape-app handle, a `Box` function under
+                    // `Maybe`, ...) has no `Clone` to turn that borrow into a
+                    // value, so the signature fails closed here.
                     if row_params.iter().any(|rp| {
                         rp.fields
                             .values()
-                            .any(|t| ir_type_has_effect_carrier(t, &self.enum_payloads))
+                            .any(|t| field_read_moves(t, &self.enum_payloads))
                     }) {
                         return Err(unsupported(sig_span, Feature::NonCloneValueReuse));
                     }
@@ -20144,7 +20628,7 @@ impl<'a> Lowerer<'a> {
                                     .reject_generic_app_entries_in(body, &BTreeSet::new())
                                     .and_then(|()| {
                                         self.with_binders(&param_scope, || {
-                                            self.with_param_binders(&params, patterns, || {
+                                            self.with_def_param_binders(&params, patterns, || {
                                                 self.lower_returned_body(body, &ret)
                                             })
                                         })
@@ -20802,6 +21286,54 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Refuse a function type filling a type argument the union's payload
+    /// holds as a function result ([`codomain_enum_params`]).
+    fn refuse_codomain_function(
+        &self,
+        home: &[Symbol],
+        name: Symbol,
+        position: usize,
+        arg: &IrType,
+        at: Span,
+    ) -> DResult<()> {
+        if matches!(
+            arg,
+            IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+        ) && self
+            .codomain_params
+            .contains(&(ModPath(home.to_vec()), name, position))
+        {
+            return Err(unsupported(at, Feature::FnCarrierConflict));
+        }
+        Ok(())
+    }
+
+    /// [`Self::refuse_codomain_function`] for a constructor reference or
+    /// application: the union it builds is read off the solved type at `at`,
+    /// past the constructor's remaining arrows. A value built and matched in
+    /// one body names its union type nowhere else.
+    fn refuse_codomain_function_built(&self, at: Span) -> DResult<()> {
+        let Some(mut ty) = self.region_ty(at) else {
+            return Ok(());
+        };
+        while let Ty::Fun(_, rest) = ty {
+            ty = rest;
+        }
+        let Ty::Con { module, name, args } = ty else {
+            return Ok(());
+        };
+        for (position, arg) in args.iter().enumerate() {
+            if matches!(arg, Ty::Fun(..))
+                && self
+                    .codomain_params
+                    .contains(&(ModPath(module.clone()), *name, position))
+            {
+                return Err(unsupported(at, Feature::FnCarrierConflict));
+            }
+        }
+        Ok(())
+    }
+
     /// Lower an annotated program-union application to its `IrType::Enum`.
     fn program_enum_from_canon(
         &self,
@@ -20826,6 +21358,7 @@ impl<'a> Lowerer<'a> {
             // flip is a no-op for every non-function argument.
             let arg = self.ir_type_from_canon(a, generics, at)?;
             self.refuse_decoder_held_function(home, name, position, &arg, at)?;
+            self.refuse_codomain_function(home, name, position, &arg, at)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         let home = ModPath(home.to_vec());
@@ -21017,6 +21550,7 @@ impl<'a> Lowerer<'a> {
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
             let arg = self.ir_type_from_ty(a, span)?;
             self.refuse_decoder_held_function(module, name, position, &arg, span)?;
+            self.refuse_codomain_function(module, name, position, &arg, span)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         Ok(IrType::Enum {
@@ -21034,743 +21568,25 @@ impl<'a> Lowerer<'a> {
         at: Span,
     ) -> DResult<IrType> {
         match t {
-            // A type-constructor application. A builtin (`Int`, `Bool`, …) carries
-            // no args; a user enum carries its type arguments, each lowered under
-            // the same generic scope so `Opt Int` → `Enum { Opt, [Int] }` and
-            // `Opt a` (inside a generic signature) → `Enum { Opt, [Generic a] }`.
-            canon::Type::Con { home, name, args } => match self.resolve(*name)? {
-                // `Ipe.Remote`'s endpoint types have no lowering: an annotation
-                // naming one fails closed here, before its compiled-source union
-                // would lower as a program enum.
-                _ if self.is_remote_head(home, *name)? => Err(unsupported(at, Feature::Kernels)),
-                // A program union that is NOT the builtin of its name (a user ADT,
-                // or a stdlib union listed as its own head) lowers by its
-                // `(home, name)` identity before any bare-name builtin arm below,
-                // so a same-named builtin carrier can never hijack it.
-                _ if self.is_distinct_program_union(home, *name) => {
-                    self.program_enum_from_canon(home, *name, args, generics, at)
-                }
-                // The closed config-tag ADTs (`HostMode` / `LogLevel` / `CsrfMode` /
-                // `RevocationMode`) erase to the raw `Int` tag their constructor kernels
-                // project to — the setting builders consume that `Int` directly.
-                "Int" | "HostMode" | "LogLevel" | "CsrfMode" | "RevocationMode" => Ok(IrType::Int),
-                "Float" => Ok(IrType::Float),
-                "Bool" => Ok(IrType::Bool),
-                // `BackoffStrategy` is the retry-backoff ADT.
-                // Backed by `ipe_runtime::task::BackoffStrategy` (4 unit variants).
-                "BackoffStrategy" => Ok(IrType::BackoffStrategy),
-                // `Order` is the built-in three-way comparison result type.
-                // Backed by `ipe_runtime::IpeOrder` (repr(u8) enum: LT/EQ/GT).
-                "Order" => Ok(IrType::Order),
-                // `HttpMethod` is the closed ADT for HTTP verbs.
-                // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
-                "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
-                // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
-                "Decimal" => Ok(IrType::Decimal),
-                // `Principal` is `Ipe.Auth`'s opaque authenticated subject.
-                // Backed by `ipe_runtime::principal::Principal`. No Ipê
-                // constructor — a value only comes from the auth middleware mint.
-                "Principal" => Ok(IrType::Principal),
-                // `AuthConfig`/`TokenSource` are `Ipe.Server`'s opaque authed-
-                // route descriptors. Backed by `ipe_runtime::server`. Built only
-                // through the `Server` auth kernels.
-                "AuthConfig" => Ok(IrType::AuthConfig),
-                "TokenSource" => Ok(IrType::TokenSource),
-                // `SqlFragment` is `Ipe.Db.Sql`'s opaque WHERE-fragment type
-                // Backed by `ipe_runtime::db::SqlFragment`.
-                "SqlFragment" => Ok(IrType::SqlFragment),
-                // `Secret` is `Ipe.Secret`'s opaque sealed secret-string
-                // type. Backed by `ipe_runtime::secret::Secret`.
-                // `Algorithm` (the `Ipe.Jwt` signing-key descriptor) shares the
-                // same sealed representation — key material gets the same
-                // no-stringify treatment and maps to `IrType::Secret`.
-                "Secret" | "Algorithm" => Ok(IrType::Secret),
-                // `Path` is `Ipe.Path`'s opaque validated filesystem-path
-                // type. Backed by `ipe_runtime::path::Path`.
-                "Path" => Ok(IrType::Path),
-                // `Regex` is `Ipe.Regex`'s opaque compiled-pattern handle.
-                // Backed by `ipe_runtime::regex_kernel::Regex`.
-                "Regex" => Ok(IrType::Regex),
-                // `Key` is `Ipe.Crypto`'s opaque role-typed crypto key.
-                // Backed by `ipe_runtime::crypto::Key`.
-                "Key" => Ok(IrType::CryptoKey),
-                // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
-                // Backed by `ipe_runtime::crypto::Mac`.
-                "Mac" => Ok(IrType::CryptoMac),
-                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
-                // Backed by `ipe_runtime::crypto_core::Digest`.
-                "Digest" => Ok(IrType::CryptoDigest),
-                // `EmailAddress` is `Ipe.Email`'s opaque validated address.
-                // Backed by `ipe_runtime::email::EmailAddress`.
-                "EmailAddress" => Ok(IrType::EmailAddress),
-                // `Url` is `Ipe.Url`'s opaque validated URL type.
-                // Backed by `ipe_runtime::url::Url`.
-                "Url" => Ok(IrType::Url),
-                // `Relative` is `Ipe.Url`'s opaque same-origin relative reference.
-                // Backed by `ipe_runtime::url::UrlRelative`.
-                "Relative" => Ok(IrType::UrlRelative),
-                // `Dsn` is `Ipe.Db.Dsn`'s opaque validated connection descriptor.
-                // Backed by `ipe_runtime::dsn::Dsn`.
-                "Dsn" => Ok(IrType::Dsn),
-                // `DbLocation` is `Ipe.Db.Location`'s opaque typed location.
-                // Backed by `ipe_runtime::db::DbLocation`.
-                "DbLocation" => Ok(IrType::DbLocation),
-                // `Connection mode` is `Ipe.Db`'s external-connection handle. The
-                // phantom access mode is erased here — the argument is dropped, so
-                // both `Connection ReadOnly` and `Connection ReadWrite` lower to the
-                // one concrete `ipe_runtime::external_conn::ExternalConnection`.
-                "Connection" if args.len() == 1 => Ok(IrType::Connection),
-                // The phantom markers, if ever reached standalone (they normally
-                // appear only as `Connection`'s erased argument).
-                "ReadOnly" => Ok(IrType::ConnReadOnly),
-                "ReadWrite" => Ok(IrType::ConnReadWrite),
-                // `Setting shape` is `Ipe.App`'s runtime-config carrier. The
-                // phantom shape marker is erased here — the argument is dropped,
-                // so every shape lowers to the one concrete
-                // `ipe_runtime::app_config::Setting`. The marker cons
-                // (`Web` / `WebView` / `Terminal`) never reach this map
-                // standalone; they exist only as this erased argument.
-                "Setting" if args.len() == 1 => Ok(IrType::Setting),
-                // `Locale` is `Ipe.Locale`'s opaque BCP-47 locale handle.
-                // Backed by `ipe_runtime::locale::Locale`.
-                "Locale" => Ok(IrType::Locale),
-                // `Topic a` is `Ipe.PubSub`'s phantom topic-handle type.
-                // The type parameter `a` exists only at type-check time; at runtime
-                // a topic is just the name string.  Erase to `Str` unconditionally.
-                "Topic" if args.len() == 1 => Ok(IrType::Str),
-                "String" => Ok(IrType::Str),
-                // `Error` is Ipê's fixed error-channel type — backed by the real
-                // `ipe_runtime::error::IpeError` ADT, no
-                // longer merged with `String`. `ErrorKind` mirrors `Order`.
-                "Error" => Ok(IrType::Error),
-                "ErrorKind" => Ok(IrType::ErrorKind),
-                // `ErrorDetails` — the 6-variant enrichment union carried on
-                // `ErrorInfo.details : Maybe ErrorDetails`. Backed by
-                // `ipe_runtime::error::IpeErrorDetails`.
-                "ErrorDetails" => Ok(IrType::ErrorDetails),
-                // The NOMINAL error-payload types (SEAL fix) —
-                // annotatable via their `LoweredBelowGuard` builtin rows. Backed
-                // by `ipe_runtime::error::{IpeErrorInfo, IpePanicInfo,
-                // IpeTypeInfo}`.
-                "ErrorInfo" => Ok(IrType::ErrorInfo),
-                "PanicInfo" => Ok(IrType::PanicInfo),
-                "TypeInfo" => Ok(IrType::TypeInfo),
-                "Char" => Ok(IrType::Char),
-                // `Bytes` is a built-in distinct primitive (Vec<u8> on Rust;
-                // distinct from String). Divergence from Ipê: Ipê aliases
-                // Bytes = String; Ipê-Rust makes Bytes a proper byte type.
-                "Bytes" => Ok(IrType::Bytes),
-                // The built-in `Maybe a` / `Result e a` map to dedicated IR
-                // types, ahead of the user-enum lookup.
-                "Maybe" if args.len() == 1 => {
-                    let elem = self.ir_type_from_canon(
-                        args.first().ok_or_else(maybe_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Maybe(Box::new(elem)))
-                }
-                "Result" if args.len() == 2 => {
-                    let err = self.ir_type_from_canon(
-                        args.first().ok_or_else(result_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    let ok = self.ir_type_from_canon(
-                        args.get(1).ok_or_else(result_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Result(Box::new(err), Box::new(ok)))
-                }
-                "List" if args.len() == 1 => {
-                    let elem = self.ir_type_from_canon(
-                        args.first().ok_or_else(list_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::List(Box::new(flip_fun_in_storage_element(elem))))
-                }
-                "Dict" if args.len() == 2 => {
-                    let k = self.ir_type_from_canon(
-                        args.first().ok_or_else(dict_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    let v = self.ir_type_from_canon(
-                        args.get(1).ok_or_else(dict_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    // `Dict Float v` type-checks in Ipê but the Rust backing
-                    // `HashMap<f64, V>` cannot exist: `f64` is neither `Hash`
-                    // nor `Eq`. Reject via the shared predicate so both
-                    // lowering entry-points (`ir_type_from_ty` and this
-                    // annotation-driven path) apply the same gate.
-                    if float_key_rejected(&k) {
-                        return Err(unsupported(at, Feature::FloatKeyedCollection));
+            // A type-constructor application, classified by the one head table
+            // ([`Self::head_kind`]). A user enum lowers its type arguments under
+            // the same generic scope: `Opt a` inside a generic signature is
+            // `Enum { Opt, [Generic a] }`.
+            canon::Type::Con { home, name, args } => {
+                match self.head_kind(home, *name, args, at)? {
+                    HeadKind::ProgramUnion => {
+                        self.program_enum_from_canon(home, *name, args, generics, at)
                     }
-                    // A `Dict` VALUE is a storage position (Arc carrier); the KEY
-                    // must stay `Ord`/`Hash`, so it is left unflipped.
-                    Ok(IrType::Dict(
-                        Box::new(k),
-                        Box::new(flip_fun_in_storage_element(v)),
-                    ))
-                }
-                "Set" if args.len() == 1 => {
-                    let elem = self.ir_type_from_canon(
-                        args.first().ok_or_else(set_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    // `Set Float` type-checks but its Rust backing `BTreeSet<f64>`
-                    // cannot exist: `f64` is not `Ord`. Same shared predicate as
-                    // the `ir_type_from_ty` path.
-                    if float_key_rejected(&elem) {
-                        return Err(unsupported(at, Feature::FloatKeyedCollection));
-                    }
-                    Ok(IrType::Set(Box::new(elem)))
-                }
-                // `Task Error a` — the canonical user annotation has two type
-                // args: the error type (arg 0, always the implicit `Error`) and
-                // the success type (arg 1). The IR discards the error type since
-                // it is always `IpeError = String` at the Rust level.
-                "Task" if args.len() == 2 => {
-                    let inner = self.ir_type_from_canon(
-                        args.get(1).ok_or_else(task_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Task(Box::new(inner)))
-                }
-                // `Task a` — rare single-arg form (e.g. inside a user type alias
-                // that already applied the error parameter).
-                "Task" if args.len() == 1 => {
-                    let inner = self.ir_type_from_canon(
-                        args.first().ok_or_else(task_arg_bug)?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Task(Box::new(inner)))
-                }
-                "Task" => Err(bug(
-                    "ipe_lower::ir_type_from_canon",
-                    format!(
-                        "Task applied to {} type argument(s); expected 1 or 2",
-                        args.len()
-                    ),
-                )),
-                // `Decoder a` — the opaque JSON decoder type.
-                // Canonical annotations use it directly; maps to `IrType::Decoder`.
-                "Decoder" if args.len() == 1 => {
-                    let inner = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Decoder applied without its element type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::decoder(inner))
-                }
-                // `Db` — opaque connection pool handle.
-                "Db" => Ok(IrType::Db),
-                // Opaque server types — users may annotate handlers with
-                // `Request -> Task Error Response` (via `exposing (Request, Response)`)
-                // or route lists with `List Route`.  Mirrors `ir_type_from_ty`.
-                // Home-guarded on the empty kernel home so a user `type Route = …`
-                // (keyed under its own home) falls through to the program-enum
-                // guard below and wins by its own identity — defence-in-depth
-                // behind the reserved-builtin canon gate (IPE-N0026).
-                "Request" if self.is_server_opaque_con(home, *name) => Ok(IrType::ServerRequest),
-                "Response" if self.is_server_opaque_con(home, *name) => Ok(IrType::ServerResponse),
-                "Route" if self.is_server_opaque_con(home, *name) => Ok(IrType::ServerRoute),
-                "Cookie" if self.is_server_opaque_con(home, *name) => Ok(IrType::ServerCookie),
-                // `Cmd msg` / `Sub msg` — TEA command and subscription types.
-                // Users may write annotations like
-                // `myCmd : Cmd Int`.
-                "Cmd" if args.len() == 1 => {
-                    let inner = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Cmd applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Cmd(Box::new(inner)))
-                }
-                "Sub" if args.len() == 1 => {
-                    let inner = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Sub applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Sub(Box::new(inner)))
-                }
-                // ── Ipe.Ui / Ipe.Html parametric type constructors ────────────
-                // These are kernel types that carry a message type parameter `msg`.
-                // They appear in user annotations like `staticView : Msg -> Html Msg`
-                // and are lowered to `IrType::Ui { ctor, msg }` so the backend can
-                // emit the correct Rust generic spelling (`Html<Msg>`, `Element<M>`,
-                // etc.) and so BLOCKER-1's `emit_func` can extract the enclosing
-                // function's `msg` type for the `ui_layout::<M>` turbofish.
-                //
-                // `Html msg` — the rendered HTML tree type from `Ipe.Html`.
-                "Html" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Html applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::Html,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `View engine msg` — the engine-tagged view carrier. The first
-                // argument is the closed engine tag (`Web`/`Tui`/`Cli`), which
-                // selects the per-engine `IrType::Ui` ctor and then erases; the
-                // second is the message type. Byte-identical IR to the per-engine
-                // alias (`View Web msg` == `Element msg`, etc.).
-                "View" if args.len() == 2 => {
-                    let ctor = match args.first() {
-                        Some(canon::Type::Con { name: tag, .. }) => match self.resolve(*tag)? {
-                            "Web" => UiCtor::Element,
-                            "Tui" => UiCtor::Cells,
-                            "Cli" => UiCtor::CliLines,
-                            other => {
-                                return Err(bug(
-                                    "ipe_lower::ir_type_from_canon",
-                                    format!("View carrier with unknown engine tag `{other}`"),
-                                ));
-                            }
-                        },
-                        _ => {
-                            return Err(bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "View carrier without an engine tag",
-                            ));
-                        }
-                    };
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.get(1).ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "View applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
+                    HeadKind::Erased(ir) => Ok(ir),
+                    HeadKind::Ui(ctor, msg) => Ok(IrType::Ui {
                         ctor,
-                        msg: Box::new(msg),
-                    })
+                        msg: Box::new(self.ir_ui_msg_from_canon(msg.ty(), generics, at)?),
+                    }),
+                    HeadKind::Container(container) => container_ir(container, at, |arg| {
+                        self.ir_type_from_canon(arg, generics, at)
+                    }),
                 }
-                // `Element msg` — a Ipe.Ui layout element (the `View Web msg` alias).
-                "Element" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Element applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::Element,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Screen msg` — a Tui-only structured view type.
-                "Screen" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Screen applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::Cells,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Attribute msg` — a Ipe.Ui / Ipe.Html attribute.  Mirrors the
-                // `ir_type_from_ty` "Attribute" arm: `Attribute` exists in BOTH
-                // `Ipe.Ui` and `Ipe.Html`, disambiguated by the `home` path
-                // (a path containing "Html" selects `HtmlAttribute`; everything
-                // else — `["Std","Ui"]`, `["Ui"]`, or empty for the
-                // builtin-injected form used by compiled-source stdlib modules
-                // like `Ipe.Ui.Grid` / `Ipe.Ui.Transition` — selects
-                // `UiAttribute`).  Without this arm an annotation such as
-                // `columns : List Track -> Attribute msg` reaches the `other =>`
-                // ICE with an empty home (IPE-I0001).
-                "Attribute" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Attribute applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    let is_html = home.iter().any(|s| self.resolve(*s).ok() == Some("Html"));
-                    let ctor = if is_html {
-                        UiCtor::HtmlAttribute
-                    } else {
-                        UiCtor::UiAttribute
-                    };
-                    Ok(IrType::Ui {
-                        ctor,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Ipe.Ui.Tui.Attribute msg` — the cell-native attribute type.
-                "TuiAttr" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "TuiAttr applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::TuiAttribute,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Lines msg` — the Cli line-oriented view type.
-                "Lines" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Lines applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::CliLines,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Ipe.Ui.Cli.Attribute msg` — the line-native attribute type.
-                "CliAttr" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "CliAttr applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::CliAttribute,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `Event msg` — a Ipe.Ui / Ipe.Html event handler carrier.
-                // Mirrors the `ir_type_from_ty` "Event" arm; same empty-home
-                // gap as `Attribute` for compiled-source stdlib annotations.
-                "Event" if args.len() == 1 => {
-                    let msg = self.ir_ui_msg_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Event applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::HtmlEvent,
-                        msg: Box::new(msg),
-                    })
-                }
-                // Ipe.Web opaque types in annotations (mirrors `ir_type_from_ty`).
-                "WebReq" => Ok(IrType::WebReq),
-                // Ipe.Ffi.Js opaque session handle (mirrors `ir_type_from_ty`).
-                "SessionHandle" => Ok(IrType::SessionHandle),
-                // Shape app-leaf opaque types in annotations. Home-guarded on the
-                // empty kernel home: these names are NOT reserved, so a user
-                // `type WebApp = …` is legal and keyed in `enum_variants` under
-                // its own home — the guard lets that user union fall through and
-                // win instead of being hijacked to the opaque runtime leaf.
-                "WebApp" if self.is_shape_app_leaf_con(home, *name) => Ok(IrType::WebApp),
-                "TuiApp" if self.is_shape_app_leaf_con(home, *name) => Ok(IrType::TuiApp),
-                "CliApp" if self.is_shape_app_leaf_con(home, *name) => Ok(IrType::CliApp),
-                // `Program shape msg` annotation — twin of the inferred (ty) arm:
-                // the phantom shape tag (`Web`/`Tui`/`Cli`) selects the shape's
-                // opaque app leaf; the `msg` arg is dropped.
-                PROGRAM_CARRIER if home.is_empty() => match args.first() {
-                    Some(canon::Type::Con { name: tag, .. }) => {
-                        let spelled = self.resolve(*tag)?;
-                        ProgramShapeTag::parse(spelled)
-                            .map(ProgramShapeTag::app_leaf)
-                            .ok_or_else(|| {
-                                bug(
-                                    "ipe_lower::ir_type_from_annotation",
-                                    format!("Program carrier with unknown shape tag `{spelled}`"),
-                                )
-                            })
-                    }
-                    // A shape-generic annotation (`Program shape msg`) names no
-                    // single app leaf to emit; refused at the annotation's span.
-                    Some(canon::Type::Var(_) | canon::Type::Wildcard) => {
-                        Err(unsupported(at, Feature::Polymorphism))
-                    }
-                    _ => Err(bug(
-                        "ipe_lower::ir_type_from_annotation",
-                        "Program carrier annotation without a shape tag",
-                    )),
-                },
-                // Built-in ADTs that are never in `enum_variants` at lowering time
-                // (either no synthetic EnumDef injection, or injected after functions
-                // are lowered). All map to `IrType::Enum { home: [] }` directly.
-                //   `StreamId` / `ChunkEvent` — Http.Stream ADTs registered in
-                //       BUILTIN_UNIONS, no EnumDef injection.
-                //   `ProjectionTerm` / `ProjectionOperand` / `ArithOp` — Db.Store
-                //       ADTs whose EnumDefs are injected into `types_ir` AFTER
-                //       lowering (when `uses_sqlvalue` is true).
-                "StreamId" | "ChunkEvent" | "ProjectionTerm" | "ProjectionOperand" | "ArithOp" => {
-                    Ok(IrType::Enum {
-                        home: ModPath(Vec::new()),
-                        name: *name,
-                        args: Vec::new(),
-                    })
-                }
-                // `StreamWriter` — opaque server-side stream writer handle.
-                // Mirrors `ir_type_from_ty`'s "StreamWriter" arm. Home-guarded on
-                // the empty kernel home so a user `type StreamWriter = …` (keyed
-                // under its own home) falls through to the program-enum guard and
-                // wins by its own identity.
-                "StreamWriter" if self.is_stream_ws_opaque_con(home, *name) => {
-                    Ok(IrType::StreamWriter)
-                }
-                // `Ipe.Email.EmailProvider` — opaque ADT backed by the runtime
-                // enum. Home-guarded — mirrors `ir_type_from_ty`'s arm.
-                "EmailProvider" if self.is_email_provider_con(home, *name) => {
-                    Ok(IrType::EmailProvider)
-                }
-                // `HttpRequest` — opaque HTTP request descriptor.
-                // Ipê users write this as a structural record literal, but the
-                // annotation `HttpRequest` maps directly to the runtime type via
-                // this opaque variant.
-                "HttpRequest" => Ok(IrType::HttpRequest),
-                // `Ipe.Db.Migration` — the record alias `{ name : String,
-                // sql : String }` (reference `Ipe/Db.ipe:237`). Annotated
-                // directly (`migrations : List Db.Migration`), so expand it to
-                // the synthesised record here — mirrors how the type-checker's
-                // `normalize_annotation_ty` expands the same name.
-                "Migration" => Ok(self.migration_record_ir()),
-                // `WebSocketServer` — opaque per-peer WsHandle. Home-guarded on
-                // the empty kernel home (twin of `StreamWriter`) so a user
-                // `type WebSocketServer = …` wins by its own identity.
-                "WebSocketServer" if self.is_stream_ws_opaque_con(home, *name) => {
-                    Ok(IrType::WebSocketServer)
-                }
-                // `WebSocketServerCfg` — opaque WsServerCfg<IpeError>. Home-guarded
-                // on the empty kernel home (twin of `StreamWriter`) so a user
-                // `type WebSocketServerCfg = …` wins by its own identity.
-                "WebSocketServerCfg" if self.is_stream_ws_opaque_con(home, *name) => {
-                    Ok(IrType::WebSocketServerCfg)
-                }
-                // `WebRoute page` is parametric on the page type it builds:
-                // a bare `WebRoute` annotation cannot
-                // type-check (the solver's `WebRoute` Con carries exactly one
-                // argument, so a 0-arg annotation is a Con-arity IPE-T0001
-                // before lowering); a miss here is an invariant violation.
-                "WebRoute" if args.len() == 1 => {
-                    let page = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "WebRoute applied without its page type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::WebRoute(Box::new(page)))
-                }
-                // ── Ipe.Ui.Input parametric types ──────────────────────────
-                "Label" if args.len() == 1 => {
-                    let msg = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Label applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::Label,
-                        msg: Box::new(msg),
-                    })
-                }
-                "Placeholder" if args.len() == 1 => {
-                    let msg = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "Placeholder applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::Placeholder,
-                        msg: Box::new(msg),
-                    })
-                }
-                "RadioOption" if args.len() == 1 => {
-                    let msg = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "RadioOption applied without its message type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::Ui {
-                        ctor: UiCtor::RadioOption,
-                        msg: Box::new(msg),
-                    })
-                }
-                // `CustomElement down up` — the JS-widget boundary type. Canon
-                // resolves it (arity + seal checked) to an empty-home `Con`, so it
-                // reaches the lowerer. It lowers to the opaque runtime handle
-                // [`IrType::CustomElement`], carrying its two seal types: they are
-                // load-bearing for codegen (the down-state encode and the up-event
-                // decode are generated against the concrete Rust types `down`/`up`
-                // render to), while the handle itself never crosses the seam.
-                "CustomElement" if args.len() == 2 => {
-                    let down = self.ir_type_from_canon(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "CustomElement without its down seal type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    let up = self.ir_type_from_canon(
-                        args.get(1).ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_canon",
-                                "CustomElement without its up seal type",
-                            )
-                        })?,
-                        generics,
-                        at,
-                    )?;
-                    Ok(IrType::CustomElement {
-                        down: Box::new(down),
-                        up: Box::new(up),
-                    })
-                }
-                _ if self
-                    .enum_variants
-                    .contains_key(&(ModPath(home.clone()), *name)) =>
-                {
-                    self.program_enum_from_canon(home, *name, args, generics, at)
-                }
-                // The opaque JSON value type (`Value = any` in Ipê). Placed AFTER
-                // the `enum_variants` guard so a user-declared `type Value = …`
-                // still resolves as its own enum (name-shadowing is allowed for
-                // non-reserved names). Mirrors the `ir_type_from_ty` arm at the
-                // `"Value"` case — both paths must map to `IrType::Json` for
-                // consistency. Supports bare `Value` annotations
-                // on user functions (kernel-implicit Prelude type).
-                // `Claims` maps to the same opaque JSON accumulator.
-                // ── Kernel-implicit opaque server / Ipe.Web types ────────
-                // These names are `KernelImplicit` rows of `ipe_kernels::BUILTIN_TYPES`,
-                // so they pass N0002 without an explicit import.
-                // They all carry zero type arguments at the annotation level.
-                // `Handler` / `Middleware` — Ipe.Http.Server function aliases.
-                // `Session` / `Store` — Ipe.Web session-management opaques.
-                // `VNode` — Ipe.Web virtual-DOM node.
-                // All map to `IrType::Json` (universal opaque serde_json::Value) so
-                // they can flow through the runtime without a dedicated Rust struct.
-                "Value" | "Claims" | "Handler" | "Middleware" | "Session" | "Store" | "VNode" => {
-                    Ok(IrType::Json)
-                }
-                // ── Nullary Ipe.Ui plain types (no message parameter) ─────
-                // Mirror of the `ir_type_from_ty` arms below.  Reached when a
-                // type annotation writes `Color`, `Length`, etc. at a position
-                // where canon emits a `Con { home: [], name, args: [] }` node —
-                // i.e. the genuine opaque Ipe.Ui builtin, not a user-defined
-                // enum (the `enum_variants` guard above fires first for those).
-                "Length" => Ok(IrType::UiPlain(UiPlain::Length)),
-                "Color" => Ok(IrType::UiPlain(UiPlain::Color)),
-                // Ipe.Color a11y / profile / parse companion value types — opaque
-                // nullary carriers over the `ipe_runtime::color::*` runtime types.
-                "ColorError" => Ok(IrType::UiPlain(UiPlain::ColorError)),
-                "TermProfile" => Ok(IrType::UiPlain(UiPlain::TermProfile)),
-                "AnsiColor" => Ok(IrType::UiPlain(UiPlain::AnsiColor)),
-                "WcagLevel" => Ok(IrType::UiPlain(UiPlain::WcagLevel)),
-                "TextSize" => Ok(IrType::UiPlain(UiPlain::TextSize)),
-                "Deficiency" => Ok(IrType::UiPlain(UiPlain::Deficiency)),
-                "HAlign" => Ok(IrType::UiPlain(UiPlain::HAlign)),
-                "VAlign" => Ok(IrType::UiPlain(UiPlain::VAlign)),
-                "Location" => Ok(IrType::UiPlain(UiPlain::Location)),
-                "PseudoClass" => Ok(IrType::UiPlain(UiPlain::PseudoClass)),
-                "Description" => Ok(IrType::UiPlain(UiPlain::Description)),
-                "LayoutContext" => Ok(IrType::UiPlain(UiPlain::LayoutContext)),
-                other => {
-                    // Every type reaching here has `home = []` but is NOT a
-                    // known builtin.  `ipe_canon::canonicalise_type` now emits
-                    // IPE-N0002 (`TypeNotFound`) for any unknown unqualified type
-                    // at compile time, so this arm is an invariant-violation ICE —
-                    // it can no longer be triggered by valid user code.
-                    Err(bug(
-                        "ipe_lower::ir_type_from_canon",
-                        format!(
-                            "type constructor `{other}` with empty home reached the \
-                             lowerer — should have been caught by canon TypeNotFound \
-                             (IPE-N0002)"
-                        ),
-                    ))
-                }
-            },
+            }
             // A function type in argument/return position of a value annotation
             // (`apply : (Int -> Int) -> Int`). Flatten the curried arrow chain
             // into one boxed `Fn` value type `Fun([T0, …], R)`.
@@ -23108,6 +22924,12 @@ impl<'a> Lowerer<'a> {
         let (captured, walk) =
             self.rewrite_lambda_captures(&all_param_pats, cur_body, span, body)?;
         body = captured;
+        // The emitted closure is `Send`, so every value it captures is too.
+        for (_, _, binder) in self.captured_locals_at(&all_param_pats, cur_body)? {
+            self.demand_auto_trait(binder.classified(), AutoTrait::Send, span, || {
+                CLOSURE_DEMANDER.into()
+            });
+        }
         // Fold each destructuring param's `Destructure` around the body through
         // the same shared fold as the def-head params, so every bound component
         // runs the move-ownership discipline. (Lambdas are not TCO'd, so there is
@@ -23318,520 +23140,16 @@ impl<'a> Lowerer<'a> {
     fn ir_type_from_ty(&self, t: &Ty, span: Span) -> DResult<IrType> {
         match t {
             Ty::Unit => Ok(IrType::Unit),
-            // Reserved builtin names are matched first. This precedence is sound
-            // because `ipe_canon`'s reserved-builtin gate (the `Reserved` rows of
-            // `ipe_kernels::BUILTIN_TYPES`, IPE-N0026) rejects any user `type` / `type alias` whose name is one
-            // of these builtin constructors, so those arms can never silently
-            // override a user `type Int = …` / `type Html = …`.
-            //
-            // The nullary Ipe.Ui / Ipe.Web opaque names (`Length` / `Color` /
-            // `HAlign` / `VAlign` / `Location` / `PseudoClass` / `Description` /
-            // `LayoutContext` / `WebReq`) and `Value` are the exceptions:
-            // moved them BELOW the `enum_variants` guard so a program union
-            // of the same name (a user ADT or a compiled-source `Ipe.Css` type)
-            // wins by its `(home, name)` identity, and only a genuine opaque
-            // builtin (no union entry) falls through to the `UiPlain` arm. This
-            // matches `ir_type_from_canon`, so the inferred and annotated paths
-            // agree. See `ipe_kernels::BUILTIN_TYPES` for the per-name roles.
-            Ty::Con { name, args, module } => match self.resolve(*name)? {
-                // Twin of the `ir_type_from_canon` arm: `Ipe.Remote`'s endpoint
-                // types have no lowering and fail closed.
-                _ if self.is_remote_head(module, *name)? => {
-                    Err(unsupported(span, Feature::Kernels))
-                }
-                // Twin of the `ir_type_from_canon` arm: a program union that is not
-                // the builtin of its name lowers by its own identity first.
-                _ if self.is_distinct_program_union(module, *name) => {
-                    self.program_enum_from_ty(module, *name, args, span)
-                }
-                // The Ipe.Ui / Ipe.Html message-parametric constructors, by the
-                // one slot table the use-pin classifier also reads.
-                _ if let Some((row, msg)) = self.ui_msg_slot(module, *name, args) => {
-                    self.ir_type_from_ui_slot(row, msg, module, args, span)
-                }
-                // The closed config-tag ADTs (`HostMode` / `LogLevel` / `CsrfMode` /
-                // `RevocationMode`) erase to the raw `Int` tag their constructor kernels
-                // project to.
-                "Int" | "HostMode" | "LogLevel" | "CsrfMode" | "RevocationMode" => Ok(IrType::Int),
-                "Float" => Ok(IrType::Float),
-                "Bool" => Ok(IrType::Bool),
-                // `BackoffStrategy` is the retry-backoff ADT.
-                // Backed by `ipe_runtime::task::BackoffStrategy` (4 unit variants).
-                "BackoffStrategy" => Ok(IrType::BackoffStrategy),
-                // `Order` is the built-in three-way comparison result type.
-                // Backed by `ipe_runtime::IpeOrder` (repr(u8) enum: LT/EQ/GT).
-                "Order" => Ok(IrType::Order),
-                // `HttpMethod` is the closed ADT for HTTP verbs.
-                // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
-                "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
-                // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
-                "Decimal" => Ok(IrType::Decimal),
-                // `Principal` is `Ipe.Auth`'s opaque authenticated subject.
-                // Backed by `ipe_runtime::principal::Principal`. No Ipê
-                // constructor — a value only comes from the auth middleware mint.
-                "Principal" => Ok(IrType::Principal),
-                // `AuthConfig`/`TokenSource` are `Ipe.Server`'s opaque authed-
-                // route descriptors. Backed by `ipe_runtime::server`. Built only
-                // through the `Server` auth kernels.
-                "AuthConfig" => Ok(IrType::AuthConfig),
-                "TokenSource" => Ok(IrType::TokenSource),
-                // `SqlFragment` is `Ipe.Db.Sql`'s opaque WHERE-fragment type
-                // Backed by `ipe_runtime::db::SqlFragment`.
-                "SqlFragment" => Ok(IrType::SqlFragment),
-                // `Secret` is `Ipe.Secret`'s opaque sealed secret-string type,
-                // backed by `ipe_runtime::secret::Secret`. `Algorithm` (the
-                // `Ipe.Jwt` builder's signing-key descriptor) shares the same
-                // representation — the JWT key material gets the same sealed
-                // no-stringify treatment.
-                "Secret" | "Algorithm" => Ok(IrType::Secret),
-                // `Path` is `Ipe.Path`'s opaque validated filesystem-path
-                // type. Backed by `ipe_runtime::path::Path`.
-                "Path" => Ok(IrType::Path),
-                // `Regex` is `Ipe.Regex`'s opaque compiled-pattern handle,
-                // backed by `ipe_runtime::regex_kernel::Regex`.
-                "Regex" => Ok(IrType::Regex),
-                // `Key` is `Ipe.Crypto`'s opaque role-typed crypto key.
-                // Backed by `ipe_runtime::crypto::Key`.
-                "Key" => Ok(IrType::CryptoKey),
-                // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
-                // Backed by `ipe_runtime::crypto::Mac`.
-                "Mac" => Ok(IrType::CryptoMac),
-                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
-                // Backed by `ipe_runtime::crypto_core::Digest`.
-                "Digest" => Ok(IrType::CryptoDigest),
-                // `EmailAddress` is `Ipe.Email`'s opaque validated address.
-                // Backed by `ipe_runtime::email::EmailAddress`.
-                "EmailAddress" => Ok(IrType::EmailAddress),
-                // `Url` is `Ipe.Url`'s opaque validated URL type.
-                // Backed by `ipe_runtime::url::Url`.
-                "Url" => Ok(IrType::Url),
-                // `Relative` is `Ipe.Url`'s opaque same-origin relative reference.
-                // Backed by `ipe_runtime::url::UrlRelative`.
-                "Relative" => Ok(IrType::UrlRelative),
-                // `Dsn` is `Ipe.Db.Dsn`'s opaque validated connection descriptor.
-                // Backed by `ipe_runtime::dsn::Dsn`.
-                "Dsn" => Ok(IrType::Dsn),
-                // `DbLocation` is `Ipe.Db.Location`'s opaque typed location.
-                // Backed by `ipe_runtime::db::DbLocation`.
-                "DbLocation" => Ok(IrType::DbLocation),
-                // `Connection mode` is `Ipe.Db`'s external-connection handle. The
-                // phantom access mode is erased here — the argument is dropped, so
-                // both `Connection ReadOnly` and `Connection ReadWrite` lower to the
-                // one concrete `ipe_runtime::external_conn::ExternalConnection`.
-                "Connection" if args.len() == 1 => Ok(IrType::Connection),
-                // The phantom markers, if ever reached standalone (they normally
-                // appear only as `Connection`'s erased argument).
-                "ReadOnly" => Ok(IrType::ConnReadOnly),
-                "ReadWrite" => Ok(IrType::ConnReadWrite),
-                // `Setting shape` is `Ipe.App`'s runtime-config carrier. The
-                // phantom shape marker is erased here — the argument is dropped,
-                // so every shape lowers to the one concrete
-                // `ipe_runtime::app_config::Setting`. The marker cons
-                // (`Web` / `WebView` / `Terminal`) never reach this map
-                // standalone; they exist only as this erased argument.
-                "Setting" if args.len() == 1 => Ok(IrType::Setting),
-                // `Locale` is `Ipe.Locale`'s opaque BCP-47 locale handle.
-                // Backed by `ipe_runtime::locale::Locale`.
-                "Locale" => Ok(IrType::Locale),
-                // `Topic a` is `Ipe.PubSub`'s phantom topic-handle type.
-                // The type parameter `a` exists only at type-check time; at runtime
-                // a topic is just the name string.  Erase to `Str` unconditionally.
-                "Topic" if args.len() == 1 => Ok(IrType::Str),
-                "String" => Ok(IrType::Str),
-                // `Error` — backed by the real `ipe_runtime::error::IpeError` ADT
-                // no longer merged with `String`. Lambda
-                // parameters typed as `Error` (e.g. the `e` in `\e -> ...` when
-                // `onError`/`mapError` pins the handler) lower here too.
-                "Error" => Ok(IrType::Error),
-                "ErrorKind" => Ok(IrType::ErrorKind),
-                // `ErrorDetails` — mirrors the `ir_type_from_canon` arm added at
-                // the same time.
-                "ErrorDetails" => Ok(IrType::ErrorDetails),
-                // The NOMINAL error-payload types (SEAL fix) —
-                // backed by `ipe_runtime::error::{IpeErrorInfo, IpePanicInfo,
-                // IpeTypeInfo}`. Pattern-bound payloads (`Error _ info ->` /
-                // `FfiPanic p ->`) get these solved Cons, so unannotated
-                // helpers over them lower to the runtime types and agree with
-                // their call sites.
-                "ErrorInfo" => Ok(IrType::ErrorInfo),
-                "PanicInfo" => Ok(IrType::PanicInfo),
-                "TypeInfo" => Ok(IrType::TypeInfo),
-                "Char" => Ok(IrType::Char),
-                // `Bytes` is a built-in distinct primitive (Vec<u8> on Rust).
-                // Divergence from Ipê: Ipê aliases Bytes = String.
-                "Bytes" => Ok(IrType::Bytes),
-                // all `Task a` shapes are now supported — `Task ()` →
-                // `IrType::Task(Unit)`, `Task Int` → `IrType::Task(Int)`, etc.
-                "Task" if args.len() == 1 => {
-                    let inner = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "Task applied without its type argument",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::Task(Box::new(inner)))
-                }
-                "Task" => Err(bug(
-                    "ipe_lower::ir_type_from_ty",
-                    "Task applied to wrong number of type arguments",
-                )),
-                // The built-in `Maybe a` / `Result e a` map to dedicated IR
-                // types (the runtime's `IpeMaybe` / `IpeResult`); they are not
-                // user `type` declarations, so they precede the enum lookup.
-                "Maybe" if args.len() == 1 => {
-                    let elem =
-                        self.ir_type_from_ty(args.first().ok_or_else(maybe_arg_bug)?, span)?;
-                    Ok(IrType::Maybe(Box::new(elem)))
-                }
-                "Result" if args.len() == 2 => {
-                    let err =
-                        self.ir_type_from_ty(args.first().ok_or_else(result_arg_bug)?, span)?;
-                    let ok = self.ir_type_from_ty(args.get(1).ok_or_else(result_arg_bug)?, span)?;
-                    Ok(IrType::Result(Box::new(err), Box::new(ok)))
-                }
-                "List" if args.len() == 1 => {
-                    let elem =
-                        self.ir_type_from_ty(args.first().ok_or_else(list_arg_bug)?, span)?;
-                    Ok(IrType::List(Box::new(flip_fun_in_storage_element(elem))))
-                }
-                "Dict" if args.len() == 2 => {
-                    let k = self.ir_type_from_ty(args.first().ok_or_else(dict_arg_bug)?, span)?;
-                    let v = self.ir_type_from_ty(args.get(1).ok_or_else(dict_arg_bug)?, span)?;
-                    // `Dict Float v` type-checks in Ipê but the Rust backing
-                    // `HashMap<f64, V>` cannot exist: `f64` is neither `Hash`
-                    // nor `Eq` (NaN breaks both). Reject via the shared
-                    // `float_key_rejected` predicate so this path and the
-                    // annotation-driven `ir_type_from_canon` path use one gate.
-                    if float_key_rejected(&k) {
-                        return Err(unsupported(span, Feature::FloatKeyedCollection));
-                    }
-                    // A `Dict` VALUE is a storage position: a function value is
-                    // carried on `Arc`. The KEY is not — a key must be `Ord`/`Hash`,
-                    // which a function is not, so a fn-embedding key never reaches a
-                    // sound program and is left on its own carrier for the gate.
-                    Ok(IrType::Dict(
-                        Box::new(k),
-                        Box::new(flip_fun_in_storage_element(v)),
-                    ))
-                }
-                "Set" if args.len() == 1 => {
-                    let elem = self.ir_type_from_ty(args.first().ok_or_else(set_arg_bug)?, span)?;
-                    // `Set Float` type-checks but its Rust backing `BTreeSet<f64>`
-                    // cannot exist: `f64` is not `Ord` (NaN has no total order).
-                    // Same `float_key_rejected` predicate as the canon path.
-                    if float_key_rejected(&elem) {
-                        return Err(unsupported(span, Feature::FloatKeyedCollection));
-                    }
-                    Ok(IrType::Set(Box::new(elem)))
-                }
-                // `Decoder a` — the opaque JSON decoder type.
-                // Maps to `ipe_runtime::json::Decoder<IpeError, T>`, aliased as
-                // `Decoder<T>` in the emitted project's preamble.
-                "Decoder" if args.len() == 1 => {
-                    let inner = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "Decoder applied without its element type",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::decoder(inner))
-                }
-                // `Db` — the opaque connection pool handle.
-                // Zero type arguments; maps to `ipe_runtime::Db`.
-                "Db" => Ok(IrType::Db),
-                // `Cmd msg` / `Sub msg` — the TEA command and subscription types.
-                // Each carries exactly one type argument (the
-                // message type `M`).  Maps to `ipe_runtime::tea::IpeCmd<M>` /
-                // `ipe_runtime::tea::IpeSub<M>`, aliased in the emitted preamble.
-                "Cmd" if args.len() == 1 => {
-                    let inner = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "Cmd applied without its message type",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::Cmd(Box::new(inner)))
-                }
-                "Sub" if args.len() == 1 => {
-                    let inner = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "Sub applied without its message type",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::Sub(Box::new(inner)))
-                }
-                // `SqlValue` / `SqlField` — the builtin-injected ADT enums for
-                // typed SQL parameters. Resolved as `IrType::Enum` so the
-                // backend emits the generated `StdDbSqlValue` / `StdDbSqlField`
-                // Rust enum name at use sites.
-                // `StreamId` / `ChunkEvent` — builtin-registered Http.Stream ADTs.
-                // Not compiled from source; constructors pre-registered in
-                // `install_builtin_ctors`. All four map to `IrType::Enum` with an
-                // empty home, matching the synthetic EnumDef and `Expr::Ctor` home.
-                "SqlValue" | "SqlField" | "StreamId" | "ChunkEvent" => Ok(IrType::Enum {
-                    home: ModPath(Vec::new()),
-                    name: *name,
-                    args: Vec::new(),
+            // Twin of the annotation path: one head table ([`Self::head_kind`]).
+            Ty::Con { name, args, module } => match self.head_kind(module, *name, args, span)? {
+                HeadKind::ProgramUnion => self.program_enum_from_ty(module, *name, args, span),
+                HeadKind::Erased(ir) => Ok(ir),
+                HeadKind::Ui(ctor, msg) => Ok(IrType::Ui {
+                    ctor,
+                    msg: Box::new(self.ir_type_from_ty_ui_msg(msg, span)?),
                 }),
-                // Opaque server types — map directly to their dedicated
-                // `IrType` variants so the backend emits the runtime names
-                // (`ServerRequest`, `ServerResponse`, `ServerRoute`,
-                // `ServerCookie`) without synthesising record structs.
-                // Home-guarded on the empty kernel home (twin of
-                // `ir_type_from_canon`): a solved `type Route = …` carries its own
-                // module home and falls through to the program-enum guard below.
-                "Request" if self.is_server_opaque_con(module, *name) => Ok(IrType::ServerRequest),
-                "Response" if self.is_server_opaque_con(module, *name) => {
-                    Ok(IrType::ServerResponse)
-                }
-                "Route" if self.is_server_opaque_con(module, *name) => Ok(IrType::ServerRoute),
-                "Cookie" if self.is_server_opaque_con(module, *name) => Ok(IrType::ServerCookie),
-                // `StreamWriter` — opaque stream writer handle. Home-guarded on
-                // the empty kernel home (twin of `ir_type_from_canon`): a solved
-                // `type StreamWriter = …` carries its own module home and falls
-                // through to the program-enum guard below.
-                "StreamWriter" if self.is_stream_ws_opaque_con(module, *name) => {
-                    Ok(IrType::StreamWriter)
-                }
-                // `Ipe.Email.EmailProvider` — opaque ADT backed by the runtime
-                // enum. Home-guarded (`["Std","Email"]`) so a user `type
-                // EmailProvider` with a different home falls through to the
-                // program-enum guard below and wins by its own identity.
-                "EmailProvider" if self.is_email_provider_con(module, *name) => {
-                    Ok(IrType::EmailProvider)
-                }
-                // `HttpRequest` — opaque HTTP request descriptor.
-                // Mirrors `ir_type_from_canon`'s "HttpRequest" arm.
-                "HttpRequest" => Ok(IrType::HttpRequest),
-                // `Ipe.Db.Migration` record alias — mirrors
-                // `ir_type_from_canon`'s "Migration" arm (defensive; the solved
-                // type of a migration value is normally a `Ty::Record`).
-                "Migration" => Ok(self.migration_record_ir()),
-                // `WebSocketServer` — opaque per-peer WsHandle. Home-guarded on
-                // the empty kernel home (twin of `ir_type_from_canon`) so a solved
-                // user `type WebSocketServer = …` wins by its own identity.
-                "WebSocketServer" if self.is_stream_ws_opaque_con(module, *name) => {
-                    Ok(IrType::WebSocketServer)
-                }
-                // `WebSocketServerCfg` — opaque WsServerCfg<IpeError>. Home-guarded
-                // on the empty kernel home (twin of `ir_type_from_canon`) so a
-                // solved user `type WebSocketServerCfg = …` wins by its own identity.
-                "WebSocketServerCfg" if self.is_stream_ws_opaque_con(module, *name) => {
-                    Ok(IrType::WebSocketServerCfg)
-                }
-                // ── Program-defined enum guard (home-aware) ──────────────
-                // Checked BEFORE the bare-name Ipe.Ui / Ipe.Web opaque arms
-                // below, mirroring `ir_type_from_canon`'s ordering (the annotated
-                // path already places its enum guard ahead of every non-reserved
-                // name) so the inferred (ty) path and the annotated (canon) path
-                // resolve the SAME `(home, name)` identically.
-                //
-                // A program-defined `type Color` — a user ADT OR a compiled-source
-                // `Ipe.Css` type — is keyed in `enum_variants` under its real HOME
-                // so it resolves to ITS OWN enum (`MainColor` /
-                // `StdCssColor`) instead of being hijacked to the opaque
-                // `UiPlain::Color`. A genuine Ipe.Ui builtin (`Length` / `Color` /
-                // … that is NOT a program union — the real runtime `UiPlain`
-                // types) has no `enum_variants` entry for any home, so the guard
-                // fails and it falls through to the `UiPlain` arms below,
-                // unchanged. This closes the exit-0-then-cargo-fail hole (HOF
-                // `applyTo _ Magenta` emitting a `UiPlain::Color` slot) and the
-                // IPE-I0001 ty-vs-canon disagreement on `{ c : Color }` literals.
-                _ if self
-                    .enum_variants
-                    .contains_key(&(ModPath(module.clone()), *name)) =>
-                {
-                    self.program_enum_from_ty(module, *name, args, span)
-                }
-                // ── Kernel-implicit opaque server / Ipe.Web types ────────
-                // Mirror of the `ir_type_from_canon` arms: these are the
-                // HM-solved-type counterparts that fire when the type is
-                // propagated via the region map rather than read from a user
-                // annotation. `Claims` maps to the same opaque JSON accumulator.
-                //
-                // Placed AFTER the `enum_variants` guard (matching the
-                // `ir_type_from_canon` twin, and the nullary `Length` / `Color`
-                // opaque arms below): a program-defined `type Store` — e.g. the
-                // compiled-source `Ipe.Db.Store.Store` ADT — is keyed in
-                // `enum_variants` under its own home and resolves to ITS OWN
-                // enum through the guard, never to the opaque JSON accumulator.
-                // Only a genuine kernel-implicit opaque (no `enum_variants`
-                // entry — the Ipe.Http.Server `Handler` / `Middleware`, the
-                // Ipe.Web session `Session` / `Store`, the virtual-DOM `VNode`)
-                // falls through to here. Above the guard this arm hijacked the
-                // concrete `Store` by bare name, erasing it to `JsonVal` and
-                // producing an ipe-accept-then-cargo-fail (E0308) when it flowed
-                // through a generic HOF's inferred type-variable slot.
-                "Handler" | "Middleware" | "Session" | "Store" | "VNode" | "Claims" => {
-                    Ok(IrType::Json)
-                }
-                // ── Nullary Ipe.Ui plain types (no message parameter) ─────
-                // Reached ONLY when `(home, name)` is NOT a program-defined enum
-                // (guard above) — i.e. the genuine opaque Ipe.Ui builtin. A
-                // program `type Color` / `type Length` never lands here.
-                "Length" => Ok(IrType::UiPlain(UiPlain::Length)),
-                "Color" => Ok(IrType::UiPlain(UiPlain::Color)),
-                // Ipe.Color a11y / profile / parse companion value types — opaque
-                // nullary carriers over the `ipe_runtime::color::*` runtime types.
-                "ColorError" => Ok(IrType::UiPlain(UiPlain::ColorError)),
-                "TermProfile" => Ok(IrType::UiPlain(UiPlain::TermProfile)),
-                "AnsiColor" => Ok(IrType::UiPlain(UiPlain::AnsiColor)),
-                "WcagLevel" => Ok(IrType::UiPlain(UiPlain::WcagLevel)),
-                "TextSize" => Ok(IrType::UiPlain(UiPlain::TextSize)),
-                "Deficiency" => Ok(IrType::UiPlain(UiPlain::Deficiency)),
-                "HAlign" => Ok(IrType::UiPlain(UiPlain::HAlign)),
-                "VAlign" => Ok(IrType::UiPlain(UiPlain::VAlign)),
-                "Location" => Ok(IrType::UiPlain(UiPlain::Location)),
-                "PseudoClass" => Ok(IrType::UiPlain(UiPlain::PseudoClass)),
-                "Description" => Ok(IrType::UiPlain(UiPlain::Description)),
-                "LayoutContext" => Ok(IrType::UiPlain(UiPlain::LayoutContext)),
-                // ── Ipe.Web opaque types ─────────────────────────────────
-                "WebReq" => Ok(IrType::WebReq),
-                // ── Ipe.Ffi.Js opaque session handle ──────────────────────
-                "SessionHandle" => Ok(IrType::SessionHandle),
-                // ── Shape opaque app leaves ───────────────────────────────
-                // Below the `enum_variants` guard AND home-guarded on the empty
-                // kernel home, so a user `type WebApp = …` wins by its own
-                // identity at both gates (twin of `ir_type_from_canon`).
-                "WebApp" if self.is_shape_app_leaf_con(module, *name) => Ok(IrType::WebApp),
-                "TuiApp" if self.is_shape_app_leaf_con(module, *name) => Ok(IrType::TuiApp),
-                "CliApp" if self.is_shape_app_leaf_con(module, *name) => Ok(IrType::CliApp),
-                // `Program shape msg` — the TEA shape carrier. Both type args are
-                // phantom: the first (the shape tag `Web`/`Tui`/`Cli`) selects the
-                // shape's existing opaque app leaf as the IR erase target; the
-                // `msg` arg is dropped. Home-guarded so a user `type Program = …`
-                // keyed under its own home falls through to its own enum.
-                // A shape tag the solver left a variable names no single app
-                // leaf to emit: refused as IPE-L0102, like any unresolved type.
-                PROGRAM_CARRIER if module.is_empty() => match args.first() {
-                    Some(Ty::Con { name: tag, .. }) => {
-                        let spelled = self.resolve(*tag)?;
-                        ProgramShapeTag::parse(spelled)
-                            .map(ProgramShapeTag::app_leaf)
-                            .ok_or_else(|| {
-                                bug(
-                                    "ipe_lower::ir_type_from_ty",
-                                    format!("Program carrier with unknown shape tag `{spelled}`"),
-                                )
-                            })
-                    }
-                    Some(Ty::Var(_) | Ty::Wildcard) => {
-                        Err(unsupported(span, Feature::Polymorphism))
-                    }
-                    _ => Err(bug(
-                        "ipe_lower::ir_type_from_ty",
-                        "Program carrier without a settled shape tag",
-                    )),
-                },
-                // `WebRoute page` — the route descriptor produced by
-                // `Web.route`, parametric on the page type it builds.
-                // The solver's `WebRoute` Con always carries exactly one
-                // argument (constrain's `live_route(page)` builder), so the
-                // page type is threaded into the IR and rendered as
-                // `Route<Page>` — the runtime `Route` struct has no default
-                // type parameter, so dropping the argument is an E0107 cargo
-                // failure in any rendered position (empty-vec turbofish /
-                // fn signatures of let-bound route tables).
-                "WebRoute" if args.len() == 1 => {
-                    let page = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "WebRoute Con without its page type argument",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::WebRoute(Box::new(page)))
-                }
-                // `CustomElement down up` — the JS-widget boundary handle. The
-                // solver-side twin of the `ir_type_from_canon` arm: lower both
-                // seal types (they drive the down-encode / up-decode codegen at
-                // the `CustomElement.node` call site) into the opaque handle type.
-                "CustomElement" if args.len() == 2 => {
-                    let down = self.ir_type_from_ty(
-                        args.first().ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "CustomElement Con without its down seal type",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    let up = self.ir_type_from_ty(
-                        args.get(1).ok_or_else(|| {
-                            bug(
-                                "ipe_lower::ir_type_from_ty",
-                                "CustomElement Con without its up seal type",
-                            )
-                        })?,
-                        span,
-                    )?;
-                    Ok(IrType::CustomElement {
-                        down: Box::new(down),
-                        up: Box::new(up),
-                    })
-                }
-                // `ProjectionTerm` / `ProjectionOperand` / `ArithOp` — synthetic
-                // built-in ADTs for `selectNamed`.  Their `EnumDef`s are injected
-                // into `types_ir` AFTER functions are lowered (when `uses_sqlvalue`
-                // is true), so they are never in `enum_variants` at lowering time.
-                // Map them to `IrType::Enum { home: [] }` directly, twin of the
-                // `ir_type_from_canon` arm.
-                "ProjectionTerm" | "ProjectionOperand" | "ArithOp" => Ok(IrType::Enum {
-                    home: ModPath(Vec::new()),
-                    name: *name,
-                    args: Vec::new(),
-                }),
-                // The opaque JSON value type (`Value = any` in Ipê). A concrete
-                // `Con { name: "Value" }` reaches here only from the schemed
-                // `JsonEnc.*` encoders (constrain's `json_value` builtin); it
-                // maps to the same `IrType::Json` (`JsonVal`) that the free-var
-                // JSON path (`ir_type_from_ty_json`) produces, so scheming
-                // JsonEnc leaves the emitted Rust byte-identical while closing the
-                // former `Ty::Var(u32::MAX)` exit-0 hole.
-                //
-                // Placed AFTER the `enum_variants` guard (like the nullary
-                // `Length` / `Color` / … opaque arms, which sit below the
-                // guard): the built-in JSON `Value` is never a program union, so a
-                // user-declared `type Value` still resolves as its own enum here.
-                // The parametric reserved builtins (`Decoder` / `Cmd` / `Html` /
-                // …) stay ABOVE the guard — they are name-reserved
-                // (`Reserved` builtin rows, IPE-N0026) and so can never collide
-                // with a program union.
-                "Value" => Ok(IrType::Json),
-                // Name resolution guarantees every type constructor resolves to
-                // a builtin or a declared union, so an unknown one here is an
-                // invariant violation, not user error.
-                other => {
-                    // Solver-side counterpart of `ir_type_from_canon`.  The HM
-                    // solver propagates `module` from the canonical `home` set by
-                    // `canonicalise_type`, so `module = []` on a non-builtin Con
-                    // here means the annotation had an unknown type — which canon
-                    // now rejects with IPE-N0002 before the solver runs.  This arm
-                    // is therefore an invariant-violation ICE.
-                    Err(bug(
-                        "ipe_lower::ir_type_from_ty",
-                        format!(
-                            "type constructor `{other}` with empty home reached the \
-                             lowerer — should have been caught by canon TypeNotFound \
-                             (IPE-N0002)"
-                        ),
-                    ))
+                HeadKind::Container(container) => {
+                    container_ir(container, span, |arg| self.ir_type_from_ty(arg, span))
                 }
             },
             // A tuple in value position (e.g. a binding whose body is a tuple
@@ -24152,26 +23470,18 @@ impl<'a> Lowerer<'a> {
             // rather than falling through to the strict `ir_type_from_ty`.
             // Scalar constructors (Int, Float, Bool, …) have no type args and
             // fall through to `ir_type_from_ty` unchanged.
-            Ty::Con { name, args, .. } if !args.is_empty() => {
-                match self.resolve(*name)? {
-                    "Maybe" if args.len() == 1 => {
-                        let elem = self
-                            .ir_type_from_ty_json(args.first().ok_or_else(maybe_arg_bug)?, span)?;
-                        Ok(IrType::Maybe(Box::new(elem)))
-                    }
-                    "Result" if args.len() == 2 => {
-                        // An open variable in the ERROR slot reads as the
-                        // project error (`IpeError`), not the JSON carrier:
-                        // the `ok_res` wrapper (`ResultOkDefault`, see the
-                        // ctor-lowering arm) fixes an open error to it, so a
-                        // binder typed from the same variable (an eta binder
-                        // of a piped `Ok f |> Result.andMap …`) agrees. A
-                        // generic or an erased variable reads by its owner
-                        // like any other position; another binding's generic
-                        // read in the def's signature is refused.
-                        let err_ty = args
-                            .get(ui_msg_slots::RESULT_ERROR_SLOT)
-                            .ok_or_else(result_arg_bug)?;
+            Ty::Con { name, args, module } if !args.is_empty() => {
+                match self.head_kind(module, *name, args, span)? {
+                    // An open variable in the ERROR slot reads as the project
+                    // error (`IpeError`), not the JSON carrier: the `ok_res`
+                    // wrapper (`ResultOkDefault`, see the ctor-lowering arm)
+                    // fixes an open error to it, so a binder typed from the
+                    // same variable (an eta binder of a piped
+                    // `Ok f |> Result.andMap …`) agrees. A generic or an erased
+                    // variable reads by its owner like any other position;
+                    // another binding's generic read in the def's signature is
+                    // refused.
+                    HeadKind::Container(Container::Result(err_ty, ok_ty)) => {
                         let open_err = ui_msg_slots::open_var_ir(OpenVarUse::ResultError);
                         let err = match err_ty {
                             Ty::Var(raw) => {
@@ -24184,82 +23494,25 @@ impl<'a> Lowerer<'a> {
                             | Ty::Tuple(_)
                             | Ty::Record(..) => self.ir_type_from_ty_json(err_ty, span)?,
                         };
-                        let ok = self
-                            .ir_type_from_ty_json(args.get(1).ok_or_else(result_arg_bug)?, span)?;
+                        let ok = self.ir_type_from_ty_json(ok_ty, span)?;
                         Ok(IrType::Result(Box::new(err), Box::new(ok)))
                     }
-                    "List" if args.len() == 1 => {
-                        let elem = self
-                            .ir_type_from_ty_json(args.first().ok_or_else(list_arg_bug)?, span)?;
-                        Ok(IrType::List(Box::new(flip_fun_in_storage_element(elem))))
-                    }
-                    "Task" if args.len() == 1 => {
-                        let inner = self
-                            .ir_type_from_ty_json(args.first().ok_or_else(task_arg_bug)?, span)?;
-                        Ok(IrType::Task(Box::new(inner)))
-                    }
-                    "Cmd" if args.len() == 1 => {
-                        let inner = self.ir_type_from_ty_json(
-                            args.first().ok_or_else(|| {
-                                bug(
-                                    "ipe_lower::ir_type_from_ty_json",
-                                    "Cmd applied without its message type",
-                                )
-                            })?,
-                            span,
-                        )?;
-                        Ok(IrType::Cmd(Box::new(inner)))
-                    }
-                    "Sub" if args.len() == 1 => {
-                        let inner = self.ir_type_from_ty_json(
-                            args.first().ok_or_else(|| {
-                                bug(
-                                    "ipe_lower::ir_type_from_ty_json",
-                                    "Sub applied without its message type",
-                                )
-                            })?,
-                            span,
-                        )?;
-                        Ok(IrType::Sub(Box::new(inner)))
-                    }
-                    "Set" if args.len() == 1 => {
-                        let elem =
-                            self.ir_type_from_ty_json(args.first().ok_or_else(set_arg_bug)?, span)?;
-                        if float_key_rejected(&elem) {
-                            return Err(unsupported(span, Feature::FloatKeyedCollection));
-                        }
-                        Ok(IrType::Set(Box::new(elem)))
-                    }
-                    "Dict" if args.len() == 2 => {
-                        let k = self
-                            .ir_type_from_ty_json(args.first().ok_or_else(dict_arg_bug)?, span)?;
-                        let v =
-                            self.ir_type_from_ty_json(args.get(1).ok_or_else(dict_arg_bug)?, span)?;
-                        if float_key_rejected(&k) {
-                            return Err(unsupported(span, Feature::FloatKeyedCollection));
-                        }
-                        Ok(IrType::Dict(
-                            Box::new(k),
-                            Box::new(flip_fun_in_storage_element(v)),
-                        ))
-                    }
-                    "Decoder" if args.len() == 1 => {
-                        let inner = self.ir_type_from_ty_json(
-                            args.first().ok_or_else(|| {
-                                bug(
-                                    "ipe_lower::ir_type_from_ty_json",
-                                    "Decoder applied without its element type",
-                                )
-                            })?,
-                            span,
-                        )?;
-                        Ok(IrType::decoder(inner))
-                    }
-                    // All other compound constructors (user enum types with
-                    // type args, opaque types, etc.) delegate to the strict
-                    // helper — only the known builtins above can embed a free
-                    // type variable in a `PAnything` / JSON callback position.
-                    _ => self.ir_type_from_ty(t, span),
+                    // Only these containers embed a free type variable in a
+                    // `PAnything` / JSON callback position.
+                    HeadKind::Container(
+                        container @ (Container::Maybe(_)
+                        | Container::List(_)
+                        | Container::Dict(..)
+                        | Container::Set(_)
+                        | Container::Task(_)
+                        | Container::Decoder(_)
+                        | Container::Cmd(_)
+                        | Container::Sub(_)),
+                    ) => container_ir(container, span, |arg| self.ir_type_from_ty_json(arg, span)),
+                    HeadKind::Container(Container::WebRoute(_) | Container::CustomElement(..))
+                    | HeadKind::ProgramUnion
+                    | HeadKind::Erased(_)
+                    | HeadKind::Ui(..) => self.ir_type_from_ty(t, span),
                 }
             }
             // For all other type forms (scalar constructors with no args,
@@ -24300,12 +23553,12 @@ impl<'a> Lowerer<'a> {
         let Callee::Kernel(k) = resolved else {
             return Ok(());
         };
-        let Some(cap) = k.element_capability() else {
-            return Ok(());
+        let reason = match k.element_capability() {
+            None | Some(ElementCapability::CloneOk) => return Ok(()),
+            Some(ElementCapability::RequiresPartialEq) => ElementRefusal::Equality,
+            Some(ElementCapability::RequiresOrd) => ElementRefusal::Ordering,
+            Some(ElementCapability::MapperFrontierOpen) => ElementRefusal::OpenMapper,
         };
-        if !cap.forbids_function_element() {
-            return Ok(());
-        }
         // A collection argument whose STORABLE element embeds a function is the
         // unsound case. Check every argument's solved region type — the element
         // that reaches the comparison is one of the args' collections (the
@@ -24314,7 +23567,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ty) = self.region_ty(arg.span)
                 && collection_storable_element_carries_function(self.interner, ty)
             {
-                return Err(unsupported(arg.span, Feature::FunctionElementEquality));
+                return Err(function_element_refused(arg.span, *k, reason));
             }
         }
         if let Some(fn_ty) = self.region_ty(callee_span)
@@ -24322,7 +23575,7 @@ impl<'a> Lowerer<'a> {
                 .into_iter()
                 .any(|param| collection_storable_element_carries_function(self.interner, param))
         {
-            return Err(unsupported(callee_span, Feature::FunctionElementEquality));
+            return Err(function_element_refused(callee_span, *k, reason));
         }
         Ok(())
     }
@@ -24404,6 +23657,57 @@ impl<'a> Lowerer<'a> {
                     .any(|arg| canon_type_contains_record_key_set(arg, lit_fields, self))
             })
         })
+    }
+
+    /// Refuse any solved type that fills, with a function, a union parameter
+    /// whose constructor field cannot hold one ([`fn_refusing_params`]).
+    ///
+    /// Every construction and destructuring of such a value has a solved region
+    /// naming the instantiated union, so this one read covers every spelling
+    /// and every wrapper. It runs after the per-definition gates, which keep
+    /// their own diagnostics.
+    fn reject_fn_in_generic_ctor_field(&self) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+        let refusing = fn_refusing_params(self.interner, &self.m.unions);
+        if refusing.is_empty() {
+            return Ok(());
+        }
+        self.types
+            .regions
+            .iter()
+            .find(|(_, ty)| ty_fills_fn_refusing_param(ty, &refusing))
+            .map_or(Ok(()), |((home, span), _)| {
+                Err((unsupported(*span, Feature::FnCarrierConflict), home.clone()))
+            })
+    }
+
+    /// Refuse any solved type that instantiates a union's generic record field as a runtime struct.
+    ///
+    /// The field is emitted as a synthesised generic struct, while the same
+    /// field names and types lower to the runtime struct everywhere else, so the
+    /// two never unify in Rust.
+    fn reject_folded_ctor_template(
+        &self,
+        types_ir: &[TypeDef],
+    ) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+        let templates = folded_ctor_templates(self.interner, types_ir);
+        if templates.is_empty() {
+            return Ok(());
+        }
+        for ((home, span), ty) in &self.types.regions {
+            // A type that does not lower is no instance of a lowered union.
+            let Ok(lowered) = self.ir_type_from_ty(ty, *span) else {
+                continue;
+            };
+            if let Some((name, folded)) = folded_ctor_instance(self.interner, &templates, &lowered)
+            {
+                let union = self.interner.resolve(name).unwrap_or("type").into();
+                return Err((
+                    instance_bounds::generic_record_unmet(*span, union, self.interner, folded),
+                    home.clone(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The top-level `module.name`'s declared type as a generic-slot template:
@@ -24781,6 +24085,7 @@ impl<'a> Lowerer<'a> {
                     "False" => return Ok(Expr::Bool(false)),
                     _ => {}
                 }
+                self.refuse_codomain_function_built(e.span)?;
                 // A bare constructor reference. A nullary constructor is its own
                 // zero-payload value (`Nothing`, `Leaf`); a payload constructor
                 // referenced without arguments is a constructor-as-function value,
@@ -24887,7 +24192,13 @@ impl<'a> Lowerer<'a> {
                     })
                 }
             }
-            canon::Expr_::Call(callee, args) => self.lower_call(callee, args, e.span),
+            canon::Expr_::Call(callee, args) => {
+                let lowered = self.lower_call(callee, args, e.span)?;
+                if matches!(callee.value, canon::Expr_::Lambda(..)) {
+                    self.release_inlined_captures(&lowered, callee.span);
+                }
+                Ok(lowered)
+            }
             canon::Expr_::Lambda(params, body) => self.lower_lambda(params, body, e.span),
             canon::Expr_::Let(bindings, body) => self.lower_let(bindings, body),
             canon::Expr_::If(branches, else_expr) => {
@@ -25025,8 +24336,9 @@ impl<'a> Lowerer<'a> {
                 // Thread the literal's solved record shape (field names AND
                 // types) so the backend disambiguates a field-name collision —
                 // two records with the same names but different field types
-                // resolve to their two distinct synthesised structs. Kept only
-                // when it solves to a concrete `IrType::Record`; a still-generic
+                // resolve to their two distinct synthesised structs, and a shape
+                // lowering folds to a runtime struct constructs that struct. A
+                // still-generic
                 // shape inside a polymorphic body is `None`, and the backend
                 // falls back to field-name resolution (which is unambiguous
                 // there, since a generic body shares one struct with every
@@ -25035,7 +24347,10 @@ impl<'a> Lowerer<'a> {
                 let ty = self
                     .region_ty(e.span)
                     .and_then(|ty| self.ir_type_from_ty(ty, e.span).ok())
-                    .filter(|ty| matches!(ty, IrType::Record(_)));
+                    .filter(|ty| {
+                        matches!(ty, IrType::Record(_))
+                            || nominal_record_fields(ty, self.interner).is_some()
+                    });
                 Ok(Expr::Record {
                     fields: lowered,
                     ty,
@@ -25572,9 +24887,9 @@ impl<'a> Lowerer<'a> {
     ///
     /// A BARE payload constructor (`UserPage` with `UserPage : String -> Page`
     /// — the canonical `:param` route shape) lowers to a zero-arg
-    /// [`Expr::Ctor`] carrier instead of tripping the general
-    /// `Feature::CtorAsFunction` gate: in this one position the constructor is
-    /// never a first-class function value — `emit_web_call::WebRoute` folds
+    /// [`Expr::Ctor`] carrier instead of the general constructor-value
+    /// lowering: in this one position the constructor is never a first-class
+    /// function value — `emit_web_call::WebRoute` folds
     /// it into the route's builder closure, applying one type-directed
     /// `params.get(i)` conversion per declared payload field.
     ///
@@ -25631,7 +24946,7 @@ impl<'a> Lowerer<'a> {
         // `Js.send`'s arg IS the payload. An `IrType::Decoder(inner)` is the only
         // shape that must be unwrapped; every other shape is the seal type itself.
         let seal_ty = match &ir {
-            IrType::Decoder(inner) => inner.as_ref(),
+            IrType::Decoder { 0: inner, .. } => inner.as_ref(),
             other => other,
         };
         // The enum oracle is the whole-program transitive port-seal fixpoint: a
@@ -26062,11 +25377,10 @@ impl<'a> Lowerer<'a> {
                 // The canonical param-route shape passes a BARE payload
                 // constructor as the page builder (`Web.route "/u/:id"
                 // UserPage` with `UserPage : String -> Page`).  The uniform
-                // `lower_expr` path rejects a bare payload-constructor
-                // reference (`Feature::CtorAsFunction`) because a general
-                // first-class constructor value is unsupported — but in THIS
-                // position the constructor never becomes a first-class
-                // function: `emit_web_call::WebRoute` compiles it into the
+                // `lower_expr` path lowers a bare payload constructor to a
+                // first-class function value — but in THIS position the
+                // constructor never becomes one:
+                // `emit_web_call::WebRoute` compiles it into the
                 // route's `move |params| Ctor(param0, …)` builder closure (the
                 // `route_param_get` type-directed conversion path).  Lower it
                 // directly to a zero-arg `Expr::Ctor` carrier, mirroring the
@@ -26101,9 +25415,9 @@ impl<'a> Lowerer<'a> {
                 // params/ret — the `Arc` closure is built once (the boxed leaf
                 // is MOVED in, never cloned) and is itself `Clone`, so the emit
                 // `succeed` path can wrap it in the `curry{n}` factory soundly.
-                Callee::Kernel(
-                    KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed,
-                ) if args.len() == 1 => {
+                Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
+                    if args.len() == 1 =>
+                {
                     if let Some(arg0) = args.first() {
                         let lowered_arg = self.lower_expr(arg0)?;
                         let normalized = self.eta_expand_succeed_fn_value(arg0, lowered_arg)?;
@@ -26466,15 +25780,18 @@ impl<'a> Lowerer<'a> {
 
     /// The [`ui_msg_slots::UI_MSG_SLOTS`] row of the constructor
     /// `(module, name)` applied to `args`, with its message argument: the one
-    /// lookup [`Self::ir_type_from_ty`] reads UI types by and the use-pin
+    /// lookup [`Self::head_kind`] reads UI types by and the use-pin
     /// classifier names slots by. A program union of the name lowers by its
     /// own identity first, so it holds no slot.
-    fn ui_msg_slot<'t>(
+    fn ui_msg_slot<'t, A>(
         &self,
         module: &[Symbol],
         name: Symbol,
-        args: &'t [Ty],
-    ) -> Option<(&'static ui_msg_slots::UiMsgSlot, ui_msg_slots::MsgArg<'t>)> {
+        args: &'t [A],
+    ) -> Option<(
+        &'static ui_msg_slots::UiMsgSlot,
+        ui_msg_slots::MsgArg<'t, A>,
+    )> {
         if self.is_distinct_program_union(module, name) {
             return None;
         }
@@ -26529,60 +25846,6 @@ impl<'a> Lowerer<'a> {
             Ok(lowered) => UserPin::Instance(lowered),
             Err(refusal) => UserPin::Unlowered(Box::new(refusal)),
         }
-    }
-
-    /// Lower an application of the [`ui_msg_slots::UI_MSG_SLOTS`] row `row`:
-    /// the row selects the [`UiCtor`], and the message argument `msg` reads
-    /// through [`Self::ir_type_from_ty_ui_msg`] (a free variable there is
-    /// `()`, not `Json`, not a refusal).
-    fn ir_type_from_ui_slot(
-        &self,
-        row: &ui_msg_slots::UiMsgSlot,
-        msg: ui_msg_slots::MsgArg<'_>,
-        module: &[Symbol],
-        args: &[Ty],
-        span: Span,
-    ) -> DResult<IrType> {
-        let ctor = match row.ctor() {
-            ui_msg_slots::UiSlotCtor::Fixed(ctor) => ctor,
-            // `View engine msg`: the solved engine tag (`Web`/`Tui`/`Cli`)
-            // selects the per-engine ctor and erases (twin of the
-            // `ir_type_from_canon` arm), byte-identical IR to the alias.
-            ui_msg_slots::UiSlotCtor::ByEngineTag => match args.first() {
-                Some(Ty::Con { name: tag, .. }) => match self.resolve(*tag)? {
-                    "Web" => UiCtor::Element,
-                    "Tui" => UiCtor::Cells,
-                    "Cli" => UiCtor::CliLines,
-                    other => {
-                        return Err(bug(
-                            "ipe_lower::ir_type_from_ty",
-                            format!("View carrier with unknown engine tag `{other}`"),
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(bug(
-                        "ipe_lower::ir_type_from_ty",
-                        "View carrier without a settled engine tag",
-                    ));
-                }
-            },
-            // `Attribute` exists in both `Ipe.Ui` and `Ipe.Html`: a module path
-            // containing `Html` selects `HtmlAttribute`, any other (`Ipe.Ui`,
-            // or empty for a builtin-injected type) `UiAttribute`.
-            ui_msg_slots::UiSlotCtor::ByAttributeHome => {
-                if module.iter().any(|s| self.resolve(*s).ok() == Some("Html")) {
-                    UiCtor::HtmlAttribute
-                } else {
-                    UiCtor::UiAttribute
-                }
-            }
-        };
-        let msg = self.ir_type_from_ty_ui_msg(msg, span)?;
-        Ok(IrType::Ui {
-            ctor,
-            msg: Box::new(msg),
-        })
     }
 
     /// The pin for a direct call of a user generic function `callee`, at any
@@ -27040,9 +26303,13 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             let Some(spine) = arg_ty(arg).and_then(|ty| MapperSpine::peel(ty, binding)) else {
-                return Err(unsupported(span, Feature::FunctionElementEquality));
+                return Err(function_element_refused(
+                    span,
+                    *kernel,
+                    ElementRefusal::UncarriedCallback,
+                ));
             };
-            site = self.wrap_mapper_value(shape, arity, arg, &spine, lowered, site, span)?;
+            site = self.wrap_mapper_value(*kernel, shape, arg, &spine, lowered, site, span)?;
         }
         Ok(site)
     }
@@ -27163,15 +26430,16 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)] // the site demand and span thread through the one choke point
     fn wrap_mapper_value(
         &self,
+        kernel: KernelFn,
         shape: &ipe_kernels::TyShape,
-        arity: u8,
         arg: usize,
         spine: &MapperSpine<'_>,
         lowered: &mut Expr,
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
-        let refuse = || unsupported(span, Feature::FunctionElementEquality);
+        let arity = kernel.def().arity;
+        let refuse = || function_element_refused(span, kernel, ElementRefusal::UncarriedCallback);
         let names = EtaDemand::mapper_wrap_names(shape, arity, arg, spine);
         if names == 0 {
             return Ok(site);
@@ -27325,6 +26593,7 @@ impl<'a> Lowerer<'a> {
                 // count here is always partial.
                 let ctor_home = ModPath(home.clone());
                 let arity = self.ctor_arity_of(&ctor_home, *name)?;
+                self.refuse_codomain_function_built(call_span)?;
                 if args.len() == arity {
                     // `Ok x` whose `Result e a` error type `e` is still
                     // unconstrained after solving would emit an ambiguous
@@ -27635,11 +26904,44 @@ impl<'a> Lowerer<'a> {
                 "no solved type for an onSubmit handler argument",
             )
         })?;
-        Ok(if matches!(handler_ty, Ty::Fun(_, _)) {
+        Ok(if let Ty::Fun(param, _) = &handler_ty {
+            self.check_form_decodable(callee, param, handler.span)?;
             OnFormKind::Decoder
         } else {
             OnFormKind::FixedValue
         })
+    }
+
+    /// Refuse an `onSubmit` handler whose argument the runtime's form decoder
+    /// cannot build ([`instance_bounds::form_payload`]), so the program fails
+    /// here rather than at `cargo build` (the emitted `T: FormTarget` bound)
+    /// or at submit time.
+    ///
+    /// A function's own type parameter is obliged instead: its emitted generic
+    /// carries the bound, and every reference to the function is judged at its
+    /// instantiation. [IPE-L0167]
+    fn check_form_decodable(&self, callee: &Callee, param: &Ty, span: Span) -> DResult<()> {
+        let lowered = self.ir_type_from_ty_json(param, span)?;
+        if let IrType::Generic(tv) = lowered {
+            let mut recorded = self.recorded_bounds.borrow_mut();
+            let slot = recorded.entry(tv).or_insert(BoundSet::UNBOUNDED);
+            *slot = slot.with_form_target();
+            return Ok(());
+        }
+        let Err(field) = instance_bounds::form_payload(self.clone_env(), &lowered) else {
+            return Ok(());
+        };
+        let field = field
+            .map(|name| self.resolve(name).map(Box::<str>::from))
+            .transpose()?;
+        let call = match callee {
+            Callee::Kernel(k) => {
+                let d = k.decl();
+                format!("{}.{}", d.qualifier, d.name).into_boxed_str()
+            }
+            _ => Box::from("onSubmit"),
+        };
+        Err(instance_bounds::undecodable_form(span, call, field))
     }
 
     /// Re-carrier a function value being STORED under a data constructor — a
@@ -27956,7 +27258,7 @@ impl<'a> Lowerer<'a> {
                 pending.span,
                 app_entry_name(pending.kernel),
                 CalleeDemand::Copies,
-                "function".into(),
+                UnmetLeaf::from("function"),
             )
         };
         let Some(shape) = kernel.scheme_shape() else {
@@ -28144,6 +27446,10 @@ impl<'a> Lowerer<'a> {
                         Carried::typed(Some(IrType::SharedFun(params, Box::new(ret))))
                     }
                     Some(LocalFnCarrier::Param(ty)) => Carried::typed(Some(ty)),
+                    Some(LocalFnCarrier::DirectParam(ty)) => Carried {
+                        ty: Some(ty),
+                        role: CarrierRole::DirectParam,
+                    },
                     None => Carried {
                         ty: lowered(),
                         role: CarrierRole::Deferred,
@@ -28264,7 +27570,7 @@ impl<'a> Lowerer<'a> {
         if branches.iter().any(|b| b.role == CarrierRole::Deferred) {
             return agreed();
         }
-        let mut emitted = branches.iter().filter_map(Carried::emitted);
+        let mut emitted = branches.iter().filter_map(Carried::join_emitted);
         let Some(first) = emitted.next() else {
             return agreed();
         };
@@ -28279,7 +27585,7 @@ impl<'a> Lowerer<'a> {
         };
         if let Some(diff) = branches
             .iter()
-            .filter_map(Carried::emitted)
+            .filter_map(Carried::join_emitted)
             .map(|ty| carrier_diff(ty, &target))
             .find(|diff| matches!(diff, CarrierDiff::Nested | CarrierDiff::Released))
         {
@@ -28301,7 +27607,7 @@ impl<'a> Lowerer<'a> {
         join_span: Span,
         span: Span,
     ) -> DResult<Expr> {
-        match (join, branch.emitted()) {
+        match (join, branch.join_emitted()) {
             (JoinCarrier::Converted(target), Some(from)) => self
                 .fn_carrier_coerce(value, from, target, EtaDemand::EMPTY, span)
                 .map(|(value, _)| value),
@@ -28489,7 +27795,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Var(s) | Expr::CloneVar(s) => match self.local_fn_carriers.borrow().get(s) {
                 Some(LocalFnCarrier::Stored(params, ret)) => Some((params.clone(), ret.clone())),
-                Some(LocalFnCarrier::Param(_)) | None => None,
+                Some(LocalFnCarrier::Param(_) | LocalFnCarrier::DirectParam(_)) | None => None,
             },
             _ => None,
         }
@@ -28591,8 +27897,8 @@ impl<'a> Lowerer<'a> {
     /// `Maybe`/`Result` payload is then recorded on its declared type
     /// ([`LocalFnCarrier::Param`]), so a frontier it meets plans on the carrier
     /// it is emitted on. A parameter that is itself a function is left
-    /// unrecorded: a binder promotion after its scope may still move it onto
-    /// `Arc`.
+    /// unrecorded here; a def records it through
+    /// [`Self::with_def_param_binders`].
     fn with_param_binders<'p, T>(
         &self,
         params: &[IrParam],
@@ -28605,6 +27911,32 @@ impl<'a> Lowerer<'a> {
                     self.local_fn_carriers
                         .borrow_mut()
                         .insert(*sym, LocalFnCarrier::Param(ty.clone()));
+                }
+            }
+            f()
+        })
+    }
+
+    /// Run `f` with a def's parameter binders registered ([`Self::with_param_binders`]).
+    ///
+    /// A parameter that is itself a function is also recorded on its
+    /// declared type ([`LocalFnCarrier::DirectParam`]), so a join it is a
+    /// branch of converts a stored read onto its carrier rather than leaving
+    /// the two branches on different carriers. A handler-shaped function,
+    /// which renders on `Arc` ([`ipe_ir::wants_arc_ctor`]), is left
+    /// unrecorded.
+    fn with_def_param_binders<'p, T>(
+        &self,
+        params: &[IrParam],
+        patterns: impl IntoIterator<Item = &'p canon::Pattern>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        self.with_param_binders(params, patterns, || {
+            for (sym, ty) in params {
+                if matches!(ty, IrType::Fun(..)) && !ipe_ir::wants_arc_ctor(ty) {
+                    self.local_fn_carriers
+                        .borrow_mut()
+                        .insert(*sym, LocalFnCarrier::DirectParam(ty.clone()));
                 }
             }
             f()
@@ -28833,12 +28165,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> DResult<()> {
         match (callee, payload) {
-            (
-                Callee::Kernel(
-                    KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed,
-                ),
-                Some(payload),
-            ) => self.refuse_nonclone_succeed_payload(payload, span),
+            (Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed), Some(payload)) => {
+                self.refuse_nonclone_succeed_payload(payload, span)
+            }
             (Callee::Kernel(_) | Callee::Func(_) | Callee::Ffi { .. }, _) => Ok(()),
         }
     }
@@ -29607,17 +28936,11 @@ impl<'a> Lowerer<'a> {
     /// That single-`Apply` shape is sound **only when the surplus exactly
     /// saturates the returned closure**. The closure's arity is the callee
     /// type's full arrow depth minus the `arity` parameters the direct `Call`
-    /// already consumes; if the surplus is short of it, the result is itself a
-    /// partial application of a first-class value — which the lowerer cannot lower (the
-    /// returned closure is a flattened multi-parameter `Fn`; under-applying it
-    /// would need first-class-value partial application). So in that case we fail
-    /// closed with [`Feature::PartialOverApplication`] rather than emit
-    /// `(f(a0))(a_arity)` that passes too few arguments and cargo rejects with no
-    /// Ipê-level diagnostic. (A surplus that EXCEEDS the returned closure's arity
-    /// is ruled out earlier by type-checking — applying past the arity makes the
-    /// result a non-function.) A missing/non-arrow callee region type falls
-    /// through to the bare reshape, preserving behaviour for the exact-surplus
-    /// case the solver always types.
+    /// already consumes; a surplus short of it leaves the returned closure
+    /// partially applied, which [`Self::eta_expand_over_partial`] eta-expands.
+    /// A surplus past the returned closure's arity cannot type-check. A
+    /// missing or non-arrow callee region type falls through to the bare
+    /// reshape.
     fn saturate_over(
         &self,
         callee: &canon::Expr,
@@ -29949,7 +29272,9 @@ impl<'a> Lowerer<'a> {
                 // Row generics are refused by the body pre-walk, which alone knows them.
                 self.reject_generic_app_entry(*kernel, callee.span, &BTreeSet::new())?;
                 self.reject_unmet_kernel_bounds(*kernel, callee.span)?;
+                self.reject_unsealed_widget(*kernel, callee.span)?;
                 self.note_sync_captures(*kernel, callee.span);
+                self.note_kernel_sends(*kernel, callee.span);
             }
             Callee::Func(id) => self.note_callee_instance(*id, callee.span),
             Callee::Ffi { .. } => {}
@@ -29984,7 +29309,7 @@ impl<'a> Lowerer<'a> {
         let solved = self.callee_ty(span);
         let solved = solved.as_deref();
         let env = self.clone_env();
-        let refuse = |demand: CalleeDemand, leaf: Box<str>| {
+        let refuse = |demand: CalleeDemand, leaf: UnmetLeaf| {
             instance_bounds::callee_bound_unmet(span, app_entry_name(kernel), demand, leaf)
         };
         for &(var, demanded) in rows {
@@ -29992,7 +29317,7 @@ impl<'a> Lowerer<'a> {
                 .zip(kernel.scheme_shape())
                 .and_then(|(ty, shape)| scheme_var_instance(shape, ty, var, heads))
             else {
-                return Err(refuse(CalleeDemand::Copies, "value of unknown type".into()));
+                return Err(refuse(CalleeDemand::Copies, UnmetLeaf::Unfixed));
             };
             let lowered = match self.ir_type_from_ty(instance, span) {
                 Ok(lowered) => lowered,
@@ -30006,12 +29331,57 @@ impl<'a> Lowerer<'a> {
                     .push(PendingSharedFn { span, kernel, var });
                 continue;
             }
+            if demanded.contains(RuntimeBounds::SYNC) {
+                self.demand_auto_trait(&lowered, AutoTrait::Sync, span, || app_entry_name(kernel));
+            }
             for bound in instance_bounds::Bound::of_runtime(demanded) {
-                if let instance_bounds::Supply::Unmet { demand, leaf } =
-                    instance_bounds::bound_met_by(env, bound, &lowered)
+                if let Some(refusal) = instance_bounds::bound_met_by(env, bound, &lowered)
+                    .refusal(span, || app_entry_name(kernel))
                 {
-                    return Err(refuse(demand, leaf));
+                    return Err(refusal);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `CustomElement.node` reference whose seal types are not plain data (IPE-N0039).
+    ///
+    /// The annotation gate judges the seal types' heads only; a user ADT is
+    /// judged here through every variant payload
+    /// ([`Self::port_seal_enum_oracle`]), so a payload with no serde encoding
+    /// never reaches the widget codec. A seal type that is missing or not
+    /// ground is refused.
+    fn reject_unsealed_widget(&self, kernel: KernelFn, span: Span) -> DResult<()> {
+        if kernel != KernelFn::UiWidget {
+            return Ok(());
+        }
+        let refuse = |seal_type: &str| Diagnostic::Name {
+            span,
+            msg: NameError::BoundarySealIllegal {
+                seal_type: seal_type.into(),
+                reason: ipe_diagnostics::SealRejection::NotProvenPlain,
+            },
+        };
+        let solved = self.callee_ty(span);
+        let handle = match solved.as_deref() {
+            Some(Ty::Fun(handle, _)) if ty_is_ground(handle) => handle,
+            _ => return Err(refuse("CustomElement down up")),
+        };
+        let IrType::CustomElement { down, up } = self.ir_type_from_ty(handle, span)? else {
+            return Err(refuse("CustomElement down up"));
+        };
+        let oracle = self.port_seal_enum_oracle();
+        let enum_legal = |home: &ModPath, name: Symbol| {
+            oracle.get(&(home.clone(), name)).copied().unwrap_or(false)
+        };
+        for (parameter, seal) in [("down", down), ("up", up)] {
+            if !ir_type_is_port_seal_legal(&seal, &enum_legal) {
+                let named = match seal.as_ref() {
+                    IrType::Enum { name, .. } => self.interner.resolve(*name),
+                    _ => None,
+                };
+                return Err(refuse(named.unwrap_or(parameter)));
             }
         }
         Ok(())
@@ -30344,15 +29714,20 @@ impl<'a> Lowerer<'a> {
         if captured.is_empty() && scheme_vars.is_empty() {
             return;
         }
-        let poly: BTreeSet<Symbol> = self.current_poly_tvars.borrow().values().copied().collect();
-        if poly.is_empty() {
-            return;
-        }
         let solved = self.callee_ty(span);
         let solved = solved.as_deref();
         // A missing region type yields no parameters and no instantiations, so
         // every listed entry falls to the fail-closed arm below.
         let arg_tys: Vec<&Ty> = solved.map(arrow_params).unwrap_or_default();
+        for &idx in captured {
+            self.demand_auto_trait_ty(arg_tys.get(idx).copied(), AutoTrait::Sync, span, || {
+                app_entry_name(kernel)
+            });
+        }
+        let poly: BTreeSet<Symbol> = self.current_poly_tvars.borrow().values().copied().collect();
+        if poly.is_empty() {
+            return;
+        }
         let heads = SchemeHeads {
             builtins: &self.builtins.kernel_types,
             interner: self.interner,
@@ -30384,6 +29759,107 @@ impl<'a> Lowerer<'a> {
         for tv in obliged {
             let slot = recorded.entry(tv).or_insert(BoundSet::UNBOUNDED);
             *slot = slot.with_sync();
+        }
+    }
+
+    /// Record that the emitted crate requires `need` of a value of type `ty`,
+    /// when that value holds an effect carrier.
+    fn demand_auto_trait(
+        &self,
+        ty: &IrType,
+        need: AutoTrait,
+        span: Span,
+        demander: impl FnOnce() -> Box<str>,
+    ) {
+        if let Some(carrier) = held_effect(ty, &self.enum_payloads) {
+            self.push_effect_demand(carrier, need, span, demander());
+        }
+    }
+
+    /// [`Self::demand_auto_trait`] for a solved type.
+    ///
+    /// Unfixed variables read as `JsonVal`, which holds no carrier. Fail-closed:
+    /// a missing or unlowerable type records a `Task` demand.
+    fn demand_auto_trait_ty(
+        &self,
+        ty: Option<&Ty>,
+        need: AutoTrait,
+        span: Span,
+        demander: impl FnOnce() -> Box<str>,
+    ) {
+        let lowered = ty.and_then(|t| {
+            self.ir_type_from_ty(t, span)
+                .or_else(|_| self.ir_type_from_ty_json(t, span))
+                .ok()
+        });
+        match lowered {
+            Some(lowered) => self.demand_auto_trait(&lowered, need, span, demander),
+            None => self.push_effect_demand(EffectCarrier::Task, need, span, demander()),
+        }
+    }
+
+    fn push_effect_demand(
+        &self,
+        carrier: EffectCarrier,
+        need: AutoTrait,
+        span: Span,
+        demander: Box<str>,
+    ) {
+        self.effect_demands.borrow_mut().push(EffectDemand {
+            home: ModPath(self.current_home.borrow().clone()),
+            lo: span.lo,
+            hi: span.hi,
+            demander,
+            carrier,
+            need,
+        });
+    }
+
+    /// Drop the capture demands of a lambda the emitter inlines.
+    ///
+    /// A lambda applied to exactly its parameters is emitted as `let` bindings
+    /// and its body, not as a closure, so nothing it reads is captured.
+    fn release_inlined_captures(&self, lowered: &Expr, lambda: Span) {
+        let Expr::Apply { func, args } = lowered else {
+            return;
+        };
+        let (Expr::Lambda { params, .. } | Expr::OnceLambda { params, .. }) = func.as_ref() else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        let home = self.current_home.borrow();
+        self.effect_demands.borrow_mut().retain(|demand| {
+            demand.demander.as_ref() != CLOSURE_DEMANDER
+                || demand.span() != lambda
+                || demand.home.0 != *home
+        });
+    }
+
+    /// Record the `Send` a kernel's wasm runtime function puts on its value generics.
+    ///
+    /// For a [`KernelFn::sends_instances`] kernel every scheme variable's
+    /// instance is judged: a `Task.succeed Cmd.none` instantiates the value
+    /// variable with a `Cmd`.
+    fn note_kernel_sends(&self, kernel: KernelFn, span: Span) {
+        if !kernel.sends_instances() {
+            return;
+        }
+        let Some(shape) = kernel.scheme_shape() else {
+            return;
+        };
+        let heads = SchemeHeads {
+            builtins: &self.builtins.kernel_types,
+            interner: self.interner,
+        };
+        let solved = self.callee_ty(span);
+        let solved = solved.as_deref();
+        let mut vars = BTreeSet::new();
+        scheme_shape_vars(shape, &mut vars);
+        for var in vars {
+            let instance = solved.and_then(|ty| scheme_var_instance(shape, ty, var, heads));
+            self.demand_auto_trait_ty(instance, AutoTrait::Send, span, || app_entry_name(kernel));
         }
     }
 
@@ -30452,12 +29928,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Fold the def's recorded auto-trait obligations into its generic bounds.
+    /// Fold the def's recorded obligations into its generic bounds.
     fn apply_recorded_bounds(&self, type_params: &mut [(Symbol, BoundSet)]) {
         let recorded = self.recorded_bounds.take();
         for (tv, bounds) in type_params.iter_mut() {
             if let Some(obliged) = recorded.get(tv) {
-                oblige_auto_traits(bounds, *obliged);
+                oblige_propagated(bounds, *obliged);
             }
         }
     }
@@ -30675,22 +30151,12 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PInt(n) => Ok(Pat::Int(*n)),
             canon::Pattern_::PBool(b) => Ok(Pat::Bool(*b)),
             canon::Pattern_::PChar(c) => Ok(Pat::Char(c.clone())),
-            // A `String` literal is the ONE leaf that is NOT sound to lower
-            // unconditionally here. A direct `PStr` ctor-arg (`Just "live"`) is
-            // intercepted BEFORE reaching this function by
-            // `desugar_ctor_nested_special_args` (fresh `String` binder + arm
-            // guard — see that function's doc comment). Reaching a `PStr` HERE
-            // means it is nested some OTHER way — two levels deep in a ctor
-            // payload (`Just (Just "x")`), inside a tuple nested in a ctor
-            // payload, or as a list/slice literal element — every one of those
-            // positions is an owned `String` FIELD, and Rust cannot literal-
-            // match a `&str` pattern against an owned `String` field the way it
-            // can coerce a top-level `String` SCRUTINEE via `.as_str()`
-            // (`basics-24-tui-kitchen-sink` SEAL violation sibling —
-            // `IpeMaybe::Just(IpeMaybe::Just("x"))` is E0308, `expected String,
-            // found &str`). Fail-closed (IPE-L0116), the exact sibling of the
-            // PList / PCons gate below. Class 4 item C2.
-            canon::Pattern_::PStr(_) => Err(unsupported(p.span, Feature::NestedCtorDiscrimination)),
+            // A `String` literal below the arm head (`Just (Just "x")`,
+            // `[ "a", v ]`) sits on a `String` place no `&str` literal pattern
+            // matches. The emitter binds it to a guard slot and tests it in the
+            // arm guard (`pat_has_str_guard_slot`); an owned list view, which
+            // has no slot, is refused by `owned_slice_refusal`.
+            canon::Pattern_::PStr(s) => Ok(Pat::Str(s.clone())),
             // An alias `inner as name` lowers to the IR binding-with-subpattern.
             canon::Pattern_::PAlias(inner, name) => {
                 let inner_pat = self.lower_payload_pat(inner)?;
@@ -32193,7 +31659,9 @@ impl<'a> Lowerer<'a> {
                         .iter()
                         .zip(&carried)
                         .map(|(br, branch_carried)| {
-                            let arm_pat = self.lower_arm_pat(&br.pat, scrut.span)?;
+                            let mut tail_binds = Vec::new();
+                            let arm_pat =
+                                self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
                             let arm_syms = collect_arm_pat_pvars(&br.pat.value);
                             let shared_before = self.local_fn_carriers.borrow().clone();
                             self.register_stored_fn_arm_binders(&stored_scrutinee, &br.pat);
@@ -32211,6 +31679,7 @@ impl<'a> Lowerer<'a> {
                                         .apply_binder_move_ownership(sym, &ir_ty, arm_body, span)?;
                                 }
                             }
+                            let arm_body = prepend_lets(tail_binds, arm_body);
                             let arm_body = self.coerce_join_branch(
                                 &join,
                                 branch_carried,
@@ -32285,9 +31754,12 @@ impl<'a> Lowerer<'a> {
                 // `None` → the ordinary `lower_arm_pat` path (which keeps a
                 // still-unsupported nested list fail-closed IPE-L0116).
                 let (arm_pat, arm_guard, nested_bindings) =
-                    match self.desugar_ctor_nested_special_args(&br.pat)? {
-                        Some((pat, guard, bindings)) => (pat, guard, bindings),
-                        None => (self.lower_arm_pat(&br.pat, scrut.span)?, None, Vec::new()),
+                    if let Some(desugared) = self.desugar_ctor_nested_special_args(&br.pat)? {
+                        desugared
+                    } else {
+                        let mut tail_binds = Vec::new();
+                        let pat = self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
+                        (pat, None, tail_binds)
                     };
                 // A pattern binder that binds a fn-typed value (the `varN`
                 // projection `Codec f -> …` case) is a promotable fn binder for
@@ -32350,15 +31822,10 @@ impl<'a> Lowerer<'a> {
                 // right-nested `Expr::Let` chain (built after T5 so the
                 // multi-use clones in the body are already inserted). Head
                 // element clones BORROW the fresh `Vec`; the tail `List.drop`
-                // MOVES it — the ordered chain keeps ownership sound. Empty for
-                // every non-C2 arm (byte-identical to the prior shape).
-                for (sym, value) in nested_bindings.into_iter().rev() {
-                    arm_body = Expr::Let {
-                        name: sym,
-                        value: Box::new(value),
-                        body: Box::new(arm_body),
-                    };
-                }
+                // MOVES it — the ordered chain keeps ownership sound. An aliased
+                // cons tail contributes `rest = List.drop k rest`, read from the
+                // whole-list alias of the same name. Empty for every other arm.
+                let arm_body = prepend_lets(nested_bindings, arm_body);
                 let arm_body =
                     self.coerce_join_branch(&join, branch_carried, arm_body, span, br.body.span)?;
 
@@ -32374,18 +31841,18 @@ impl<'a> Lowerer<'a> {
         // match positions before they reach the backend.
         Self::gate_by_value_dispatch_needing_aliases(&arms, branches)?;
 
-        // C2: a guarded arm (the nested-cons desugaring) is REFUTABLE to
-        // rustc — its guard may fall through — so the arm set is only Rust-
-        // exhaustive when a trailing irrefutable catch-all follows. Every
-        // reachable Ipê program of the repro shape (`Just (h::t) -> … ; _ -> …`)
-        // already has one (its own IPE-T0010 exhaustiveness check requires
-        // covering `Just []`). Without a trailing catch-all the emitted `match`
-        // would be a rustc non-exhaustive error, so keep that residual shape
-        // (e.g. `Just (h::t)` + `Just []` + `Nothing`, exhaustive at Ipê level
-        // but guard-non-exhaustive at Rust level) fail-closed with its existing
-        // clean diagnostic rather than an accept-then-cargo-fail.
-        let has_guarded_arm = arms.iter().any(|a| a.guard.is_some());
-        if has_guarded_arm && !arms.last().is_some_and(|a| is_irrefutable(&a.pat)) {
+        // C2: a guarded arm is REFUTABLE to rustc — its guard may fall
+        // through. A list-length guard can carry coverage the unguarded arms
+        // lack (`Just (h::t)` + `Just []` + `Nothing` is exhaustive in Ipê but
+        // not to rustc), so an arm set holding one needs a trailing irrefutable
+        // catch-all; without one it stays fail-closed rather than
+        // accept-then-cargo-fail. A string-literal guard never carries
+        // coverage ([`guard_can_cover`]), so `Just "a"` + `Just s` + `Nothing`
+        // lowers as written.
+        let has_covering_guard = arms
+            .iter()
+            .any(|a| a.guard.as_ref().is_some_and(guard_can_cover));
+        if has_covering_guard && !arms.last().is_some_and(|a| is_irrefutable(&a.pat)) {
             return Err(unsupported(
                 first.pat.span,
                 Feature::NestedCtorDiscrimination,
@@ -32489,8 +31956,8 @@ impl<'a> Lowerer<'a> {
         arms: &[Arm],
         branches: &[canon::CaseBranch],
     ) -> DResult<()> {
-        // Tuple mode: per-column str/list flags (bare `Str` / `Slice` sub —
-        // the same predicate `tuple_col_modes` uses).
+        // Tuple mode: per-column str/list flags (a bare `Str` sub, or a slice
+        // under any aliases — the same predicate `tuple_col_modes` uses).
         if let Some(arity) = arms.iter().find_map(|a| match &a.pat {
             Pat::Tuple(elems) => Some(elems.len()),
             _ => None,
@@ -32499,7 +31966,7 @@ impl<'a> Lowerer<'a> {
             for arm in arms {
                 if let Pat::Tuple(elems) = &arm.pat {
                     for (c, sub) in elems.iter().enumerate() {
-                        if matches!(sub, Pat::Str(_) | Pat::Slice { .. })
+                        if (matches!(sub, Pat::Str(_)) || heads_slice(sub))
                             && let Some(slot) = col_by_ref.get_mut(c)
                         {
                             *slot = true;
@@ -32523,11 +31990,12 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(());
         }
-        // Whole mode: by-ref iff some arm's TOP pattern is a bare `Str` /
-        // `Slice` (the same predicate `emit_match_scrutinee` uses).
+        // Whole mode: by-ref iff some arm's TOP pattern is a bare `Str` or a
+        // slice under any aliases (the same predicate `emit_match_scrutinee`
+        // uses).
         let by_ref = arms
             .iter()
-            .any(|a| matches!(a.pat, Pat::Str(_) | Pat::Slice { .. }));
+            .any(|a| matches!(a.pat, Pat::Str(_)) || heads_slice(&a.pat));
         if by_ref {
             return Ok(());
         }
@@ -32550,7 +32018,12 @@ impl<'a> Lowerer<'a> {
     /// `ty_span` is the span whose solved region type is `p`'s scrutinee type:
     /// the `case` scrutinee for a root head, the element sub-pattern for a tuple
     /// column. An alias or or-pattern keeps it, since neither changes the type.
-    fn lower_arm_pat(&self, p: &canon::Pattern, ty_span: Span) -> DResult<Pat> {
+    fn lower_arm_pat(
+        &self,
+        p: &canon::Pattern,
+        ty_span: Span,
+        tail_binds: &mut Vec<(Symbol, Expr)>,
+    ) -> DResult<Pat> {
         match &p.value {
             canon::Pattern_::PVar(s) => Ok(Pat::Var(*s)),
             // `()` is irrefutable and its scrutinee is unit-typed; a wildcard arm
@@ -32565,7 +32038,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PChar(c) => Ok(Pat::Char(c.clone())),
             canon::Pattern_::PStr(s) => Ok(Pat::Str(s.clone())),
             canon::Pattern_::PAlias(inner, name) => {
-                let inner_pat = self.lower_arm_pat(inner, ty_span)?;
+                let inner_pat = self.lower_arm_pat(inner, ty_span, tail_binds)?;
                 self.refuse_nonclone_alias_part(&inner_pat, ty_span, p.span)?;
                 Ok(Pat::Alias(Box::new(inner_pat), name.value))
             }
@@ -32597,7 +32070,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PTuple(elems) => {
                 let subs = elems
                     .iter()
-                    .map(|e| self.lower_arm_pat(e, e.span))
+                    .map(|e| self.lower_arm_pat(e, e.span, tail_binds))
                     .collect::<DResult<Vec<_>>>()?;
                 Ok(Pat::Tuple(subs))
             }
@@ -32608,7 +32081,7 @@ impl<'a> Lowerer<'a> {
             // A list (`[a, b]`) or cons (`x :: xs`) case-arm head flattens to the
             // slice-shaped IR [`Pat::Slice`].
             canon::Pattern_::PList(_) | canon::Pattern_::PCons(_, _) => {
-                self.lower_list_arm_pat(p, ty_span)
+                self.lower_list_arm_pat(p, ty_span, tail_binds)
             }
             // An or-pattern arm head that `or_split` kept native: binder-free
             // constructor or Int/Char/Bool alternatives, rendered as the native
@@ -32616,7 +32089,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::POr(alts) => {
                 let lowered = alts
                     .iter()
-                    .map(|a| self.lower_arm_pat(a, ty_span))
+                    .map(|a| self.lower_arm_pat(a, ty_span, tail_binds))
                     .collect::<DResult<Vec<_>>>()?;
                 SharedAlts::new(lowered)
                     .map(Pat::Or)
@@ -32662,13 +32135,14 @@ impl<'a> Lowerer<'a> {
     /// precede the tail `List.drop`, which MOVES it — so ownership is sound;
     /// the string-literal shape contributes no `bindings`, only a guard).
     ///
-    /// SUPPORTED nested list shapes are exactly the two verified repros: a
-    /// `PCons` chain / `PList` whose every element sub-pattern AND open tail
-    /// is a plain `PVar` / `PAnything` binder. Any refutable element (a
-    /// literal / ctor / deeper list) makes that argument NOT desugarable here
-    /// — it falls back to `lower_payload_pat` and stays fail-closed (residual
-    /// scope, documented in the spec). The string-literal shape has no such
-    /// residual scope — every direct `PStr` ctor arg desugars.
+    /// SUPPORTED nested list shapes are a `PCons` chain / `PList` whose every
+    /// element is a binder or a literal ([`nested_elem`]) and whose open tail
+    /// is a binder. A literal element adds an equality test to the guard,
+    /// after the length check that bounds its index. Any other element (a
+    /// ctor / tuple / deeper list) makes that argument NOT desugarable here
+    /// — it falls back to `lower_payload_pat` and stays fail-closed. The
+    /// string-literal shape has no such residual scope — every direct `PStr`
+    /// ctor arg desugars.
     #[allow(clippy::type_complexity)]
     fn desugar_ctor_nested_special_args(
         &self,
@@ -32754,35 +32228,33 @@ impl<'a> Lowerer<'a> {
                     exact: flat.closed(),
                 });
                 // Head-element binders BORROW `fresh` (index + clone), so they
-                // precede the tail binder that MOVES it.
-                for (idx, binder) in flat.prefix.iter().enumerate() {
-                    if let NestedBinder::Named(sym) = binder {
-                        let elem = elem.clone().ok_or_else(unresolved_nested_cons_elem)?;
-                        bindings.push((
-                            *sym,
-                            Expr::ListIndexClone {
-                                list: Box::new(Expr::Var(fresh)),
-                                index: idx,
-                                elem,
-                            },
-                        ));
+                // precede the tail binder that MOVES it. A literal test follows
+                // the length check above, which keeps its index in bounds.
+                for (idx, part) in flat.prefix.into_iter().enumerate() {
+                    if matches!(part, NestedElem::Bind(NestedBinder::Wildcard)) {
+                        continue;
+                    }
+                    let element = Expr::ListIndexClone {
+                        list: Box::new(Expr::Var(fresh)),
+                        index: idx,
+                        elem: elem.clone().ok_or_else(unresolved_nested_cons_elem)?,
+                    };
+                    match part {
+                        NestedElem::Bind(NestedBinder::Named(sym)) => {
+                            bindings.push((sym, element));
+                        }
+                        NestedElem::Literal(literal) => guards.push(Expr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(element),
+                            rhs: Box::new(literal),
+                        }),
+                        NestedElem::Bind(NestedBinder::Wildcard) => {}
                     }
                 }
                 if let NestedTail::Rest(NestedBinder::Named(rest_sym)) = flat.tail {
                     // `t = List.drop(prefix_len, fresh)` — the remaining list; a
                     // wildcard tail binds nothing and is dropped.
-                    bindings.push((
-                        rest_sym,
-                        Expr::Call {
-                            callee: Callee::Kernel(KernelFn::ListDrop),
-                            args: vec![
-                                Expr::Int(i64::try_from(prefix_len).unwrap_or(i64::MAX)),
-                                Expr::Var(fresh),
-                            ],
-                            pin: CallPin::None,
-                            on_form: OnFormKind::NotForm,
-                        },
-                    ));
+                    bindings.push((rest_sym, list_drop_call(prefix_len, fresh)));
                 }
             } else {
                 // A non-list arg (or a nested list we don't desugar) lowers the
@@ -32805,13 +32277,14 @@ impl<'a> Lowerer<'a> {
         Ok(Some((ir_pat, guard, bindings)))
     }
 
-    /// The element type of the nested list `flat` at `span`, when it binds a part.
+    /// The element type of the nested list `flat` at `span`, when it reads a part.
     ///
-    /// A binding shape copies each head out by `ListIndexClone` and takes the
-    /// tail by `List.drop`, so its element must be `Clone`; any other element
-    /// is refused (IPE-L0116). A shape that binds nothing reads no element.
+    /// A shape that binds or tests a part copies each head out by
+    /// `ListIndexClone` and takes the tail by `List.drop`, so its element must
+    /// be `Clone`; any other element is refused (IPE-L0116). A shape of
+    /// wildcards reads no element.
     fn nested_cons_elem(&self, flat: &FlatNestedList, span: Span) -> DResult<Option<IrType>> {
-        if !flat.binds_any() {
+        if !flat.reads_elements() {
             return Ok(None);
         }
         let elem = self.list_storage_elem_ir(span)?;
@@ -32820,13 +32293,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Classify a constructor-arg sub-pattern as a SUPPORTABLE nested list for
-    /// the C2 desugaring: a `PList` / `PCons` whose every element AND open
-    /// tail is a plain `PVar` / `PAnything`. Returns the flattened prefix (each
-    /// entry `Some(sym)` for a named binder, `None` for a wildcard), whether it
-    /// is `closed` (a `PList` literal / a cons chain ending in `[]`), and the
-    /// open `rest` tail binder (`Some(Some(sym))` named, `Some(None)` wildcard,
-    /// `None` when closed). Any refutable element makes it NOT desugarable →
-    /// `None` (the caller keeps it fail-closed).
+    /// the C2 desugaring: a `PList` / `PCons` whose every element is a binder
+    /// or a literal ([`nested_elem`]) and whose open tail is a binder. Returns
+    /// the flattened prefix and tail; any other element makes it NOT
+    /// desugarable → `None` (the caller keeps it fail-closed).
     fn simple_nested_list(a: &canon::Pattern) -> Option<FlatNestedList> {
         // Only a directly-nested list / cons is in this item's scope.
         if !matches!(
@@ -32835,14 +32305,14 @@ impl<'a> Lowerer<'a> {
         ) {
             return None;
         }
-        let mut prefix: Vec<NestedBinder> = Vec::new();
+        let mut prefix: Vec<NestedElem> = Vec::new();
         let mut cur = a;
         loop {
             match &cur.value {
                 canon::Pattern_::PList(elems) => {
-                    // A closed list literal: every element must be a simple binder.
+                    // A closed list literal: every element a binder or a literal.
                     for e in elems {
-                        prefix.push(nested_simple_binder(e)?);
+                        prefix.push(nested_elem(e)?);
                     }
                     return Some(FlatNestedList {
                         prefix,
@@ -32850,7 +32320,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 canon::Pattern_::PCons(head, tail) => {
-                    prefix.push(nested_simple_binder(head)?);
+                    prefix.push(nested_elem(head)?);
                     match &tail.value {
                         canon::Pattern_::PCons(_, _) | canon::Pattern_::PList(_) => cur = tail,
                         // A variable / wildcard tail is the open rest binder; a
@@ -32880,21 +32350,49 @@ impl<'a> Lowerer<'a> {
     ///
     /// The slice's [`SliceOwnership`] is decided here, once, from the element
     /// type of the list at `ty_span` (see [`slice_ownership`]).
-    fn lower_list_arm_pat(&self, p: &canon::Pattern, ty_span: Span) -> DResult<Pat> {
+    ///
+    /// An aliased cons tail (`a :: ((b :: _) as rest)`) keeps flattening: Rust
+    /// binds a subslice only as `name @ ..`, so the head becomes the flat
+    /// prefix `[a, b, ..]` under a whole-list alias `rest @ …`, and
+    /// `tail_binds` receives `rest = List.drop 1 rest`, which the arm body
+    /// prepends. The whole list is copied out, so its element must be `Clone`.
+    fn lower_list_arm_pat(
+        &self,
+        p: &canon::Pattern,
+        ty_span: Span,
+        tail_binds: &mut Vec<(Symbol, Expr)>,
+    ) -> DResult<Pat> {
         let elem = self.list_storage_elem_ir(ty_span)?;
         let own = slice_ownership(self.clone_env(), &elem);
-        let (prefix, rest) = self.lower_list_arm_shape(p)?;
+        let mut tail_aliases = Vec::new();
+        let (prefix, rest) = self.lower_list_arm_shape(p, &mut tail_aliases)?;
         owned_slice_refusal(own, &prefix, p.span)?;
-        Ok(Pat::Slice {
+        if !tail_aliases.is_empty() {
+            nested_cons_ownership_refusal(own, p.span)?;
+        }
+        let mut pat = Pat::Slice {
             prefix,
             rest,
             own,
             elem,
-        })
+        };
+        for (name, dropped) in tail_aliases {
+            pat = Pat::Alias(Box::new(pat), name);
+            tail_binds.push((name, list_drop_call(dropped, name)));
+        }
+        Ok(pat)
     }
 
     /// Flatten a list / cons arm head into its element prefix and its open tail binder.
-    fn lower_list_arm_shape(&self, p: &canon::Pattern) -> DResult<(Vec<Pat>, Option<Box<Pat>>)> {
+    ///
+    /// Each alias met in tail position is pushed to `tail_aliases` with the
+    /// number of elements before it — the count `List.drop` removes from the
+    /// whole list to rebuild the aliased tail.
+    fn lower_list_arm_shape(
+        &self,
+        p: &canon::Pattern,
+        tail_aliases: &mut Vec<(Symbol, usize)>,
+    ) -> DResult<(Vec<Pat>, Option<Box<Pat>>)> {
         let mut prefix = Vec::new();
         let mut cur = p;
         loop {
@@ -32908,6 +32406,11 @@ impl<'a> Lowerer<'a> {
                 }
                 canon::Pattern_::PCons(head, tail) => {
                     prefix.push(self.lower_payload_pat(head)?);
+                    let mut tail: &canon::Pattern = tail;
+                    while let canon::Pattern_::PAlias(inner, name) = &tail.value {
+                        tail_aliases.push((name.value, prefix.len()));
+                        tail = inner;
+                    }
                     match &tail.value {
                         // A cons / list tail keeps extending the same flattened
                         // slice (`a :: b :: rest`, `x :: [a, b]`).
@@ -32916,13 +32419,14 @@ impl<'a> Lowerer<'a> {
                         }
                         // A variable / wildcard tail is the open rest binder —
                         // the remaining list.
-                        canon::Pattern_::PVar(_) | canon::Pattern_::PAnything => {
+                        canon::Pattern_::PVar(_)
+                        | canon::Pattern_::PAnything
+                        | canon::Pattern_::PDebugAnything => {
                             let rest = Self::lower_rest_pat(tail)?;
                             return Ok((prefix, Some(Box::new(rest))));
                         }
-                        // Any other tail shape (an alias / literal / constructor /
-                        // tuple / record in tail position) is not a list pattern
-                        // this lowerer models. [IPE-L0116]
+                        // An or-pattern tail (`a :: ([] | [_])`) has no single
+                        // flat slice; no other shape types as a list. [IPE-L0116]
                         _ => return Err(unsupported(tail.span, Feature::NestedCtorDiscrimination)),
                     }
                 }
@@ -32939,14 +32443,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower the open TAIL of a cons pattern — the remaining-list binder. A
-    /// variable binds the rest list; a wildcard ignores it. A richer tail (an
-    /// alias, or a sub-list pattern to match against the rest) is not modelled
-    /// yet — it would need a slice binding shape the backend does not emit.
+    /// variable binds the rest list; a wildcard ignores it. An aliased or
+    /// list-shaped tail is flattened by the caller and never reaches here.
     /// [IPE-L0116]
     const fn lower_rest_pat(p: &canon::Pattern) -> DResult<Pat> {
         match &p.value {
             canon::Pattern_::PVar(s) => Ok(Pat::Var(*s)),
-            canon::Pattern_::PAnything => Ok(Pat::Wildcard),
+            canon::Pattern_::PAnything | canon::Pattern_::PDebugAnything => Ok(Pat::Wildcard),
             _ => Err(unsupported(p.span, Feature::NestedCtorDiscrimination)),
         }
     }
@@ -33243,11 +32746,12 @@ mod tests {
         matches!(
             res,
             Err(ipe_diagnostics::Diagnostic::Lower {
-                msg: ipe_diagnostics::LowerError::Unsupported(
-                    ipe_diagnostics::Feature::FunctionElementEquality
-                ),
+                msg: ipe_diagnostics::LowerError::FunctionElementRefused {
+                    kernel,
+                    reason: ipe_diagnostics::ElementRefusal::UncarriedCallback,
+                },
                 ..
-            })
+            }) if &**kernel == "List.map"
         )
     }
 
@@ -33546,6 +33050,95 @@ mod tests {
         }
     }
 
+    /// The annotation and solved-type lowerings of `(home, name, args)`.
+    fn lower_both(
+        lowerer: &Lowerer<'_>,
+        home: &[ipe_intern::Symbol],
+        name: ipe_intern::Symbol,
+        leaf: ipe_intern::Symbol,
+        arity: usize,
+    ) -> (
+        ipe_diagnostics::DResult<super::IrType>,
+        ipe_diagnostics::DResult<super::IrType>,
+    ) {
+        let annotated = canon::Type::Con {
+            home: home.to_vec(),
+            name,
+            args: vec![
+                canon::Type::Con {
+                    home: Vec::new(),
+                    name: leaf,
+                    args: Vec::new(),
+                };
+                arity
+            ],
+        };
+        let solved = Ty::Con {
+            module: home.to_vec(),
+            name,
+            args: vec![builtin_leaf(leaf); arity],
+        };
+        (
+            lowerer.ir_type_from_canon(&annotated, &[], UNIT_SPAN),
+            lowerer.ir_type_from_ty(&solved, UNIT_SPAN),
+        )
+    }
+
+    /// Every builtin head, at every arity, is one type to both lowerings.
+    #[test]
+    fn both_lowerings_name_every_builtin_head_alike() {
+        let mut names: Vec<&str> = ipe_kernels::BUILTIN_TYPES
+            .iter()
+            .map(ipe_kernels::BuiltinRow::name)
+            .collect();
+        names.push("Int");
+        with_named_lowerer(&names, |lowerer, syms| {
+            let int = *syms.last().unwrap();
+            for (name, sym) in names.iter().zip(syms) {
+                for arity in 0..=3 {
+                    let (annotated, solved) = lower_both(lowerer, &[], *sym, int, arity);
+                    assert_eq!(
+                        format!("{annotated:?}"),
+                        format!("{solved:?}"),
+                        "`{name}` at arity {arity}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A home-guarded opaque name under a user home is not the builtin, and
+    /// with no declared union to name it, both lowerings refuse it.
+    #[test]
+    fn a_user_home_is_refused_as_a_home_guarded_builtin() {
+        let guarded = [
+            "Request",
+            "Response",
+            "Route",
+            "Cookie",
+            "WebApp",
+            "TuiApp",
+            "CliApp",
+            "StreamWriter",
+            "WebSocketServer",
+            "WebSocketServerCfg",
+        ];
+        let mut names = guarded.to_vec();
+        names.extend(["User", "Int"]);
+        with_named_lowerer(&names, |lowerer, syms| {
+            let mut tail = syms.iter().rev().copied();
+            let int = tail.next().unwrap();
+            let user = tail.next().unwrap();
+            for (name, sym) in guarded.iter().zip(syms) {
+                let (annotated, solved) = lower_both(lowerer, &[], *sym, int, 0);
+                assert!(annotated.is_ok() && solved.is_ok(), "builtin `{name}`");
+                let (annotated, solved) = lower_both(lowerer, &[user], *sym, int, 0);
+                assert!(annotated.is_err(), "annotated `User.{name}`: {annotated:?}");
+                assert!(solved.is_err(), "solved `User.{name}`: {solved:?}");
+            }
+        });
+    }
+
     /// Every [`super::ui_msg_slots::UI_MSG_SLOTS`] row names an argument
     /// [`Lowerer::ir_type_from_ty`] reads as a message slot: a free variable
     /// there lowers to `()`, the reading the slot-only use pin renders, under
@@ -33563,11 +33156,13 @@ mod tests {
             for (row, name) in slots.iter().zip(syms) {
                 let ty = slot_probe(*name, row.arity(), row.slot(), web);
                 let lowered = lowerer.ir_type_from_ty(&ty, UNIT_SPAN);
-                let ctor_agrees = |ctor: &super::UiCtor| match row.ctor() {
+                let ctor_agrees = |ctor: &ipe_ir::UiCtor| match row.ctor() {
                     super::ui_msg_slots::UiSlotCtor::Fixed(fixed) => *ctor == fixed,
-                    super::ui_msg_slots::UiSlotCtor::ByEngineTag => *ctor == super::UiCtor::Element,
+                    super::ui_msg_slots::UiSlotCtor::ByEngineTag => {
+                        *ctor == ipe_ir::UiCtor::Element
+                    }
                     super::ui_msg_slots::UiSlotCtor::ByAttributeHome => {
-                        *ctor == super::UiCtor::UiAttribute
+                        *ctor == ipe_ir::UiCtor::UiAttribute
                     }
                 };
                 assert!(
@@ -34315,6 +33910,7 @@ mod tests {
             "List",
             "HttpMethod",
             "RedirectPolicy",
+            "Bytes",
         ];
         with_named_lowerer(&names, |lowerer, syms| {
             let [
@@ -34330,6 +33926,7 @@ mod tests {
                 list,
                 http_method,
                 redirect_policy,
+                bytes,
             ] = syms
             else {
                 return;
@@ -34343,7 +33940,7 @@ mod tests {
                 ])],
             };
             let fields = vec![
-                (*body, builtin_leaf(*string)),
+                (*body, builtin_leaf(*bytes)),
                 (*headers, header_list),
                 (*method, builtin_leaf(*http_method)),
                 (*redirects, builtin_leaf(*redirect_policy)),
@@ -35577,7 +35174,7 @@ mod tests {
             fun.clone(),
             IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Int)),
             IrType::Task(Box::new(IrType::Int)),
-            IrType::Decoder(Box::new(IrType::Int)),
+            IrType::decoder(IrType::Int),
             IrType::Maybe(Box::new(fun.clone())),
             IrType::Maybe(Box::new(IrType::Int)),
             IrType::Tuple(vec![IrType::Str, fun.clone()]),
@@ -35812,11 +35409,9 @@ mod tests {
     #[test]
     fn nonclone_effect_carrier_reuse_fails_closed() {
         use ipe_diagnostics::Feature;
-        use ipe_ir::{Expr, IrType, ModPath};
+        use ipe_ir::{Expr, IrType, ModPath, ir_type_has_effect_carrier};
 
-        use super::{
-            CloneEnv, ir_type_has_effect_carrier, reject_nonclone_value_reuse, unsupported,
-        };
+        use super::{CloneEnv, reject_nonclone_value_reuse, unsupported};
 
         let mut interner = Interner::new();
         let main = interner.intern("Main").expect("intern");
@@ -35907,17 +35502,71 @@ mod tests {
         );
     }
 
+    /// SEAL: a read of a move-only field that is not an effect carrier (a
+    /// shape-app handle) moves out of the record, so a second read of that
+    /// field, or a read of the whole record after it, fails closed with
+    /// IPE-L0135 instead of emitting a use-after-move. One read, or reads of
+    /// distinct fields, stay accepted.
+    #[test]
+    fn nonclone_app_handle_field_reread_fails_closed() {
+        use ipe_diagnostics::Feature;
+        use ipe_ir::{Expr, IrType};
+
+        use super::{CloneEnv, nonclone_read_after_move, reject_nonclone_value_reuse, unsupported};
+
+        let mut interner = Interner::new();
+        let w = interner.intern("w").expect("intern");
+        let app = interner.intern("app").expect("intern");
+        let n = interner.intern("n").expect("intern");
+        let span = Span::DUMMY;
+        let transparent = BTreeSet::new();
+        let env = CloneEnv {
+            interner: &interner,
+            transparent_ffi: &transparent,
+            payloads: &ipe_ir::EnumPayloadTable::new(),
+        };
+        let holder = IrType::Record(std::collections::BTreeMap::from([
+            (app, IrType::WebApp),
+            (n, IrType::Int),
+        ]));
+        let read = |field, field_ty| Expr::Access {
+            record: Box::new(Expr::Var(w)),
+            field,
+            field_ty,
+        };
+        let read_app = || read(app, IrType::WebApp);
+        let reject = |body: &Expr| reject_nonclone_value_reuse(env, w, &holder, body, span);
+
+        // `(w.app, w.app)`: the first read moves the handle out — rejected.
+        let reread = Expr::Tuple(vec![read_app(), read_app()]);
+        assert!(nonclone_read_after_move(env, w, &holder, &reread));
+        let err = reject(&reread).expect_err("a moved app-handle field read twice");
+        assert_eq!(err, unsupported(span, Feature::NonCloneValueReuse));
+
+        // `(w.app, w)`: the whole record is read after its field moved — rejected.
+        let whole_after = Expr::Tuple(vec![read_app(), Expr::Var(w)]);
+        assert!(reject(&whole_after).is_err());
+
+        // One read, and a read of a distinct field after it — accepted.
+        assert!(reject(&read_app()).is_ok());
+        let distinct = Expr::Tuple(vec![read_app(), read(n, IrType::Int)]);
+        assert!(!nonclone_read_after_move(env, w, &holder, &distinct));
+        assert!(reject(&distinct).is_ok());
+    }
+
     /// A user enum whose variant PAYLOAD (not a type argument) holds a `Task` or
     /// an opaque FFI handle is seen by every held-value predicate, and is
     /// `NonClone` — matching the backend's enum-`Clone` fixpoint, which gives
     /// such an enum no `Clone` impl.
     #[test]
     fn enum_payload_effect_and_ffi_handle_are_seen() -> ipe_diagnostics::DResult<()> {
-        use ipe_ir::{EnumDef, IrType, ModPath, Variant, enum_payload_table};
+        use ipe_ir::{
+            EnumDef, IrType, ModPath, Variant, enum_payload_table, ir_type_has_effect_carrier,
+        };
 
         use super::{
-            CloneClass, CloneEnv, clone_class, ir_type_has_effect_carrier,
-            ir_type_has_ffi_foreign_handle, param_is_multiuse_clonable,
+            CloneClass, CloneEnv, clone_class, ir_type_has_ffi_foreign_handle,
+            param_is_multiuse_clonable,
         };
 
         let mut interner = Interner::new();
@@ -36750,17 +36399,15 @@ mod tests {
         ));
     }
 
-    /// A string literal nested in a by-value arm pattern moves the part it matches.
+    /// A string literal nested in a by-value arm pattern borrows the part it matches.
     ///
-    /// The emitter matches a nested literal through a hidden by-value slot plus
-    /// an equality guard, so `case p of ( "go", _ ) -> .. ; _ -> ..` followed by a
-    /// whole-value use of `p` is a double move (IPE-L0135), as are the
-    /// constructor-payload and record-field forms and a read of the matched
-    /// record field. A top-level literal matches a borrowed scrutinee and moves
-    /// nothing.
+    /// The emitter matches a nested literal through a hidden borrowing slot plus
+    /// an equality guard, so `case p of ( "go", _ ) -> .. ; _ -> ..` leaves `p`
+    /// whole, as do the constructor-payload and record-field forms. A named
+    /// binder beside the literal still moves its part (IPE-L0135 on reuse).
     #[test]
     #[allow(clippy::too_many_lines)] // one refusal twin per by-value literal position
-    fn nonclone_nested_str_literal_arm_moves_part() {
+    fn nonclone_nested_str_literal_arm_borrows_part() {
         use ipe_diagnostics::Feature;
         use ipe_ir::{Arm, Expr, IrType, Match, ModPath, Pat};
 
@@ -36820,17 +36467,13 @@ mod tests {
 
         // Tuple element: `w : (String, Task Int)`, `case w of ("go", _)` then `w`.
         let pair = IrType::Tuple(vec![IrType::Str, task.clone()]);
-        let str_column = || Pat::Tuple(vec![lit(), Pat::Wildcard]);
+        let str_column = |other: Pat| Pat::Tuple(vec![lit(), other]);
         assert!(matches!(
-            match_then(str_column(), Expr::Var(w)),
-            Ok(ref e) if count_value_consumes(w, &BTreeSet::new(), e) == 2 && hazard(&pair, e)
+            match_then(str_column(Pat::Wildcard), Expr::Var(w)),
+            Ok(ref e) if count_value_consumes(w, &BTreeSet::new(), e) == 1 && !hazard(&pair, e)
         ));
-        assert!(refused(&pair, str_column(), Expr::Var(w)));
-        assert!(accepted(
-            &pair,
-            Pat::Tuple(vec![Pat::Wildcard, Pat::Wildcard]),
-            Expr::Var(w)
-        ));
+        assert!(accepted(&pair, str_column(Pat::Wildcard), Expr::Var(w)));
+        assert!(refused(&pair, str_column(Pat::Var(s)), Expr::Var(w)));
 
         // Constructor payload: `w : Wrap (Task Int)`, `case w of Say "go"` then `w`.
         let wrap_task = IrType::Enum {
@@ -36844,8 +36487,8 @@ mod tests {
             variant: say,
             args: vec![arg],
         };
-        assert!(refused(&wrap_task, say_pat(lit()), Expr::Var(w)));
-        assert!(accepted(&wrap_task, say_pat(Pat::Wildcard), Expr::Var(w)));
+        assert!(accepted(&wrap_task, say_pat(lit()), Expr::Var(w)));
+        assert!(refused(&wrap_task, say_pat(Pat::Var(s)), Expr::Var(w)));
 
         // Record field: `w : { name : String, action : Task Int }`,
         // `case w of { name = "go" }` then `w`, or then `w.name`.
@@ -36854,20 +36497,29 @@ mod tests {
             (action, task.clone()),
         ]));
         assert!(copy_record_fields(env, &msg).is_empty());
-        let name_pat = || Pat::Record(vec![(name, lit()), (action, Pat::Wildcard)]);
+        let name_pat = |act: Pat| Pat::Record(vec![(name, lit()), (action, act)]);
         let read = |field, field_ty: IrType| Expr::Access {
             record: Box::new(Expr::Var(w)),
             field,
             field_ty,
         };
-        assert!(refused(&msg, name_pat(), Expr::Var(w)));
+        assert!(accepted(&msg, name_pat(Pat::Wildcard), Expr::Var(w)));
+        assert!(accepted(
+            &msg,
+            name_pat(Pat::Wildcard),
+            read(name, IrType::Str)
+        ));
+        assert!(refused(&msg, name_pat(Pat::Var(s)), Expr::Var(w)));
+        // The literal's field stays owned; the bound `action` field moved.
+        assert!(accepted(
+            &msg,
+            name_pat(Pat::Var(s)),
+            read(name, IrType::Str)
+        ));
         assert!(matches!(
-            match_then(name_pat(), read(name, IrType::Str)),
+            match_then(name_pat(Pat::Var(s)), read(action, task)),
             Ok(ref e) if hazard(&msg, e)
         ));
-        assert!(refused(&msg, name_pat(), read(name, IrType::Str)));
-        // The untouched `action` field stays owned.
-        assert!(accepted(&msg, name_pat(), read(action, task)));
 
         // A top-level literal borrows the scrutinee (`w.as_str()`): no consume,
         // unlike a whole-value binder over the same scrutinee.
@@ -37146,7 +36798,7 @@ mod tests {
         let p = interner.intern("p").unwrap();
         let lambda = Expr::Lambda {
             params: vec![(p, IrType::Unit)],
-            ret: IrType::Decoder(Box::new(IrType::Int)),
+            ret: IrType::decoder(IrType::Int),
             body: Box::new(Expr::Unit),
         };
         assert!(
@@ -37170,19 +36822,13 @@ mod tests {
         let ga = || IrType::Generic(a);
 
         // Fires: `Decoder a` directly, and `Decoder a` nested under carriers.
+        assert!(super::ir_type_generic_in_decoder(&IrType::decoder(ga()), a));
         assert!(super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(ga())),
+            &IrType::Result(Box::new(IrType::Error), Box::new(IrType::decoder(ga())),),
             a
         ));
         assert!(super::ir_type_generic_in_decoder(
-            &IrType::Result(
-                Box::new(IrType::Error),
-                Box::new(IrType::Decoder(Box::new(ga()))),
-            ),
-            a
-        ));
-        assert!(super::ir_type_generic_in_decoder(
-            &IrType::Fun(vec![IrType::Str], Box::new(IrType::Decoder(Box::new(ga())))),
+            &IrType::Fun(vec![IrType::Str], Box::new(IrType::decoder(ga()))),
             a
         ));
 
@@ -37199,11 +36845,11 @@ mod tests {
             a
         ));
         assert!(!super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(IrType::Generic(b))),
+            &IrType::decoder(IrType::Generic(b)),
             a
         ));
         assert!(!super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(IrType::Int)),
+            &IrType::decoder(IrType::Int),
             a
         ));
     }
@@ -37295,7 +36941,7 @@ mod tests {
             single(IrType::Task),
             single(IrType::Cmd),
             single(IrType::Sub),
-            single(IrType::Decoder),
+            single(|payload| IrType::decoder(*payload)),
             single(IrType::WebRoute),
             (
                 IrType::Ui {
@@ -37473,7 +37119,7 @@ mod tests {
             &mut decoder_params,
             &std::collections::BTreeSet::new(),
             &[(x, IrType::Generic(a))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &IrType::decoder(IrType::Generic(a)),
             &Expr::Unit,
         );
         let decoder_bound = decoder_params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -37635,7 +37281,7 @@ mod tests {
 
         // `custom fallback = Config.succeed fallback` — arg-0 is the tracked value.
         let succeed_call = Expr::Call {
-            callee: Callee::Kernel(KernelFn::ConfigSucceed),
+            callee: Callee::Kernel(KernelFn::JsonDecSucceed),
             args: vec![Expr::Var(fallback)],
             pin: CallPin::None,
             on_form: OnFormKind::NotForm,
@@ -37645,7 +37291,7 @@ mod tests {
             &mut params,
             &std::collections::BTreeSet::new(),
             &[(fallback, IrType::Generic(a))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &IrType::decoder(IrType::Generic(a)),
             &succeed_call,
         );
         let bound = params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -37662,8 +37308,8 @@ mod tests {
         super::apply_kernel_type_param_bounds(
             &mut carry_params,
             &std::collections::BTreeSet::new(),
-            &[(fallback, IrType::Decoder(Box::new(IrType::Generic(a))))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &[(fallback, IrType::decoder(IrType::Generic(a)))],
+            &IrType::decoder(IrType::Generic(a)),
             &Expr::Var(fallback),
         );
         let carry_bound = carry_params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -37714,13 +37360,13 @@ mod tests {
                 (default, IrType::Generic(a)),
                 (
                     next,
-                    IrType::Decoder(Box::new(IrType::Fun(
+                    IrType::decoder(IrType::Fun(
                         vec![IrType::Generic(a)],
                         Box::new(IrType::Generic(b)),
-                    ))),
+                    )),
                 ),
             ],
-            &IrType::Decoder(Box::new(IrType::Generic(b))),
+            &IrType::decoder(IrType::Generic(b)),
             &optional_call,
         );
         let a_bound = params.first().map(|(_, bd)| *bd).unwrap_or_default();
@@ -38639,7 +38285,7 @@ mod tests {
             | ipe_ir::IrType::Fun(_, _)
             | ipe_ir::IrType::SharedFun(_, _)
             | ipe_ir::IrType::FnOnceChain(_, _)
-            | ipe_ir::IrType::Decoder(_)
+            | ipe_ir::IrType::Decoder { .. }
             | ipe_ir::IrType::Cmd(_)
             | ipe_ir::IrType::Sub(_)
             | ipe_ir::IrType::Enum { .. }
@@ -38707,6 +38353,10 @@ mod tests {
             | ipe_ir::IrType::CryptoKey
             | ipe_ir::IrType::CryptoMac
             | ipe_ir::IrType::CryptoDigest
+            | ipe_ir::IrType::CryptoAad
+            | ipe_ir::IrType::CryptoCiphertext
+            | ipe_ir::IrType::CryptoPublicKey
+            | ipe_ir::IrType::CryptoSignature
             | ipe_ir::IrType::EmailAddress
             | ipe_ir::IrType::Locale
             | ipe_ir::IrType::Principal
@@ -38736,7 +38386,7 @@ mod tests {
             ipe_ir::IrType::Fun(vec![any()], Box::new(ipe_ir::IrType::Int)),
             ipe_ir::IrType::SharedFun(vec![any()], Box::new(ipe_ir::IrType::Int)),
             ipe_ir::IrType::FnOnceChain(vec![any()], Box::new(ipe_ir::IrType::Int)),
-            ipe_ir::IrType::Decoder(Box::new(any())),
+            ipe_ir::IrType::decoder(any()),
             ipe_ir::IrType::Cmd(Box::new(any())),
             ipe_ir::IrType::Sub(Box::new(any())),
             ipe_ir::IrType::Enum {
@@ -40917,6 +40567,113 @@ mod tests {
         );
     }
 
+    /// A string literal in an owned-move list element is refused with IPE-L0116.
+    #[test]
+    fn owned_slice_string_literal_fails_closed() {
+        use ipe_diagnostics::Feature;
+        use ipe_ir::{ModPath, Pat, SliceOwnership};
+
+        use super::{owned_slice_refusal, unsupported};
+
+        let mut fx = OwnFixture::new();
+        let maybe = fx.sym("Maybe");
+        let just = fx.sym("Just");
+        let span = Span::new(17, 23);
+        let bare = [Pat::Str("a".to_owned()), Pat::Wildcard];
+        let nested = [Pat::Ctor {
+            home: ModPath(vec![maybe]),
+            ty: maybe,
+            variant: just,
+            args: vec![Pat::Str("a".to_owned())],
+        }];
+        for prefix in [bare.as_slice(), nested.as_slice()] {
+            assert_eq!(
+                owned_slice_refusal(SliceOwnership::OwnedMove, prefix, span),
+                Err(unsupported(span, Feature::NestedCtorDiscrimination))
+            );
+            // A borrowed slice binds the literal to a borrowing guard slot.
+            assert_eq!(
+                owned_slice_refusal(SliceOwnership::BorrowClone, prefix, span),
+                Ok(())
+            );
+        }
+    }
+
+    /// Only a list-length or unknown guard demands a trailing catch-all arm.
+    #[test]
+    fn guard_can_cover_classifies_string_and_length_tests() {
+        use ipe_ir::{BinOp, Expr};
+
+        use super::guard_can_cover;
+
+        let mut fx = OwnFixture::new();
+        let s = fx.sym("s");
+        let xs = fx.sym("xs");
+        let str_test = Expr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(Expr::Var(s)),
+            rhs: Box::new(Expr::Str("a".to_owned())),
+        };
+        let len_test = Expr::ListLenCheck {
+            list: Box::new(Expr::Var(xs)),
+            len: 1,
+            exact: false,
+        };
+        let both = |lhs: &Expr, rhs: &Expr| Expr::BinOp {
+            op: BinOp::And,
+            lhs: Box::new(lhs.clone()),
+            rhs: Box::new(rhs.clone()),
+        };
+        assert!(!guard_can_cover(&str_test));
+        assert!(!guard_can_cover(&both(&str_test, &str_test)));
+        assert!(guard_can_cover(&len_test));
+        assert!(guard_can_cover(&both(&str_test, &len_test)));
+        assert!(guard_can_cover(&both(&len_test, &str_test)));
+        // An equality of any other shape fails closed.
+        let int_test = Expr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(Expr::Var(s)),
+            rhs: Box::new(Expr::Int(1)),
+        };
+        assert!(guard_can_cover(&int_test));
+    }
+
+    /// An aliased cons tail rebinds its name to the whole list minus the elements before it.
+    #[test]
+    fn aliased_tail_rebinds_by_list_drop() {
+        use ipe_ir::{CallPin, Callee, Expr, KernelFn, OnFormKind};
+
+        use super::{list_drop_call, prepend_lets};
+
+        let mut fx = OwnFixture::new();
+        let rest = fx.sym("rest");
+        let tail = fx.sym("tail");
+        let drop_of = |n: i64, list| Expr::Call {
+            callee: Callee::Kernel(KernelFn::ListDrop),
+            args: vec![Expr::Int(n), Expr::Var(list)],
+            pin: CallPin::None,
+            on_form: OnFormKind::NotForm,
+        };
+        assert_eq!(list_drop_call(1, rest), drop_of(1, rest));
+        // The first binding is outermost, so a later one reads the earlier.
+        let body = prepend_lets(
+            vec![(rest, drop_of(1, rest)), (tail, drop_of(2, rest))],
+            Expr::Var(tail),
+        );
+        assert_eq!(
+            body,
+            Expr::Let {
+                name: rest,
+                value: Box::new(drop_of(1, rest)),
+                body: Box::new(Expr::Let {
+                    name: tail,
+                    value: Box::new(drop_of(2, rest)),
+                    body: Box::new(Expr::Var(tail)),
+                }),
+            }
+        );
+    }
+
     /// A binding nested list in a constructor payload over a non-`Clone` element is refused with IPE-L0116.
     #[test]
     fn nested_owned_cons_in_ctor_payload_fails_closed() {
@@ -41379,6 +41136,49 @@ mod tests {
         );
     }
 
+    /// A function def parameter's read is settled at a join, and still undecided in a kernel plan.
+    #[test]
+    fn direct_param_read_is_settled_at_a_join_only() {
+        use super::{Carried, CarrierRole, SchemeVarCarriers};
+        let param = Carried {
+            ty: Some(direct_fn()),
+            role: CarrierRole::DirectParam,
+        };
+        assert_eq!(param.join_emitted(), Some(&direct_fn()));
+        assert_eq!(
+            param.emitted(),
+            None,
+            "a parameter read converts at a def return"
+        );
+        let stored = Carried::typed(Some(shared_fn()));
+        assert_eq!(
+            CarrierRole::of_join(&[stored, param.clone()]),
+            CarrierRole::DirectParam,
+            "a join over a parameter read is decided for a kernel plan"
+        );
+        let deferred = Carried {
+            ty: Some(direct_fn()),
+            role: CarrierRole::Deferred,
+        };
+        assert_eq!(
+            CarrierRole::of_join(&[deferred, param.clone()]),
+            CarrierRole::Deferred
+        );
+        let args = [param, typed_maybe(shared_fn())];
+        let plan = KernelFn::MaybeWithDefault
+            .scheme_shape()
+            .map(|shape| SchemeVarCarriers::plan(shape, &args, &[]));
+        let expected = SchemeVarCarriers {
+            bound: vec![(0, shared_fn())],
+            converted: Vec::new(),
+        };
+        assert_eq!(
+            plan,
+            Some(Ok(expected)),
+            "a parameter read is converted in a kernel plan"
+        );
+    }
+
     /// An `Arc` function, the payload every container case below wraps.
     fn shared_fn() -> IrType {
         IrType::SharedFun(vec![IrType::Int], Box::new(IrType::Bool))
@@ -41396,7 +41196,9 @@ mod tests {
             ("Task", IrType::Task(boxed())),
             ("Cmd", IrType::Cmd(boxed())),
             ("Sub", IrType::Sub(boxed())),
-            ("Decoder", IrType::Decoder(boxed())),
+            // `IrType::decoder` carries a bare function payload as a once-callable
+            // chain, so the walk into a decoder is driven through a list.
+            ("Decoder", IrType::decoder(IrType::List(boxed()))),
             ("Maybe", IrType::Maybe(boxed())),
             ("List", IrType::List(boxed())),
             ("Set", IrType::Set(boxed())),
@@ -42147,8 +41949,11 @@ mod decoder_release_tests {
             tails: Vec::new(),
         };
         let instances = HashMap::from([(caller.id, vec![instance])]);
-        let refused =
-            reject_user_decoder_function_release(std::slice::from_ref(&caller), &instances);
+        let refused = reject_user_decoder_function_release(
+            &interner,
+            std::slice::from_ref(&caller),
+            &instances,
+        );
         assert!(
             matches!(refused, Err((id, Diagnostic::CompilerBug { .. })) if id == caller.id),
             "{refused:?}"

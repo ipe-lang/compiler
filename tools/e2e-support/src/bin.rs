@@ -74,18 +74,31 @@ pub(crate) fn fail(msg: fmt::Arguments<'_>) -> ! {
 }
 
 /// Unwrap a host capability the end-to-end tier needs, failing the calling
-/// test when it is present but unusable.
+/// test when it is unusable.
 ///
-/// A capability the host offers (a jail primitive that resolved, a toolchain,
-/// the outbound route a control run needs) that then fails to work is a
-/// defect of the host the job runs on, never a reason to pass without having
-/// run: the one sanctioned skip is the first-statement tier gate.
+/// The end-to-end tier is a claim that the host can run every heavy check: a
+/// capability it needs (a jail primitive, a toolchain, the outbound route a
+/// control run needs) that is absent or fails to work is a defect of the host
+/// the job runs on, never a reason to pass without having run. The one
+/// sanctioned skip is the first-statement tier gate.
 ///
 /// # Panics
 ///
 /// With `what` and the error when `probe` is `Err`.
 pub fn require_host<T, E: fmt::Debug>(what: &str, probe: Result<T, E>) -> T {
     probe.unwrap_or_else(|e| fail(format_args!("{what}: {e:?}")))
+}
+
+/// Unwrap a host capability the end-to-end tier needs that a probe reports
+/// only as found or not, failing the calling test when it is absent.
+///
+/// The [`require_host`] rule for a probe that returns an [`Option`].
+///
+/// # Panics
+///
+/// With `what` when `found` is `None`.
+pub fn require_present<T>(what: &str, found: Option<T>) -> T {
+    found.unwrap_or_else(|| fail(format_args!("{what}: absent on this host")))
 }
 
 /// Resolve cargo bin target `name`; the body of [`cargo_bin!`](crate::cargo_bin).

@@ -22,7 +22,7 @@ camera (mobile) or falls back to a file picker restricted to `image/*`
 
 The NARROW closed INBOUND port type — NOT the app's internal `Msg`. Every
 variant the browser can push is enumerated, so the fold in the high-level
-layer is EXHAUSTIVE and a denial or cancellation can never be silently
+layer is exhaustive and a denial or cancellation can never be silently
 dropped: it becomes a typed `Err`.
 
   * `Captured name mime dataUrl` — a photo was taken; `name` is the

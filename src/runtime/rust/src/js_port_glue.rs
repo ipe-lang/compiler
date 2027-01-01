@@ -103,13 +103,48 @@ const PORT_GLUE_JS_BRIDGE: &str = r#"  // The native bridge to a mobile shell. T
     }
     return n;
   }
+  // Whether the JSON text `text`, already accepted by `JSON.parse`, repeats a
+  // key within one object at any depth. `JSON.parse` keeps the last of two
+  // equal keys where the runtime's reader refuses the text, so a reply both
+  // halves read must carry each key once. Keys compare decoded.
+  function hasRepeatedKey(text) {
+    var stack = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charAt(i);
+      var level = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (c === "\"") {
+        var end = i + 1;
+        while (end < text.length && text.charAt(end) !== "\"") {
+          end += text.charAt(end) === "\\" ? 2 : 1;
+        }
+        if (level !== null && level.keys !== null && level.expectKey) {
+          var key = JSON.parse(text.slice(i, end + 1));
+          if (ownKey(level.keys, key)) return true;
+          level.keys[key] = true;
+          level.expectKey = false;
+        }
+        i = end;
+      } else if (c === "{") {
+        stack.push({ keys: Object.create(null), expectKey: true });
+      } else if (c === "[") {
+        stack.push({ keys: null, expectKey: false });
+      } else if (c === "}" || c === "]") {
+        stack.pop();
+      } else if (c === "," && level !== null && level.keys !== null) {
+        level.expectKey = true;
+      }
+    }
+    return false;
+  }
   // A reply resolves only the outstanding request it names: one JSON object of
   // `v`, `id` and exactly one of `ok` (an object) or `reject` (one of the closed
   // codes). Anything else is dropped, and its request settles at its deadline.
   function parseBridgeReply(text) {
     if (typeof text !== "string") return null;
+    if (utf8Bytes(text) > BRIDGE_MAX_REPLY_BYTES) return null;
     var r;
     try { r = JSON.parse(text); } catch (_e) { return null; }
+    if (hasRepeatedKey(text)) return null;
     if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
     var keys = Object.keys(r);
     for (var i = 0; i < keys.length; i++) {
@@ -2018,17 +2053,18 @@ fn frame_tags_js() -> Vec<String> {
 /// The bridge constants the glue reads, each rendered from its one Rust definition.
 fn bridge_constants_js() -> String {
     use native_bridge::{
-        BRIDGE_CHANNEL_NAME, BRIDGE_MAX_OUTSTANDING, BRIDGE_MAX_REQUEST_BYTES,
-        BRIDGE_PROTOCOL_VERSION, BRIDGE_REPLY_DEADLINE_MS, BridgeCap, BridgeOp,
-        HANDSHAKE_CAP_GLUE_NAME, HANDSHAKE_CAP_NAME, HELLO_ID, NOTIFICATION_BODY_MAX_BYTES,
-        NOTIFICATION_TAG_MAX_BYTES, NOTIFICATION_TAG_PUNCTUATION, NOTIFICATION_TITLE_MAX_BYTES,
-        PermissionState, Reject,
+        BRIDGE_CHANNEL_NAME, BRIDGE_MAX_OUTSTANDING, BRIDGE_MAX_REPLY_BYTES,
+        BRIDGE_MAX_REQUEST_BYTES, BRIDGE_PROTOCOL_VERSION, BRIDGE_REPLY_DEADLINE_MS, BridgeCap,
+        BridgeOp, HANDSHAKE_CAP_GLUE_NAME, HANDSHAKE_CAP_NAME, HELLO_ID,
+        NOTIFICATION_BODY_MAX_BYTES, NOTIFICATION_TAG_MAX_BYTES, NOTIFICATION_TAG_PUNCTUATION,
+        NOTIFICATION_TITLE_MAX_BYTES, PermissionState, Reject,
     };
     let mut lines: Vec<String> = vec![
         format!("var BRIDGE_VERSION = {BRIDGE_PROTOCOL_VERSION};"),
         format!("var BRIDGE_CHANNEL = {};", js_string(BRIDGE_CHANNEL_NAME)),
         format!("var BRIDGE_HELLO_ID = {};", js_string(HELLO_ID)),
         format!("var BRIDGE_MAX_REQUEST_BYTES = {BRIDGE_MAX_REQUEST_BYTES};"),
+        format!("var BRIDGE_MAX_REPLY_BYTES = {BRIDGE_MAX_REPLY_BYTES};"),
         format!("var BRIDGE_MAX_OUTSTANDING = {BRIDGE_MAX_OUTSTANDING};"),
         format!("var BRIDGE_REPLY_DEADLINE_MS = {BRIDGE_REPLY_DEADLINE_MS};"),
         format!("var NOTIFICATION_TITLE_MAX_BYTES = {NOTIFICATION_TITLE_MAX_BYTES};"),
@@ -2237,6 +2273,29 @@ mod tests {
         );
     }
 
+    /// The glue's reply reader refuses an oversized reply and a repeated key
+    /// before it reads one field, as the runtime's `parse_reply` does, so the
+    /// two halves never settle a request on different readings.
+    #[test]
+    fn glue_reply_reader_refuses_what_the_runtime_reader_refuses() {
+        let js = port_glue_js();
+        let start = js
+            .find("function parseBridgeReply(text) {")
+            .unwrap_or(usize::MAX);
+        let reader = js.get(start..).unwrap_or_default();
+        let size = reader
+            .find("if (utf8Bytes(text) > BRIDGE_MAX_REPLY_BYTES) return null;")
+            .unwrap_or(usize::MAX);
+        let parse = reader.find("r = JSON.parse(text);").unwrap_or(usize::MAX);
+        let repeated = reader
+            .find("if (hasRepeatedKey(text)) return null;")
+            .unwrap_or(usize::MAX);
+        let first_field = reader.find("Object.keys(r)").unwrap_or(usize::MAX);
+        assert!(start != usize::MAX, "parseBridgeReply is in the glue");
+        assert!(size < parse && parse < repeated && repeated < first_field);
+        assert_eq!(js.matches("function hasRepeatedKey(text) {").count(), 1);
+    }
+
     /// Each bridge constant is bound once, from its Rust definition, and no
     /// bridge wire value appears in the glue outside that binding.
     #[test]
@@ -2260,6 +2319,10 @@ mod tests {
             format!(
                 "  var BRIDGE_MAX_REQUEST_BYTES = {};\n",
                 native_bridge::BRIDGE_MAX_REQUEST_BYTES
+            ),
+            format!(
+                "  var BRIDGE_MAX_REPLY_BYTES = {};\n",
+                native_bridge::BRIDGE_MAX_REPLY_BYTES
             ),
             format!(
                 "  var BRIDGE_MAX_OUTSTANDING = {};\n",

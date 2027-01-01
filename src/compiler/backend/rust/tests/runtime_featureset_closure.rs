@@ -85,7 +85,7 @@ use ipe_intern::Interner;
 use ipe_ir::{
     CallPin, Callee, Expr, Func, FuncId, IrType, KernelFn, ModPath, Module, OnFormKind, Program,
     RUNTIME_ALIASED_ENUMS, RuntimeBridgedEnum, RuntimeFeatureId, SHOWN_LEAVES, ShowPolicy,
-    ShowShape, Target, UiCtor, UiPlain, ir_type_feature_requirement,
+    ShowShape, Target, UiCtor, UiPlain, ir_type_feature_requirement, ir_type_is_serde,
 };
 
 use cfg::{CfgEnv, ModuleGates, Truth};
@@ -358,12 +358,6 @@ fn referenced_runtime_modules(emitted: &str) -> BTreeSet<String> {
 
 // ── liveness: every declared feature and optional dependency is used ────────
 
-/// Optional dependencies no runtime code names, on purpose.
-///
-/// `tinyvec` is declared only to force its `std` feature on through Cargo's
-/// feature unification (a transitive dependency of `url`).
-const FEATURE_UNIFICATION_PINS: &[&str] = &["tinyvec"];
-
 /// Whether `text` balances its opening and closing brackets and braces.
 fn balanced(text: &str) -> bool {
     text.matches(['{', '[']).count() == text.matches(['}', ']']).count()
@@ -580,6 +574,7 @@ fn emitted_module_references(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
@@ -608,6 +603,7 @@ fn selected_features(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     RustBackend::new(interner)
@@ -863,6 +859,7 @@ fn prelude_reference_gap_fails_closed() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 1 << 7)],
     };
     let backend = RustBackend::new(&interner);
@@ -934,6 +931,7 @@ fn ssot_selects_a_meaningful_subset_of_the_universe() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module_for_mask(main, 1 << bit)],
         };
         for f in RustBackend::new(&interner)
@@ -980,6 +978,7 @@ fn uses_locale_selects_locale_feature() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -1048,6 +1047,7 @@ fn uses_email_selects_email_feature() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -1167,6 +1167,7 @@ fn email_parse_address_only_cargo_builds() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -1269,6 +1270,7 @@ fn webview_vendored_cargo_builds() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module],
     };
 
@@ -1491,8 +1493,6 @@ fn a_ci_feature_list_is_read_in_both_spellings() {
 }
 
 /// Every optional runtime dependency is named by runtime code.
-///
-/// The declared feature-unification pins are the only exemption.
 #[test]
 fn no_optional_runtime_dependency_is_unused() {
     let (cargo_toml, code) = runtime_manifest_and_code();
@@ -1500,10 +1500,7 @@ fn no_optional_runtime_dependency_is_unused() {
         optional_deps(&cargo_toml).contains("chrono"),
         "precondition: the optional dependency scan sees `chrono`"
     );
-    let unused: Vec<String> = unused_optional_deps(&cargo_toml, &code)
-        .into_iter()
-        .filter(|dep| !FEATURE_UNIFICATION_PINS.contains(&dep.as_str()))
-        .collect();
+    let unused = unused_optional_deps(&cargo_toml, &code);
     assert!(
         unused.is_empty(),
         "optional runtime dependencies no runtime code names: {unused:?}"
@@ -1595,9 +1592,9 @@ fn time_program_cargo_toml(
 ) -> String {
     let backend = RustBackend::new(interner).with_target(target);
     let backend = if dep {
-        backend.with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        backend.with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
     } else {
         backend
     };
@@ -1628,6 +1625,7 @@ fn time_programs_emit_no_dead_feature_or_chrono_tz() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 uses_time: true,
                 ..module_for_mask(main, mask)
@@ -1881,6 +1879,7 @@ fn links_web_runtime_is_the_widget_registration_target() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module_for_mask(main, mask)],
         };
         let emitted = RustBackend::new(&interner)
@@ -1924,40 +1923,6 @@ fn links_web_runtime_is_the_widget_registration_target() {
 
 // ── each type's feature row against its defining module's gate ──────────────
 
-/// Every disagreement between a leaf's feature row and its defining module's
-/// gate, as the exact `(leaf, reason)` pair [`row_disagreements`] reports.
-///
-/// Each entry is an open defect, pinned so a new disagreement or a closed one
-/// fails [`every_type_feature_row_matches_its_module_gate`]. An entry names the
-/// reason as well as the leaf, so a second disagreement on an already pinned
-/// leaf is new too. `Db`, `Principal`, the shape apps, `Cmd`/`Sub` and the
-/// terminal `Ui` constructors render into a gated module while their row
-/// requires nothing; `WebReq` requires `web` while its `dom` module is ungated.
-const ROW_GATE_DISAGREEMENTS: &[(&str, &str)] = &[
-    ("Cells", "the row requires nothing, yet `tui` is gated"),
-    ("CliApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "CliAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("CliLines", "the row requires nothing, yet `tui` is gated"),
-    ("Cmd", "the row requires nothing, yet `tea` is gated"),
-    ("Db", "the row requires nothing, yet `db` is gated"),
-    (
-        "Principal",
-        "the row requires nothing, yet `principal` is gated",
-    ),
-    ("Sub", "the row requires nothing, yet `tea` is gated"),
-    ("TuiApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "TuiAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("WebApp", "the row requires nothing, yet `tea` is gated"),
-    ("WebReq", "`dom` is ungated, yet the row requires `web`"),
-    ("WorkerApp", "the row requires nothing, yet `tea` is gated"),
-];
-
 /// One sample per leaf `IrType` whose node renders its own runtime type.
 fn gate_samples() -> Vec<IrType> {
     let unit = || Box::new(IrType::Unit);
@@ -1972,7 +1937,7 @@ fn gate_samples() -> Vec<IrType> {
         IrType::Task(unit()),
         IrType::Bytes,
         IrType::Json,
-        IrType::Decoder(unit()),
+        IrType::decoder(*unit()),
         IrType::Db,
         IrType::Cmd(unit()),
         IrType::Sub(unit()),
@@ -2021,6 +1986,10 @@ fn gate_samples() -> Vec<IrType> {
         IrType::CryptoKey,
         IrType::CryptoMac,
         IrType::CryptoDigest,
+        IrType::CryptoAad,
+        IrType::CryptoCiphertext,
+        IrType::CryptoPublicKey,
+        IrType::CryptoSignature,
         IrType::EmailAddress,
         IrType::Url,
         IrType::UrlRelative,
@@ -2169,10 +2138,11 @@ fn row_disagreements(
 ///
 /// The leaf's runtime type comes from the runtime's `show_rows.rs` pins, which
 /// `emit_types.rs` holds equal to the backend's render; its module's gate is
-/// read from the runtime's `src/mod.rs`. A type parked in a gated sibling
-/// module would otherwise drag that module's dependencies into every program
-/// that merely names it. Moving `HttpMethod`'s row back to `http_client` must
-/// disagree.
+/// read from the runtime's `src/mod.rs`. A row requiring nothing for a type in
+/// a gated module lets a program that merely names it pass `ipe` and fail
+/// `cargo build`; a row requiring a feature for a type in an ungated module
+/// drags that feature's dependencies into every program that names it. Each
+/// row that once disagreed must disagree again when moved back.
 #[test]
 #[allow(clippy::expect_used)] // test scaffolding: the runtime crate's sources always read
 fn every_type_feature_row_matches_its_module_gate() {
@@ -2202,57 +2172,155 @@ fn every_type_feature_row_matches_its_module_gate() {
     }
 
     let found = row_disagreements(&rows, &pins, &gates, &table);
-    let disagreeing: BTreeSet<(&str, &str)> = found
-        .iter()
-        .map(|(leaf, reason)| (*leaf, reason.as_str()))
-        .collect();
-    let pinned: BTreeSet<(&str, &str)> = ROW_GATE_DISAGREEMENTS.iter().copied().collect();
-    assert_eq!(
-        disagreeing, pinned,
+    assert!(
+        found.is_empty(),
         "feature rows disagree with their module gates: {found:#?}"
     );
 
-    let mutated: Vec<(&'static str, Option<RuntimeFeatureId>)> = rows
+    let refusals: &[(&str, Option<RuntimeFeatureId>)] = &[
+        ("HttpMethod", Some(RuntimeFeatureId::HttpClient)),
+        ("WebReq", Some(RuntimeFeatureId::Web)),
+        ("Principal", Some(RuntimeFeatureId::Server)),
+        ("Db", None),
+        ("Cmd", None),
+        ("Sub", None),
+        ("WebApp", None),
+        ("TuiApp", None),
+        ("CliApp", None),
+        ("WorkerApp", None),
+        ("Cells", None),
+        ("TuiAttribute", None),
+        ("CliLines", None),
+        ("CliAttribute", None),
+        ("Db", Some(RuntimeFeatureId::Csv)),
+    ];
+    for &(leaf, row) in refusals {
+        assert!(
+            row_disagreements(&with_row(&rows, leaf, row), &pins, &gates, &table)
+                .iter()
+                .any(|(name, _)| *name == leaf),
+            "a `{leaf}` row of {row:?} must disagree with its module gate"
+        );
+    }
+}
+
+/// Every `serde "Leaf": Type;` row of the runtime's `show_rows.rs`.
+fn parse_serde_rows(text: &str) -> Vec<(&str, &str)> {
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("serde")?.trim_start();
+            let (leaf, rest) = rest.strip_prefix('"')?.split_once('"')?;
+            let ty = rest.trim().strip_prefix(':')?.trim().strip_suffix(';')?;
+            Some((leaf, ty.trim()))
+        })
+        .collect()
+}
+
+/// Each leaf the backend admits into a serde Model, by its show-leaf name.
+fn serde_admitted_leaves() -> BTreeSet<&'static str> {
+    gate_samples()
         .iter()
-        .map(|&(leaf, row)| {
-            let row = if leaf == "HttpMethod" {
-                Some(RuntimeFeatureId::HttpClient)
+        .filter(|ty| ir_type_is_serde(ty, &|_, _| false))
+        .filter_map(|ty| match ty.show_shape() {
+            ShowShape::Leaf(leaf) => Some(leaf.name()),
+            ShowShape::Carrier(_)
+            | ShowShape::Param
+            | ShowShape::Named { .. }
+            | ShowShape::TooWide => None,
+        })
+        .collect()
+}
+
+/// Every disagreement between the admitted serde leaves, the runtime's serde
+/// rows, and its show pins: an admitted leaf without a row, a row for a leaf
+/// the backend refuses, or a row whose type is no pin of its leaf.
+fn serde_row_mismatches(
+    admitted: &BTreeSet<&str>,
+    rows: &[(&str, &str)],
+    pins: &[(&str, &str)],
+) -> Vec<String> {
+    let rowed: BTreeSet<&str> = rows.iter().map(|(leaf, _)| *leaf).collect();
+    let mut found: Vec<String> = admitted
+        .difference(&rowed)
+        .map(|leaf| format!("{leaf} is serde-admitted but has no serde row"))
+        .chain(
+            rowed
+                .difference(admitted)
+                .map(|leaf| format!("{leaf} has a serde row but is not serde-admitted")),
+        )
+        .collect();
+    for (leaf, ty) in rows {
+        if !pins.iter().any(|(pin, pinned)| pin == leaf && pinned == ty) {
+            found.push(format!("serde row {leaf}: {ty} is no show pin of {leaf}"));
+        }
+    }
+    found
+}
+
+/// Every leaf `ir_type_is_serde` admits has a runtime serde row, and every row
+/// an admitted leaf.
+///
+/// Each row in the runtime's `show_rows.rs` is a compile-time `Serialize +
+/// DeserializeOwned` check on the type that renders the leaf (its type must be
+/// one of the leaf's show pins, which `emit_types.rs` holds equal to the
+/// backend's render). A leaf admitted into a Model without a serialising
+/// runtime type would pass `ipe` and fail `cargo build` on the Model's derive.
+/// Admitting `Path`, dropping `Decimal`'s row, or retyping `Order`'s row must
+/// each disagree.
+#[test]
+#[allow(clippy::expect_used)] // test scaffolding: the runtime crate's sources always read
+fn every_serde_admitted_leaf_has_a_serialising_row() {
+    let crate_root = e2e_support::require_runtime_crate();
+    let pins_src = std::fs::read_to_string(crate_root.join("tests").join("show_rows.rs"))
+        .expect("read runtime tests/show_rows.rs");
+    let pins = parse_show_pins(&pins_src);
+    let rows = parse_serde_rows(&pins_src);
+    let admitted = serde_admitted_leaves();
+    assert!(
+        admitted.contains("Error") && rows.iter().any(|(leaf, _)| *leaf == "Error"),
+        "the serde admission and row sets must both be read: {admitted:?} / {rows:?}"
+    );
+
+    let found = serde_row_mismatches(&admitted, &rows, &pins);
+    assert!(
+        found.is_empty(),
+        "serde admission disagrees with the runtime serde rows: {found:#?}"
+    );
+
+    let mut with_path = admitted.clone();
+    with_path.insert("Path");
+    assert!(
+        serde_row_mismatches(&with_path, &rows, &pins)
+            .iter()
+            .any(|m| m.starts_with("Path ")),
+        "admitting `Path` without a serde row must disagree"
+    );
+    let without_decimal: Vec<(&str, &str)> = rows
+        .iter()
+        .copied()
+        .filter(|(leaf, _)| *leaf != "Decimal")
+        .collect();
+    assert!(
+        serde_row_mismatches(&admitted, &without_decimal, &pins)
+            .iter()
+            .any(|m| m.starts_with("Decimal ")),
+        "an admitted `Decimal` without a serde row must disagree"
+    );
+    let retyped: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|&(leaf, ty)| {
+            if leaf == "Order" {
+                (leaf, "ipe_runtime_rust::basics::Never")
             } else {
-                row
-            };
-            (leaf, row)
+                (leaf, ty)
+            }
         })
         .collect();
     assert!(
-        row_disagreements(&mutated, &pins, &gates, &table)
+        serde_row_mismatches(&admitted, &retyped, &pins)
             .iter()
-            .any(|(leaf, _)| *leaf == "HttpMethod"),
-        "an `HttpMethod` row requiring `http_client` must disagree with its ungated module"
-    );
-
-    // A second disagreement on an already pinned leaf is new: `Db` keeps
-    // disagreeing, for another reason, so only the exact pair catches it.
-    let reasons_moved = row_disagreements(
-        &with_row(&rows, "Db", Some(RuntimeFeatureId::Csv)),
-        &pins,
-        &gates,
-        &table,
-    );
-    let leaves = |found: &[(&'static str, String)]| -> BTreeSet<&'static str> {
-        found.iter().map(|(leaf, _)| *leaf).collect()
-    };
-    assert_eq!(
-        leaves(&reasons_moved),
-        leaves(&found),
-        "the `Db` mutation must keep the same leaves disagreeing"
-    );
-    let moved: BTreeSet<(&str, &str)> = reasons_moved
-        .iter()
-        .map(|(leaf, reason)| (*leaf, reason.as_str()))
-        .collect();
-    assert_ne!(
-        moved, pinned,
-        "a new reason on a pinned leaf must not hide behind the leaf's pin"
+            .any(|m| m.starts_with("serde row Order")),
+        "a serde row whose type is no show pin of its leaf must disagree"
     );
 }
 
@@ -2265,6 +2333,78 @@ fn with_row(
     rows.iter()
         .map(|&(name, old)| (name, if name == leaf { row } else { old }))
         .collect()
+}
+
+/// A program that only NAMES a gated type — a helper parameter, no kernel call
+/// and no `uses_*` flag — selects the feature that compiles the type's module.
+///
+/// The backend folds every type node through [`ir_type_feature_requirement`];
+/// a row that requires nothing for a type in a gated module would leave the
+/// feature off and the emitted crate failing `cargo build` after `ipe` exit 0.
+#[test]
+#[allow(clippy::expect_used)] // test scaffolding: a body-free program always builds its ctx
+fn a_type_only_mention_selects_its_module_feature() {
+    let mut interner = Interner::new();
+    let main = entry::intern_main(&mut interner);
+    let helper = interner.intern("helper").expect("intern helper");
+    let x = interner.intern("x").expect("intern x");
+    let unit = || Box::new(IrType::Unit);
+    let cells = IrType::Ui {
+        ctor: UiCtor::Cells,
+        msg: unit(),
+    };
+    let cases = [
+        (IrType::Cmd(unit()), "async"),
+        (IrType::Sub(unit()), "async"),
+        (IrType::WorkerApp, "async"),
+        (IrType::Db, "db-sqlite"),
+        (cells, "tui"),
+    ];
+    let bare = selected_type_only(&interner, main, helper, x, IrType::Unit);
+    for (_, feature) in &cases {
+        assert!(
+            !bare.contains(feature),
+            "a program naming no gated type must not select `{feature}`: {bare:?}"
+        );
+    }
+    for (ty, feature) in cases {
+        let features = selected_type_only(&interner, main, helper, x, ty.clone());
+        assert!(
+            features.contains(&feature),
+            "a program only naming {ty:?} must select `{feature}`: {features:?}"
+        );
+    }
+}
+
+/// The features a program selects whose one helper takes a `ty` parameter.
+#[allow(clippy::expect_used)] // test scaffolding: a body-free program always builds its ctx
+fn selected_type_only(
+    interner: &Interner,
+    main: ipe_intern::Symbol,
+    helper: ipe_intern::Symbol,
+    x: ipe_intern::Symbol,
+    ty: IrType,
+) -> Vec<&'static str> {
+    let mut module = module_for_mask(main, 0);
+    module.funcs.push(Func {
+        id: FuncId::from_raw(0),
+        name: helper,
+        home: ModPath(vec![main]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(x, ty)],
+        ret: IrType::Unit,
+        body: Expr::Unit,
+    });
+    let prog = Program {
+        imports_unsafe_submodule: false,
+        imported_web_capabilities: BTreeSet::new(),
+        effect_demands: Vec::new(),
+        modules: vec![module],
+    };
+    RustBackend::new(interner)
+        .runtime_feature_names(&prog)
+        .expect("runtime_feature_names")
 }
 
 #[path = "support/entry.rs"]

@@ -198,6 +198,7 @@ fn main() -> ExitCode {
             Ok(specs) => specs,
             Err(e) => {
                 let err = PkgInfo {
+                    schema: ipe_diagnostics::FFI_INSPECTION_SCHEMA,
                     pkg: p.clone(),
                     name: "error".into(),
                     version: String::new(),
@@ -327,6 +328,7 @@ fn main() -> ExitCode {
         Ok(s) => println!("{s}"),
         Err(e) => {
             let err = PkgInfo {
+                schema: ipe_diagnostics::FFI_INSPECTION_SCHEMA,
                 pkg: crate_args.join(" "),
                 name: "error".into(),
                 version: String::new(),
@@ -2351,9 +2353,14 @@ fn parse_rustdoc(doc: &serde_json::Value, crate_name: &str, version: &str) -> Pk
             if let Some(full) =
                 REACHABLE_FN_PATHS.with(|c| c.borrow().get(item_id.as_str()).cloned())
                 && let Some((_crate_seg, rest)) = full.split_once("::")
-                && rest.contains("::")
             {
-                f.call_path = rest.to_string();
+                if rest.contains("::") {
+                    f.call_path = rest.to_string();
+                } else {
+                    // A top-level re-export under an alias: the alias is the
+                    // only name `::<crate>::<name>` resolves.
+                    f.name = rest.to_string();
+                }
             }
             functions.push(f);
         }
@@ -3194,6 +3201,7 @@ fn parse_rustdoc(doc: &serde_json::Value, crate_name: &str, version: &str) -> Pk
     let foreign_type_ids = collect_foreign_type_ids(doc, &functions);
     let types = collect_foreign_type_decls(index, &aliases);
     PkgInfo {
+        schema: ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         pkg: crate_name.to_string(),
         name: crate_name.to_string(),
         version: version.to_string(),
@@ -5550,8 +5558,13 @@ fn parse_fn_item(
 
     let (recv_ipe, recv_rust) = recv.unwrap_or(("", ""));
 
+    let substituted = !subst_map.is_empty()
+        || inputs.iter().any(contains_impl_trait)
+        || contains_impl_trait(output);
+
     Some(Function {
         name: name.to_string(),
+        substituted,
         params,
         results,
         variadic: false,
@@ -7243,13 +7256,36 @@ fn resolved_path_is_bindable(id: &serde_json::Value, raw_name: &str) -> bool {
     xc_public_path_for_last_segment(last).is_some()
 }
 
-/// Register `path` for `id` if it is shorter than any currently stored path.
+/// Register `path` for `id` if it is shorter than any currently stored path
+/// (equal lengths order lexicographically, so the choice never depends on map
+/// iteration order).
 /// Called from both `collect_reachable_paths` (seed loop) and
 /// `walk_module_with_path` (recursive helper) — must be a free function so the
 /// recursive call compiles (closures cannot be passed by recursion).
 fn insert_shorter_path(out: &mut HashMap<String, String>, id: String, path: String) {
-    if out.get(&id).is_none_or(|e| path.len() < e.len()) {
+    if out
+        .get(&id)
+        .is_none_or(|e| (path.len(), &path) < (e.len(), e))
+    {
         out.insert(id, path);
+    }
+}
+
+/// [`insert_shorter_path`] for a free function declared as `own`: its own
+/// crate-top-level path wins over any alias, so the declared name stays the
+/// binding name whenever it resolves.
+fn insert_fn_path(out: &mut HashMap<String, String>, id: String, path: String, own: &str) {
+    let is_own_top_level = |p: &str| p.split_once("::").is_some_and(|(_, rest)| rest == own);
+    if out
+        .get(&id)
+        .is_some_and(|existing| is_own_top_level(existing))
+    {
+        return;
+    }
+    if is_own_top_level(&path) {
+        out.insert(id, path);
+    } else {
+        insert_shorter_path(out, id, path);
     }
 }
 
@@ -7308,7 +7344,7 @@ fn walk_module_with_path(
             && is_public(it)
             && let Some(n) = it["name"].as_str()
         {
-            insert_shorter_path(fn_out, cid.clone(), format!("{mp}::{n}"));
+            insert_fn_path(fn_out, cid.clone(), format!("{mp}::{n}"), n);
         }
         if let Some(u) = it["inner"].get("use") {
             let tid = u.get("id").map(item_id_to_str);
@@ -7333,7 +7369,11 @@ fn walk_module_with_path(
                     // [#109] named re-export of a public fn (`pub use foo::bar`) — register
                     // the public ALIAS path; is_public gate is fail-closed (a pub use of a
                     // pub(crate) fn must NOT publish a path → E0603).
-                    insert_shorter_path(fn_out, tids.clone(), format!("{mp}::{n}"));
+                    let own = index
+                        .get(tids)
+                        .and_then(|t| t["name"].as_str())
+                        .unwrap_or(n);
+                    insert_fn_path(fn_out, tids.clone(), format!("{mp}::{n}"), own);
                 }
             }
         }
@@ -8391,6 +8431,7 @@ fn item_id_to_str(id: &serde_json::Value) -> String {
 
 fn pkg_error(name: &str, msg: &str) -> PkgInfo {
     PkgInfo {
+        schema: ipe_diagnostics::FFI_INSPECTION_SCHEMA,
         pkg: name.into(),
         name: name.into(),
         version: String::new(),
@@ -13138,6 +13179,18 @@ fn contains_iterator_impl_trait(val: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether `val` contains an `impl Trait` node anywhere.
+fn contains_impl_trait(val: &serde_json::Value) -> bool {
+    if val.get("impl_trait").is_some() {
+        return true;
+    }
+    match val {
+        serde_json::Value::Object(obj) => obj.values().any(contains_impl_trait),
+        serde_json::Value::Array(arr) => arr.iter().any(contains_impl_trait),
+        _ => false,
+    }
+}
+
 fn impl_traits_resolvable(val: &serde_json::Value, pos: BoundPos) -> bool {
     if let Some(bounds) = val.get("impl_trait").and_then(|b| b.as_array())
         && resolve_param_bounds(bounds, pos).is_none()
@@ -13420,6 +13473,97 @@ fn dyn_trait_object_present(val: &serde_json::Value, include_fn: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `generic` or `impl Trait` parameter records a type the inspector chose,
+    /// so the function is marked; a plain signature is not.
+    #[test]
+    fn a_substituted_signature_is_marked() {
+        let asref_u8 = || {
+            trait_bound(
+                "AsRef",
+                vec![serde_json::json!({ "slice": { "primitive": "u8" } })],
+            )
+        };
+        let fn_data = |params: serde_json::Value, inputs: serde_json::Value| {
+            serde_json::json!({
+                "header": { "is_async": false, "is_unsafe": false },
+                "generics": { "params": params, "where_predicates": [] },
+                "sig": { "inputs": inputs, "output": null }
+            })
+        };
+        for (fd, substituted) in [
+            (
+                fn_data(
+                    serde_json::json!([]),
+                    serde_json::json!([["data", { "impl_trait": [asref_u8()] }]]),
+                ),
+                true,
+            ),
+            (
+                fn_data(
+                    serde_json::json!([type_param("T", vec![asref_u8()])]),
+                    serde_json::json!([["data", { "generic": "T" }]]),
+                ),
+                true,
+            ),
+            (
+                fn_data(
+                    serde_json::json!([]),
+                    serde_json::json!([["s", borrowed(prim("str"))]]),
+                ),
+                false,
+            ),
+        ] {
+            let parsed = parse_fn_item("write_all", &fd, &HashMap::new(), None);
+            assert_eq!(parsed.map(|f| f.substituted), Some(substituted), "{fd}");
+        }
+    }
+
+    /// A function reachable at the crate top level only under an alias records
+    /// the alias; one reachable under its own name keeps it over a shorter alias.
+    #[test]
+    fn a_top_level_binding_name_is_one_the_crate_resolves() {
+        let doc = |root_items: serde_json::Value| {
+            serde_json::json!({
+                "root": 1,
+                "index": {
+                    "1": {
+                        "name": "tm", "crate_id": 0, "visibility": "public",
+                        "inner": { "module": { "items": root_items, "is_crate": true } }
+                    },
+                    "20": {
+                        "name": "original", "crate_id": 0, "visibility": "public",
+                        "inner": { "function": {
+                            "header": { "is_async": false, "is_unsafe": false },
+                            "generics": { "params": [], "where_predicates": [] },
+                            "sig": {
+                                "inputs": [["n", { "primitive": "i64" }]],
+                                "output": { "primitive": "i64" }
+                            }
+                        } }
+                    },
+                    "30": {
+                        "name": null, "crate_id": 0, "visibility": "public",
+                        "inner": { "use": { "name": "a", "id": 20, "is_glob": false } }
+                    }
+                },
+                "paths": { "1": { "path": ["tm"], "kind": "module" } }
+            })
+        };
+        for (root_items, expected) in [
+            (serde_json::json!([30]), "a"),
+            (serde_json::json!([20, 30]), "original"),
+            (serde_json::json!([30, 20]), "original"),
+        ] {
+            let pkg = parse_rustdoc(&doc(root_items.clone()), "tm", "0.1.0");
+            let names: Vec<(&str, &str)> = pkg
+                .functions
+                .iter()
+                .map(|f| (f.name.as_str(), f.call_path.as_str()))
+                .collect();
+            assert_eq!(names, [(expected, "")], "{root_items}");
+        }
+    }
 
     /// A rustdoc JSON document one past the newest supported format version,
     /// one before the oldest, or with none at all is refused before the walk.

@@ -195,17 +195,36 @@ fn interpolating_an_any_parameter_used_at_a_record_is_refused() {
     assert_refused("any_record", &src);
 }
 
-/// An interpolating generic called from another generic leaves the obligation
-/// on a variable no concrete type pins: refused (fail-closed), even though the
-/// outer caller passes an `Int`.
+/// An interpolating generic called from another annotated generic carries the
+/// obligation onto the caller's own variable: the outer call is refused at a
+/// record, and accepted at a scalar with the bound emitted on both functions.
 #[test]
-fn interpolation_obligation_escaping_into_an_enclosing_generic_is_refused() {
-    let src = format!(
-        "{HEAD}\ninner : a -> String\ninner x =\n    \"\"\"<{{{{x}}}}>\"\"\"\n\n\
-         outer : b -> String\nouter y =\n    inner y\n\n\
-         main =\n    Io.println (outer 1)\n"
+#[allow(clippy::expect_used)] // test fixture: an unwritable temp dir IS the failure
+fn interpolation_obligation_reaches_an_enclosing_generics_callers() {
+    let generics = "inner : a -> String\ninner x =\n    \"\"\"<{{x}}>\"\"\"\n\n\
+                    outer : b -> String\nouter y =\n    inner y\n\n";
+    assert_refused(
+        "escaping_generic_record",
+        &format!("{HEAD}\n{generics}main =\n    Io.println (outer {{ x = 1 }})\n"),
     );
-    assert_refused("escaping_generic", &src);
+
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("interp_scalars_escaping_out");
+    e2e_support::scratch::fresh(&out);
+    let src = format!("{HEAD}\n{generics}main =\n    Io.println (outer 1)\n");
+    let fixture = ipe::RootFixture::main(&src).expect("the fixture must be writable");
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime);
+    assert!(
+        built.is_ok(),
+        "a scalar through both generics builds: {built:?}"
+    );
+    if e2e_support::e2e_tier() != e2e_support::Tier::Unit {
+        let ran = e2e_support::build_and_run_rust("interp_escaping_generic", &out);
+        assert!(
+            matches!(&ran, Ok(run) if run.stdout == "<1>\n"),
+            "the emitted crate builds and prints the value: {ran:?}"
+        );
+    }
 }
 
 /// A generic `Log.*With` attribute element carries the obligation to the

@@ -37,7 +37,7 @@ use crate::text;
 // ---------------------------------------------------------------------------
 
 /// The SQL driver of a build that declares none: a manifest without
-/// `build.database`, and every build without a manifest.
+/// `build.database`.
 ///
 /// It is the documented default of `AGENTS.md`'s `package.ipe` schema table.
 pub const UNDECLARED_DB_DRIVER: ipe_backend_rust::DbDriver = ipe_backend_rust::DbDriver::Sqlite;
@@ -94,20 +94,10 @@ pub struct ProjectManifest {
     /// presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly
     /// built project never re-prompts and CI needs no flag. Empty when absent.
     pub capabilities_accept: BTreeSet<Capability>,
-    /// The `[capabilities] acceptsControl = […]` set: the elevated control models
-    /// (see [`crate::delivery::ControlModel`]) the consumer has reviewed and
-    /// accepted. The managed models (`tea`/`server`) run under the runtime's loop
-    /// and need no accept; only the self-driving `direct` model must appear here,
-    /// or the control-model consent gate refuses the build fail-closed. Empty when
-    /// the section is absent — the strict default that admits only managed models.
-    pub control_models_accept: BTreeSet<crate::delivery::ControlModel>,
     /// The `programs` list: named build targets, each with its entry module file
-    /// and an optional declared shape. Empty when the manifest declares no
-    /// `programs` field — the entry then defaults to `Main` and the shape
-    /// is entirely compiler-inferred (`resolved_entry` returns `["Main"]`).
-    ///
-    /// A declared shape is VALIDATED against the compiler's inferred shape, never
-    /// used to override it (see `misc/docs/package-programs-design.md`).
+    /// Empty when the manifest declares no `programs` field — the entry then
+    /// defaults to `Main` (`resolved_entry` returns `["Main"]`). Each
+    /// program's shape is the type of its entry's `main`.
     pub programs: Vec<Program>,
     /// The `exposedModules` list: a library package's public surface — the
     /// modules a downstream consumer may import. Empty for an application
@@ -706,17 +696,39 @@ impl ProjectManifest {
         &self.dependencies
     }
 
-    /// The dependencies a compiling command builds against.
+    /// The dependencies a reader that holds no source snapshot builds against: none.
     ///
-    /// No dependency kind is compiled yet, so a manifest that declares any is
-    /// refused here, before a source is read, rather than built as if the
-    /// dependency were absent.
+    /// Only [`crate::source_snapshot::SourceSnapshot::read`] compiles a
+    /// dependency (a `depPath` library, read through held handles); every
+    /// other compiling reader (the audit, a captured package, a manifest-path
+    /// read) refuses a manifest that declares any, before a source is read,
+    /// rather than building as if the dependency were absent.
     ///
     /// # Errors
     /// [`CliError::DependencyNotCompiled`] naming the first declared dependency.
     pub fn compiled_dependencies(&self) -> Result<CompiledDeps, CliError> {
         match self.dependencies.iter().next() {
-            None => Ok(CompiledDeps { _sealed: () }),
+            None => Ok(CompiledDeps::none()),
+            Some((name, dep)) => Err(CliError::DependencyNotCompiled {
+                name: name.clone(),
+                kind: dep.kind(),
+            }),
+        }
+    }
+
+    /// Refuse a dependency a published package cannot carry: only an index
+    /// dependency is the same tree for every reader of the package.
+    ///
+    /// # Errors
+    /// [`CliError::DependencyNotCompiled`] naming the first `depPath` or
+    /// `depGit` dependency.
+    pub fn refuse_unpublishable_dependencies(&self) -> Result<(), CliError> {
+        let unpublishable = self
+            .dependencies
+            .iter()
+            .find(|(_, dep)| !matches!(dep, IpeDep::Index(_)));
+        match unpublishable {
+            None => Ok(()),
             Some((name, dep)) => Err(CliError::DependencyNotCompiled {
                 name: name.clone(),
                 kind: dep.kind(),
@@ -803,14 +815,11 @@ impl ProjectManifest {
     }
 }
 
-/// One `programs` entry: a named build target with its entry module file and an
-/// optional declared shape.
+/// One `programs` entry: a named build target with its entry module file.
 ///
-/// Modelled so an invalid combination is unrepresentable at the type level: the
-/// `shape` is a closed [`EntryShape`] enum (never a free string), and the entry
-/// is always present (defaulting to `Main.ipe` at read time when the record
-/// omits it), so a program can never name a shape outside the vocabulary nor lack
-/// an entry.
+/// It holds no shape: a program's shape is the type of its entry's `main`. The
+/// entry is always present (defaulting to `Main.ipe` at read time when the
+/// record omits it), so a program can never lack one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     /// The program's target name (the program record's `name` field).
@@ -818,45 +827,6 @@ pub struct Program {
     /// The entry module's source file, relative to the source root
     /// (the program record's `entry` field; defaults to `Main.ipe`).
     pub entry: String,
-    /// The declared shape, when the author asserts one (the program record's
-    /// `shape` field). `None` means "trust the compiler's inference". A declared
-    /// shape is validated against inference, never used to override it.
-    pub shape: Option<EntryShape>,
-}
-
-/// The closed set of program shapes an author may declare in a `package.ipe`
-/// program record's `shape` field.
-///
-/// The four-shape model: a `Web` server, a `WebView` desktop app, a `Terminal`
-/// app, or a plain `Program`.
-///
-/// Declared syntactically as a closed-union constructor (`Web` / `WebView` /
-/// `Terminal` / `Program`), so a typo is not a writable manifest at all rather
-/// than a runtime rejection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryShape {
-    /// A `Web` server app (`Web.tea` / `Web.appWith`).
-    Web,
-    /// A `WebView` desktop app.
-    WebView,
-    /// A `Terminal` app (`Tui.tea` / `Console.app`).
-    Terminal,
-    /// A plain `Program` (a non-shape `main`).
-    Program,
-}
-
-impl EntryShape {
-    /// The stable lowercase wire spelling of this shape (used to compare a
-    /// declared shape against the compiler's inferred shape).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Web => "web",
-            Self::WebView => "webView",
-            Self::Terminal => "terminal",
-            Self::Program => "program",
-        }
-    }
 }
 
 /// Why a raw entry-file string is not an entry module path.
@@ -1140,34 +1110,23 @@ pub enum PublicEnvRefusal {
 impl PublicEnvRefusal {
     /// The author-facing reason: the offending entry, the rule, and the fix.
     #[must_use]
-    pub fn reason(&self) -> String {
+    pub fn reason(&self) -> text::Message {
         match self {
-            Self::IllFormed(name) => format!(
-                "`publicEnv` lists {name:?}, which is not an environment variable name \
-                 — a name is ASCII letters, digits and `_`, and does not start with a digit"
+            Self::IllFormed(name) => {
+                text::msg::manifest_public_env_ill_formed(&format!("{name:?}"))
+            }
+            Self::Secret(name) => text::msg::manifest_public_env_secret(&format!("{name:?}")),
+            Self::TempRoot(name) => text::msg::manifest_public_env_temp_root(
+                &format!("{name:?}"),
+                &ipe_env::TEMP_ROOT_NAMES.join(" / "),
             ),
-            Self::Secret(name) => format!(
-                "`publicEnv` lists {name:?}, which matches the secret-name denylist \
-                 (a SECRET / TOKEN / KEY / PASSWORD / PASSWD / CREDENTIAL / AUTH / APIKEY \
-                 word, DATABASE_URL, or the internal IPE_* namespace) — a secret \
-                 environment variable can never be allowlisted into the public wasm bundle"
+            Self::Home(name) => text::msg::manifest_public_env_home(
+                &format!("{name:?}"),
+                &ipe_env::HOME_NAMES.join(" / "),
             ),
-            Self::TempRoot(name) => format!(
-                "`publicEnv` lists {name:?}, which names the process temp root ({}, any case) \
-                 — it steers where the runtime creates scratch directories, so it can never \
-                 be allowlisted into the public wasm bundle; remove it from `publicEnv`",
-                ipe_env::TEMP_ROOT_NAMES.join(" / ")
-            ),
-            Self::Home(name) => format!(
-                "`publicEnv` lists {name:?}, which names the user's home directory ({}, any \
-                 case) — it steers where caches live and would publish a build-machine path, \
-                 so it can never be allowlisted into the public wasm bundle; remove it from \
-                 `publicEnv`",
-                ipe_env::HOME_NAMES.join(" / ")
-            ),
-            Self::Duplicate { name, first } => format!(
-                "`publicEnv` lists {name:?}, which repeats {first:?} (names are compared \
-                 ignoring ASCII case) — list each variable once"
+            Self::Duplicate { name, first } => text::msg::manifest_public_env_duplicate(
+                &format!("{name:?}"),
+                &format!("{first:?}"),
             ),
         }
     }
@@ -1239,14 +1198,13 @@ pub struct DiscoveredModule {
 }
 
 impl DiscoveredModule {
-    /// A user-authored module; its [`EntryRole`] derives from `module_path`.
+    /// A user-authored module.
     #[must_use]
-    pub fn user(path: PathBuf, module_path: Vec<String>) -> Self {
-        let role = EntryRole::of_module_path(&module_path);
+    pub const fn user(path: PathBuf, module_path: Vec<String>) -> Self {
         Self {
             path,
             module_path,
-            provenance: ModuleProvenance::User(role),
+            provenance: ModuleProvenance::User,
         }
     }
 
@@ -1260,6 +1218,19 @@ impl DiscoveredModule {
             path,
             module_path,
             provenance: ModuleProvenance::EmbeddedStdlib,
+        }
+    }
+
+    /// A module of a declared `depPath` library, read under that library's `src/`.
+    ///
+    /// Crate-private: only a source set built from a held snapshot, whose
+    /// dependency modules each carry their library's scope, mints one.
+    #[must_use]
+    pub(crate) const fn dependency(path: PathBuf, module_path: Vec<String>) -> Self {
+        Self {
+            path,
+            module_path,
+            provenance: ModuleProvenance::Dependency,
         }
     }
 
@@ -1290,14 +1261,13 @@ impl DiscoveredModule {
 
 /// The provenance of a [`DiscoveredModule`] in the source graph.
 ///
-/// Only a user module carries an [`EntryRole`]: an injected stdlib module is
-/// never a package's `Main`, so that combination has no representation. The
-/// canonicaliser's trust tag (`ipe_db::ModuleOrigin`) for a stdlib module is
-/// derived from this record by [`embedded_stdlib_modules`].
+/// Which user module is the program entry is the manifest's fact, not the
+/// module's. The canonicaliser's trust tag (`ipe_db::ModuleOrigin`) for a
+/// stdlib module is derived from this record by [`embedded_stdlib_modules`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ModuleProvenance {
     /// A module the package author wrote, discovered under the source root.
-    User(EntryRole),
+    User,
     /// A compiled-source stdlib module taken from `ipe`'s embed table.
     ///
     /// Only [`inject_compiled_std_closure`] (and API extraction of a stdlib
@@ -1305,30 +1275,9 @@ pub enum ModuleProvenance {
     /// actually inserted, so a user file squatting on a stdlib path stays
     /// [`ModuleProvenance::User`].
     EmbeddedStdlib,
-}
-
-/// The role a user module plays when lowered as its own entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EntryRole {
-    /// The root module `Main` — the program entry, whose `main` the emitted
-    /// `fn main` runs. A nested `App.Main` is an ordinary module.
-    Main,
-    /// Any other user module.
-    Library,
-}
-
-impl EntryRole {
-    /// The role implied by a module path.
-    #[must_use]
-    pub fn of_module_path(module_path: &[String]) -> Self {
-        if let [only] = module_path
-            && only == "Main"
-        {
-            Self::Main
-        } else {
-            Self::Library
-        }
-    }
+    /// A module of a declared `depPath` library: never the package's program
+    /// entry, and never trusted into the stdlib's reserved namespace.
+    Dependency,
 }
 
 /// An import edge: the importing module's path and the imported module's path.
@@ -1470,20 +1419,34 @@ impl<'a> IntoIterator for &'a DeclaredDeps {
 /// Proof that a source set's dependencies were honored or refused.
 ///
 /// Every constructor of a compiled source set takes one, and the only ways to
-/// mint it are [`ProjectManifest::compiled_dependencies`] and
-/// [`CompiledDeps::none`], so a reader that skips the dependency check does not
-/// compile.
+/// mint it are [`ProjectManifest::compiled_dependencies`],
+/// [`CompiledDeps::none`] and [`CompiledDeps::of`], so a reader that skips the
+/// dependency check does not compile. It carries the scope of every
+/// dependency module of the set, which the front end sets on its database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct CompiledDeps {
-    _sealed: (),
+    scopes: ipe_db::PackageScopes,
 }
 
 impl CompiledDeps {
-    /// The proof for a build with no manifest (a loose file, a scratch build),
+    /// The proof for a compile with no manifest (a scratch compile),
     /// which declares no dependency.
     pub(crate) const fn none() -> Self {
-        Self { _sealed: () }
+        Self {
+            scopes: ipe_db::PackageScopes::none(),
+        }
+    }
+
+    /// The proof for a held snapshot whose dependency modules carry `scopes`.
+    pub(crate) const fn of(scopes: ipe_db::PackageScopes) -> Self {
+        Self { scopes }
+    }
+
+    /// The scope of every dependency module of the source set.
+    #[must_use]
+    pub const fn scopes(&self) -> &ipe_db::PackageScopes {
+        &self.scopes
     }
 }
 
@@ -1614,7 +1577,7 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<ProjectManifest, CliError>
 /// Past it the walk returns a typed [`CliError::DiscoveryLimitReached`]. A legitimate
 /// Ipê source tree is never this deep; an adversarial or accidentally unbounded
 /// tree is refused rather than spinning indefinitely.
-pub const MAX_DISCOVERY_DEPTH: usize = 64;
+pub(crate) const MAX_DISCOVERY_DEPTH: usize = 64;
 
 /// The most `.ipe` modules the module-discovery walk collects.
 ///
@@ -1654,7 +1617,7 @@ pub const MAX_DISCOVERY_ENTRIES: usize = 1_000_000;
 /// device or socket.
 /// [`CliError::Io`] if a directory cannot otherwise be read.
 /// [`CliError::DiscoveryLimitReached`] on a symlink cycle, a tree deeper
-/// than [`MAX_DISCOVERY_DEPTH`], more than [`MAX_DISCOVERED_MODULES`]
+/// than `MAX_DISCOVERY_DEPTH`, more than [`MAX_DISCOVERED_MODULES`]
 /// modules or more than [`MAX_DISCOVERY_ENTRIES`] entries.
 /// [`CliError::DeviceNamedModule`] when a module path uses a device name.
 ///
@@ -1698,9 +1661,11 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             });
         }
 
-        let entries = fs::read_dir(&dir).map_err(|e| crate::io_bounded::access_error(&dir, e))?;
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &dir, e))?;
         for entry in entries {
-            let entry = entry.map_err(|e| crate::io_bounded::access_error(&dir, e))?;
+            let entry = entry
+                .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &dir, e))?;
             examined = examined.saturating_add(1);
             if examined > MAX_DISCOVERY_ENTRIES {
                 return Err(CliError::DiscoveryLimitReached {
@@ -1713,7 +1678,7 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             let path = entry.path();
             let file_type = entry
                 .file_type()
-                .map_err(|e| crate::io_bounded::access_error(&path, e))?;
+                .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &path, e))?;
             if file_type.is_dir() {
                 stack.push_back((path, depth + 1));
                 continue;
@@ -1726,6 +1691,7 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             };
             if !file_type.is_file() {
                 return Err(crate::io_bounded::source_refused(
+                    crate::PathRole::Module,
                     &path,
                     crate::io_bounded::SourceRefusal::NotRegularFile,
                 ));
@@ -1784,8 +1750,8 @@ pub type ModuleSources = BTreeMap<Vec<String>, (PathBuf, String)>;
 
 /// One bounded read of a package directory: what a verdict judges and the digest that pins it.
 ///
-/// The manifest, the lockfile, every module's source and the tree digest all come
-/// from a single walk, so a verdict over a snapshot and the digest the package
+/// The manifest, the lockfile, every module's source, what the sidecar `ipe.toml`
+/// says and the tree digest all come from a single walk, so a verdict over a snapshot and the digest the package
 /// ships under describe the same bytes, never two reads of one path. The walk is
 /// held to the package-source ceilings; a symlink, a special file or a name that
 /// is not UTF-8 refuses it. Fields are private: a snapshot is minted only by
@@ -1795,7 +1761,13 @@ pub struct PackageSnapshot {
     lock: crate::lockfile::Lockfile,
     modules: Vec<DiscoveredModule>,
     sources: ModuleSources,
+    /// The kept `tests/` files of the same walk, decoded only by [`Self::test_modules`].
+    test_files: BTreeMap<String, crate::cache::KeptFile>,
+    /// The kept Rust crate files (`*.rs`, `Cargo.toml`) of the same walk, by
+    /// tree-relative path: the only bytes a wrapper crate is built from.
+    rust_files: BTreeMap<String, crate::cache::KeptFile>,
     tree: crate::cache::TreeDigest,
+    sidecar: crate::ffi::SidecarRustFfi,
 }
 
 impl PackageSnapshot {
@@ -1822,17 +1794,43 @@ impl PackageSnapshot {
         root: &Path,
         ceiling: &crate::remote_ingest::TreeCeiling,
     ) -> Result<Self, CliError> {
+        let held = ipe_fs_open::HeldDir::open_root(root).map_err(|refusal| CliError::Io {
+            role: crate::PathRole::Project,
+            path: root.to_path_buf(),
+            source: refusal.into_io(),
+        })?;
+        Self::capture_from(&held, root, ceiling, crate::cache::HiddenPolicy::Snapshot)
+    }
+
+    /// [`PackageSnapshot::capture_within`] from the already-held package root
+    /// `held`, shown as `root` in an error, walked under `policy`.
+    ///
+    /// The walk reaches every kept byte from the handle, so a caller that opened
+    /// the package one component at a time captures exactly the directory it
+    /// holds. The source-root check and the manifest's own path judgements still
+    /// read `root` as a location.
+    ///
+    /// # Errors
+    /// As [`PackageSnapshot::capture`].
+    pub fn capture_from(
+        held: &ipe_fs_open::HeldDir,
+        root: &Path,
+        ceiling: &crate::remote_ingest::TreeCeiling,
+        policy: crate::cache::HiddenPolicy,
+    ) -> Result<Self, CliError> {
         use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP};
         use crate::lockfile::LOCKFILE_NAME;
         use crate::package_manifest::PACKAGE_IPE;
 
         let manifest_path = root.join(PACKAGE_IPE);
         let lock_path = root.join(LOCKFILE_NAME);
-        let mut capture = crate::cache::capture_tree_within(root, ceiling, snapshot_keep_cap)?;
+        let mut capture =
+            crate::cache::capture_tree_from(held, root, ceiling, policy, snapshot_keep_cap)?;
         // The walk lists files, so a directory in a file's place would read as absent.
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
                 return Err(crate::io_bounded::source_refused(
+                    crate::PathRole::Project,
                     &root.join(name),
                     crate::io_bounded::SourceRefusal::NotRegularFile,
                 ));
@@ -1841,9 +1839,17 @@ impl PackageSnapshot {
 
         let manifest_text = capture
             .take(PACKAGE_IPE)
-            .map(|file| kept_text(file, &manifest_path, MANIFEST_READ_CAP))
+            .map(|file| {
+                kept_text(
+                    crate::PathRole::Project,
+                    file,
+                    &manifest_path,
+                    MANIFEST_READ_CAP,
+                )
+            })
             .transpose()?
             .ok_or_else(|| CliError::Io {
+                role: crate::PathRole::Project,
                 path: manifest_path.clone(),
                 source: std::io::Error::from(std::io::ErrorKind::NotFound),
             })?;
@@ -1851,7 +1857,14 @@ impl PackageSnapshot {
             crate::package_manifest::parse_package_manifest_source(&manifest_text, &manifest_path)?;
         let lock = capture
             .take(LOCKFILE_NAME)
-            .map(|file| kept_text(file, &lock_path, SMALL_FILE_READ_CAP))
+            .map(|file| {
+                kept_text(
+                    crate::PathRole::Project,
+                    file,
+                    &lock_path,
+                    SMALL_FILE_READ_CAP,
+                )
+            })
             .transpose()?
             .map_or_else(
                 || Ok(crate::lockfile::Lockfile::default()),
@@ -1859,15 +1872,49 @@ impl PackageSnapshot {
             )?;
 
         let prefix = src_root_prefix(root, &spelled_src_root, &manifest.src_root, &capture)?;
+        // Judged by the verdict, not refused here: a capture also serves callers
+        // that pass no verdict on the sidecar.
+        let sidecar = if capture.has_dir(IPE_TOML) {
+            crate::ffi::SidecarRustFfi::NotRegularFile
+        } else {
+            capture.take(IPE_TOML).map_or(
+                crate::ffi::SidecarRustFfi::Silent,
+                crate::ffi::SidecarRustFfi::of_kept,
+            )
+        };
         let (tree, kept) = capture.into_parts();
+        let (rust_files, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = kept
+            .into_iter()
+            .partition(|(rel, _)| rust_keep_cap(rel).is_some());
+        let test_files = kept
+            .iter()
+            .filter(|(rel, _)| {
+                strip_src_prefix(rel, &[crate::project_root::TESTS_DIR.to_owned()]).is_some()
+            })
+            .map(|(rel, file)| (rel.clone(), file.clone()))
+            .collect();
         let (modules, sources) = snapshot_modules(&manifest.src_root, &prefix, kept)?;
         Ok(Self {
             manifest,
             lock,
             modules,
             sources,
+            test_files,
+            rust_files,
             tree,
+            sidecar,
         })
+    }
+
+    /// The captured bytes of the Rust crate file at tree-relative `rel`
+    /// (forward-slash separated): `None` when the walk kept no such file, or
+    /// kept it only as past its cap.
+    #[must_use]
+    pub fn rust_file(&self, rel: &str) -> Option<&[u8]> {
+        match self.rust_files.get(rel)? {
+            crate::cache::KeptFile::Bytes(bytes) => Some(bytes.as_slice()),
+            crate::cache::KeptFile::Oversize { .. } => None,
+        }
     }
 
     /// The parsed `package.ipe`.
@@ -1899,24 +1946,46 @@ impl PackageSnapshot {
         &self.sources
     }
 
+    /// The modules under `tests/`, sorted, with their source text, from the same walk.
+    ///
+    /// # Errors
+    /// The refusals [`PackageSnapshot::capture`] gives a source module, applied
+    /// to the `tests/` files.
+    pub fn test_modules(&self) -> Result<(Vec<DiscoveredModule>, ModuleSources), CliError> {
+        let dir = crate::project_root::TESTS_DIR;
+        snapshot_modules(
+            &self.manifest.root.join(dir),
+            &[dir.to_owned()],
+            self.test_files.clone(),
+        )
+    }
+
     /// The digest of the walked tree: the one the kept bytes were hashed under.
     #[must_use]
     pub const fn tree(&self) -> &crate::cache::TreeDigest {
         &self.tree
     }
+
+    /// What the captured `ipe.toml` says about Rust FFI.
+    #[must_use]
+    pub const fn sidecar_rust_ffi(&self) -> &crate::ffi::SidecarRustFfi {
+        &self.sidecar
+    }
 }
 
 /// The byte cap the walk keeps the file at tree-relative `rel` under, or `None` for a file it only hashes.
 ///
-/// The manifest, the lockfile and every `.ipe` file whose name is a module
-/// segment are kept; the source root is known only once the manifest is parsed,
+/// The manifest, the lockfile, the sidecar `ipe.toml` and every `.ipe` file whose
+/// name is a module segment are kept; the source root is known only once the manifest is parsed,
 /// so which of those files are modules is decided afterwards.
 fn snapshot_keep_cap(rel: &str) -> Option<u64> {
     use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP, SOURCE_READ_CAP};
-    if rel == crate::package_manifest::PACKAGE_IPE {
+    if rel == crate::package_manifest::PACKAGE_IPE || rel == IPE_TOML {
         Some(MANIFEST_READ_CAP)
     } else if rel == crate::lockfile::LOCKFILE_NAME {
         Some(SMALL_FILE_READ_CAP)
+    } else if let Some(cap) = rust_keep_cap(rel) {
+        Some(cap)
     } else {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         name.strip_suffix(".ipe")
@@ -1925,8 +1994,27 @@ fn snapshot_keep_cap(rel: &str) -> Option<u64> {
     }
 }
 
+/// The byte cap a Rust crate file at tree-relative `rel` is kept under, the
+/// cap the held wrapper read uses for it; `None` for any other file.
+fn rust_keep_cap(rel: &str) -> Option<u64> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if name == "Cargo.toml" {
+        Some(crate::io_bounded::SMALL_FILE_READ_CAP)
+    } else {
+        Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            .then_some(crate::io_bounded::FFI_CACHE_READ_CAP)
+    }
+}
+
 /// The UTF-8 text of a kept file, refused past its read cap.
-fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<String, CliError> {
+fn kept_text(
+    role: crate::PathRole,
+    file: crate::cache::KeptFile,
+    path: &Path,
+    cap: u64,
+) -> Result<String, CliError> {
     let too_large = |max| CliError::FileTooLarge {
         path: path.to_path_buf(),
         max,
@@ -1937,9 +2025,12 @@ fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<Stri
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
                 return Err(too_large(cap));
             }
-            String::from_utf8(bytes).map_err(|e| CliError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            String::from_utf8(bytes).map_err(|e| {
+                CliError::io(
+                    role,
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+                )
             })
         }
     }
@@ -1948,6 +2039,7 @@ fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<Stri
 /// An `InvalidInput` I/O refusal at `path`.
 fn snapshot_invalid(path: &Path, reason: &'static str) -> CliError {
     CliError::Io {
+        role: crate::PathRole::Project,
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
     }
@@ -1959,9 +2051,10 @@ fn snapshot_invalid(path: &Path, reason: &'static str) -> CliError {
 /// and the walk must have met them as one visible directory: the walk refuses a
 /// link, so every level it met is a real directory and the modules read from the
 /// capture are those of the spelled one. A source root in a hidden directory is
-/// refused: the walk skips hidden directories, so modules there would be read by
-/// no walk and pinned by no hash. The live `src_root` the manifest parse resolved
-/// must name the same directory, or the tree changed while it was read.
+/// refused: the walk collects nothing under a hidden directory, so modules there
+/// would be read by no walk and pinned by no hash. The live `src_root` the manifest
+/// parse resolved must name the same directory, or the tree changed while it was
+/// read.
 fn src_root_prefix(
     root: &Path,
     spelled: &str,
@@ -2003,10 +2096,8 @@ fn src_root_prefix(
             "the source root is not a directory the package walk met",
         ));
     }
-    let canon_root = fs::canonicalize(root).map_err(|source| CliError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|source| CliError::io(crate::PathRole::Project, root, source))?;
     let walked = prefix
         .iter()
         .fold(canon_root, |path, segment| path.join(segment));
@@ -2058,7 +2149,12 @@ fn snapshot_modules(
             }
             ModulePathShape::Module => {}
         }
-        let text = kept_text(file, &path, crate::io_bounded::SOURCE_READ_CAP)?;
+        let text = kept_text(
+            crate::PathRole::Module,
+            file,
+            &path,
+            crate::io_bounded::SOURCE_READ_CAP,
+        )?;
         let module_path: Vec<String> = segments.iter().copied().map(str::to_owned).collect();
         sources.insert(module_path.clone(), (path.clone(), text));
         modules.push(DiscoveredModule::user(path, module_path));
@@ -2067,7 +2163,7 @@ fn snapshot_modules(
     Ok((modules, sources))
 }
 
-/// What a candidate module path is, the one rule package discovery and loose-file imports share.
+/// What a candidate module path is, the one rule package discovery and the source snapshot share.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ModulePathShape<'s> {
     /// Non-empty, and every segment is a module segment.
@@ -2221,14 +2317,17 @@ pub fn inject_compiled_std_closure(
 ///
 /// A path is trusted only when some record for it has
 /// [`ModuleProvenance::EmbeddedStdlib`] AND no record claims it as
-/// [`ModuleProvenance::User`]: a user claimant on the same path fails closed
-/// to untrusted, so a squat never inherits the stdlib's reserved-namespace
-/// exemption.
+/// [`ModuleProvenance::User`] or [`ModuleProvenance::Dependency`]: such a
+/// claimant on the same path fails closed to untrusted, so a squat never
+/// inherits the stdlib's reserved-namespace exemption.
 #[must_use]
 pub fn embedded_stdlib_modules(discovered: &[DiscoveredModule]) -> BTreeSet<Vec<String>> {
     let user_claimed: BTreeSet<&[String]> = discovered
         .iter()
-        .filter(|m| matches!(m.provenance, ModuleProvenance::User(_)))
+        .filter(|m| match m.provenance {
+            ModuleProvenance::User | ModuleProvenance::Dependency => true,
+            ModuleProvenance::EmbeddedStdlib => false,
+        })
         .map(DiscoveredModule::module_path)
         .collect();
     discovered
@@ -3152,7 +3251,7 @@ import String
             .collect();
         assert_eq!(
             claims,
-            vec![ModuleProvenance::User(EntryRole::Library)],
+            vec![ModuleProvenance::User],
             "the squat keeps its single User record"
         );
     }
@@ -3178,26 +3277,6 @@ import String
         assert!(
             embedded_stdlib_modules(std::slice::from_ref(&embedded)).contains(&palette),
             "an unclaimed embedded record is trusted"
-        );
-    }
-
-    #[test]
-    fn user_module_role_derives_from_its_path() {
-        let main = DiscoveredModule::user(PathBuf::from("src/Main.ipe"), vec!["Main".to_owned()]);
-        let lib = DiscoveredModule::user(
-            PathBuf::from("src/Lib/Main2.ipe"),
-            vec!["Lib".to_owned(), "Main2".to_owned()],
-        );
-        assert_eq!(main.provenance(), ModuleProvenance::User(EntryRole::Main));
-        assert_eq!(lib.provenance(), ModuleProvenance::User(EntryRole::Library));
-        let nested = DiscoveredModule::user(
-            PathBuf::from("src/App/Main.ipe"),
-            vec!["App".to_owned(), "Main".to_owned()],
-        );
-        assert_eq!(
-            nested.provenance(),
-            ModuleProvenance::User(EntryRole::Library),
-            "only the root `Main` is the program entry"
         );
     }
 
@@ -3455,8 +3534,8 @@ import String
                  package =\n    \
                  { name = \"multi\"\n    \
                  , programs =\n        \
-                 [ { name = \"server\", entry = \"Main.ipe\", shape = Web }\n        \
-                 , { name = \"cli\", entry = \"Cli/Main.ipe\", shape = Terminal }\n        \
+                 [ { name = \"server\", entry = \"Main.ipe\" }\n        \
+                 , { name = \"cli\", entry = \"Cli/Main.ipe\" }\n        \
                  ]\n    \
                  }\n",
             ),
@@ -3933,15 +4012,16 @@ import String
     }
 
     /// A source root spelled through a hidden directory is refused even where a
-    /// link there resolves to a visible directory: the walk never lists the link.
+    /// link there resolves to a visible directory and the walk never reaches the
+    /// link, as inside ipe's own unwalked cache directory.
     #[cfg(unix)]
     #[test]
     fn a_source_root_spelled_through_a_hidden_link_is_refused() {
         let root = snapshot_dir("hidden_link_src");
         fs::create_dir_all(root.join("app")).expect("create app");
-        fs::create_dir_all(root.join(".h")).expect("create .h");
-        std::os::unix::fs::symlink("../app", root.join(".h").join("link"))
-            .expect("plant .h/link -> app");
+        fs::create_dir_all(root.join(".ipe")).expect("create .ipe");
+        std::os::unix::fs::symlink("../app", root.join(".ipe").join("link"))
+            .expect("plant .ipe/link -> app");
         let capture = crate::cache::capture_tree_within(
             &root,
             crate::remote_ingest::PACKAGE_SOURCE.tree(),
@@ -3949,7 +4029,7 @@ import String
         )
         .expect("capture");
         let live_app = fs::canonicalize(root.join("app")).expect("canonical app");
-        let result = src_root_prefix(&root, ".h/link", &live_app, &capture);
+        let result = src_root_prefix(&root, ".ipe/link", &live_app, &capture);
         let _ = fs::remove_dir_all(&root);
         assert!(invalid_because(&result, "hidden directory"));
     }

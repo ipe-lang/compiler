@@ -407,11 +407,21 @@ impl<'a> Parser<'a> {
 
     /// "found `<tok>`, expected `<set>`" — the IPE-P0001 funnel.
     fn unexpected_token(tok: &Token, expected: &[Expected]) -> Diagnostic {
+        let found = tok_kind(&tok.kind);
+        // An identifier refused where an identifier is expected has the wrong
+        // shape; naming the shape keeps the message from contradicting itself.
+        let expected = expected
+            .iter()
+            .map(|e| match e {
+                Expected::Identifier if found == TokenKind::Ident => Expected::PlainName,
+                other => *other,
+            })
+            .collect();
         Diagnostic::Parse {
             span: tok.span,
             msg: ParseError::UnexpectedToken {
-                found: tok_kind(&tok.kind),
-                expected: ExpectedSet(expected.into()),
+                found,
+                expected: ExpectedSet(expected),
             },
         }
     }
@@ -538,10 +548,14 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let openers = self.where_openers();
         let mut decls = Vec::new();
         let mut first_doc = pending_doc.take();
         while self.peek().is_some() {
-            decls.push(self.parse_decl(first_doc.take())?);
+            let decl = self
+                .parse_decl(first_doc.take())
+                .map_err(|error| Self::blame_where(&openers, error))?;
+            decls.push(decl);
         }
 
         let (values, unions, aliases, foreigns) = self.assemble(decls)?;
@@ -555,6 +569,60 @@ impl<'a> Parser<'a> {
             aliases,
             foreigns,
         })
+    }
+
+    /// Each unread `where` that is written as a block opener (indented, and
+    /// first or last on its line), with the offset where its declaration ends.
+    fn where_openers(&self) -> Vec<(Span, u32)> {
+        let mut openers = Vec::new();
+        let mut open = None;
+        for (index, token) in self.toks.iter().enumerate().skip(self.pos) {
+            if token.col == 1 {
+                if let Some(at) = open.take() {
+                    openers.push((at, token.span.lo));
+                }
+            } else if open.is_none() && matches!(&token.kind, Tok::Ident(name) if name == "where") {
+                let first = index
+                    .checked_sub(1)
+                    .and_then(|before| self.toks.get(before))
+                    .is_none_or(|before| before.line < token.line);
+                let last = self
+                    .toks
+                    .get(index.saturating_add(1))
+                    .is_none_or(|after| after.line > token.line);
+                if first || last {
+                    open = Some(token.span);
+                }
+            }
+        }
+        openers.extend(open.map(|at| (at, u32::MAX)));
+        openers
+    }
+
+    /// Re-blame a stray `=` or `:` under a `where` on the `where` itself.
+    ///
+    /// Ipê has no `where` block, so the word reads as a plain argument and the
+    /// first line bound under it fails to parse.
+    fn blame_where(openers: &[(Span, u32)], error: Diagnostic) -> Diagnostic {
+        let Diagnostic::Parse {
+            span,
+            msg:
+                ParseError::UnexpectedToken {
+                    found: TokenKind::Equals | TokenKind::Colon,
+                    ..
+                },
+        } = &error
+        else {
+            return error;
+        };
+        let stray = span.lo;
+        openers
+            .iter()
+            .find(|(at, until)| at.lo < stray && stray < *until)
+            .map_or(error, |&(at, _)| Diagnostic::Parse {
+                span: at,
+                msg: ParseError::WhereClause,
+            })
     }
 
     /// Split decls into values (with annotations attached), unions, aliases,
@@ -1122,6 +1190,15 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+        }
+        // No declaration starts with `=`, so one here is a mistyped `|`.
+        if let Some(t) = self.peek()
+            && t.kind == Tok::Equals
+        {
+            return Err(Self::malformed_type_decl(
+                t.span,
+                TypeDeclDefect::EqualsBetweenCtors,
+            ));
         }
         let last_span = ctors.last().map_or(name.span, |c| c.span);
         let span = Self::span_merge(type_tok.span, last_span);
@@ -2400,7 +2477,12 @@ impl<'a> Parser<'a> {
                     self.bump(Construct::CaseBranch)?;
                 }
                 Some(t) => {
-                    return Err(Self::malformed_case(t.span, CaseDefect::MissingArrow));
+                    let defect = if t.kind == Tok::If {
+                        CaseDefect::Guard
+                    } else {
+                        CaseDefect::MissingArrow
+                    };
+                    return Err(Self::malformed_case(t.span, defect));
                 }
                 None => {
                     return Err(Self::malformed_case(
@@ -2574,6 +2656,9 @@ impl<'a> Parser<'a> {
         let outer_run = self.run;
         let mut arm_depth = depth + 1;
         let mut branches = Vec::new();
+        // The `if` of the arm being parsed: a missing `else` is reported there,
+        // since the token that follows the branch may open the next definition.
+        let mut arm_if = if_tok.span;
         loop {
             // Reject an absent condition cleanly rather than letting the
             // expression parser stumble over the `then` / `else` keyword.
@@ -2596,6 +2681,9 @@ impl<'a> Parser<'a> {
                 Some(t) if t.kind == Tok::Then => {
                     self.bump(Construct::If)?;
                 }
+                Some(t) if t.kind == Tok::Equals => {
+                    return Err(Self::malformed_if(t.span, IfDefect::AssignInCondition));
+                }
                 Some(t) => return Err(Self::malformed_if(t.span, IfDefect::MissingThen)),
                 None => {
                     return Err(Self::malformed_if(
@@ -2614,13 +2702,7 @@ impl<'a> Parser<'a> {
                 Some(t) if t.kind == Tok::Else => {
                     self.bump(Construct::If)?;
                 }
-                Some(t) => return Err(Self::malformed_if(t.span, IfDefect::MissingElse)),
-                None => {
-                    return Err(Self::malformed_if(
-                        self.eof_err_span(),
-                        IfDefect::MissingElse,
-                    ));
-                }
+                _ => return Err(Self::malformed_if(arm_if, IfDefect::MissingElse)),
             }
 
             // `else if` continues the chain with another `(cond, branch)` pair;
@@ -2628,7 +2710,7 @@ impl<'a> Parser<'a> {
             if self.peek_kind() == Some(&Tok::If) {
                 arm_depth = arm_depth.saturating_add(1);
                 self.run = Some(SequenceStart(if_tok.span.lo));
-                self.bump(Construct::If)?;
+                arm_if = self.bump(Construct::If)?.span;
                 continue;
             }
             break;

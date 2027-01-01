@@ -537,6 +537,102 @@ pub fn fence_indented_code(text: &str) -> String {
     out
 }
 
+/// `text` split into its prose and its Ipê code blocks.
+///
+/// Every block [`scan`] reads as code, except a fence with no info string,
+/// moves out of the prose into the returned list, in page order. Every other
+/// line, a refused block included, stays in the prose, so the two parts
+/// together drop nothing.
+#[must_use]
+pub fn split_code(text: &str) -> (String, Vec<Block>) {
+    let mut spans = scan_spans(text, Page::Doc)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|(block, _)| block.kind != Kind::Unlabelled)
+        .peekable();
+    let mut prose = String::new();
+    let mut blocks = Vec::new();
+    let mut removed_through = 0usize;
+    // Whether the next kept line meets the start or a removed block, where
+    // blank lines would otherwise pile up.
+    let mut seam = true;
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        if let Some((block, last)) = spans.next_if(|(block, _)| block.line == number) {
+            removed_through = last;
+            blocks.push(block);
+        }
+        if number <= removed_through {
+            seam = true;
+            continue;
+        }
+        if line.trim().is_empty() {
+            if seam && (prose.is_empty() || prose.ends_with("\n\n")) {
+                continue;
+            }
+        } else {
+            seam = false;
+        }
+        prose.push_str(line);
+        prose.push('\n');
+    }
+    prose.truncate(prose.trim_end().len());
+    (prose, blocks)
+}
+
+/// One input a code block shows, with the result its `-->` claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// The code since the previous claim.
+    pub input: String,
+    /// The claimed result; `None` for code no `-->` follows.
+    pub expected: Option<String>,
+}
+
+/// The claims of a code block's `body`, in order.
+///
+/// A claim is a comment opening `-->`, found by the language's own lexer, so a
+/// `-->` inside a string is code. Code after the last claim, or a block with no
+/// claim at all, is one last entry with nothing expected.
+#[must_use]
+pub fn claims(body: &str) -> Vec<Claim> {
+    let code = |from: usize, to: usize| {
+        body.get(from..to)
+            .unwrap_or_default()
+            .trim_start_matches(['\n', '\r'])
+            .trim_end()
+            .to_owned()
+    };
+    let mut claims = Vec::new();
+    let mut at = 0usize;
+    for region in ipe_parse::lexical_regions(body) {
+        if region.context != ipe_parse::PositionContext::LineComment {
+            continue;
+        }
+        let (lo, hi) = (region.span.lo as usize, region.span.hi as usize);
+        let Some(result) = body
+            .get(lo..hi)
+            .and_then(|comment| comment.strip_prefix("-->"))
+        else {
+            continue;
+        };
+        let result = result.trim();
+        claims.push(Claim {
+            input: code(at, lo),
+            expected: (!result.is_empty()).then(|| result.to_owned()),
+        });
+        at = hi;
+    }
+    let rest = code(at, body.len());
+    if !rest.is_empty() {
+        claims.push(Claim {
+            input: rest,
+            expected: None,
+        });
+    }
+    claims
+}
+
 /// [`scan`]'s blocks, each with the 1-based line it ends on.
 fn scan_spans(text: &str, page: Page) -> Vec<Spanned> {
     let mut items = Vec::new();
@@ -1062,5 +1158,34 @@ mod tests {
         assert_eq!(excerpt_occurs("n = 2", file), Err(ExcerptMiss::Absent));
         // Relative indentation is part of the excerpt.
         assert_eq!(excerpt_occurs("let\nn = 1", file), Err(ExcerptMiss::Absent));
+    }
+
+    /// A claim is a `-->` comment: the text inside a string is code, a claim on
+    /// its own line closes the expression above it, and trailing code with no
+    /// claim is kept.
+    #[test]
+    fn claims_are_read_by_the_lexer() {
+        let claim = |input: &str, expected: Option<&str>| Claim {
+            input: input.to_owned(),
+            expected: expected.map(str::to_owned),
+        };
+        assert_eq!(
+            claims("f \"-->\" --> 1\n\ng 2\n    |> h\n--> 3\nlast"),
+            vec![
+                claim("f \"-->\"", Some("1")),
+                claim("g 2\n    |> h", Some("3")),
+                claim("last", None),
+            ]
+        );
+    }
+
+    /// The prose keeps every line no code block owns, a bare fence included.
+    #[test]
+    fn split_code_moves_only_ipe_blocks_out_of_the_prose() {
+        let text = "Intro.\n\n```ipe\nf 1 --> 2\n```\n\nMid.\n\n    g 1\n\n```\nwire\n```\n";
+        let (prose, blocks) = split_code(text);
+        assert_eq!(prose, "Intro.\n\nMid.\n\n```\nwire\n```");
+        let bodies: Vec<&str> = blocks.iter().map(|b| b.body.as_str()).collect();
+        assert_eq!(bodies, ["f 1 --> 2", "g 1"]);
     }
 }

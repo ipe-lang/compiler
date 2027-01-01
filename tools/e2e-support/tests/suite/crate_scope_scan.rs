@@ -49,19 +49,12 @@ const SSOT: &str = "src/compiler/intern/src/ffi_scope.rs";
 
 /// Exempt files: `(path, reason)`. Every entry needs a reason, and a test
 /// fails once the file no longer trips the scan.
-const ALLOWLIST: &[(&str, &str)] = &[
-    (
-        "src/compiler/backend/rust/src/project.rs",
-        "reads the template's own text: the entry-spine cut starts at the error \
-         import and the env barrel splices after the runtime glob; both are \
-         anchors into the template, never a crate root of their own",
-    ),
-    (
-        "src/ipe-cli/src/audit_native.rs",
-        "the native audit's probe root is spelled by hand; rendering it from the \
-         scope is its own planned change to that file",
-    ),
-];
+const ALLOWLIST: &[(&str, &str)] = &[(
+    "src/compiler/backend/rust/src/project.rs",
+    "reads the template's own text: the entry-spine cut starts at the error \
+     import and the env barrel splices after the runtime glob; both are \
+     anchors into the template, never a crate root of their own",
+)];
 
 /// One refused literal: its 1-based line, or 0 for an unlexable file.
 type Finding = usize;

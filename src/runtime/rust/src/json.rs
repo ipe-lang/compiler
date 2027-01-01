@@ -214,8 +214,22 @@ pub fn json_enc_object(pairs: Vec<(String, JsonVal)>) -> JsonVal {
 /// from a global encoder-ordering setting. Internal use only — called from
 /// `jwt.rs` and from `seal_codec::seal_encode` (which the browser `js_port`
 /// wire calls in turn for its seal-encoded messages).
-pub fn json_enc_canonical(val: &JsonVal) -> String {
+pub fn json_enc_sorted(val: &JsonVal) -> String {
     json_enc_encode(0, crate::json_val::sorted_keys(val))
+}
+
+/// `Json.Encode.canonical`: the RFC 8785 (JCS) text of `val`, or a refusal when
+/// it holds an integer beyond `2^53`. The error text never carries the value.
+pub fn json_enc_canonical_jcs(val: JsonVal) -> IpeResult<crate::error::IpeError, String> {
+    use crate::json_val::{Jcs, JcsRefusal, write_jcs};
+    match Jcs::parse(&val) {
+        Ok(jcs) => IpeResult::Ok(write_jcs(&jcs)),
+        Err(JcsRefusal::IntegerBeyondDouble) => {
+            IpeResult::Err(crate::error::IpeError::invalid_input(
+                "Json.Encode.canonical: an integer beyond 2^53 has no exact JSON number".to_owned(),
+            ))
+        }
+    }
 }
 
 // --- Decode primitives ---
@@ -228,44 +242,111 @@ pub fn json_decode_string<E: crate::DecodeErrorSink + 'static>() -> Decoder<E, S
         vec![],
     )
 }
-/// The `i64` an integral float denotes, or `None` when it is fractional or out of range.
+/// The first magnitude at which an `f64` no longer names one integer: `2^53`.
+const EXACT_INT_BOUND: f64 = 9_007_199_254_740_992.0;
+
+/// The `i64` an integral float denotes, or `None` when it is fractional or its
+/// magnitude is `2^53` or more.
 ///
-/// Both bounds are *strict* because f64 cannot distinguish a boundary from its
-/// out-of-range neighbour: `i64::MAX` rounds up to the float `2^63` and
-/// `i64::MIN - 1` rounds to the float `-2^63`, so a closed interval would admit
-/// an out-of-range integer as the limit — a silent wrong value. An exact
-/// `i64::MIN`/`i64::MAX` arrives as an integer through `Number::as_i64`; this
-/// only admits the open interval `(-2^63, 2^63)`. `NaN` and the infinities have
-/// a `NaN` fraction, so they are `None`. The JSON `Int` decoder and the Db
-/// row's float-cell text share it, so a row cell reads the same through either
-/// path.
+/// From `2^53` on, neighbouring integers round to one float (`2^53 + 1` reads as
+/// `2^53`), so such a float names no one integer and admitting it would yield a
+/// silently wrong value. An integer written in digits arrives as an integer
+/// through `Number::as_i64` and keeps the full `i64` range. `NaN` and the
+/// infinities have a `NaN` fraction, so they are `None`. It is the one rule by
+/// which a float is read as an `Int`: [`int_of`] (the JSON and Db `Int`
+/// decoders) and the Db row's float-cell text share it, so a row cell reads the
+/// same through every path.
 pub(crate) fn integral_i64(f: f64) -> Option<i64> {
-    if f.fract() != 0.0 {
+    if f.fract() != 0.0 || f.abs() >= EXACT_INT_BOUND {
         return None;
     }
-    // `f64_trunc_to_i64` admits `[-2^63, 2^63)`; of an integral float only
-    // `-2^63` itself reads as `i64::MIN`, the ambiguous lower edge.
-    crate::narrow::f64_trunc_to_i64(f).filter(|&i| i != i64::MIN)
+    crate::narrow::f64_trunc_to_i64(f)
+}
+
+/// Why a JSON number or a decimal text reads as no `Int`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntRefusal {
+    /// The number has a fraction.
+    Fractional,
+    /// A whole number outside the `i64` range, or a float form of magnitude
+    /// `2^63` or more.
+    OutOfRange,
+    /// A float form of magnitude `2^53` or more, inside the `i64` range.
+    Inexact,
+    /// A text that is not a whole number written in digits.
+    #[cfg(feature = "db")]
+    NotDigits,
+}
+
+impl IntRefusal {
+    /// The decode error text; it never names the input's value.
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Fractional => "expected int, got a non-integer number",
+            Self::OutOfRange => "expected int, got an integer outside the Int range",
+            Self::Inexact => "expected int, got a float-form number too large to be exact",
+            #[cfg(feature = "db")]
+            Self::NotDigits => "expected int, got a string that is not a whole number in digits",
+        }
+    }
+}
+
+/// The `Int` a JSON number denotes: an integer in the `i64` range, or a float
+/// form [`integral_i64`] reads exactly (`1.0`, `1e3`).
+pub(crate) fn int_of(n: &serde_json::Number) -> Result<i64, IntRefusal> {
+    if let Some(i) = n.as_i64() {
+        return Ok(i);
+    }
+    // An unsigned integer `as_i64` refused is past `i64::MAX`.
+    if n.is_u64() {
+        return Err(IntRefusal::OutOfRange);
+    }
+    // Every remaining number is held as a finite float.
+    let Some(f) = n.as_f64() else {
+        return Err(IntRefusal::OutOfRange);
+    };
+    if let Some(i) = integral_i64(f) {
+        return Ok(i);
+    }
+    Err(if f.fract() != 0.0 {
+        IntRefusal::Fractional
+    } else if f.abs() >= 9_223_372_036_854_775_808.0 {
+        IntRefusal::OutOfRange
+    } else {
+        IntRefusal::Inexact
+    })
+}
+
+/// The `Int` a decimal text denotes: signed digits, optionally followed by a
+/// fraction of zeros (`"3"`, `"-3.0"`), over the full `i64` range.
+///
+/// Read from the digits, never through a float: parsing as `f64` first rounds
+/// `"4503599627370496.2"` to a whole number and would return another value.
+#[cfg(feature = "db")]
+pub(crate) fn int_of_text(text: &str) -> Result<i64, IntRefusal> {
+    let whole = match text.split_once('.') {
+        None => text,
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return Err(IntRefusal::NotDigits),
+    };
+    whole.parse::<i64>().map_err(|e| {
+        use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+        if matches!(e.kind(), PosOverflow | NegOverflow) {
+            IntRefusal::OutOfRange
+        } else {
+            IntRefusal::NotDigits
+        }
+    })
 }
 
 pub fn json_decode_int<E: crate::DecodeErrorSink + 'static>() -> Decoder<E, i64> {
     Decoder::new(
         // Parse-don't-validate: an integer decoder yields an integer or a typed
-        // rejection — never a silently truncated value. A fractional number
-        // (`1.5`) or a magnitude past `i64` (`1e21`) is malformed input for an
-        // `Int` field, so it fails closed rather than smuggling in a lossily
-        // coerced value. An integral JSON number written in float form (`1.0`)
-        // still decodes, matching a caller's intent. `serde_json::Number::as_i64`
-        // performs exactly this: `Some` iff the number is an integer in range.
+        // rejection, never a truncated or rounded value.
         Box::new(|v| match v {
-            JsonVal::Number(n) => match n.as_i64() {
-                Some(i) => decode_ok(i),
-                // `1.0` is stored as a float; recover it through `integral_i64`,
-                // rejecting `1.5` and out-of-range values.
-                None => match n.as_f64().and_then(integral_i64) {
-                    Some(i) => decode_ok(i),
-                    None => decode_err_str("expected int, got a non-integer number".into()),
-                },
+            JsonVal::Number(n) => match int_of(n) {
+                Ok(i) => decode_ok(i),
+                Err(refused) => decode_err_str(refused.text().into()),
             },
             _ => decode_err_str("expected int".into()),
         }),
@@ -892,6 +973,52 @@ pub fn decode_key_value_pairs<E: crate::DecodeErrorSink + 'static, T: 'static + 
         vec![],
     )
 }
+
+/// `maybe : Decoder a -> Decoder (Maybe a)` — `Just` on success, `Nothing` on any decode error.
+///
+/// Never fails, unlike [`decode_nullable`], which turns only `null` into
+/// `Nothing`.
+pub fn decode_maybe<E: crate::DecodeErrorSink + 'static, T: 'static + Send>(
+    decoder: Decoder<E, T>,
+) -> Decoder<E, IpeMaybe<T>> {
+    let inner_fields = decoder.fields.clone();
+    Decoder::new(
+        Box::new(move |v| match (decoder.run)(v) {
+            IpeResult::Ok(t) => decode_ok(IpeMaybe::Just(t)),
+            IpeResult::Err(_) => decode_ok(IpeMaybe::Nothing),
+        }),
+        inner_fields,
+    )
+}
+
+/// `dict : Decoder a -> Decoder (Dict String a)` — decode every entry of a JSON object into a `Dict`.
+///
+/// Non-object input is `Err`; the first entry whose value fails to decode
+/// short-circuits with its real error.
+pub fn decode_dict<E: crate::DecodeErrorSink + 'static, T: 'static + Send>(
+    decoder: Decoder<E, T>,
+) -> Decoder<E, IpeDict<T>> {
+    Decoder::new(
+        Box::new(move |v| match v.as_object() {
+            Some(obj) => {
+                let d = &decoder;
+                let mut out: IpeDict<T> = IpeDict::new();
+                for (key, val) in obj {
+                    match (d.run)(val) {
+                        IpeResult::Ok(t) => {
+                            out.insert(key.clone(), t);
+                        }
+                        IpeResult::Err(e) => return IpeResult::Err(e),
+                    }
+                }
+                decode_ok(out)
+            }
+            None => decode_err_str("expected object".into()),
+        }),
+        vec![],
+    )
+}
+
 pub fn decode_from_json_string<E: crate::DecodeErrorSink + 'static, T>(
     decoder: Decoder<E, T>,
     json: String,
@@ -1966,6 +2093,84 @@ mod key_value_pairs_tests {
         let v: JsonVal = json_val!({});
         assert!(matches!((dec.run)(&v), IpeResult::Ok(ref p) if p.is_empty()));
     }
+
+    const UNSORTED: &str = r#"{"b":1,"a":2,"10":3,"2":4}"#;
+
+    /// The error text of `r`, empty when `r` is `Ok`.
+    fn err_text<T>(r: IpeResult<String, T>) -> String {
+        match r {
+            IpeResult::Ok(_) => String::new(),
+            IpeResult::Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn key_value_pairs_keeps_document_order() {
+        let dec = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let keys: Vec<String> = match decode_from_json_string(dec, UNSORTED.to_owned()) {
+            IpeResult::Ok(pairs) => pairs.into_iter().map(|(k, _)| k).collect(),
+            IpeResult::Err(_) => Vec::new(),
+        };
+        assert_eq!(keys, vec!["b", "a", "10", "2"]);
+    }
+
+    #[test]
+    fn dict_traverses_sorted() {
+        let dec = decode_dict::<String, i64>(json_decode_int());
+        let keys: Vec<String> = match decode_from_json_string(dec, UNSORTED.to_owned()) {
+            IpeResult::Ok(d) => dict_to_list(d).into_iter().map(|(k, _)| k).collect(),
+            IpeResult::Err(_) => Vec::new(),
+        };
+        assert_eq!(keys, vec!["10", "2", "a", "b"]);
+    }
+
+    #[test]
+    fn dict_of_empty_object_is_empty() {
+        let dec = decode_dict::<String, i64>(json_decode_int());
+        assert!(matches!((dec.run)(&json_val!({})), IpeResult::Ok(ref d) if d.is_empty()));
+    }
+
+    #[test]
+    fn key_value_pairs_and_dict_refuse_a_non_object() {
+        let kvp = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let dict = decode_dict::<String, i64>(json_decode_int());
+        for v in [
+            json_val!([]),
+            json_val!("s"),
+            json_val!(1),
+            json_val!(null),
+            json_val!(true),
+        ] {
+            assert_eq!(err_text((kvp.run)(&v)), "expected object", "{v:?}");
+            assert_eq!(err_text((dict.run)(&v)), "expected object", "{v:?}");
+        }
+    }
+
+    #[test]
+    fn first_failing_entry_error_never_names_the_key() {
+        let kvp = decode_key_value_pairs::<String, i64>(json_decode_int());
+        let dict = decode_dict::<String, i64>(json_decode_int());
+        let v: JsonVal = json_val!({ "attacker\u{1b}[31m": "x" });
+        for e in [err_text((kvp.run)(&v)), err_text((dict.run)(&v))] {
+            assert!(!e.is_empty(), "a failing entry must be an error");
+            assert!(!e.contains("attacker") && !e.contains('\u{1b}'), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn maybe_turns_any_failure_into_nothing() {
+        let dec = decode_maybe::<String, i64>(json_decode_int());
+        assert!(matches!(
+            (dec.run)(&json_val!(5)),
+            IpeResult::Ok(IpeMaybe::Just(5))
+        ));
+        for v in [json_val!(null), json_val!("x"), json_val!({})] {
+            assert!(
+                matches!((dec.run)(&v), IpeResult::Ok(IpeMaybe::Nothing)),
+                "{v:?}"
+            );
+        }
+    }
 }
 
 // Behaviour verdicts audited against Elm's documented `elm/json` semantics.
@@ -2041,6 +2246,40 @@ mod elm_behaviour_verdicts {
             (dec.run)(&v)
         );
     }
+
+    #[test]
+    fn int_decoder_reads_a_whole_exponent_form() {
+        let dec = json_decode_int::<String>();
+        for source in ["1000.0", "1e3"] {
+            let v: JsonVal = serde_json::from_str(source).unwrap();
+            assert!(matches!((dec.run)(&v), IpeResult::Ok(1000)), "{source}");
+        }
+    }
+
+    /// An out-of-range integer, a fraction and a rounded float form are each
+    /// refused with their own text.
+    #[test]
+    fn int_decoder_names_each_refusal() {
+        let dec = json_decode_int::<String>();
+        for (source, refused) in [
+            ("9223372036854775808", IntRefusal::OutOfRange),
+            ("18446744073709551615", IntRefusal::OutOfRange),
+            ("18446744073709551616", IntRefusal::OutOfRange),
+            ("-9223372036854775809", IntRefusal::OutOfRange),
+            ("1e21", IntRefusal::OutOfRange),
+            ("9007199254740993.0", IntRefusal::Inexact),
+            ("1e17", IntRefusal::Inexact),
+            ("1.5", IntRefusal::Fractional),
+        ] {
+            let v: JsonVal = serde_json::from_str(source).unwrap();
+            let got = (dec.run)(&v);
+            assert!(
+                matches!(&got, IpeResult::Err(e) if e.contains(refused.text())),
+                "{source}: {got:?}"
+            );
+        }
+    }
+
     #[test]
     fn int_decoder_accepts_ordinary_in_range() {
         let dec = json_decode_int::<String>();
@@ -2145,28 +2384,25 @@ mod elm_behaviour_verdicts {
     // Verdict: keep-Elm (already matches). `nullable` yields `Nothing` on JSON
     // null, `Just x` on a value the inner decoder accepts, and propagates the
     // inner decoder's error otherwise — Elm's `Json.Decode.nullable` contract.
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_null_is_nothing() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!(
             (dec.run)(&json_val!(null)),
             IpeResult::Ok(IpeMaybe::Nothing)
         ));
     }
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_value_is_just() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!(
             (dec.run)(&json_val!(5)),
             IpeResult::Ok(IpeMaybe::Just(5))
         ));
     }
-    #[cfg(feature = "config")]
     #[test]
     fn nullable_non_null_inner_failure_propagates() {
-        let dec = super::super::config_decode::config_nullable::<String, i64>(json_decode_int());
+        let dec = decode_nullable::<String, i64>(json_decode_int());
         assert!(matches!((dec.run)(&json_val!("nope")), IpeResult::Err(_)));
     }
 
@@ -2633,11 +2869,13 @@ mod index_tests {
     }
 
     #[test]
-    fn integral_i64_admits_only_the_open_interval() {
-        let two_63 = 9_223_372_036_854_775_808.0_f64;
+    fn integral_i64_admits_only_exact_integers() {
+        let two_53 = 9_007_199_254_740_992.0_f64;
         for f in [
-            -two_63,
-            two_63,
+            -two_53,
+            two_53,
+            -9_223_372_036_854_775_808.0,
+            9_223_372_036_854_775_808.0,
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -2645,16 +2883,142 @@ mod index_tests {
         ] {
             assert_eq!(integral_i64(f), None, "{f}");
         }
-        // The next float above `-2^63` and the greatest below `2^63`.
         assert_eq!(
-            integral_i64(-9_223_372_036_854_774_784.0),
-            Some(-9_223_372_036_854_774_784)
+            integral_i64(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
         );
         assert_eq!(
-            integral_i64(9_223_372_036_854_774_784.0),
-            Some(9_223_372_036_854_774_784)
+            integral_i64(-9_007_199_254_740_991.0),
+            Some(-9_007_199_254_740_991)
         );
         assert_eq!(integral_i64(-0.0), Some(0));
         assert_eq!(integral_i64(-3.0), Some(-3));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod canonical_jcs_tests {
+    use super::*;
+
+    fn jcs(value: JsonVal) -> Option<String> {
+        match json_enc_canonical_jcs(value) {
+            IpeResult::Ok(text) => Some(text),
+            IpeResult::Err(_) => None,
+        }
+    }
+
+    /// RFC 8785 Appendix B, "Number Serialization Samples".
+    #[test]
+    fn rfc8785_appendix_b_numbers() {
+        const SAMPLES: [(u64, &str); 24] = [
+            (0x0000_0000_0000_0000, "0"),
+            (0x8000_0000_0000_0000, "0"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x8000_0000_0000_0001, "-5e-324"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+            (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+            (0x4340_0000_0000_0000, "9007199254740992"),
+            (0xc340_0000_0000_0000, "-9007199254740992"),
+            (0x4430_0000_0000_0000, "295147905179352830000"),
+            (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+            (0x44b5_2d02_c7e1_4af6, "1e+23"),
+            (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+            (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+            (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+            (0x444b_1ae4_d6e2_ef50, "1e+21"),
+            (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+            (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+            (0x41b3_de43_5555_5553, "333333333.3333332"),
+            (0x41b3_de43_5555_5554, "333333333.33333325"),
+            (0x41b3_de43_5555_5555, "333333333.3333333"),
+            (0x41b3_de43_5555_5556, "333333333.3333334"),
+            (0x41b3_de43_5555_5557, "333333333.33333343"),
+            (0xbecb_f647_612f_3696, "-0.0000033333333333333333"),
+            (0x4314_3ff3_c1cb_0959, "1424953923781206.2"),
+        ];
+        for (bits, expected) in SAMPLES {
+            let value = json_enc_float(f64::from_bits(bits));
+            assert_eq!(jcs(value).as_deref(), Some(expected), "bits {bits:#018x}");
+        }
+    }
+
+    /// RFC 8785 section 3.2.3: keys sort by UTF-16 code unit.
+    #[test]
+    fn rfc8785_key_sorting_sample() {
+        let value = json_enc_object(
+            [
+                ("\u{20ac}", "Euro Sign"),
+                ("\r", "Carriage Return"),
+                ("\u{fb33}", "Hebrew Letter Dalet With Dagesh"),
+                ("1", "One"),
+                ("\u{1f600}", "Emoji: Grinning Face"),
+                ("\u{80}", "Control"),
+                ("\u{f6}", "Latin Small Letter O With Diaeresis"),
+            ]
+            .into_iter()
+            .map(|(key, text)| (key.to_owned(), json_enc_string(text.to_owned())))
+            .collect(),
+        );
+        let expected = concat!(
+            "{\"\\r\":\"Carriage Return\",",
+            "\"1\":\"One\",",
+            "\"\u{80}\":\"Control\",",
+            "\"\u{f6}\":\"Latin Small Letter O With Diaeresis\",",
+            "\"\u{20ac}\":\"Euro Sign\",",
+            "\"\u{1f600}\":\"Emoji: Grinning Face\",",
+            "\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+        );
+        assert_eq!(jcs(value).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn canonical_escapes_only_quote_backslash_and_c0() {
+        let value = json_enc_string("\u{1}\n<>&\u{2028}\u{2029}\u{7f}\"\\".to_owned());
+        assert_eq!(
+            jcs(value).as_deref(),
+            Some("\"\\u0001\\n<>&\u{2028}\u{2029}\u{7f}\\\"\\\\\"")
+        );
+    }
+
+    #[test]
+    fn canonical_refuses_an_integer_a_double_cannot_hold() {
+        const BOUND: i64 = 1 << 53;
+        assert_eq!(
+            jcs(json_enc_int(BOUND)).as_deref(),
+            Some("9007199254740992")
+        );
+        assert_eq!(
+            jcs(json_enc_int(-BOUND)).as_deref(),
+            Some("-9007199254740992")
+        );
+        for refused in [BOUND + 1, -BOUND - 1, i64::MAX, i64::MIN] {
+            assert_eq!(jcs(json_enc_int(refused)), None, "{refused}");
+        }
+        assert_eq!(jcs(JsonVal::Number(u64::MAX.into())), None);
+        let nested = json_enc_object(vec![(
+            "a".to_owned(),
+            JsonVal::Array(vec![json_enc_int(BOUND + 1)]),
+        )]);
+        assert!(matches!(json_enc_canonical_jcs(nested), IpeResult::Err(_)));
+    }
+
+    #[test]
+    fn canonical_writes_containers_without_whitespace() {
+        let value = json_enc_object(vec![
+            ("b".to_owned(), JsonVal::Array(vec![])),
+            (
+                "a".to_owned(),
+                JsonVal::Array(vec![
+                    json_enc_null(),
+                    json_enc_bool(true),
+                    json_enc_float(1.0),
+                ]),
+            ),
+            ("".to_owned(), json_enc_object(vec![])),
+        ]);
+        assert_eq!(
+            jcs(value).as_deref(),
+            Some("{\"\":{},\"a\":[null,true,1],\"b\":[]}")
+        );
     }
 }

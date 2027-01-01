@@ -245,8 +245,8 @@ const TAG_WEB_APP: u8 = 79;
 const TAG_TUI_APP: u8 = 81;
 const TAG_CLI_APP: u8 = 82;
 // The view-less worker app leaf — non-serde, never a Model field; present for
-// exhaustiveness. Tag 87 is the next free structural tag.
-const TAG_WORKER_APP: u8 = 87;
+// exhaustiveness.
+const TAG_WORKER_APP: u8 = 91;
 // `ProcessRunInPtyCfg` — kernel-boundary non-serde input record for `Ipe.Process.runInPty`.
 const TAG_PROCESS_RUN_IN_PTY_CFG: u8 = 83;
 const TAG_WEBSOCKET_CLIENT_CFG: u8 = 84;
@@ -263,6 +263,14 @@ const TAG_DB_LOCATION: u8 = 87;
 // `Digest` — non-serde algorithm-tagged digest, never a Model field;
 // present for exhaustiveness.
 const TAG_CRYPTO_DIGEST: u8 = 88;
+// AEAD `Aad` / `Ciphertext` — non-serde sealed byte roles, never a Model field;
+// present for exhaustiveness.
+const TAG_CRYPTO_AAD: u8 = 89;
+const TAG_CRYPTO_CIPHERTEXT: u8 = 90;
+// `PublicKey` / `Signature` — non-serde verification roles, never a Model field;
+// present for exhaustiveness.
+const TAG_CRYPTO_PUBLIC_KEY: u8 = 92;
+const TAG_CRYPTO_SIGNATURE: u8 = 93;
 /// Fuel exhaustion marker — distinct from every variant tag.
 const TAG_FUEL_EXHAUSTED: u8 = 0xFF;
 
@@ -330,6 +338,10 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
         IrType::CryptoKey => h.update([TAG_CRYPTO_KEY]),
         IrType::CryptoMac => h.update([TAG_CRYPTO_MAC]),
         IrType::CryptoDigest => h.update([TAG_CRYPTO_DIGEST]),
+        IrType::CryptoAad => h.update([TAG_CRYPTO_AAD]),
+        IrType::CryptoCiphertext => h.update([TAG_CRYPTO_CIPHERTEXT]),
+        IrType::CryptoPublicKey => h.update([TAG_CRYPTO_PUBLIC_KEY]),
+        IrType::CryptoSignature => h.update([TAG_CRYPTO_SIGNATURE]),
         IrType::EmailAddress => h.update([TAG_EMAIL_ADDRESS]),
         IrType::Url => h.update([TAG_URL]),
         // `Url.Relative` — non-serde opaque reference; present for exhaustiveness.
@@ -378,7 +390,7 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             h.update([TAG_SET]);
             hash_ty(ctx, inner, h, next)?;
         }
-        IrType::Decoder(inner) => {
+        IrType::Decoder { 0: inner, .. } => {
             h.update([TAG_DECODER]);
             hash_ty(ctx, inner, h, next)?;
         }
@@ -555,6 +567,7 @@ mod tests {
             modules: vec![],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         }
     }
 
@@ -634,6 +647,7 @@ mod tests {
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ipe_ir::Module {
                 name,
                 types,
@@ -871,9 +885,10 @@ mod tests {
         use super::{
             TAG_AUTH_CONFIG, TAG_BACKOFF_STRATEGY, TAG_BOOL, TAG_BYTES, TAG_CACHE_CFG,
             TAG_CACHE_STATS, TAG_CHAR, TAG_CLI_APP, TAG_CMD, TAG_CONN_READONLY, TAG_CONN_READWRITE,
-            TAG_CONNECTION, TAG_CRYPTO_DIGEST, TAG_CRYPTO_KEY, TAG_CRYPTO_MAC, TAG_CSV_DOC,
-            TAG_CUSTOM_ELEMENT, TAG_DB, TAG_DB_LOCATION, TAG_DECIMAL, TAG_DECODER, TAG_DICT,
-            TAG_DSN, TAG_EMAIL_ADDRESS, TAG_EMAIL_ATTACHMENT, TAG_EMAIL_MESSAGE,
+            TAG_CONNECTION, TAG_CRYPTO_AAD, TAG_CRYPTO_CIPHERTEXT, TAG_CRYPTO_DIGEST,
+            TAG_CRYPTO_KEY, TAG_CRYPTO_MAC, TAG_CRYPTO_PUBLIC_KEY, TAG_CRYPTO_SIGNATURE,
+            TAG_CSV_DOC, TAG_CUSTOM_ELEMENT, TAG_DB, TAG_DB_LOCATION, TAG_DECIMAL, TAG_DECODER,
+            TAG_DICT, TAG_DSN, TAG_EMAIL_ADDRESS, TAG_EMAIL_ATTACHMENT, TAG_EMAIL_MESSAGE,
             TAG_EMAIL_PROVIDER, TAG_EMAIL_SES_CONFIG, TAG_EMAIL_SMTP_CONFIG, TAG_ENUM, TAG_ERROR,
             TAG_ERROR_DETAILS, TAG_ERROR_INFO, TAG_ERROR_KIND, TAG_FLOAT, TAG_FN_ONCE_CHAIN,
             TAG_FUEL_EXHAUSTED, TAG_FUN, TAG_GENERIC, TAG_HTTP_METHOD, TAG_HTTP_REQUEST, TAG_INT,
@@ -886,6 +901,7 @@ mod tests {
             TAG_SUB, TAG_TASK, TAG_TOKEN_SOURCE, TAG_TUI_APP, TAG_TUPLE, TAG_TYPE_INFO, TAG_UI,
             TAG_UI_PLAIN, TAG_UNIT, TAG_URL, TAG_URL_RELATIVE, TAG_WEB_APP,
             TAG_WEBSOCKET_CLIENT_CFG, TAG_WEBSOCKET_SERVER, TAG_WEBSOCKET_SERVER_CFG,
+            TAG_WORKER_APP,
         };
 
         let tags: &[(&str, u8)] = &[
@@ -950,6 +966,11 @@ mod tests {
             ("TAG_CRYPTO_KEY", TAG_CRYPTO_KEY),
             ("TAG_CRYPTO_MAC", TAG_CRYPTO_MAC),
             ("TAG_CRYPTO_DIGEST", TAG_CRYPTO_DIGEST),
+            ("TAG_CRYPTO_AAD", TAG_CRYPTO_AAD),
+            ("TAG_CRYPTO_CIPHERTEXT", TAG_CRYPTO_CIPHERTEXT),
+            ("TAG_CRYPTO_PUBLIC_KEY", TAG_CRYPTO_PUBLIC_KEY),
+            ("TAG_CRYPTO_SIGNATURE", TAG_CRYPTO_SIGNATURE),
+            ("TAG_WORKER_APP", TAG_WORKER_APP),
             ("TAG_EMAIL_ADDRESS", TAG_EMAIL_ADDRESS),
             ("TAG_URL", TAG_URL),
             ("TAG_URL_RELATIVE", TAG_URL_RELATIVE),
@@ -1050,6 +1071,39 @@ mod tests {
             codec,
             "ipe_runtime::debugger::session_log::TraceOnly(\
              ipe_runtime::debugger::session_log::Unreplayable::TypeUnknown)"
+        );
+        Ok(())
+    }
+
+    /// The served web entry's `--debugger` codec for a `Secret`-bearing `Msg`
+    /// read off `update` and `view` is trace-only, never a serde codec.
+    #[test]
+    fn web_session_codec_suffix_is_trace_only_for_secret_msg() -> DResult<()> {
+        let mut interner = Interner::new();
+        let msg = interner.intern("msg")?;
+        let model = interner.intern("model")?;
+        let program = empty_program();
+        let settings = crate::EmitSettings {
+            debugger: true,
+            ..crate::EmitSettings::unconfigured()
+        };
+        let ctx = EmitCtx::build(&interner, &program, settings)?;
+        let secret_msg = IrType::Maybe(Box::new(IrType::Secret));
+        let update_e = ipe_ir::Expr::Lambda {
+            params: vec![(msg, secret_msg), (model, IrType::Int)],
+            ret: IrType::Int,
+            body: Box::new(ipe_ir::Expr::Int(0)),
+        };
+        let view_e = ipe_ir::Expr::Lambda {
+            params: vec![(model, IrType::Int)],
+            ret: IrType::Int,
+            body: Box::new(ipe_ir::Expr::Int(0)),
+        };
+        let suffix = crate::emit_console::session_codec_suffix(&ctx, &update_e, &view_e)?;
+        assert_eq!(
+            suffix,
+            ", ipe_runtime::debugger::session_log::TraceOnly(\
+             ipe_runtime::debugger::session_log::Unreplayable::MsgNotEncodable)"
         );
         Ok(())
     }

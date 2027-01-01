@@ -7,8 +7,8 @@ module Main exposing (main)
 -- (a Task) to hold the screen on; clicking "Release" calls `WakeLock.release`
 -- (fire-and-forget Cmd) to allow the device to sleep again.
 --
--- `Ipe.Browser.WakeLock` discloses `js-port:wake-lock` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.WakeLock` discloses `js-port:wake-lock` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- An absent or denied Wake Lock API resolves the Task with a typed `Err` — never
 -- a thrown error or a silently dropped frame.

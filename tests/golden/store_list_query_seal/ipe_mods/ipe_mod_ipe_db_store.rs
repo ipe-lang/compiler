@@ -8,7 +8,7 @@ pub(crate) enum IpeDbStoreColumn {
 impl IpeStringify for IpeDbStoreColumn {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumn::Column(p0) => format!("Column {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -36,25 +36,29 @@ impl IpeStringify for IpeDbStoreColumnSpec {
     fn ipe_show(&self) -> String {
         match self {
             IpeDbStoreColumnSpec::PrimaryKey(p0) => {
-                format!("PrimaryKey {}", IpeStringify::ipe_show(p0))
+                format!("PrimaryKey {}", IpeStringify::ipe_argument(p0))
             }
-            IpeDbStoreColumnSpec::Serial(p0) => format!("Serial {}", IpeStringify::ipe_show(p0)),
-            IpeDbStoreColumnSpec::Unique(p0) => format!("Unique {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreColumnSpec::Serial(p0) => {
+                format!("Serial {}", IpeStringify::ipe_argument(p0))
+            }
+            IpeDbStoreColumnSpec::Unique(p0) => {
+                format!("Unique {}", IpeStringify::ipe_argument(p0))
+            }
             IpeDbStoreColumnSpec::DefaultNow(p0) => {
-                format!("DefaultNow {}", IpeStringify::ipe_show(p0))
+                format!("DefaultNow {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStoreColumnSpec::DefaultText(p0, p1) => format!(
                 "DefaultText {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::DefaultInt(p0, p1) => format!(
                 "DefaultInt {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreColumnSpec::TouchOnUpdate(p0) => {
-                format!("TouchOnUpdate {}", IpeStringify::ipe_show(p0))
+                format!("TouchOnUpdate {}", IpeStringify::ipe_argument(p0))
             }
         }
     }
@@ -88,13 +92,13 @@ impl IpeStringify for IpeDbStorePrimaryKeyDecl {
         match self {
             IpeDbStorePrimaryKeyDecl::NoPk => "NoPk".to_string(),
             IpeDbStorePrimaryKeyDecl::SinglePk(p0) => {
-                format!("SinglePk {}", IpeStringify::ipe_show(p0))
+                format!("SinglePk {}", IpeStringify::ipe_argument(p0))
             }
             IpeDbStorePrimaryKeyDecl::CompositePk(p0, p1, p2) => format!(
                 "CompositePk {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
         }
     }
@@ -122,11 +126,11 @@ pub(crate) enum IpeDbStoreIndexSpec {
 impl IpeStringify for IpeDbStoreIndexSpec {
     fn ipe_show(&self) -> String {
         match self {
-            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_show(p0)),
+            IpeDbStoreIndexSpec::Index(p0) => format!("Index {}", IpeStringify::ipe_argument(p0)),
             IpeDbStoreIndexSpec::IndexNamed(p0, p1) => format!(
                 "IndexNamed {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -152,13 +156,13 @@ impl IpeStringify for IpeDbStoreSchemaOp {
         match self {
             IpeDbStoreSchemaOp::RenameColumn(p0, p1) => format!(
                 "RenameColumn {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
             IpeDbStoreSchemaOp::RenameTable(p0, p1) => format!(
                 "RenameTable {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -483,7 +487,7 @@ pub(crate) fn user_ipe_db_store_row_codec(
                         + 'static,
                 > = ::std::sync::Arc::new(
                     move |__u_arg_13: Rec_| -> Decoder<HashMap<String, IpeMaybe<String>>> {
-                        config_dict(config_nullable(json_decode_string::<IpeError>()))
+                        decode_dict(decode_nullable(json_decode_string::<IpeError>()))
                     },
                 );
                 __ipe_fn
@@ -545,14 +549,14 @@ pub(crate) fn user_ipe_db_store_public<T1: Clone>(
     match draft {
         IpeDbStoreDraft::Draft(r) => IpeDbStoreStore::Store(
             RecCodecCurrentColumnsFrozenColumnsFrozenTableIndexesOpsPkSpecsTable {
-                codec: (r.clone()).codec.clone(),
-                currentColumns: (r.clone()).currentColumns.clone(),
-                frozenColumns: (r.clone()).frozenColumns.clone(),
-                frozenTable: (r.clone()).frozenTable.clone(),
-                indexes: (r.clone()).indexes.clone(),
-                ops: (r.clone()).ops.clone(),
-                pk: (r.clone()).pk.clone(),
-                specs: (r.clone()).specs.clone(),
+                codec: (&r).codec.clone(),
+                currentColumns: (&r).currentColumns.clone(),
+                frozenColumns: (&r).frozenColumns.clone(),
+                frozenTable: (&r).frozenTable.clone(),
+                indexes: (&r).indexes.clone(),
+                ops: (&r).ops.clone(),
+                pk: (&r).pk.clone(),
+                specs: (&r).specs.clone(),
                 table: (r).table.clone(),
             },
         ),
@@ -575,7 +579,7 @@ pub(crate) fn user_ipe_db_store_all<T1: 'static + Send + Sync + Clone>(
 ) -> IpeTask<Vec<T1>> {
     let _ipe_recursion_guard = crate::recursion_guard();
     match store.clone() {
-        IpeDbStoreStore::Store(r) => match crate::user_ipe_db_store_key_decl_fault((r.clone()).pk.clone())
+        IpeDbStoreStore::Store(r) => match crate::user_ipe_db_store_key_decl_fault((&r).pk.clone())
         {
             IpeMaybe::Just(e) => task_fail(e),
             IpeMaybe::Nothing => task_and_then(
@@ -585,7 +589,7 @@ pub(crate) fn user_ipe_db_store_all<T1: 'static + Send + Sync + Clone>(
                     crate::user_ipe_db_store_always_true(),
                 ),
                 Box::new(move |rows: Vec<HashMap<String, IpeMaybe<String>>>| -> IpeTask<Vec<T1>> {
-                    crate::user_ipe_db_store_decode_rows((r.clone()).codec.clone(), rows)
+                    crate::user_ipe_db_store_decode_rows((&r).codec.clone(), rows)
                 }),
             ),
         },
@@ -607,13 +611,13 @@ pub(crate) fn user_ipe_db_store_read_cells<T1: 'static + Send + Clone>(
 ) -> IpeTask<Vec<HashMap<String, IpeMaybe<String>>>> {
     let _ipe_recursion_guard = crate::recursion_guard();
     match store {
-        IpeDbStoreStore::Store(r) => db_find_where_masked(conn.clone(), (r.clone()).table.clone(), list_map_consume({ let __ipe_fn: Box<dyn Fn(IpeDbStoreColumn) -> ipe_runtime::db::SqlFragment + Send + Sync + 'static> = Box::new(move |col: IpeDbStoreColumn| -> ipe_runtime::db::SqlFragment { sql_column(crate::user_ipe_db_store_column_name(col)) }); __ipe_fn }, (r).currentColumns.clone()), cond, crate::user_ipe_db_store_cells_decoder()),
+        IpeDbStoreStore::Store(r) => db_find_where_masked(conn.clone(), (&r).table.clone(), list_map_consume({ let __ipe_fn: Box<dyn Fn(IpeDbStoreColumn) -> ipe_runtime::db::SqlFragment + Send + Sync + 'static> = Box::new(move |col: IpeDbStoreColumn| -> ipe_runtime::db::SqlFragment { sql_column(crate::user_ipe_db_store_column_name(col)) }); __ipe_fn }, (r).currentColumns.clone()), cond, crate::user_ipe_db_store_cells_decoder()),
     }
 }
 
 pub(crate) fn user_ipe_db_store_cells_decoder() -> Decoder<HashMap<String, IpeMaybe<String>>> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    config_dict(config_nullable(decode_one_of(vec![json_decode_string::<IpeError>(), decode_map({ let __ipe_fn: Box<dyn Fn(i64) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_0: i64| -> String { string_from_int(__u_eta_0) }); __ipe_fn }, json_decode_int::<IpeError>()), decode_map({ let __ipe_fn: Box<dyn Fn(f64) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_1: f64| -> String { string_from_float(__u_eta_1) }); __ipe_fn }, json_decode_float::<IpeError>()), decode_map({ let __ipe_fn: Box<dyn Fn(bool) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_2: bool| -> String { string_from_bool(__u_eta_2) }); __ipe_fn }, json_decode_bool::<IpeError>())])))
+    decode_dict(decode_nullable(decode_one_of(vec![json_decode_string::<IpeError>(), decode_map({ let __ipe_fn: Box<dyn Fn(i64) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_0: i64| -> String { string_from_int(__u_eta_0) }); __ipe_fn }, json_decode_int::<IpeError>()), decode_map({ let __ipe_fn: Box<dyn Fn(f64) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_1: f64| -> String { string_from_float(__u_eta_1) }); __ipe_fn }, json_decode_float::<IpeError>()), decode_map({ let __ipe_fn: Box<dyn Fn(bool) -> String + Send + Sync + 'static> = Box::new(move |__u_eta_2: bool| -> String { string_from_bool(__u_eta_2) }); __ipe_fn }, json_decode_bool::<IpeError>())])))
 }
 
 pub(crate) fn user_ipe_db_store_decode_rows<T1: 'static + Send + Sync + Clone>(

@@ -36,38 +36,29 @@ fn e2e_enabled() -> bool {
     ipe_env::var("IPE_PLAYGROUND_E2E").is_ok()
 }
 
-/// Returns the bwrap path when the netns jail can be established on this host,
-/// prints a skip reason and returns `None` otherwise. The caller returns early on
-/// `None` — tests that run under `--unshare-net` skip rather than hard-fail when
-/// the host cannot configure loopback inside an unprivileged user namespace.
-fn jail_or_skip(test: &str) -> Option<std::path::PathBuf> {
-    // In E2E mode (the CI gate sets IPE_PLAYGROUND_E2E=1 after installing bwrap),
-    // refuse to skip: a required jail proof that silently skips would pass green
-    // having verified nothing. A missing jail primitive here is a hard failure,
-    // not a skip. Locally, without the flag, skipping stays a dev convenience.
-    let require = ipe_env::var("IPE_PLAYGROUND_E2E").is_ok();
-    let Some(bwrap) = ipe_sandbox::probe().bwrap.map(PathBuf::from) else {
-        assert!(
-            !require,
-            "{test}: IPE_PLAYGROUND_E2E=1 but bwrap is absent — refusing to \
-             skip a required jail proof (the sandbox was never exercised)"
-        );
-        eprintln!("{test}: SKIP — bwrap absent on this host");
-        return None;
-    };
-    if !netns_jail_available(&bwrap) {
-        assert!(
-            !require,
-            "{test}: IPE_PLAYGROUND_E2E=1 but the netns jail is unavailable — \
-             refusing to skip a required jail proof (the sandbox was never exercised)"
-        );
-        eprintln!(
-            "{test}: SKIP — netns jail unavailable on this host \
-             (unprivileged userns cannot configure loopback)"
-        );
-        return None;
-    }
-    Some(bwrap)
+/// Prove the netns jail can be established on this host.
+///
+/// Called only past a test's `IPE_PLAYGROUND_E2E` gate, where the jail is
+/// required: a jail proof that passed having jailed nothing would certify a
+/// sandbox that was never exercised.
+///
+/// # Panics
+///
+/// When `bwrap` is absent or the host cannot configure loopback inside an
+/// unprivileged user namespace.
+fn require_jail(test: &str) {
+    let bwrap = e2e_support::require_present(
+        &format!("{test}: bwrap"),
+        ipe_sandbox::probe().bwrap.map(PathBuf::from),
+    );
+    e2e_support::require_host(
+        &format!("{test}: the netns jail must establish"),
+        if netns_jail_available(&bwrap) {
+            Ok(())
+        } else {
+            Err("unprivileged userns cannot configure loopback")
+        },
+    );
 }
 
 /// Repo root: `examples/wasm/language-playground/jail-runner` →
@@ -295,9 +286,7 @@ fn hello_world_runs_and_returns_stdout() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("hello_world_runs_and_returns_stdout").is_none() {
-        return;
-    }
+    require_jail("hello_world_runs_and_returns_stdout");
     let staged = stage_ipe(
         "module Main exposing (main)\n\nimport Ipe.Io as Io\n\nmain =\n    Io.println \"hello\"\n",
     );
@@ -320,9 +309,7 @@ fn network_access_is_denied() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("network_access_is_denied").is_none() {
-        return;
-    }
+    require_jail("network_access_is_denied");
     // A TCP connect to a routable address. Under the jail's fresh empty net
     // namespace (`--unshare-net`) there is NO route, so `connect` fails. The probe
     // prints DENIED on failure and CONNECTED on success; the jail must yield
@@ -369,9 +356,7 @@ fn out_of_jail_filesystem_read_is_denied() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("out_of_jail_filesystem_read_is_denied").is_none() {
-        return;
-    }
+    require_jail("out_of_jail_filesystem_read_is_denied");
     // Target a repo file that must never be visible inside the jail. The jail's
     // `/home` and `/root` are tmpfs masks and the only writable/visible mount is
     // the scratch bind, so a path under the developer's checkout cannot be read.
@@ -417,9 +402,7 @@ fn a_spawned_subprocess_cannot_escape_the_jail() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("a_spawned_subprocess_cannot_escape_the_jail").is_none() {
-        return;
-    }
+    require_jail("a_spawned_subprocess_cannot_escape_the_jail");
     // The run jail's seccomp filter denies the `fork`/`vfork`/process-`clone`
     // paths and answers `clone3` with `ENOSYS`, so glibc's `posix_spawn` falls
     // back to a process `clone` and is refused: the spawn is expected to fail.
@@ -474,9 +457,7 @@ fn a_fork_bomb_is_bounded_not_unbounded() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("a_fork_bomb_is_bounded_not_unbounded").is_none() {
-        return;
-    }
+    require_jail("a_fork_bomb_is_bounded_not_unbounded");
     // Spawn children in a tight loop. `prlimit --nproc` caps the process/thread
     // count and `--unshare-pid` + the wall clock bound the blast radius: the run
     // returns (killed or self-limited) rather than exhausting the host's PIDs and
@@ -517,9 +498,7 @@ fn infinite_loop_is_killed_by_the_time_limit() {
     if !e2e_enabled() {
         return;
     }
-    if jail_or_skip("infinite_loop_is_killed_by_the_time_limit").is_none() {
-        return;
-    }
+    require_jail("infinite_loop_is_killed_by_the_time_limit");
     // Non-terminating Rust. The run phase's `timeout --kill-after=5s <wall>`
     // SIGKILLs it; `jailed_run` returns `killed` (status None) rather than hanging
     // the server. Uses the adversarial-Rust path so the loop is unambiguous.

@@ -18,9 +18,11 @@ Use `ipe dev build` or `ipe dev run` during development.
         Debug.log "subtotal" subtotal + tax
 
 `log label value` prints `"label: value"` to stderr and returns `value`
-unchanged. The value is rendered by the total debug stringifier, so any
-non-function value renders. A development build prints the dev view of a
-redacted value; `Error.toString` always keeps the redacted rendering.
+unchanged. A value is written as Ipê writes it (`Just 1`, `[ "hi" ]`,
+`{ a = 1 }`), and a string on its own is its text. A value with no rendering,
+such as a function, is refused at compile time. A secret, key or credential
+stays `<redacted>`. A development build prints the dev view of other redacted
+values; `Error.toString` always keeps the redacted rendering.
 
 ## `todo`
 

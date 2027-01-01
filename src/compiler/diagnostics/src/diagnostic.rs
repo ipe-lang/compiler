@@ -12,26 +12,25 @@
 use crate::code::{
     Code, Family, IPE_E0001, IPE_E0002, IPE_E0003, IPE_E0013, IPE_E0014, IPE_F4400, IPE_F4401,
     IPE_F4402, IPE_F4410, IPE_F4411, IPE_F4412, IPE_F4413, IPE_F4414, IPE_F4415, IPE_F4416,
-    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0101, IPE_I0102, IPE_I0103, IPE_I0200,
-    IPE_I0201, IPE_I0202, IPE_I0203, IPE_L0100, IPE_L0101, IPE_L0102, IPE_L0103, IPE_L0104,
-    IPE_L0105, IPE_L0106, IPE_L0107, IPE_L0108, IPE_L0110, IPE_L0111, IPE_L0112, IPE_L0113,
-    IPE_L0114, IPE_L0115, IPE_L0116, IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122,
-    IPE_L0123, IPE_L0124, IPE_L0125, IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0129, IPE_L0130,
-    IPE_L0131, IPE_L0132, IPE_L0134, IPE_L0135, IPE_L0136, IPE_L0140, IPE_L0141, IPE_L0142,
-    IPE_L0143, IPE_L0144, IPE_L0145, IPE_L0146, IPE_L0147, IPE_L0148, IPE_L0149, IPE_L0150,
-    IPE_L0151, IPE_L0152, IPE_L0153, IPE_L0154, IPE_L0155, IPE_L0156, IPE_L0157, IPE_L0158,
-    IPE_L0159, IPE_L0160, IPE_L0161, IPE_L0162, IPE_L0163, IPE_L0164, IPE_L0165, IPE_L0166,
-    IPE_L0200, IPE_L0201, IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004, IPE_N0005, IPE_N0010,
-    IPE_N0011, IPE_N0012, IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022, IPE_N0023, IPE_N0024,
-    IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032,
-    IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041,
-    IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049,
-    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010,
-    IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018,
-    IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060,
-    IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068,
-    IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076,
-    IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002,
+    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0102, IPE_I0201, IPE_I0203, IPE_L0101,
+    IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0111, IPE_L0112, IPE_L0114, IPE_L0115, IPE_L0116,
+    IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122, IPE_L0123, IPE_L0124, IPE_L0125,
+    IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0130, IPE_L0131, IPE_L0132, IPE_L0134, IPE_L0135,
+    IPE_L0136, IPE_L0140, IPE_L0141, IPE_L0142, IPE_L0143, IPE_L0144, IPE_L0145, IPE_L0146,
+    IPE_L0147, IPE_L0148, IPE_L0149, IPE_L0150, IPE_L0151, IPE_L0152, IPE_L0153, IPE_L0154,
+    IPE_L0155, IPE_L0156, IPE_L0157, IPE_L0158, IPE_L0159, IPE_L0160, IPE_L0161, IPE_L0162,
+    IPE_L0163, IPE_L0164, IPE_L0165, IPE_L0166, IPE_L0167, IPE_L0168, IPE_L0200, IPE_L0201,
+    IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004, IPE_N0005, IPE_N0010, IPE_N0011, IPE_N0012,
+    IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022, IPE_N0023, IPE_N0024, IPE_N0025, IPE_N0026,
+    IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032, IPE_N0033, IPE_N0034,
+    IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041, IPE_N0042, IPE_N0043,
+    IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049, IPE_N0050, IPE_N0051,
+    IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_N0056, IPE_N0060, IPE_N0061, IPE_N0062,
+    IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010, IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014,
+    IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040,
+    IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065,
+    IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075,
+    IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_T0001, IPE_T0002,
     IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015,
     IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023,
     IPE_T0024, Severity,
@@ -193,6 +192,9 @@ pub enum Expected {
     RParen,
     RBrace,
     Identifier,
+    /// A lowercase name with no `.`, where the identifier found is qualified
+    /// or capitalised.
+    PlainName,
     Constructor,
     TypeAtom,
     Expression,
@@ -287,6 +289,8 @@ pub enum TypeDeclDefect {
     CtorNotUppercase,
     /// A constructor name is not an identifier.
     CtorNotIdentifier,
+    /// Two constructors are separated by `=` instead of `|`.
+    EqualsBetweenCtors,
 }
 
 /// Which part of a `case … of` expression is malformed.
@@ -296,6 +300,8 @@ pub enum CaseDefect {
     MissingOf,
     /// A branch is missing its `->`.
     MissingArrow,
+    /// A branch pattern is followed by `if`, as a guard would be.
+    Guard,
     /// The case has zero branches.
     NoBranches,
     /// The first branch is not indented past `case`.
@@ -418,6 +424,8 @@ pub enum IfDefect {
     MissingCondition,
     /// The `then` keyword is missing after a condition.
     MissingThen,
+    /// A `=` stands where the condition compares two values.
+    AssignInCondition,
     /// The `else` keyword is missing after a `then` branch.
     MissingElse,
 }
@@ -477,11 +485,6 @@ pub enum ParseError {
     UnknownChar(char),
     /// A lone `.` not part of `..` or a qualified name. [IPE-P0011]
     StrayDot,
-    /// A `.` with whitespace before it in expression position, e.g. `f .x`.
-    /// No longer produced: `f .x` now parses as the first-class accessor `.x`
-    /// (the getter `\r -> r.x`) applied to `f`. The code is retained in the
-    /// catalog so historical diagnostics/explanations resolve. [IPE-P0018]
-    SpaceBeforeDot,
     /// A digit immediately followed by an identifier character. [IPE-P0012]
     NumberJoinedToName(char),
     /// An integer literal that does not fit in `i64`. [IPE-P0013]
@@ -533,16 +536,9 @@ pub enum ParseError {
     /// Use `let … in` for pure bindings; lift with `Task.succeed` if a `Task`
     /// result is genuinely needed. [IPE-P0065]
     SteplessDo,
-    /// A doc-string (`{-| … -}`) is attached to a non-exported binding.
-    ///
-    /// Only exported symbols are reachable by doc-tooling; a doc-string on an
-    /// unexported binding is unreachable and is likely misplaced. **Warning** —
-    /// the program still compiles. [IPE-P0066]
-    DocOnUnexported { name: Box<str> },
-    /// An exported symbol has no doc-string. Emitted only when the opt-in lint
-    /// (`--lint missing-docs`) is enabled; off by default. **Warning** — the
-    /// program still compiles. [IPE-P0067]
-    MissingDocString { name: Box<str> },
+    /// A `where` block under an expression; Ipê binds local names with
+    /// `let … in`. [IPE-P0001]
+    WhereClause,
     /// A standalone `name : T` type annotation whose `name` has no matching
     /// value binding in the module — an orphan the compiler would otherwise
     /// silently drop, discarding the author's stated type. [IPE-P0068]
@@ -620,6 +616,21 @@ pub enum CtorWithheld {
     Opaque,
 }
 
+/// Why a `module` line's `exposing` item exports nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ExposedFault {
+    /// No declaration spells the name; `suggestions` ranks the declared ones.
+    Absent { suggestions: Candidates },
+    /// The name is a constructor of `type_name`, which exports it.
+    Constructor { type_name: Box<str> },
+    /// The name is imported from `from`, and a module exports only what it
+    /// declares.
+    Imported { from: Box<str> },
+    /// The item's `(…)` clause asks for constructors the declaration does not
+    /// have.
+    Constructors(CtorWithheld),
+}
+
 /// The extension of every module file.
 pub const MODULE_EXT: &str = ".ipe";
 
@@ -668,7 +679,7 @@ pub enum ModuleSpace {
 pub enum LookedIn {
     /// The front end does not know the directories (LSP, wasm, a bare db query).
     Unrecorded,
-    /// Each directory, in search order, relative to the project root or the loose entry's directory.
+    /// Each directory, in search order, relative to the project root.
     Dirs(Box<[Box<str>]>),
 }
 
@@ -681,6 +692,8 @@ pub enum NameError {
     ValueNotFound {
         name: Box<str>,
         suggestions: Candidates,
+        /// The stdlib modules that export `name`, none of them imported here.
+        exporters: Box<[StdlibHome]>,
     },
     /// A type name is undefined. [IPE-N0002]
     TypeNotFound {
@@ -727,6 +740,9 @@ pub enum NameError {
         module: Box<str>,
         member: Box<str>,
         suggestions: Candidates,
+        /// The one stdlib module that exports `member`, when this module does
+        /// not import it.
+        elsewhere: Option<Box<StdlibHome>>,
     },
     /// Two top-level values share a name; `first` is the earlier span. [IPE-N0010]
     DuplicateValue { name: Box<str>, first: Span },
@@ -767,6 +783,12 @@ pub enum NameError {
         module: Box<str>,
         type_name: Box<str>,
         why: Box<CtorWithheld>,
+    },
+    /// A `module` line's `exposing` item `name` names nothing the module can
+    /// export; `fault` says why. [IPE-N0062]
+    ExposedUnknown {
+        name: Box<str>,
+        fault: Box<ExposedFault>,
     },
     /// The `module` declaration at the top of a `.ipe` file does not match the
     /// path I derived from the file's location under `source_root`. [IPE-N0023]
@@ -900,12 +922,15 @@ pub enum NameError {
         name: Box<str>,
         replacement: Box<str>,
     },
-    /// An asserted foreign call (`Rust.Ffi.call`) is malformed at its use
-    /// site: applied to a non-literal path, referenced without application,
+    /// An asserted foreign call (`callee` names the spelling written) is
+    /// malformed at its use site: applied to a non-literal path, referenced without application,
     /// carrying an invalid Rust path, or placed anywhere other than the whole
-    /// body of an annotated top-level definition. `detail` names the specific
+    /// body of an annotated top-level definition. `cause` names the specific
     /// rule broken. [IPE-N0038]
-    AssertedCallMalformed { detail: Box<str> },
+    AssertedCallMalformed {
+        callee: AssertedCallee,
+        cause: AssertedCallRefusal,
+    },
     /// A `CustomElement down up` boundary type parameter is not a plain, closed,
     /// concrete value type — the SEAL. Every value crossing the Ipê↔JS seam is
     /// encoded down / decoded up as canonical JSON, so a boundary parameter must
@@ -976,7 +1001,9 @@ pub enum NameError {
     ///   annotation, a parameterised binding, a rooted path);
     /// * [`CustomElementRefusal::File`] — the shape is right, and the build stage
     ///   that owns the project root refuses the file it names (outside the
-    ///   project, missing, unreadable, or sharing its tag with another file).
+    ///   project, missing, unreadable, or sharing its tag with another file);
+    /// * [`CustomElementRefusal::FromDependency`] — a dependency's module holds
+    ///   the constructor, and only the project's own modules name a widget file.
     ///
     /// Fail-closed (Security #1): a build-time path is cleaned, contained,
     /// read whole and proven unique before the widget can be registered. [IPE-N0044]
@@ -1093,6 +1120,63 @@ pub enum NameError {
         alias: Box<str>,
         fault: AliasRowFault,
     },
+    /// A `let` binds a name that an earlier binding of the same `let`, or an
+    /// enclosing function scope, already bound. A name keeps one value
+    /// throughout its scope, so the second binding is refused rather than
+    /// shadowing the first. `first` is the earlier binder's span. [IPE-N0054]
+    LetRebinding { name: Box<str>, first: Span },
+    /// A `let` binding's value names something the same `let` binds only at or
+    /// after it: a binding sees the bindings above it, not itself or those
+    /// below. `bound` is the binder's span. [IPE-N0055]
+    LetUsedBeforeBound { name: Box<str>, bound: Span },
+    /// The project imports a module its dependency `package` holds but does
+    /// not list in its `exposedModules`. [IPE-N0060]
+    DependencyModuleInternal { module: Box<str>, package: Box<str> },
+    /// An import crosses a package boundary the importer may not cross: a
+    /// dependency reaching the project, another dependency, a generated FFI
+    /// interface or a native FFI module, or a stdlib or FFI interface module
+    /// reaching a dependency. [IPE-N0061]
+    ImportOutsidePackage {
+        module: Box<str>,
+        importer: PackageSide,
+        target: PackageSide,
+    },
+    /// `Ipe.Ui.Form.fields` is used other than as a call with one non-empty
+    /// record, written at the call or bound to a name by a `let`, from which
+    /// the compiler reads the field names.
+    /// [IPE-N0056]
+    FormFieldsMalformed { cause: FormFieldsFault },
+}
+
+/// Which package side of an import an [`NameError::ImportOutsidePackage`]
+/// names.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PackageSide {
+    /// The project's own `src/` and `tests/` modules.
+    Project,
+    /// The compiler's injected stdlib.
+    Stdlib,
+    /// A driver-generated `Rust.*` FFI interface module.
+    Foreign,
+    /// A native FFI kernel module (`Ipe.Ffi.*`).
+    NativeFfi,
+    /// The declared dependency of this name.
+    Dependency(Box<str>),
+}
+
+/// Why a [`NameError::FormFieldsMalformed`] refuses a use of `Form.fields`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FormFieldsFault {
+    /// The argument is neither a record literal nor a name.
+    NotARecordLiteral,
+    /// The argument is a name that no `let` binds directly to a record literal.
+    NotALocalRecord,
+    /// The name is used without being called where it is written.
+    NotCalled,
+    /// The call has more than the one record argument.
+    ExtraArgument,
+    /// The record literal has no field.
+    EmptyRecord,
 }
 
 /// Why a [`NameError::AliasRowArgument`] refuses a row-parameter argument.
@@ -1204,6 +1288,154 @@ pub enum CodecAutoRejection {
     },
 }
 
+/// Which asserted-call surface a callee names.
+///
+/// Both spellings mint the SAME [`AssertedPath`] and the same generated
+/// forwarder; they differ only in how the path is written at the call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertedCallee {
+    /// The legacy single-literal spelling `Rust.Ffi.call "<crate>::<path>"`.
+    Call,
+    /// The taxonomy-native two-literal spelling
+    /// `Rust.fn "<crate>" "<path>"` (`import Ipe.Ffi.Rust as Rust`).
+    RustFn,
+    /// The native-constant two-literal spelling
+    /// `Rust.const "<crate>" "<path>"` — an infallible bare-scalar read.
+    RustConst,
+}
+
+impl AssertedCallee {
+    /// The name the call site writes.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Call => "Rust.Ffi.call",
+            Self::RustFn => "Rust.fn",
+            Self::RustConst => "Rust.const",
+        }
+    }
+
+    /// The accepted body of a definition using this spelling.
+    #[must_use]
+    pub const fn accepted_shape(self) -> &'static str {
+        match self {
+            Self::Call => "Rust.Ffi.call \"<crate>::<function>\"",
+            Self::RustFn => "Rust.fn \"<crate>\" \"<function>\"",
+            Self::RustConst => "Rust.const \"<crate>\" \"<constant>\"",
+        }
+    }
+}
+
+/// Why an IPE-N0038 asserted call is refused.
+///
+/// Carried by [`NameError::AssertedCallMalformed`] and rendered in one place,
+/// so no producer lays out its own prose.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AssertedCallRefusal {
+    /// The definition takes parameters on the left of the `=`.
+    TakesParameters,
+    /// The definition has no type annotation to assert.
+    NoAnnotation,
+    /// The call is only part of the definition's body.
+    NotWholeBody,
+    /// The spelling is referenced without being applied.
+    BareReference,
+    /// `Rust.Ffi.call` is applied to no arguments at all.
+    NoArguments,
+    /// The call does not take the literal arguments its spelling names a path with.
+    PathArity,
+    /// A path argument is not a string literal.
+    NonLiteralArgument,
+    /// The path the literals spell breaks a path rule.
+    Path(AssertedPathDefect),
+    /// Another import owns the `Ffi` qualifier the binding resolves through.
+    ForeignFfiQualifier {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// No generated binding exists for the path.
+    NoBinding {
+        /// The asserted Rust path.
+        path: Box<str>,
+    },
+    /// `Rust.const` is applied to value arguments.
+    ConstTakesArguments,
+}
+
+/// The closed set of rules an asserted-call path can break.
+///
+/// Its rendered text is the detail of the IPE-N0038 diagnostic at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssertedPathDefect {
+    /// The path is empty.
+    Empty,
+    /// The path has leading or trailing whitespace.
+    SurroundingWhitespace,
+    /// The path has no `::` separating the crate from the item.
+    NoCrateSeparator {
+        /// The path as written.
+        raw: String,
+    },
+    /// The path has an empty `::` segment.
+    EmptySegment {
+        /// The path as written.
+        raw: String,
+    },
+    /// A segment is not a plain Rust identifier.
+    NotAPlainSegment {
+        /// The offending segment.
+        segment: String,
+    },
+    /// A segment is the lone `_` wildcard token.
+    WildcardSegment,
+    /// A segment is spelled as a Rust keyword.
+    RustKeyword {
+        /// The offending segment.
+        segment: String,
+    },
+    /// The crate half of the two-literal form is itself a `::` path.
+    CrateNotSingleIdent {
+        /// The crate half as written.
+        krate: String,
+    },
+}
+
+impl std::fmt::Display for AssertedPathDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the path is empty"),
+            Self::SurroundingWhitespace => {
+                f.write_str("the path has leading or trailing whitespace")
+            }
+            Self::NoCrateSeparator { raw } => write!(
+                f,
+                "`{raw}` has no `::` — the path must name both the crate and the function \
+                 (`<crate>::<function>`)"
+            ),
+            Self::EmptySegment { raw } => write!(f, "`{raw}` has an empty path segment"),
+            Self::NotAPlainSegment { segment } => write!(
+                f,
+                "`{segment}` is not a plain Rust path segment (letters, digits, `_`; \
+                 no generics or spaces)"
+            ),
+            Self::WildcardSegment => {
+                f.write_str("`_` is not an identifier and cannot be a path segment")
+            }
+            Self::RustKeyword { segment } => write!(
+                f,
+                "`{segment}` is a Rust keyword and cannot be a path segment"
+            ),
+            Self::CrateNotSingleIdent { krate } => write!(
+                f,
+                "the crate `{krate}` must be a single identifier, not a `::` path — \
+                 name the item beneath it in the second argument"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AssertedPathDefect {}
+
 /// Why an IPE-N0044 `CustomElement.fromFile` use is refused.
 ///
 /// Carried by [`NameError::CustomElementCtorMalformed`] and rendered in one
@@ -1218,6 +1450,12 @@ pub enum CustomElementRefusal {
         path: Box<str>,
         /// Why the file is refused.
         refusal: WidgetFileRefusal,
+    },
+    /// The constructor sits in a dependency's module, whose path never names a
+    /// file of the project (build stage).
+    FromDependency {
+        /// The dependency whose module holds the constructor.
+        package: Box<str>,
     },
 }
 
@@ -1355,6 +1593,18 @@ pub struct ImportedAs {
     pub alias: Box<str>,
 }
 
+/// A stdlib module that exports a name nothing where it was written binds.
+///
+/// Boxed inside [`NameError::NoSuchMember`] and listed by
+/// [`NameError::ValueNotFound`], so `NameError` stays small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StdlibHome {
+    /// The module path to import.
+    pub module: Box<str>,
+    /// The qualifier a bare `import` of it binds.
+    pub qualifier: Box<str>,
+}
+
 /// The four names IPE-N0035 reports.
 ///
 /// Boxed inside [`NameError::WrongShapeCmdSub`] so `NameError` (and thus
@@ -1454,7 +1704,7 @@ impl TypeClass {
 pub enum Owed {
     /// One of the user-nameable classes.
     Class(TypeClass),
-    /// `Debug.log` and `errorToString`: a value with a rendering at every leaf
+    /// `Debug.log` and `Error.toString`: a value with a rendering at every leaf
     /// (no function).
     Stringify,
     /// A higher-order kernel's callback result: a plain value, never a
@@ -1604,6 +1854,10 @@ pub enum TypeError {
         count: ArgCount,
         signature: Box<TyDoc>,
     },
+    /// A `-` written `x -y`, spaced from its left operand and glued to its
+    /// right one, whose left operand is the function type `found`: a negative
+    /// argument written without parentheses. [IPE-T0001]
+    NegativeArgument { found: Box<TyDoc> },
     /// Occurs-check failure: `var` would have to equal a type containing it. [IPE-T0002]
     InfiniteType { var: Box<str>, ty: Box<TyDoc> },
     /// The solver step budget `budget` was exhausted. [IPE-T0003]
@@ -1658,6 +1912,17 @@ pub enum TypeError {
         var: Box<str>,
         /// What the declaration cannot admit.
         reason: ClassRefusal,
+    },
+    /// A use of a generic binding leaves one of its type variables
+    /// undetermined while that variable owes a duty: no type the program
+    /// fixes answers it, so the emitted Rust could not infer one
+    /// (`List.length (empties 1)` with `empties : Int -> List comparable`).
+    /// [IPE-T0014]
+    GenericUndetermined {
+        /// The variable as the referenced binding's signature spells it.
+        var: Box<str>,
+        /// The duty it owes.
+        owed: Owed,
     },
     /// A pattern in a binding position (lambda param, function-def head, or
     /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\(1) ->`,
@@ -1830,8 +2095,6 @@ features! {
 /// maps to an `IPE-L01##` code; the `[feature: …]` tag matches the spec.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Feature {
-    /// Wildcard/variable/literal patterns. [IPE-L0100]
-    CasePatternKinds,
     /// Binary operators other than `+`/`-`. [IPE-L0101]
     BinOps,
     /// A value whose type stays fully polymorphic — the solver never pinned it
@@ -1839,14 +2102,6 @@ pub enum Feature {
     /// backend emits generic *functions*, but cannot yet represent an
     /// under-determined polymorphic *value*). [IPE-L0102]
     Polymorphism,
-    /// Function types in argument/return position of a value annotation. [IPE-L0103]
-    HigherOrderValues,
-    /// Task types other than `Task ()`. [IPE-L0104]
-    TaskResults,
-    /// Non-variable function parameters. [IPE-L0105]
-    ParamPatterns,
-    /// Unannotated top-level functions with parameters. [IPE-L0106]
-    UntypedFunctions,
     /// Bare function references / non-name callees. [IPE-L0107]
     FirstClassFunctions,
     /// A function value that reaches a position on another function carrier inside a container.
@@ -1860,10 +2115,6 @@ pub enum Feature {
     FnCarrierConflict,
     /// Kernel calls beyond the supported set. [IPE-L0108]
     Kernels,
-    /// A call whose argument count differs from the callee's declared arity:
-    /// partial application (`add 2` where `add` takes two) or over-application
-    /// across the arity boundary (`f 1 2` where `f` takes one). [IPE-L0110]
-    PartialOverApplication,
     /// A functional update `{ r | … }` on a record whose type is generic (a field
     /// typed by a type variable). The backend copies the base record with
     /// `.clone()`, which needs the type parameter to be `Clone`-bounded —
@@ -1889,16 +2140,6 @@ pub enum Feature {
     /// and honoring it by reference would require matching the
     /// whole arm by reference — a materially larger redesign. [IPE-L0128]
     AliasOverRefutablePayload,
-    /// A routed `Web.tea` (Model with a `page` field + `routes`) compiled
-    /// with `--target wasm`. The browser client runs the single-page loop
-    /// today; the client-side router is a staged follow-up. [IPE-L0129]
-    WasmRoutedApp,
-    /// A data constructor named as a first-class function *value* — referenced
-    /// bare (`map Just xs`) or partially applied (`Node l 1` for a three-field
-    /// `Node`). The lowerer handles a *saturated* construction (`Just 5`, `Node l 1 r`);
-    /// constructor-as-function awaits the same first-class-value machinery as a
-    /// partially-applied top-level function. [IPE-L0113]
-    CtorAsFunction,
     /// A function value stored in a CONSTRUCTOR PAYLOAD — declared
     /// (`type Box = Mk (Int -> Int)`) or laundered there through a type variable
     /// (`type Box a = Mk a` applied as `Mk (\n -> n + 1)`). The generated Rust
@@ -1921,10 +2162,11 @@ pub enum Feature {
     /// discriminating on their nested sub-patterns (`Som (Som x)` then `Som Non`
     /// then `Non`) ARE supported — each arm lowers one-to-one to a Rust arm in
     /// source order. This gate is reserved for the shapes that still lack their
-    /// carrier: a string or list pattern below a constructor's direct argument, a
-    /// binding list pattern over effect elements in a constructor, a cons tail
-    /// other than a name, `_` or a list, a nested list arm with no final
-    /// catch-all, and an or-pattern that cannot be split into arms. The
+    /// carrier: a list pattern in a constructor whose elements are not binders
+    /// or literals, or that sits below a direct argument; a binding list
+    /// pattern over effect elements in a constructor; an aliased cons tail or a
+    /// string literal over effect elements; a nested list arm with no final
+    /// catch-all; and an or-pattern that cannot be split into arms. The
     /// exhaustiveness checker validates the `case` first (a non-exhaustive one is
     /// IPE-T0010), so an unsupported shape reaching here is gated cleanly rather
     /// than mis-lowered. [IPE-L0116]
@@ -1988,21 +2230,6 @@ pub enum Feature {
     /// seal the `CustomElement down up` boundary enforces. Fail closed here rather
     /// than serialise a value the boundary cannot prove safe. [IPE-L0148]
     JsPortBoundarySeal,
-    /// A collection element that embeds a function reached a collection kernel
-    /// that cannot represent it: an equality-/ordering-requiring kernel
-    /// (`List.member` / `List.sort` / `List.unique` / `List.maximum` /
-    /// `List.minimum`), or a higher-order kernel whose mapper/comparator frontier
-    /// is not yet function-aware (`List.partition` / `List.map2`…`5` / `Dict.map`
-    /// / `Dict.foldl`/`foldr` / `Dict.filter` / `Dict.partition`). A stored
-    /// function value is carried on the `Clone` `Arc<dyn Fn>` carrier, so it CAN
-    /// live in a `List`/`Dict` value and flow through the frontier-closed
-    /// `List.map` family; but the equality/ordering kernels have no comparison for
-    /// it, and the open-frontier kernels would pass it to a `Box`-carrier closure
-    /// parameter (`Arc`-vs-`Box` mismatch). Rejected here at lowering — the
-    /// element capability audit (`StdlibKernel::element_capability`) forbids these
-    /// kernels over a function element — rather than emitting Rust `cargo`
-    /// rejects. [IPE-L0134]
-    FunctionElementEquality,
     /// A higher-order kernel reference whose solved callback final result is a function.
     ///
     /// The runtime kernel takes an exact-arity closure, while the IR flattens a
@@ -2074,18 +2301,32 @@ pub enum Feature {
 /// required-trait wording rendered for [`LowerError::InadmissibleAppModel`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppShape {
-    /// `Ipe.Web` — the Model is persisted to the session store, so
+    /// `Ipe.Tea.Web` — the Model is persisted to the session store, so
     /// it must be `serde`-serialisable (as well as `Clone` + `PartialEq`).
     Web,
     /// `Ipe.Tea.Tui` — the full-screen terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
     Tui,
-    /// `Ipe.WebView` — the Model is kept in memory, so it must
-    /// be `Clone`.
+    /// A `web desktop` app (a `Web.tea` app in a native webview window). The
+    /// Model is kept in memory, so it must be `Clone`.
     WebView,
     /// `Ipe.Tea.Cli` — the line-oriented terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
     Cli,
+}
+
+impl AppShape {
+    /// Whether this shape's loop bounds its `Msg`, so an admissibility gate
+    /// judges it. Every shape gates its Model.
+    ///
+    /// The one table lowering and the backend both read.
+    #[must_use]
+    pub const fn gates_msg(self) -> bool {
+        match self {
+            Self::Web | Self::WebView | Self::Tui => true,
+            Self::Cli => false,
+        }
+    }
 }
 
 /// A delivery shape that serves no browser page.
@@ -2159,6 +2400,9 @@ pub enum CalleeDemand {
     ReadsAsRow,
     /// The function uses the value as a `Set` element or a `Dict` key.
     Keys,
+    /// The function or type leaves the value's record shape generic, and the
+    /// value is a built-in record with a fixed compiled form.
+    Generalizes,
 }
 
 impl CalleeDemand {
@@ -2171,6 +2415,7 @@ impl CalleeDemand {
             Self::SharesAcrossThreads => "shares across threads",
             Self::ReadsAsRow => "reads as a database row",
             Self::Keys => "keys a Set or Dict by",
+            Self::Generalizes => "abstracts over",
         }
     }
 
@@ -2183,7 +2428,29 @@ impl CalleeDemand {
             Self::SharesAcrossThreads => "shared across threads",
             Self::ReadsAsRow => "read as a database row",
             Self::Keys => "used as a Set element or Dict key",
+            Self::Generalizes => "abstracted over",
         }
+    }
+}
+
+/// The part of a value's type an IPE-L0164 refusal blames.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum UnmetLeaf {
+    /// A part of the type that lacks the capability, as the message names it (`Task`).
+    Named(Box<str>),
+    /// A part whose type is never fixed, so no capability of it can be proven.
+    Unfixed,
+}
+
+impl From<&str> for UnmetLeaf {
+    fn from(name: &str) -> Self {
+        Self::Named(name.into())
+    }
+}
+
+impl From<Box<str>> for UnmetLeaf {
+    fn from(name: Box<str>) -> Self {
+        Self::Named(name)
     }
 }
 
@@ -2193,21 +2460,18 @@ impl CalleeDemand {
 /// renders is one that type-checks in the user's family.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DecodeFamily {
-    /// `Ipe.Json.Decode`, stepped by `Json.Decode.Pipeline.required`.
+    /// `Ipe.Json.Decode`, and `Ipe.Config`, which names the same kernels; stepped by `Json.Decode.Pipeline.required`.
     JsonDecode,
-    /// `Ipe.Config`, stepped by `Json.Decode.Pipeline.required` (one carrier with `Json.Decode`).
-    Config,
     /// `Ipe.Db.Decode`, stepped by `Db.Decode.required`.
     DbDecode,
 }
 
 impl DecodeFamily {
-    /// The family's module as user code names it: `Json.Decode`, `Config`, `Db.Decode`.
+    /// The family's module as user code names it: `Json.Decode`, `Db.Decode`.
     #[must_use]
     pub const fn module(self) -> &'static str {
         match self {
             Self::JsonDecode => "Json.Decode",
-            Self::Config => "Config",
             Self::DbDecode => "Db.Decode",
         }
     }
@@ -2216,10 +2480,25 @@ impl DecodeFamily {
     #[must_use]
     pub const fn pipeline_step(self) -> &'static str {
         match self {
-            Self::JsonDecode | Self::Config => "Json.Decode.Pipeline.required",
+            Self::JsonDecode => "Json.Decode.Pipeline.required",
             Self::DbDecode => "Db.Decode.required",
         }
     }
+}
+
+/// Why a collection kernel refuses a function-carrying element.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ElementRefusal {
+    /// The kernel compares elements.
+    Equality,
+    /// The kernel orders elements.
+    Ordering,
+    /// The kernel hands its callback the element in a shape the lowerer
+    /// cannot re-carry.
+    OpenMapper,
+    /// The callback passed here has no parameter types the lowerer can
+    /// re-carry (a non-lambda callback that is unsolved or unlowerable).
+    UncarriedCallback,
 }
 
 /// Errors raised during lowering / emission: "not supported yet" or
@@ -2231,6 +2510,16 @@ impl DecodeFamily {
 pub enum LowerError {
     /// A feature the lowerer does not implement. [IPE-L01##]
     Unsupported(Feature),
+    /// A collection kernel cannot represent a function-carrying element.
+    ///
+    /// A stored function is `Clone` but has no equality or order, and reaches a
+    /// callback only where the lowerer aligns its carrier. [IPE-L0134]
+    FunctionElementRefused {
+        /// The refusing kernel, qualified (`Dict.update`).
+        kernel: Box<str>,
+        /// What the kernel needs that a function element cannot give.
+        reason: ElementRefusal,
+    },
     /// A `Web`/`Terminal`/`WebView` app-entry Model type whose Rust rendering
     /// does not satisfy the runtime bound the entry requires (`Web` needs
     /// `serde::Serialize + serde::de::DeserializeOwned + Clone + PartialEq`;
@@ -2255,6 +2544,11 @@ pub enum LowerError {
         field: Box<str>,
         leaf: ModelLeaf,
     },
+    /// A form's submit handler takes an argument with no serde encoding, so the
+    /// runtime cannot decode the submitted form into it. `field` names the
+    /// offending record field (empty when the argument is not a record).
+    /// [IPE-L0167]
+    FormTypeNotDecodable { field: Box<str> },
     /// Expression nesting exceeded the backend's bounded emit depth. [IPE-L0200]
     ///
     /// `func` names the function whose body crossed the bound. It is `None`
@@ -2270,7 +2564,14 @@ pub enum LowerError {
     /// for [`LowerError::BackendNestingTooDeep`]; it stays `None` for a type
     /// rendered outside any function body.
     BackendTypeTooDeep { limit: u16, func: Option<EmitSite> },
-    /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
+    /// A refusal the emitter raised while lowering one definition. Its code is
+    /// the code of `refusal`.
+    ///
+    /// The IR carries no source spans, so the refusal names its definition:
+    /// `site.home` routes it to the defining module's file and the definition
+    /// frames it.
+    InDefinition { site: EmitSite, refusal: Box<Self> },
+    /// A `Json.Decode` (or `Config`) or `Db.Decode` `succeed` is given a constructor
     /// of more parameters than a decoder pipeline takes. The span is the
     /// `succeed` call. [IPE-L0121]
     DecodeSucceedArityTooHigh {
@@ -2361,6 +2662,17 @@ pub enum LowerError {
     /// `routes` is not that binding, or two page links name different
     /// bindings. [IPE-L0166]
     PageLinkTableNotAppRoutes,
+    /// An `onSubmit` handler takes an argument the form decoder cannot build
+    /// from the submitted text values: a record field whose type is not
+    /// `String`, `Int`, `Float`, `Bool`, `Char`, a payload-free custom type, or
+    /// a `Maybe` of one, or an argument that is not a record. [IPE-L0167]
+    UndecodableFormHandler {
+        /// The dotted call that received the handler (e.g. `Ui.onSubmit`).
+        call: Box<str>,
+        /// The first refused record field, or `None` when the argument is
+        /// not a record.
+        field: Option<Box<str>>,
+    },
     /// A function's compiled code needs a capability of a value that the
     /// value's type does not have: `List.repeat` copies its element, so a
     /// `Task` element cannot build. [IPE-L0164]
@@ -2370,7 +2682,18 @@ pub enum LowerError {
         /// What the function does with the value.
         demand: CalleeDemand,
         /// The part of the value's type that lacks the capability (e.g. `Task`).
-        leaf: Box<str>,
+        leaf: UnmetLeaf,
+    },
+    /// Emitted code requires `Send` or `Sync` of a value holding a runtime
+    /// effect (`Task` / `Cmd` / `Sub`) that lacks it on the configured target.
+    /// [IPE-L0168]
+    AutoTraitUnmet {
+        /// The function referenced, or `a function value` for a capture.
+        demander: Box<str>,
+        /// The effect the value holds (`Task`, `Cmd`, or `Sub`).
+        carrier: &'static str,
+        /// The missing Rust auto trait (`Send` or `Sync`).
+        auto_trait: &'static str,
     },
     /// A `Web.route` page-constructor payload field has a type that cannot be
     /// decoded from a URL `:param` string (only `String`, `Int`, `Float`, and
@@ -2414,22 +2737,21 @@ pub enum LowerError {
     SecretFromStringUnapplied,
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Web`/`WebView`
     /// program. It paints directly to the terminal and has no denotation in a
-    /// browser view, so it is admissible only under the `Terminal` shape
-    /// (`Tui.tea` / `Cli.tea`). The carried [`AppShape`] is
-    /// the web-family shape that rejected it — the SECURITY-tier fail-closed
-    /// gate converts a would-be wrong-render into an ipe-time error. [IPE-L0132]
+    /// browser view, so it is admissible only under `Tui.tea`. The carried
+    /// [`AppShape`] is the web-family shape that rejected it: the SECURITY-tier
+    /// fail-closed gate converts a would-be wrong-render into an ipe-time error.
+    /// [IPE-L0132]
     UiCellsInWebShape(AppShape),
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Cli`
-    /// (`Cli.tea`) program. A Cli view returns `String` (line I/O),
-    /// so a `Cells` grid has no string denotation. Rejected at ipe time.
+    /// (`Cli.tea`) program. A Cli view returns `Lines msg` (line output),
+    /// so a `Cells` grid has no denotation there. Rejected at ipe time.
     /// [IPE-L0153]
     UiCellsInCliShape(AppShape),
     /// A `CustomElement.fromFile` handle is constructed in a program that serves
-    /// no browser page: it links no `web` runtime module (no `Web.tea` entry and
-    /// no `Web.embed` app). The handle's JS ships with the crate whether or not
-    /// a view mounts it, and only the `web` runtime module serves it, so the
-    /// refusal falls on every constructor the program links, at the
-    /// constructor's span.
+    /// no browser page: no `Web.tea` entry and no mounted `Web.embed` app on a
+    /// listening server. The handle's JS ships with the crate whether or not a
+    /// view mounts it, and only a served page runs it, so the refusal falls on
+    /// every constructor the program links, at the constructor's span.
     /// [IPE-L0147]
     UiWidgetInNonWebShape {
         /// The entry's shape, named in the message.
@@ -3018,12 +3340,6 @@ pub enum ConsentError {
         /// cross it, and the remedy.
         body: String,
     },
-    /// A derived control model the declared `acceptsControl` set does not cover
-    /// (`IPE-S0004`).
-    ControlModelUncovered {
-        /// The pre-formatted refusal: the entry module, the model, and the remedy.
-        body: String,
-    },
 }
 
 // ===========================================================================
@@ -3066,7 +3382,7 @@ pub enum Diagnostic {
     Sandbox {
         msg: SandboxError,
     },
-    /// A consent gate refused (`IPE-S0001` through `IPE-S0004`). Span-free: the
+    /// A consent gate refused (`IPE-S0001` through `IPE-S0003`). Span-free: the
     /// refusal is at build/run invocation time, not at a source location.
     Consent {
         msg: ConsentError,
@@ -3138,6 +3454,8 @@ pub enum SpanRole {
     MarginOpener,
     /// The reference to the function that imposed an unmet duty.
     DutyOrigin,
+    /// The `let` binder of a name used before it.
+    LaterBinding,
 }
 
 /// A fixed, payload-free guidance line. Keeping these as an enum (not a
@@ -3155,9 +3473,6 @@ pub enum Hint {
     ModuleHeaderExample,
     /// Suggest `..` or `Module.name` for a stray dot.
     UseDotDotOrQualified,
-    /// Name both readings of a space before `.` and point to the field-access
-    /// fix (remove the space); the accessor-function reading is unsupported.
-    RemoveSpaceBeforeDot,
     /// Suggest separating a number and a name with a space.
     SeparateWithSpace,
     /// State the `i64` integer-literal range.
@@ -3172,6 +3487,8 @@ pub enum Hint {
     TypeAtomForms,
     /// State that constructors must be uppercase.
     ConstructorMustBeUppercase,
+    /// Show that `|`, not `=`, separates constructors.
+    SeparateCtorsWithPipe,
     /// The one rewrite that clears a lowering refusal of this feature; emitted
     /// only for a feature whose remedy exists.
     FeatureRemedy(Feature),
@@ -3269,8 +3586,9 @@ impl EditTarget {
 /// lines, never as an edit.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Candidates {
-    /// The region a sole candidate replaces, when provable.
-    region: Option<EditTarget>,
+    /// The region a sole candidate replaces, when provable (boxed so
+    /// `Diagnostic` stays under clippy's `result_large_err` threshold).
+    region: Option<Box<EditTarget>>,
     /// The ranked hits, best first.
     hits: Box<[Hit<Box<str>>]>,
 }
@@ -3278,13 +3596,16 @@ pub struct Candidates {
 impl Candidates {
     /// Ranked hits with a proven (or absent) replace region.
     #[must_use]
-    pub const fn at(region: Option<EditTarget>, hits: Box<[Hit<Box<str>>]>) -> Self {
-        Self { region, hits }
+    pub fn at(region: Option<EditTarget>, hits: Box<[Hit<Box<str>>]>) -> Self {
+        Self {
+            region: region.map(Box::new),
+            hits,
+        }
     }
 
     /// Ranked hits that are hints only: no region, so never an edit.
     #[must_use]
-    pub const fn hints(hits: Box<[Hit<Box<str>>]>) -> Self {
+    pub fn hints(hits: Box<[Hit<Box<str>>]>) -> Self {
         Self::at(None, hits)
     }
 
@@ -3393,13 +3714,9 @@ impl Diagnostic {
     #[must_use]
     pub const fn severity(&self) -> Severity {
         match self {
-            Self::Parse {
-                msg: ParseError::DocOnUnexported { .. } | ParseError::MissingDocString { .. },
-                ..
-            }
             // A Script that imports a shape's UI still compiles — the hint is a
             // Warning, never a rejection of a legal Script.
-            | Self::Name {
+            Self::Name {
                 msg: NameError::ScriptImportsShapeView { .. },
                 ..
             } => Severity::Warning,
@@ -3428,6 +3745,7 @@ impl Diagnostic {
                 | TypeError::BudgetExceeded
                 | TypeError::TypeMismatch { .. }
                 | TypeError::CallArity { .. }
+                | TypeError::NegativeArgument { .. }
                 | TypeError::InfiniteType { .. }
                 | TypeError::StepBudgetExceeded { .. }
                 | TypeError::BudgetSettingMalformed { .. }
@@ -3438,6 +3756,7 @@ impl Diagnostic {
                 | TypeError::CtorPatternArity { .. }
                 | TypeError::SuperTypeUnsatisfied { .. }
                 | TypeError::DeclaredClassRefusal { .. }
+                | TypeError::GenericUndetermined { .. }
                 | TypeError::RefutablePatternParameter { .. }
                 | TypeError::OrPatternBindingMismatch { .. }
                 | TypeError::TaskArity { .. }
@@ -3576,7 +3895,6 @@ const _: () = assert!(
         && matches!(IPE_S0001.family(), Family::Security)
         && matches!(IPE_S0002.family(), Family::Security)
         && matches!(IPE_S0003.family(), Family::Security)
-        && matches!(IPE_S0004.family(), Family::Security)
         && matches!(IPE_E0001.family(), Family::Environment)
         && matches!(IPE_E0002.family(), Family::Environment)
         && matches!(IPE_E0003.family(), Family::Environment)
@@ -3595,7 +3913,7 @@ const fn type_code_family() -> Code {
     in_type(IPE_T0001)
 }
 const fn lower_code_family() -> Code {
-    in_lower(IPE_L0100)
+    in_lower(IPE_L0101)
 }
 const fn ffi_code_family() -> Code {
     in_ffi(IPE_F4400)
@@ -3606,12 +3924,13 @@ const fn bug_code_family() -> Code {
 
 const fn parse_code(msg: &ParseError) -> Code {
     in_parse(match msg {
-        ParseError::Unexpected | ParseError::UnexpectedToken { .. } => IPE_P0001,
+        ParseError::Unexpected | ParseError::UnexpectedToken { .. } | ParseError::WhereClause => {
+            IPE_P0001
+        }
         ParseError::UnexpectedEof { .. } => IPE_P0002,
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => IPE_P0003,
         ParseError::UnknownChar(_) => IPE_P0010,
         ParseError::StrayDot => IPE_P0011,
-        ParseError::SpaceBeforeDot => IPE_P0018,
         ParseError::NumberJoinedToName(_) => IPE_P0012,
         ParseError::IntLiteralOutOfRange => IPE_P0013,
         ParseError::FloatLiteralOutOfRange => IPE_P0016,
@@ -3631,8 +3950,6 @@ const fn parse_code(msg: &ParseError) -> Code {
         ParseError::MalformedIf(_) => IPE_P0062,
         ParseError::InvalidPathLiteral { .. } => IPE_P0063,
         ParseError::SteplessDo => IPE_P0065,
-        ParseError::DocOnUnexported { .. } => IPE_P0066,
-        ParseError::MissingDocString { .. } => IPE_P0067,
         ParseError::AnnotationWithoutBinding { .. } => IPE_P0068,
         ParseError::DuplicateAnnotation { .. } => IPE_P0069,
         ParseError::SourceTooLarge { .. } => IPE_P0070,
@@ -3668,6 +3985,7 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::ModuleNotFound { .. } => IPE_N0020,
         NameError::ImportCycle { .. } => IPE_N0021,
         NameError::NameNotExposed { .. } | NameError::CtorNotExposed { .. } => IPE_N0022,
+        NameError::ExposedUnknown { .. } => IPE_N0062,
         NameError::ModulePathMismatch { .. } => IPE_N0023,
         NameError::AmbiguousImport { .. } => IPE_N0024,
         NameError::ReservedNamespace { .. } => IPE_N0025,
@@ -3697,14 +4015,20 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::GenericAppEntry { .. } | NameError::UnpinnedAppEntry { .. } => IPE_N0051,
         NameError::InputFieldIsSubscription { .. } => IPE_N0052,
         NameError::AliasRowArgument { .. } => IPE_N0053,
+        NameError::LetRebinding { .. } => IPE_N0054,
+        NameError::LetUsedBeforeBound { .. } => IPE_N0055,
+        NameError::DependencyModuleInternal { .. } => IPE_N0060,
+        NameError::ImportOutsidePackage { .. } => IPE_N0061,
+        NameError::FormFieldsMalformed { .. } => IPE_N0056,
     })
 }
 
 const fn type_code(msg: &TypeError) -> Code {
     in_type(match msg {
-        TypeError::Mismatch | TypeError::TypeMismatch { .. } | TypeError::CallArity { .. } => {
-            IPE_T0001
-        }
+        TypeError::Mismatch
+        | TypeError::TypeMismatch { .. }
+        | TypeError::CallArity { .. }
+        | TypeError::NegativeArgument { .. } => IPE_T0001,
         TypeError::InfiniteType { .. } => IPE_T0002,
         TypeError::BudgetExceeded
         | TypeError::StepBudgetExceeded { .. }
@@ -3716,9 +4040,9 @@ const fn type_code(msg: &TypeError) -> Code {
         TypeError::NoSuchField { .. } => IPE_T0012,
         TypeError::BuiltinRecordUpdate { .. } => IPE_T0017,
         TypeError::CtorPatternArity { .. } => IPE_T0013,
-        TypeError::SuperTypeUnsatisfied { .. } | TypeError::DeclaredClassRefusal { .. } => {
-            IPE_T0014
-        }
+        TypeError::SuperTypeUnsatisfied { .. }
+        | TypeError::DeclaredClassRefusal { .. }
+        | TypeError::GenericUndetermined { .. } => IPE_T0014,
         TypeError::RefutablePatternParameter { .. } => IPE_T0015,
         TypeError::OrPatternBindingMismatch { .. } => IPE_T0019,
         TypeError::TaskArity { .. } => IPE_T0016,
@@ -3732,9 +4056,14 @@ const fn type_code(msg: &TypeError) -> Code {
 
 const fn lower_code(msg: &LowerError) -> Code {
     in_lower(match msg {
+        LowerError::InDefinition { refusal, .. } => return lower_code(refusal),
         LowerError::Unsupported(f) => feature_code(*f),
+        LowerError::FunctionElementRefused { .. } => IPE_L0134,
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
+        LowerError::FormTypeNotDecodable { .. } | LowerError::UndecodableFormHandler { .. } => {
+            IPE_L0167
+        }
         LowerError::SecretFromStringLiteral => IPE_L0150,
         LowerError::SecretFromStringUnapplied => IPE_L0151,
         LowerError::BackendNestingTooDeep { .. } => IPE_L0200,
@@ -3753,6 +4082,7 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::OnNavigateWithoutPage => IPE_L0162,
         LowerError::ReservedAttributeName { .. } => IPE_L0163,
         LowerError::CalleeBoundUnmet { .. } => IPE_L0164,
+        LowerError::AutoTraitUnmet { .. } => IPE_L0168,
         LowerError::PageLinkTableOpaque | LowerError::PageLinkTableOpenPage => IPE_L0165,
         LowerError::PageLinkTableNotAppRoutes => IPE_L0166,
         LowerError::DevOnlyKernelInProduction { .. } => IPE_L0140,
@@ -3778,21 +4108,13 @@ const fn lower_code(msg: &LowerError) -> Code {
 
 const fn feature_code(f: Feature) -> Code {
     in_lower(match f {
-        Feature::CasePatternKinds => IPE_L0100,
         Feature::BinOps => IPE_L0101,
         Feature::Polymorphism => IPE_L0102,
-        Feature::HigherOrderValues => IPE_L0103,
-        Feature::TaskResults => IPE_L0104,
-        Feature::ParamPatterns => IPE_L0105,
-        Feature::UntypedFunctions => IPE_L0106,
         Feature::FirstClassFunctions | Feature::FnCarrierConflict => IPE_L0107,
         Feature::Kernels => IPE_L0108,
-        Feature::PartialOverApplication => IPE_L0110,
         Feature::BoundedRecordUpdate => IPE_L0111,
         Feature::NestedPayloadPatterns => IPE_L0112,
         Feature::AliasOverRefutablePayload => IPE_L0128,
-        Feature::WasmRoutedApp => IPE_L0129,
-        Feature::CtorAsFunction => IPE_L0113,
         Feature::CtorPayloadFunction
         | Feature::TaskLoopFunctionState
         | Feature::DecoderFunctionPayload => IPE_L0114,
@@ -3806,7 +4128,6 @@ const fn feature_code(f: Feature) -> Code {
         Feature::FunctionValueReuse => IPE_L0127,
         Feature::ForeignHandleReuse => IPE_L0130,
         Feature::RowPolyRecordAnnotation => IPE_L0131,
-        Feature::FunctionElementEquality => IPE_L0134,
         Feature::HofCallbackFunctionResult => IPE_L0154,
         Feature::EtaSiteLimit => IPE_L0155,
         Feature::NonCloneValueReuse => IPE_L0135,
@@ -3822,12 +4143,8 @@ fn bug_code(where_: &str) -> Code {
         "intern.resolve" => IPE_I0010,
         "intern.capacity" => IPE_I0011,
         "ir.match.unknown_variant" => IPE_I0100,
-        "ir.match.duplicate_arm" => IPE_I0101,
         "ir.match.non_exhaustive" => IPE_I0102,
-        "ir.match.arm_enum_mismatch" => IPE_I0103,
-        "backend.no_rust_name" => IPE_I0200,
         "backend.dangling_symbol" => IPE_I0201,
-        "backend.type_name_collision" => IPE_I0202,
         "backend.golden_anchor" => IPE_I0203,
         _ => IPE_I0001,
     })
@@ -3839,13 +4156,19 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
     match msg {
         ParseError::MalformedModuleHeader(_) => vec![HelpLine::Hint(Hint::ModuleHeaderExample)],
         ParseError::StrayDot => vec![HelpLine::Hint(Hint::UseDotDotOrQualified)],
-        ParseError::SpaceBeforeDot => vec![HelpLine::Hint(Hint::RemoveSpaceBeforeDot)],
         ParseError::NumberJoinedToName(_) => vec![HelpLine::Hint(Hint::SeparateWithSpace)],
         ParseError::IntLiteralOutOfRange => vec![HelpLine::Hint(Hint::IntegerLiteralRange)],
         ParseError::FloatLiteralOutOfRange => vec![HelpLine::Hint(Hint::FloatLiteralRange)],
         ParseError::ExpectedType => vec![HelpLine::Hint(Hint::TypeAtomForms)],
-        ParseError::MalformedTypeDeclaration(_) => {
-            vec![HelpLine::Hint(Hint::ConstructorMustBeUppercase)]
+        ParseError::MalformedTypeDeclaration(defect) => {
+            let hint = match defect {
+                TypeDeclDefect::EqualsBetweenCtors => Hint::SeparateCtorsWithPipe,
+                TypeDeclDefect::MissingName
+                | TypeDeclDefect::MissingEquals
+                | TypeDeclDefect::CtorNotUppercase
+                | TypeDeclDefect::CtorNotIdentifier => Hint::ConstructorMustBeUppercase,
+            };
+            vec![HelpLine::Hint(hint)]
         }
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => {
             vec![HelpLine::Hint(Hint::NestingBoundDeliberate)]
@@ -3854,12 +4177,21 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
             span: *opener,
             role: SpanRole::Opener,
         }],
+        ParseError::MalformedChar => vec![HelpLine::Note(
+            "single quotes hold exactly one character; a string is written in double quotes, \
+             `\"like this\"`"
+                .into(),
+        )],
+        ParseError::WhereClause => vec![HelpLine::Note(
+            "bind the names before the expression that uses them: \
+             `let greeting = \"hi\" in Io.println greeting`"
+                .into(),
+        )],
         ParseError::Unexpected
         | ParseError::UnexpectedToken { .. }
         | ParseError::UnexpectedEof { .. }
         | ParseError::UnknownChar(_)
         | ParseError::UnterminatedString
-        | ParseError::MalformedChar
         | ParseError::UnterminatedBlockComment
         | ParseError::MalformedExposingList(_)
         | ParseError::MissingEquals { .. }
@@ -3869,8 +4201,6 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
         | ParseError::MalformedIf(_)
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::MissingDocString { .. }
         | ParseError::AnnotationWithoutBinding { .. }
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::SourceTooLarge { .. }
@@ -3907,28 +4237,71 @@ fn triple_string_help(defect: TripleStringDefect) -> Vec<HelpLine> {
     }
 }
 
+/// The help for an unbound value, naming `Maybe` when it spells another
+/// language's absent value.
+fn unbound_value_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    let mut lines = value_not_found_help(name, suggestions, exporters);
+    if matches!(name, "null" | "nil" | "undefined" | "None") {
+        lines.push(HelpLine::Note(
+            "there is no `null`: a value that may be missing is a `Maybe`, written \
+             `Nothing` or `Just x`"
+                .into(),
+        ));
+    }
+    if matches!(name, "print" | "println" | "printf" | "puts" | "putStrLn") {
+        lines.push(HelpLine::Note(
+            "to print a line, `import Ipe.Io as Io` and call `Io.println \"hi\"`".into(),
+        ));
+    }
+    if name == "where" {
+        lines.push(HelpLine::Note(
+            "there is no `where` block: bind local names with `let … in`".into(),
+        ));
+    }
+    lines
+}
+
 fn name_help(msg: &NameError) -> Vec<HelpLine> {
     match msg {
-        NameError::ValueNotFound { suggestions, .. }
-        | NameError::TypeNotFound { suggestions, .. }
+        NameError::ValueNotFound {
+            name,
+            suggestions,
+            exporters,
+        } => unbound_value_help(name, suggestions, exporters),
+        NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }
-        | NameError::NoSuchMember { suggestions, .. }
         | NameError::ModuleNotFound { suggestions, .. }
         | NameError::NameNotExposed { suggestions, .. } => did_you_mean(suggestions),
+        NameError::NoSuchMember {
+            member,
+            suggestions,
+            elsewhere,
+            ..
+        } => no_such_member_help(member, suggestions, elsewhere.as_deref()),
         NameError::CtorNotExposed {
             module,
             type_name,
             why,
         } => ctor_not_exposed_help(module, type_name, why),
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_help(name, fault),
         NameError::DuplicateValue { first, .. }
         | NameError::DuplicateConstructor { first, .. }
         | NameError::DuplicateType { first, .. }
         | NameError::DuplicatePatternBinder { first, .. }
         | NameError::DuplicateQualifier { first, .. }
-        | NameError::TwoShapeImports { first, .. } => vec![HelpLine::SecondarySpan {
+        | NameError::TwoShapeImports { first, .. }
+        | NameError::LetRebinding { first, .. } => vec![HelpLine::SecondarySpan {
             span: *first,
             role: SpanRole::FirstDefinition,
+        }],
+        NameError::LetUsedBeforeBound { bound, .. } => vec![HelpLine::SecondarySpan {
+            span: *bound,
+            role: SpanRole::LaterBinding,
         }],
         NameError::WrongShapeCmdSub(m) => vec![HelpLine::Note(
             format!(
@@ -3984,33 +4357,142 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         | NameError::UnpinnedAppEntry { .. }
         | NameError::InputFieldIsSubscription { .. }
         | NameError::AliasRowArgument { .. }
+        | NameError::DependencyModuleInternal { .. }
+        | NameError::ImportOutsidePackage { .. }
+        | NameError::FormFieldsMalformed { .. }
         | NameError::WebInitPolyArg => Vec::new(), // no span-based help
     }
 }
 
 /// A type mismatch points at the definition that fixed the type, then names
 /// the class the other side lacks.
-fn mismatch_help(definition: Option<Span>, unmet_class: Option<TypeClass>) -> Vec<HelpLine> {
-    let mut lines: Vec<HelpLine> = definition
+fn mismatch_help(definition: Option<Span>) -> Vec<HelpLine> {
+    definition
         .into_iter()
         .map(|span| HelpLine::SecondarySpan {
             span,
             role: SpanRole::Definition,
         })
-        .collect();
-    lines.extend(unmet_class.map(|class| HelpLine::Note(class_note(class).into())));
-    lines
+        .collect()
+}
+
+/// The builtin head of `ty` (`Int`, `String`, `Maybe`, `Task`, …), or `None`
+/// for a variable, a function, or a module's own type.
+fn builtin_head(ty: &TyDoc) -> Option<&str> {
+    match ty {
+        TyDoc::Con { module, name, .. } if module.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `found` is a function of `()` whose result is what was `expected`,
+/// so only the call is missing.
+fn lacks_unit_call(expected: &TyDoc, found: &TyDoc) -> bool {
+    let TyDoc::Fun(argument, result) = found else {
+        return false;
+    };
+    let head = builtin_head(expected);
+    **argument == TyDoc::Unit
+        && (**result == *expected || (head.is_some() && head == builtin_head(result)))
+}
+
+/// The conversion that closes the gap between `expected` and `found`, when the
+/// pair names one.
+fn mismatch_fix(
+    expected: &TyDoc,
+    found: &TyDoc,
+    unmet_class: Option<TypeClass>,
+) -> Option<&'static str> {
+    if lacks_unit_call(expected, found) {
+        return Some("this function takes `()`: call it by passing `()`, as in `Io.readLine ()`");
+    }
+    let expected_var = matches!(expected, TyDoc::Var(_));
+    let found_var = matches!(found, TyDoc::Var(_));
+    match (builtin_head(expected), builtin_head(found)) {
+        (Some("String"), Some("Int")) => {
+            Some("turn the `Int` into text with `String.fromInt` (`import Ipe.String as String`)")
+        }
+        (Some("String"), Some("Float")) => Some(
+            "turn the `Float` into text with `String.fromFloat` (`import Ipe.String as String`)",
+        ),
+        (Some("String"), None) if found_var && unmet_class == Some(TypeClass::Number) => Some(
+            "turn the number into text with `String.fromInt` (or `String.fromFloat`), from \
+             `import Ipe.String as String`",
+        ),
+        (None, Some("String")) if expected_var && unmet_class == Some(TypeClass::Number) => Some(
+            "`+`, `-` and `*` work on numbers only: to join strings use `++`, and to read a \
+             number out of a `String` use `String.toInt` or `String.toFloat`",
+        ),
+        (Some("Int" | "Float"), Some("String")) => Some(
+            "read a number out of the `String` with `String.toInt` or `String.toFloat`, which \
+             answer with a `Maybe`",
+        ),
+        (Some("Int"), Some("Float")) => Some(
+            "`/` answers with a `Float`: divide whole numbers with `//`, or convert with \
+             `Math.round` (`import Ipe.Math as Math`); to write a `Float` as text, use \
+             `String.fromFloat`",
+        ),
+        (Some("Float"), Some("Int")) => Some("turn the `Int` into a `Float` with `toFloat`"),
+        (Some("Path"), Some("String")) => Some(
+            "build a `Path` with `Path.fromString` (`import Ipe.Path as Path`), which answers \
+             with a `Result`",
+        ),
+        (head, Some("Maybe"))
+            if head != Some("Maybe") && (!expected_var || unmet_class.is_some()) =>
+        {
+            Some(
+                "a `Maybe` may hold nothing: handle `Just` and `Nothing` with `case`, or give a \
+                 fallback with `Maybe.withDefault`",
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether the result `ty`'s arrows end in is a `Task`.
+fn returns_task(ty: &TyDoc) -> bool {
+    match ty {
+        TyDoc::Fun(_, result) => returns_task(result),
+        _ => builtin_head(ty) == Some("Task"),
+    }
 }
 
 #[allow(clippy::too_many_lines)] // one arm per TypeError variant — mechanical dispatch
 fn type_help(msg: &TypeError) -> Vec<HelpLine> {
     match msg {
         TypeError::TypeMismatch {
+            expected,
+            found,
             definition,
             unmet_class,
             ..
-        } => mismatch_help(*definition, *unmet_class),
-        TypeError::CallArity { count, .. } => vec![HelpLine::Note(arity_note(*count).into())],
+        } => {
+            let mut lines = mismatch_help(*definition);
+            // A named conversion says more than the class rule it follows from.
+            let note = mismatch_fix(expected, found, *unmet_class)
+                .map(str::to_owned)
+                .or_else(|| unmet_class.map(class_note));
+            lines.extend(note.map(|n| HelpLine::Note(n.into())));
+            lines
+        }
+        TypeError::CallArity {
+            count, signature, ..
+        } => {
+            let mut lines = vec![HelpLine::Note(arity_note(*count).into())];
+            if count.is_surplus() && returns_task(signature) {
+                lines.push(HelpLine::Note(
+                    "a following line is read as one more argument: to run tasks one after \
+                     another, put each on its own line in a `do` block, or chain them with \
+                     `Task.andThen`"
+                        .into(),
+                ));
+            }
+            lines
+        }
+        TypeError::NegativeArgument { .. } => vec![HelpLine::Note(
+            "`f -1` subtracts `1` from `f`; to pass a negative argument, write `(-1)`: `f (-1)`"
+                .into(),
+        )],
         TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
             vec![HelpLine::Hint(Hint::RaiseSolverBudget)]
         }
@@ -4100,6 +4582,13 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
         TypeError::DeclaredClassRefusal { var, reason } => {
             vec![HelpLine::Note(class_refusal_help(var, *reason).into())]
         }
+        TypeError::GenericUndetermined { var, .. } => vec![HelpLine::Note(
+            format!(
+                "annotate the value this use produces or consumes so its type fixes \
+                 `{var}` (for example a typed `let` binding)"
+            )
+            .into(),
+        )],
         TypeError::SuperTypeUnsatisfied {
             origin: Some(origin),
             ..
@@ -4200,11 +4689,12 @@ fn arity_note(count: ArgCount) -> String {
 pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let (shape, requirement) = match app {
         AppShape::Web => (
-            "Ipe.Web",
+            "Ipe.Tea.Web",
             "serialisable (it is persisted to the session store)",
         ),
-        AppShape::Tui | AppShape::Cli => ("Ipe.Terminal", "clonable"),
-        AppShape::WebView => ("Ipe.WebView", "clonable"),
+        AppShape::Tui => ("Ipe.Tea.Tui", "clonable"),
+        AppShape::Cli => ("Ipe.Tea.Cli", "clonable"),
+        AppShape::WebView => ("`web desktop`", "clonable"),
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4235,9 +4725,10 @@ pub fn inadmissible_model_message(app: AppShape, field: &str, leaf: ModelLeaf) -
 #[must_use]
 pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> String {
     let shape = match app {
-        AppShape::Web => "Ipe.Web",
-        AppShape::Tui | AppShape::Cli => "Ipe.Terminal",
-        AppShape::WebView => "Ipe.WebView",
+        AppShape::Web => "Ipe.Tea.Web",
+        AppShape::Tui => "Ipe.Tea.Tui",
+        AppShape::Cli => "Ipe.Tea.Cli",
+        AppShape::WebView => "`web desktop`",
     };
     let leaf_phrase = match leaf {
         ModelLeaf::Function => "a function",
@@ -4261,9 +4752,76 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
     }
 }
 
+/// The IPE-L0164 remedy for the blamed part `leaf` under `demand`.
+///
+/// A never-fixed type is cleared by stating it; a named one by not asking the
+/// value for what its type lacks.
+fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
+    let UnmetLeaf::Named(leaf) = leaf else {
+        let example = match demand {
+            CalleeDemand::Keys => "keys : Set String",
+            CalleeDemand::Copies
+            | CalleeDemand::Compares
+            | CalleeDemand::SharesAcrossThreads
+            | CalleeDemand::ReadsAsRow
+            | CalleeDemand::Generalizes => "empty : List String",
+        };
+        return format!(
+            "nothing fixes this value's type: give it a concrete one with a type annotation \
+             that names it, on the definition that passes it, e.g. `{example}`."
+        )
+        .into_boxed_str();
+    };
+    match demand {
+        CalleeDemand::Keys => format!(
+            "a `{leaf}` value cannot be a `Set` element or a `Dict` key: use a key type that \
+             has equality and order: `String`, `Int`, `Char`, or `Bool`."
+        )
+        .into_boxed_str(),
+        CalleeDemand::Compares => "compare the data the value holds or produces instead, e.g. \
+                                   run each decoder and compare its results."
+            .into(),
+        CalleeDemand::ReadsAsRow => "pass a database row, such as a `Dict String String`.".into(),
+        CalleeDemand::Generalizes => format!(
+            "`{leaf}` is a built-in record, which only its exact field types accept: write \
+             those types in the signature, with no type variable and no `{{ r | ... }}`, or \
+             copy the fields you need into a record with other field names."
+        )
+        .into_boxed_str(),
+        CalleeDemand::Copies | CalleeDemand::SharesAcrossThreads => format!(
+            "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
+             where it is needed instead: for tasks, build each task inside a function, \
+             e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+        )
+        .into_boxed_str(),
+    }
+}
+
+/// The message of [`LowerError::FormTypeNotDecodable`], shared by the `note:`
+/// help line and the caret label.
+#[must_use]
+pub fn form_type_message(field: &str) -> String {
+    let subject = if field.is_empty() {
+        "this form handler's argument".to_owned()
+    } else {
+        format!("the field `{field}` of this form handler's argument")
+    };
+    format!(
+        "a form decodes only plain data, but {subject} is not plain data; for a password, \
+         take a `Dict String String` and wrap the field with `Secret.fromString`"
+    )
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
+        LowerError::InDefinition { site, refusal } => {
+            let mut help = lower_help(refusal);
+            help.push(HelpLine::Note(
+                format!("in the definition of `{}`", site.qualified()).into_boxed_str(),
+            ));
+            help
+        }
         LowerError::Unsupported(f) => {
             let mut help: Vec<HelpLine> = crate::render::feature_remedy(*f)
                 .map(|_| HelpLine::Hint(Hint::FeatureRemedy(*f)))
@@ -4285,6 +4843,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         // Same span-free note pattern as the Model gate.
         LowerError::InadmissibleAppMsg { app, field, leaf } => vec![HelpLine::Note(
             inadmissible_msg_message(*app, field, *leaf).into_boxed_str(),
+        )],
+        LowerError::FormTypeNotDecodable { field } => vec![HelpLine::Note(
+            form_type_message(field).into_boxed_str(),
         )],
         LowerError::BackendNestingTooDeep { func, .. } => {
             // The IR is span-free, so the function is named on a `note:` line.
@@ -4388,11 +4949,24 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
-        LowerError::CalleeBoundUnmet { leaf, .. } => vec![HelpLine::Note(
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            vec![HelpLine::Note(function_element_help(kernel, *reason))]
+        }
+        LowerError::UndecodableFormHandler { .. } => vec![HelpLine::Note(
+            "a form posts named text values: give the record one field per input, each a \
+             `String`, `Int`, `Float`, `Bool`, `Char`, a custom type without payloads, or a \
+             `Maybe` of one. For any other value, keep it in the Model through `Ui.onInput` \
+             and pass `onSubmit` a bare `Msg`."
+                .into(),
+        )],
+        LowerError::CalleeBoundUnmet { demand, leaf, .. } => {
+            vec![HelpLine::Note(unmet_leaf_help(*demand, leaf))]
+        }
+        LowerError::AutoTraitUnmet { carrier, .. } => vec![HelpLine::Note(
             format!(
-                "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
-                 where it is needed instead: for tasks, build each task inside a function, \
-                 e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+                "a `{carrier}` is work for the runtime, not data: return it from `update` or \
+                 chain it where it runs, and pass the values it needs instead of the `{carrier}` \
+                 itself."
             )
             .into_boxed_str(),
         )],
@@ -4435,16 +5009,16 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         )],
         LowerError::UiCellsInWebShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a raw character grid onto the terminal, which a browser \
-             cannot render. Use it only under `Tui.tea`; \
-             for the same content in a Web/WebView view, render it with `Ui.text` (or a \
-             `Ui.column` of rows) instead."
+             cannot render (a desktop webview counts as the Web shape). Use it only \
+             under `Tui.tea`; for the same content in a Web view, render it with \
+             `Ui.text` (or a `Ui.column` of rows) instead."
                 .into(),
         )],
         LowerError::UiCellsInCliShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a terminal character grid — a Cli (line-oriented) view \
-             returns `String`, so there is no character-grid surface to paint on. \
-             Use it only under `Tui.tea`; for line output, \
-             format the content as a `String` instead."
+             returns `Lines msg`, so there is no character-grid surface to paint on. \
+             Use it only under `Tui.tea`; for line output, format the content as a \
+             `String` and render it with `Ipe.Ui.Cli.text` instead."
                 .into(),
         )],
         LowerError::UiWidgetInNonWebShape { shape } => vec![HelpLine::Note(
@@ -4452,7 +5026,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
                 "This program is {}, which serves no browser page. A `CustomElement` \
              handle ships its JS whether or not a view mounts it, so construct it \
              only in a program that serves a web app (a `Web.tea` entry, or a \
-             server that mounts a `Web.embed` app), or build the view from native \
+             listening server that mounts a `Web.embed` app), or build the view from native \
              `Ipe.Ui` elements (`Ui.text`, `Ui.column`, inputs) instead.",
                 shape.phrase()
             )
@@ -4485,6 +5059,28 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
             store_select_projection_invalid_help(defect)
         }
     }
+}
+
+/// The fix for a [`LowerError::FunctionElementRefused`].
+fn function_element_help(kernel: &str, reason: ElementRefusal) -> Box<str> {
+    match reason {
+        ElementRefusal::Equality => format!(
+            "`{kernel}` compares elements, and functions can't be compared: keep a plain \
+             key beside each function and compare the key"
+        ),
+        ElementRefusal::Ordering => format!(
+            "`{kernel}` orders elements, and functions have no order: keep a plain key \
+             beside each function and order by the key"
+        ),
+        ElementRefusal::OpenMapper => format!(
+            "`{kernel}` can't hand a stored function to its callback: look the function up \
+             with `Dict.get` and call it, or replace the entry with `Dict.insert`"
+        ),
+        ElementRefusal::UncarriedCallback => format!(
+            "write the callback of `{kernel}` as an inline lambda (`\\x -> ...`) at this call"
+        ),
+    }
+    .into_boxed_str()
 }
 
 /// The help lines for [`LowerError::StoreSelectProjectionInvalid`], factored out
@@ -4977,12 +5573,13 @@ fn sandbox_help(msg: &SandboxError) -> Vec<HelpLine> {
     }
 }
 
+/// The manifest edit that acknowledges an `Ipe.<M>.Unsafe` import, shared by the
+/// refusal (`IPE-S0001`) and the interactive prompt.
+pub const UNSAFE_ACK_REMEDY: &str = "add `Unsafe` to `accepts = [ … ]` in the \
+     `capabilities` record of package.ipe to take responsibility and proceed";
+
 fn consent_help(msg: &ConsentError) -> Vec<HelpLine> {
-    let unsafe_remedy = HelpLine::Note(
-        "add `accept = [\"unsafe\"]` under [capabilities] in package.ipe to take \
-         responsibility and proceed"
-            .into(),
-    );
+    let unsafe_remedy = HelpLine::Note(UNSAFE_ACK_REMEDY.into());
     match msg {
         ConsentError::NonInteractive { .. } => vec![
             unsafe_remedy,
@@ -4995,9 +5592,9 @@ fn consent_help(msg: &ConsentError) -> Vec<HelpLine> {
         ConsentError::InteractiveDenied { .. } => vec![unsafe_remedy],
         // The remedy for these refusals is part of the disclosed body: it names
         // the manifest field and value to add.
-        ConsentError::WebAxisUngranted { .. }
-        | ConsentError::NativeCrossingUngranted { .. }
-        | ConsentError::ControlModelUncovered { .. } => Vec::new(),
+        ConsentError::WebAxisUngranted { .. } | ConsentError::NativeCrossingUngranted { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -5007,7 +5604,6 @@ const fn consent_code(msg: &ConsentError) -> Code {
         ConsentError::NonInteractive { .. } | ConsentError::InteractiveDenied { .. } => IPE_S0001,
         ConsentError::WebAxisUngranted { .. } => IPE_S0002,
         ConsentError::NativeCrossingUngranted { .. } => IPE_S0003,
-        ConsentError::ControlModelUncovered { .. } => IPE_S0004,
     }
 }
 
@@ -5044,6 +5640,40 @@ fn ctor_not_exposed_help(module: &str, type_name: &str, why: &CtorWithheld) -> V
     }
 }
 
+/// The remedy for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_help(name: &str, fault: &ExposedFault) -> Vec<HelpLine> {
+    let note = |text: String| vec![HelpLine::Note(text.into_boxed_str())];
+    match fault {
+        ExposedFault::Absent { suggestions } => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "Declare `{name}` in this module, or remove it from `exposing`."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructor { type_name } => note(format!(
+            "Export the type with `{type_name}(..)` or `{type_name}({name})`."
+        )),
+        ExposedFault::Imported { from } => note(format!(
+            "Remove `{name}` from `exposing`, and `import {from}` where you need it."
+        )),
+        ExposedFault::Constructors(CtorWithheld::Unknown { suggestions, .. }) => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "`{name}(..)` exports every constructor `{name}` declares."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructors(
+            CtorWithheld::Abstract | CtorWithheld::Alias | CtorWithheld::Opaque,
+        ) => note(format!("Write `{name}` without `(…)`.")),
+    }
+}
+
 /// Whether `module` is a standard-library path, which no user edits.
 fn is_stdlib_module(module: &str) -> bool {
     ["Ipe", "Ipê"].iter().any(|root| {
@@ -5051,6 +5681,71 @@ fn is_stdlib_module(module: &str) -> bool {
             .strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     })
+}
+
+/// The IPE-N0005 help: the import that reaches `member`, then the spellings
+/// the written module does export.
+///
+/// With a stdlib home the member is spelled right, so no spelling candidate is
+/// offered as an applicable edit.
+fn no_such_member_help(
+    member: &str,
+    suggestions: &Candidates,
+    elsewhere: Option<&StdlibHome>,
+) -> Vec<HelpLine> {
+    let Some(StdlibHome { module, qualifier }) = elsewhere else {
+        return did_you_mean(suggestions);
+    };
+    let import = HelpLine::Note(
+        format!(
+            "`{module}` exports `{member}`: add `import {module}` and write \
+             `{qualifier}.{member}`."
+        )
+        .into_boxed_str(),
+    );
+    std::iter::once(import)
+        .chain(
+            suggestions
+                .hits
+                .iter()
+                .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+        )
+        .collect()
+}
+
+/// The help for a bare name nothing in scope binds: the stdlib modules that
+/// export it, else the spelling candidates.
+///
+/// Several exporters are listed by name, and the writer picks one.
+fn value_not_found_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    match exporters {
+        [] => no_such_member_help(name, suggestions, None),
+        [sole] => no_such_member_help(name, suggestions, Some(sole)),
+        several => {
+            let listed = several
+                .iter()
+                .map(|StdlibHome { module, qualifier }| {
+                    format!("`{qualifier}.{name}` (`import {module}`)")
+                })
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let import = HelpLine::Note(
+                format!("more than one module exports `{name}`: write {listed}.").into_boxed_str(),
+            );
+            std::iter::once(import)
+                .chain(
+                    suggestions
+                        .hits
+                        .iter()
+                        .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+                )
+                .collect()
+        }
+    }
 }
 
 // --- did_you_mean ------------------------------------------------------------
@@ -5117,7 +5812,7 @@ mod code_family_tests {
             (
                 Diagnostic::Lower {
                     span: Span::DUMMY,
-                    msg: LowerError::Unsupported(Feature::CasePatternKinds),
+                    msg: LowerError::Unsupported(Feature::BinOps),
                 },
                 Family::Lower,
             ),
@@ -5157,14 +5852,6 @@ mod code_family_tests {
             (
                 Diagnostic::Consent {
                     msg: ConsentError::NativeCrossingUngranted {
-                        body: "test".to_owned(),
-                    },
-                },
-                Family::Security,
-            ),
-            (
-                Diagnostic::Consent {
-                    msg: ConsentError::ControlModelUncovered {
                         body: "test".to_owned(),
                     },
                 },
@@ -5310,6 +5997,44 @@ mod foreign_type_variable_help_tests {
 }
 
 #[cfg(test)]
+mod unmet_leaf_help_tests {
+    use super::{CalleeDemand, UnmetLeaf, unmet_leaf_help};
+
+    /// A never-fixed type is cleared by naming it, not by moving where a value is built.
+    #[test]
+    fn an_unfixed_type_asks_for_an_annotation() {
+        for demand in [CalleeDemand::Copies, CalleeDemand::Keys] {
+            let help = unmet_leaf_help(demand, &UnmetLeaf::Unfixed);
+            assert!(help.contains("type annotation"), "{help}");
+            assert!(!help.contains("task"), "{help}");
+        }
+    }
+
+    /// A refused key names the key types, not the task remedy.
+    #[test]
+    fn a_refused_key_names_the_key_types() {
+        let help = unmet_leaf_help(CalleeDemand::Keys, &UnmetLeaf::from("Float"));
+        assert!(
+            help.contains("`Float`") && help.contains("`Char`"),
+            "{help}"
+        );
+        assert!(!help.contains("task"), "{help}");
+    }
+
+    /// A refused comparison and a refused row each name their own way out.
+    #[test]
+    fn a_refused_comparison_or_row_names_its_own_remedy() {
+        let compared = unmet_leaf_help(CalleeDemand::Compares, &UnmetLeaf::from("Decoder"));
+        assert!(compared.contains("compare the data"), "{compared}");
+        assert!(!compared.contains("task"), "{compared}");
+
+        let row = unmet_leaf_help(CalleeDemand::ReadsAsRow, &UnmetLeaf::from("List"));
+        assert!(row.contains("`Dict String String`"), "{row}");
+        assert!(!row.contains("task"), "{row}");
+    }
+}
+
+#[cfg(test)]
 mod sorted_names_tests {
     use super::SortedNames;
 
@@ -5412,5 +6137,104 @@ mod see_explain_topic_tests {
             checked > 0,
             "found no SeeExplain topic literals to check — scan is broken"
         );
+    }
+}
+
+#[cfg(test)]
+mod fix_note_tests {
+    use super::{TyDoc, TypeClass, mismatch_fix, returns_task};
+
+    fn con(module: &str, name: &str) -> TyDoc {
+        TyDoc::Con {
+            module: module.into(),
+            name: name.into(),
+            args: Box::new([]),
+        }
+    }
+
+    #[test]
+    fn each_conversion_names_its_function() {
+        let cases = [
+            ("String", "Int", "String.fromInt"),
+            ("String", "Float", "String.fromFloat"),
+            ("Int", "String", "String.toInt"),
+            ("Int", "Float", "`//`"),
+            ("Int", "Float", "String.fromFloat"),
+            ("Float", "Int", "toFloat"),
+            ("Int", "Maybe", "Maybe.withDefault"),
+            ("Path", "String", "Path.fromString"),
+        ];
+        for (expected, found, fix) in cases {
+            let note = mismatch_fix(&con("", expected), &con("", found), None);
+            assert!(
+                note.is_some_and(|n| n.contains(fix)),
+                "{expected} / {found}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_conversion_is_invented() {
+        let var = TyDoc::Var("a".into());
+        for (expected, found) in [
+            (con("", "Bool"), con("", "Int")),
+            (con("Main", "String"), con("", "Int")),
+            (con("", "Maybe"), con("", "Maybe")),
+            (var.clone(), con("", "Maybe")),
+            (var.clone(), con("", "String")),
+        ] {
+            assert_eq!(mismatch_fix(&expected, &found, None), None);
+        }
+        assert_eq!(
+            mismatch_fix(&var, &con("", "Bool"), Some(TypeClass::Number)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_uncalled_unit_function_is_told_to_pass_unit() {
+        let thunk = |result: TyDoc| TyDoc::Fun(Box::new(TyDoc::Unit), Box::new(result));
+        for name in ["Task", "String"] {
+            let note = mismatch_fix(&con("", name), &thunk(con("", name)), None);
+            assert!(note.is_some_and(|n| n.contains("`()`")), "{name}: {note:?}");
+        }
+        for (expected, found) in [
+            (con("", "Int"), thunk(con("", "String"))),
+            (
+                con("", "Int"),
+                TyDoc::Fun(Box::new(con("", "Int")), Box::new(con("", "Int"))),
+            ),
+            (TyDoc::Var("a".into()), thunk(con("", "String"))),
+        ] {
+            assert_eq!(mismatch_fix(&expected, &found, None), None);
+        }
+    }
+
+    #[test]
+    fn only_a_task_result_reads_as_two_statements() {
+        let task = TyDoc::Fun(Box::new(con("", "String")), Box::new(con("", "Task")));
+        assert!(returns_task(&task));
+        assert!(!returns_task(&con("", "Int")));
+        assert!(!returns_task(&con("Main", "Task")));
+    }
+}
+
+#[cfg(test)]
+mod app_shape_wording_tests {
+    use super::{AppShape, ModelLeaf, inadmissible_model_message, inadmissible_msg_message};
+
+    #[test]
+    fn inadmissible_app_messages_name_each_shape_as_written() {
+        for (app, lead) in [
+            (AppShape::Web, "a Ipe.Tea.Web "),
+            (AppShape::Tui, "a Ipe.Tea.Tui "),
+            (AppShape::Cli, "a Ipe.Tea.Cli "),
+            (AppShape::WebView, "a `web desktop` "),
+        ] {
+            let model = inadmissible_model_message(app, "", ModelLeaf::Function);
+            assert!(model.starts_with(lead), "{model}");
+            let msg = inadmissible_msg_message(app, "", ModelLeaf::Function);
+            assert!(msg.starts_with(lead), "{msg}");
+        }
     }
 }

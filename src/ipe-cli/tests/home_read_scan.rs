@@ -58,8 +58,8 @@ const RUNTIME_ROOT: &str = "src/runtime/rust/";
 /// Pinned per site, not per file: a new allow in a listed file changes its
 /// count and fails the scan like an allow anywhere else. The sites are the
 /// [`ENV_ALLOW_FILES`] readers (`ipe_env`'s `var`/`var_os`/`vars_os`, the
-/// sandbox home reader, the jail passthrough); the sandbox's thread-spawn ban
-/// proofs; the database crate's ambient-input ban proofs;
+/// sandbox home reader, the jail passthrough); the sandbox's thread and process
+/// start ban proofs and its tests' bare child processes; the database crate's ambient-input ban proofs;
 /// the dev-only temp-root test reader; and in the runtime crate, which has its own `clippy.toml`, the build
 /// script, the recursion-limit trip, the temp-root owner and its test reader,
 /// the environment accessor's readers, the SQLite file-naming seam and its in-memory twin, two integration tests with no
@@ -72,7 +72,16 @@ const ESCAPE_HATCH_SITES: &[(&str, usize)] = &[
     ("src/compiler/env/src/lib.rs", 3),
     ("src/compiler/sandbox/src/home.rs", 1),
     ("src/compiler/sandbox/src/host_env.rs", 1),
-    ("src/compiler/sandbox/src/clippy_paths_resolve.rs", 2),
+    ("src/compiler/sandbox/src/clippy_paths_resolve.rs", 7),
+    ("src/compiler/sandbox/src/lib.rs", 3),
+    ("src/compiler/sandbox/src/run_jail/nproc_scope.rs", 1),
+    ("src/compiler/sandbox/src/run_jail/supervise.rs", 1),
+    ("src/compiler/sandbox/src/vcs_metadata.rs", 1),
+    ("src/compiler/sandbox/tests/build_jail_freebsd_e2e.rs", 4),
+    ("src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs", 3),
+    ("src/compiler/sandbox/tests/run_jail_e2e.rs", 3),
+    ("src/compiler/sandbox/tests/run_jail_macos_e2e.rs", 3),
+    ("src/compiler/sandbox/tests/run_jail_windows_e2e.rs", 1),
     ("src/compiler/db/src/clippy_paths_resolve.rs", 40),
     ("tools/test-temp/src/lib.rs", 1),
     ("src/runtime/rust/build.rs", 1),
@@ -81,9 +90,8 @@ const ESCAPE_HATCH_SITES: &[(&str, usize)] = &[
     ("src/runtime/rust/src/entropy.rs", 1),
     ("src/runtime/rust/src/csv.rs", 1),
     ("src/runtime/rust/src/db.rs", 2),
-    ("src/runtime/rust/src/dom/form.rs", 1),
     ("src/runtime/rust/src/scratch_core.rs", 2),
-    ("src/runtime/rust/src/server.rs", 4),
+    ("src/runtime/rust/src/server.rs", 2),
     ("src/runtime/rust/src/ssrf.rs", 1),
     ("src/runtime/rust/src/system.rs", 8),
     ("src/runtime/rust/src/terminal_access.rs", 1),

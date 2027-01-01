@@ -138,13 +138,7 @@ fn emit_console_inner(
     // non-clonable (non-derivable) Model — a field of type `Cmd`/`Sub`/`Task`/
     // `Decoder`/`Db`/function — would otherwise `ipe`-succeed then
     // `cargo`-fail; the gate makes it a fail-closed `IPE-L0120` error.
-    if let Some(model_ty) = crate::emit_model_gate::model_ty_of_view(view_e) {
-        crate::emit_model_gate::check_admissible_model(
-            ctx,
-            model_ty,
-            ipe_diagnostics::AppShape::Cli,
-        )?;
-    }
+    crate::emit_model_gate::check_app_roles(ctx, view_e, update_e, ipe_diagnostics::AppShape::Cli)?;
 
     let init_s = emit_console_fn(ctx, init_e, indent, child, generics)?;
     let update_s = emit_console_fn(ctx, update_e, indent, child, generics)?;
@@ -164,10 +158,11 @@ fn emit_console_inner(
 
 /// The trailing session-codec argument of a `--debugger` build, else nothing.
 ///
-/// The runtime's `console_app` takes the codec only under its `debugger`
-/// feature, which `ctx.debugger` selects, so the arity always matches. The
-/// `Model` is read from `view`'s parameter, falling back to `update`'s second.
-fn session_codec_suffix(ctx: &EmitCtx, update_e: &Expr, view_e: &Expr) -> DResult<String> {
+/// The runtime entry (`console_app`, or a served web entry) takes the codec only
+/// under its `debugger` feature, which `ctx.debugger` selects, so the arity
+/// always matches. The `Model` is read from `view`'s parameter, falling back to
+/// `update`'s second.
+pub fn session_codec_suffix(ctx: &EmitCtx, update_e: &Expr, view_e: &Expr) -> DResult<String> {
     if !ctx.debugger {
         return Ok(String::new());
     }

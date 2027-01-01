@@ -966,9 +966,10 @@ fn template_generators_are_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// The on-demand uuid entry carries no feature: the backend appends uuid only
-// through `module_deps_cargo_toml`, which renders a `CrateSpec` (a name and a
-// version, no feature slot) with no feature.
+// The on-demand uuid entry carries no feature: the backend names the uuid
+// `CrateSpec` (a name and a version, no feature slot) only as
+// `PinnedCrate::plain(UUID)`, which enables no feature, and renders each row's
+// crates only through `module_deps_cargo_toml`, which adds none.
 // ---------------------------------------------------------------------------
 
 /// The backend source root, relative to the runtime crate root.
@@ -1022,6 +1023,56 @@ fn is_empty_slice(expr: &Expr) -> bool {
     matches!(expr, Expr::Reference(r) if matches!(&*r.expr, Expr::Array(a) if a.elems.is_empty()))
 }
 
+/// Whether the last segment of `path` is `name`.
+fn path_ends_with(path: &syn::Path, name: &str) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| segment.ident == name)
+}
+
+/// Whether `path` names `PinnedCrate::plain`.
+fn is_pinned_plain(path: &syn::Path) -> bool {
+    let mut segments = path.segments.iter().rev();
+    segments.next().is_some_and(|s| s.ident == "plain")
+        && segments.next().is_some_and(|s| s.ident == "PinnedCrate")
+}
+
+/// The string literal of a `name` field in a struct literal.
+fn spec_name(expr: &syn::ExprStruct) -> Option<String> {
+    expr.fields.iter().find_map(|f| match (&f.member, &f.expr) {
+        (
+            syn::Member::Named(id),
+            Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit),
+                ..
+            }),
+        ) if id == "name" => Some(lit.value()),
+        _ => None,
+    })
+}
+
+/// Whether `PinnedCrate::plain` is one struct literal with `features: &[]`.
+fn plain_is_featureless(file: &syn::File) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Impl(imp) = item else {
+            return false;
+        };
+        matches!(&*imp.self_ty, syn::Type::Path(t) if t.path.is_ident("PinnedCrate"))
+            && imp.items.iter().any(|member| match member {
+                ImplItem::Fn(f) if f.sig.ident == "plain" => matches!(
+                    f.block.stmts.as_slice(),
+                    [syn::Stmt::Expr(Expr::Struct(built), None)]
+                        if built.rest.is_none()
+                            && built.fields.iter().any(|field| {
+                                matches!(&field.member, syn::Member::Named(id) if id == "features")
+                                    && is_empty_slice(&field.expr)
+                            })
+                ),
+                _ => false,
+            })
+    })
+}
+
 /// What the backend's non-test sources say about how uuid can enter a
 /// manifest.
 #[derive(Default)]
@@ -1032,9 +1083,14 @@ struct UuidPaths {
     /// `(enclosing item, literal)` for every string literal, macro bodies
     /// included, doc attributes excluded.
     strings: Vec<(String, String)>,
-    /// Whether each `PinnedCrate { .. }` the row renderer builds has
-    /// `features: &[]`.
-    renderer_features: Vec<bool>,
+    /// How many `PinnedCrate { .. }` literals the row renderer builds.
+    renderer_literals: usize,
+    /// How many `PinnedCrate::plain(UUID)` calls name uuid.
+    plain_uuid_uses: usize,
+    /// The enclosing item of every other use of `UUID` outside `ALL`.
+    uuid_escapes: Vec<String>,
+    /// The enclosing item of every `CrateSpec` named `uuid` outside `UUID`.
+    extra_uuid_specs: Vec<String>,
     /// Whether each `dependency_line(..)` call in the row renderer passes
     /// exactly `&[]`.
     renderer_extras: Vec<bool>,
@@ -1047,6 +1103,15 @@ impl UuidPaths {
 
     fn in_renderer(&self) -> bool {
         self.within.iter().any(|item| item == ROW_RENDERER)
+    }
+
+    /// Record a use of the uuid spec other than through `PinnedCrate::plain`.
+    /// The `ALL` table lists every spec and renders none.
+    fn uuid_escape(&mut self) {
+        let here = self.here();
+        if here != "ALL" {
+            self.uuid_escapes.push(here);
+        }
     }
 
     /// Visit `node` inside the item `name`, unless `attrs` make it test-only.
@@ -1106,20 +1171,48 @@ impl<'ast> Visit<'ast> for UuidPaths {
     }
 
     fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
-        let pinned = expr
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "PinnedCrate");
-        if pinned && self.in_renderer() {
-            let features = expr
-                .fields
-                .iter()
-                .find(|f| matches!(&f.member, syn::Member::Named(id) if id == "features"));
-            self.renderer_features
-                .push(features.is_some_and(|f| is_empty_slice(&f.expr)));
+        if path_ends_with(&expr.path, "PinnedCrate") && self.in_renderer() {
+            self.renderer_literals = self.renderer_literals.saturating_add(1);
+        }
+        if path_ends_with(&expr.path, "CrateSpec")
+            && spec_name(expr).as_deref() == Some("uuid")
+            && self.here() != "UUID"
+        {
+            self.extra_uuid_specs.push(self.here());
         }
         visit::visit_expr_struct(self, expr);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        let plain = matches!(&*call.func, Expr::Path(func) if is_pinned_plain(&func.path));
+        let uuid = matches!(
+            call.args.first(),
+            Some(Expr::Path(arg)) if path_ends_with(&arg.path, "UUID")
+        );
+        if plain && uuid && call.args.len() == 1 {
+            self.plain_uuid_uses = self.plain_uuid_uses.saturating_add(1);
+            return;
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if path_ends_with(&expr.path, "UUID") {
+            self.uuid_escape();
+        }
+        visit::visit_expr_path(self, expr);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        if name.ident == "UUID" {
+            self.uuid_escape();
+        }
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        if rename.ident == "UUID" {
+            self.uuid_escape();
+        }
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
@@ -1136,6 +1229,9 @@ impl<'ast> Visit<'ast> for UuidPaths {
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
+        if tokens_name(mac.tokens.clone(), "UUID") {
+            self.uuid_escape();
+        }
         let mut strings = Vec::new();
         token_strings(mac.tokens.clone(), &mut strings);
         let here = self.here();
@@ -1173,18 +1269,7 @@ fn crate_spec_fields(file: &syn::File) -> Option<Vec<String>> {
 fn uuid_spec_name(file: &syn::File) -> Option<String> {
     file.items.iter().find_map(|item| match item {
         Item::Const(c) if c.ident == "UUID" => match &*c.expr {
-            Expr::Struct(s) if s.path.is_ident("CrateSpec") => {
-                s.fields.iter().find_map(|f| match (&f.member, &f.expr) {
-                    (
-                        syn::Member::Named(id),
-                        Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit),
-                            ..
-                        }),
-                    ) if id == "name" => Some(lit.value()),
-                    _ => None,
-                })
-            }
+            Expr::Struct(s) if s.path.is_ident("CrateSpec") => spec_name(s),
             _ => None,
         },
         _ => None,
@@ -1192,10 +1277,12 @@ fn uuid_spec_name(file: &syn::File) -> Option<String> {
 }
 
 /// Every way the backend `sources` could admit a uuid feature in an emitted
-/// manifest past the scanned manifests: a feature slot on `CrateSpec`, a uuid
-/// spec the proof cannot find, a `MOD_APPENDS` row's crates read outside
-/// [`ROW_RENDERER`] or rendered with a feature there, a `uuid/..` feature
-/// reference, or a uuid entry spelled outside the scanned `WASM_CARGO_TOML`.
+/// manifest past the scanned manifests: a feature slot on `CrateSpec`, a
+/// featured `PinnedCrate::plain`, a uuid spec the proof cannot find or a second
+/// one, a use of it other than through `plain`, a `MOD_APPENDS` row's crates
+/// read outside [`ROW_RENDERER`] or rebuilt or featured there, a `uuid/..`
+/// feature reference, or a uuid entry spelled outside the scanned
+/// `WASM_CARGO_TOML`.
 fn on_demand_uuid_refusals(sources: &[(String, String)]) -> Vec<String> {
     let mut refusals = Vec::new();
     let mut paths = UuidPaths::default();
@@ -1218,6 +1305,11 @@ fn on_demand_uuid_refusals(sources: &[(String, String)]) -> Vec<String> {
                     "crate_specs.rs: `const UUID: CrateSpec = CrateSpec { name: \"uuid\", .. }` \
                      was not found, so the on-demand uuid entry was not read"
                         .to_owned(),
+                );
+            }
+            if !plain_is_featureless(&file) {
+                refusals.push(
+                    "crate_specs.rs: `PinnedCrate::plain` must build `features: &[]`".to_owned(),
                 );
             }
         }
@@ -1246,12 +1338,24 @@ fn on_demand_uuid_refusals(sources: &[(String, String)]) -> Vec<String> {
             "`{item}` reads a row's `.deps` outside `{ROW_RENDERER}`"
         ));
     }
-    if paths.renderer_features != [true] {
+    if paths.renderer_literals != 0 {
         refusals.push(format!(
-            "`{ROW_RENDERER}` must build exactly one `PinnedCrate` with `features: &[]`, \
-             found {:?}",
-            paths.renderer_features
+            "`{ROW_RENDERER}` must build no `PinnedCrate` of its own, found {}",
+            paths.renderer_literals
         ));
+    }
+    if paths.plain_uuid_uses == 0 {
+        refusals.push(
+            "no `PinnedCrate::plain(UUID)` was found, so the uuid row was not read".to_owned(),
+        );
+    }
+    for item in &paths.uuid_escapes {
+        refusals.push(format!(
+            "`{item}`: `UUID` used other than as `PinnedCrate::plain(UUID)`"
+        ));
+    }
+    for item in &paths.extra_uuid_specs {
+        refusals.push(format!("`{item}`: a second `uuid` spec"));
     }
     if paths.renderer_extras.is_empty() || paths.renderer_extras.contains(&false) {
         refusals.push(format!(
@@ -1299,15 +1403,39 @@ fn on_demand_uuid_features_are_refused() {
         ),
         (
             "crate_specs.rs",
-            "pub const UUID: CrateSpec",
-            "pub const UUID_SPEC: CrateSpec",
+            "pub const UUID: CrateSpec = CrateSpec {\n    name: \"uuid\",",
+            "pub const UUID: CrateSpec = CrateSpec {\n    name: \"uuid-next\",",
             "the on-demand uuid entry was not read",
         ),
         (
+            "crate_specs.rs",
+            "            default_features: true,\n            features: &[],",
+            "            default_features: true,\n            features: &[\"v4\"],",
+            "`PinnedCrate::plain` must build `features: &[]`",
+        ),
+        (
             "project.rs",
-            "                features: &[],\n            };\n            lines.push_str(",
-            "                features: &[\"v4\"],\n            };\n            lines.push_str(",
-            "exactly one `PinnedCrate` with `features: &[]`",
+            "crate_specs::PinnedCrate::plain(crate_specs::UUID)",
+            "crate_specs::PinnedCrate { spec: crate_specs::UUID, default_features: true, features: &[\"v4\"] }",
+            "`UUID` used other than as",
+        ),
+        (
+            "project.rs",
+            before,
+            "const FEATURED: crate_specs::CrateSpec = crate_specs::CrateSpec { name: \"uuid\", version: \"1\" };\n\nfn vendored_dependencies(",
+            "`FEATURED`: a second `uuid` spec",
+        ),
+        (
+            "project.rs",
+            before,
+            "use crate::crate_specs::UUID as FEATURED;\n\nfn vendored_dependencies(",
+            "`UUID` used other than as",
+        ),
+        (
+            "project.rs",
+            "pinned.dependency_line(&[])",
+            "PinnedCrate { features: &[\"v4\"], ..*pinned }.dependency_line(&[])",
+            "must build no `PinnedCrate` of its own",
         ),
         (
             "project.rs",

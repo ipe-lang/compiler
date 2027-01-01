@@ -10,9 +10,25 @@
 //! All functions are total: no `unwrap` / `expect` / `panic` / raw indexing.
 //! Fallible operations return `IpeMaybe<T>` (Ipê's `Maybe`).
 
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use base64::{
+    Engine,
+    alphabet::URL_SAFE,
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD as B64},
+    },
+};
 
 use super::IpeMaybe;
+
+/// The `Bytes` base64url codec: unpadded output, and `=` refused on decode.
+/// Non-zero trailing bits stay refused (the crate default).
+const B64_URL: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+);
 
 // ── Arity-0 ──────────────────────────────────────────────────────────────
 
@@ -93,6 +109,23 @@ pub fn bytes_from_base64(s: String) -> IpeMaybe<Vec<u8>> {
 #[must_use]
 pub fn bytes_to_base64(b: Vec<u8>) -> String {
     B64.encode(b)
+}
+
+/// `Bytes.fromBase64Url : String -> Maybe Bytes` — strict unpadded base64url decode.
+///
+/// `Nothing` for any `=`, any byte outside the RFC 4648 §5 alphabet, a length
+/// of 1 mod 4, and non-zero unused bits in the last character.
+#[must_use]
+pub fn bytes_from_base64_url(s: String) -> IpeMaybe<Vec<u8>> {
+    B64_URL
+        .decode(s.as_bytes())
+        .map_or(IpeMaybe::Nothing, IpeMaybe::Just)
+}
+
+/// `Bytes.toBase64Url : Bytes -> String` — RFC 4648 §5 encode, unpadded.
+#[must_use]
+pub fn bytes_to_base64_url(b: Vec<u8>) -> String {
+    B64_URL.encode(b)
 }
 
 /// The RFC 4648 §6 base-32 alphabet; a symbol's index is its 5-bit value.
@@ -363,6 +396,34 @@ mod tests {
                 assert_eq!(bytes_to_hex(v), "9efe");
             }
             IpeMaybe::Nothing => panic!("expected Just"),
+        }
+    }
+
+    // ── fromBase64Url / toBase64Url ──
+
+    fn decoded_url(s: &str) -> Option<Vec<u8>> {
+        match bytes_from_base64_url(s.to_owned()) {
+            IpeMaybe::Just(b) => Some(b),
+            IpeMaybe::Nothing => None,
+        }
+    }
+
+    #[test]
+    fn base64_url_is_unpadded_and_uses_the_url_alphabet() {
+        assert_eq!(bytes_to_base64_url(b"f".to_vec()), "Zg");
+        assert_eq!(bytes_to_base64_url(vec![0xfb, 0xff]), "-_8");
+        assert_eq!(decoded_url("-_8"), Some(vec![0xfb, 0xff]));
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(decoded_url(&bytes_to_base64_url(all.clone())), Some(all));
+        assert_eq!(decoded_url(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn base64_url_refuses_every_non_canonical_spelling() {
+        for text in [
+            "AA==", "AA=", "=", "A+", "A/", "AB", "AAB", "A", "AAAAA", "AA AA", "AA\n",
+        ] {
+            assert_eq!(decoded_url(text), None, "{text:?}");
         }
     }
 

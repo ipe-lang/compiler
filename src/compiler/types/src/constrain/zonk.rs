@@ -1,7 +1,8 @@
 use super::{
     BTreeMap, BTreeSet, Budget, Builder, Builtins, Content, DResult, Diagnostic, FlatType,
-    Generated, InferError, Interner, RefCell, RowTail, STAGE, SchemeKey, Span, StdlibKernel,
-    Symbol, Ty, TypeError, UnionFind, VarId, ZONK_NODE_LIMIT, tag_solver_var, unify_at,
+    FormHandlerCheck, Generated, InferError, Interner, RefCell, RowTail, STAGE, SchemeKey, Span,
+    StdlibKernel, Symbol, Ty, TypeError, UnionFind, VarId, ZONK_NODE_LIMIT, tag_solver_var,
+    unify_at,
 };
 use ipe_diagnostics::TypeSizeOrigin;
 use ipe_diagnostics::nesting::{TYPE_DEPTH_LIMIT, TYPE_LEVELS_PER_ARROW, TYPE_SIZE_LIMIT};
@@ -327,6 +328,7 @@ pub fn promote_untyped_boundaries(
     budget: &mut Budget,
     interner: &mut Interner,
     generated: &Generated,
+    pending_form_handlers: &[&FormHandlerCheck],
 ) -> Result<UntypedSchemes, InferError> {
     macro_rules! lift {
         ($e:expr) => {
@@ -380,6 +382,15 @@ pub fn promote_untyped_boundaries(
     for rl in &generated.routed_web_checks {
         obligation_roots.insert(lift!(uf.find(rl.model_var)));
         obligation_roots.insert(lift!(uf.find(rl.not_found_var)));
+    }
+    // A still-open `onSubmit` handler and its message type are tied only after
+    // this pass, so neither may be copied per use site.
+    for check in pending_form_handlers {
+        for var in [check.handler_var, check.msg_var] {
+            let reachable = reachable_flex_roots(uf, budget, var)
+                .map_err(|d| InferError::sited(d, &check.home))?;
+            obligation_roots.extend(reachable);
+        }
     }
 
     let mut schemes: UntypedSchemes = BTreeMap::new();
@@ -1406,6 +1417,7 @@ impl<'a> Builder<'a> {
             record_updates: Vec::new(),
             routed_web_checks: Vec::new(),
             route_witness_checks: Vec::new(),
+            form_handler_checks: Vec::new(),
             wildcard_any_return_bodies: BTreeMap::new(),
             wildcard_any_return_bindings: BTreeSet::new(),
             wildcard_any_use_results: Vec::new(),

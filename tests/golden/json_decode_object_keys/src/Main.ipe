@@ -1,0 +1,66 @@
+module Main exposing (main)
+
+-- Object decoders: `keyValuePairs` keeps the document's key order, `dict` is
+-- walked in sorted key order, a repeated key is refused, and an `Ipe.Config`
+-- combinator is the `Json.Decode` one.
+import Ipe.Config as Config
+import Ipe.Dict as Dict
+import Ipe.Json.Decode as Decode
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+
+document : String
+document =
+    "{\"b\":1,\"a\":2,\"10\":3,\"2\":4}"
+
+
+keys : List ( String, Int ) -> String
+keys pairs =
+    String.join "," (List.map (\( k, _ ) -> k) pairs)
+
+
+five : Decode.Decoder String
+five =
+    Config.map5 (\a b c d e -> String.fromInt (a + b + c + d + e))
+        (Config.field "a" Config.int)
+        (Config.field "b" Config.int)
+        (Config.field "10" Config.int)
+        (Config.field "2" Config.int)
+        (Config.succeed 5)
+
+
+maybeText : Maybe Int -> String
+maybeText m =
+    case m of
+        Just n ->
+            String.fromInt n
+
+        Nothing ->
+            "nothing"
+
+
+run : Decode.Decoder String -> String -> String
+run decoder json =
+    case Decode.decodeString decoder json of
+        Ok s ->
+            s
+
+        Err _ ->
+            "refused"
+
+
+main =
+    Io.println
+        (String.join " | "
+            [ run (Decode.map keys (Decode.keyValuePairs Decode.int)) document
+            , run (Decode.map (\d -> keys (Dict.toList d)) (Decode.dict Decode.int)) document
+            , run (Decode.map keys (Config.keyValuePairs Config.int)) document
+            , run (Decode.map keys (Decode.keyValuePairs Decode.int)) "{\"a\":1,\"a\":2}"
+            , run (Decode.map keys (Decode.keyValuePairs Decode.int)) "[1]"
+            , run five document
+            , run (Decode.map maybeText (Decode.maybe Decode.int)) "\"x\""
+            ]
+        )

@@ -9,6 +9,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod ambient_target;
 mod build_warnings;
 mod crate_scope_scan;
 mod isolated_scan;

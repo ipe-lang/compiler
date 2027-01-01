@@ -6,24 +6,21 @@
 
 Ipe.Browser.Battery — read the device battery status over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` requests a status (`status` one-shot or a
-continuous `watch`), and an inbound `JsMsg` carries the reply — a decoded
-`Status` or a typed unavailability. Both cross the same seal codec and
-fail-closed port discipline as every other port; there is no second transport.
+An outbound `JsCmd` requests a status (`status` one-shot or a continuous
+`watch`), and an inbound `JsMsg` carries the reply — a decoded `Status` or a
+typed unavailability.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:battery`
-(import-derived, keyed on the canonical `Ipe.Browser.Battery` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:battery`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.Battery.Internals` publishes the closed outbound/inbound ADTs.
   * this module is the high-level layer: `status` returns a `Task Error Status`
-    via the correlated port→Task bridge; `watch` is `Cmd`-shaped, and `readings`
+   ; `watch` is `Cmd`-shaped, and `readings`
     is the inbound subscription folding the narrow `JsMsg` into a typed
-    `Result Error Status`. The inbound `case` is EXHAUSTIVE: an unavailability
+    `Result Error Status`. The inbound `case` is exhaustive: an unavailability
     becomes a typed `Err`, never a silently dropped variant.
 
 ## `Status`
@@ -44,12 +41,13 @@ status : Task Error Status
 
 `status` — read the current battery status ONCE, as a `Task Error Status`.
 
-Uses the correlated port→Task bridge (`Js.request`). The reply — a `Status` or a
+The reply — a `Status` or a
 typed unavailability — resolves the `Task` directly; no companion subscription
 is needed.
 
 Importing this module discloses `js-port:battery`; the app must grant it with
-`accepts = [ JsPort Battery ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Battery ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `watch`
 
@@ -70,6 +68,6 @@ readings : (Result Error Status -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error Status` — a `Reading` becomes `Ok`, an unavailability a typed `Err`.
 

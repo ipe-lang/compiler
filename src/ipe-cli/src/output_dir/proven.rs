@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use ipe_fs_open::PlaceablePrefix;
 
 use super::{OutputRefusal, held};
-use crate::{CliError, io_err};
+use crate::CliError;
 
 /// An absolute output path with no `..` or `.` component.
 ///
@@ -70,7 +70,7 @@ impl Cwd {
     pub fn current() -> Result<Self, CliError> {
         std::env::current_dir()
             .map(Self)
-            .map_err(|e| io_err(Path::new("."), e))
+            .map_err(|e| CliError::io(crate::PathRole::WorkingDir, Path::new("."), e))
     }
 
     /// `path` taken as the working directory, so a test can place one.
@@ -218,7 +218,7 @@ fn prove_walk(raw: &Path, base: &Path, cwd: &Path) -> Result<ProvenOutPath, CliE
                 if proven.file_name().is_none() {
                     return Err(traversal());
                 }
-                match held::HeldDir::open(&proven) {
+                match held::HeldDir::open(&proven, crate::PathRole::BuildOutput) {
                     Ok(Some(_)) => {}
                     Ok(None) | Err(CliError::OutputRefused(_)) => return Err(traversal()),
                     Err(e) => return Err(e),

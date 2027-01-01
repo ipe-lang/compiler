@@ -300,6 +300,10 @@ fn ir_type_name_at(interner: &Interner, ty: &IrType, depth: u16) -> String {
         IrType::CryptoKey => "Key".to_owned(),
         IrType::CryptoMac => "Mac".to_owned(),
         IrType::CryptoDigest => "Digest".to_owned(),
+        IrType::CryptoAad => "Aad".to_owned(),
+        IrType::CryptoCiphertext => "Ciphertext".to_owned(),
+        IrType::CryptoPublicKey => "PublicKey".to_owned(),
+        IrType::CryptoSignature => "Signature".to_owned(),
         IrType::EmailAddress => "EmailAddress".to_owned(),
         IrType::Url => "Url".to_owned(),
         IrType::UrlRelative => "Url.Relative".to_owned(),
@@ -575,6 +579,9 @@ fn bound_suffix(bounds: BoundSet) -> String {
     }
     if bounds.has_interpolable() {
         parts.push("Interpolable");
+    }
+    if bounds.has_form_target() {
+        parts.push("FormTarget");
     }
     format!(": {}", parts.join("+"))
 }
@@ -1122,6 +1129,7 @@ mod tests {
         Ok(Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -1261,6 +1269,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1356,6 +1365,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1454,6 +1464,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1540,6 +1551,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1632,6 +1644,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1719,6 +1732,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1828,6 +1842,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -1950,6 +1965,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -2056,6 +2072,7 @@ program
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![Symbol::from_raw(999)]),
                 types: vec![],
@@ -2121,6 +2138,7 @@ program
         Ok(Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],

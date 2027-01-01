@@ -19,10 +19,7 @@ pub fn crate_prelude() -> String {
 }
 
 /// The `src/ffi.rs` module the backend wraps one package's `bindings` in.
-#[must_use]
-pub fn package_module(slug: &str, bindings: &str) -> String {
-    format!("pub mod {slug} {{\n{bindings}}}\npub use {slug}::*;\n")
-}
+pub use ipe_intern::ffi_package_module as package_module;
 
 /// One fixture's app crate.
 pub struct FfiApp<'a> {

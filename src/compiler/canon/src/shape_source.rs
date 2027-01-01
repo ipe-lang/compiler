@@ -69,36 +69,13 @@ impl ControlModel {
     }
 
     /// The canonical word for this control model — the one vocabulary shared by
-    /// the audit disclosure, its JSON verdict, the consent gate, `ipe doc`, LSP
-    /// hover, and docs.
+    /// the audit disclosure, its JSON verdict, `ipe doc`, LSP hover, and docs.
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
             Self::Tea => "tea",
             Self::Direct => "direct",
         }
-    }
-
-    /// Parse a control-model word (the inverse of [`Self::word`]). `None` for any
-    /// token outside the closed set — a consumer's `acceptsControl` entry that is
-    /// not a known model must be rejected, never read as a permissive default.
-    #[must_use]
-    pub fn from_word(word: &str) -> Option<Self> {
-        Some(match word {
-            "tea" => Self::Tea,
-            "direct" => Self::Direct,
-            _ => return None,
-        })
-    }
-
-    /// Whether this control model is a *managed* one — the runtime drives the
-    /// loop and every effect flows through a capability axis already gated. The
-    /// managed model (`Tea`) is the safe, implicitly-admitted default; only the
-    /// elevated [`Self::Direct`] model (a self-driving `Task Error ()` program
-    /// outside the managed loop) requires a consumer's explicit consent.
-    #[must_use]
-    pub const fn is_managed(self) -> bool {
-        matches!(self, Self::Tea)
     }
 }
 
@@ -686,22 +663,6 @@ mod tests {
 
         assert_eq!(ControlModel::Tea.word(), "tea");
         assert_eq!(ControlModel::Direct.word(), "direct");
-
-        // `word` and `from_word` are exact inverses over the closed set, and no
-        // out-of-set token parses (fail-closed — never a permissive default). The
-        // retired `server` model no longer parses.
-        for m in [ControlModel::Tea, ControlModel::Direct] {
-            assert_eq!(ControlModel::from_word(m.word()), Some(m));
-        }
-        assert_eq!(ControlModel::from_word("server"), None);
-        assert_eq!(ControlModel::from_word("library"), None);
-        assert_eq!(ControlModel::from_word(""), None);
-
-        // Only the managed TEA loop is implicitly admitted; a `Direct` program
-        // (a `Task Error ()` run to completion — a batch tool or a listening
-        // server alike) requires a consumer's explicit consent.
-        assert!(ControlModel::Tea.is_managed());
-        assert!(!ControlModel::Direct.is_managed());
     }
 
     #[test]

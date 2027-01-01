@@ -19,18 +19,18 @@ pub(crate) enum IpeCssLength {
 impl IpeStringify for IpeCssLength {
     fn ipe_show(&self) -> String {
         match self {
-            IpeCssLength::Px(p0) => format!("Px {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Rem(p0) => format!("Rem {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Em(p0) => format!("Em {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Pct(p0) => format!("Pct {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Vh(p0) => format!("Vh {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Vw(p0) => format!("Vw {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Ch(p0) => format!("Ch {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Fr(p0) => format!("Fr {}", IpeStringify::ipe_show(p0)),
-            IpeCssLength::Num(p0) => format!("Num {}", IpeStringify::ipe_show(p0)),
+            IpeCssLength::Px(p0) => format!("Px {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Rem(p0) => format!("Rem {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Em(p0) => format!("Em {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Pct(p0) => format!("Pct {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Vh(p0) => format!("Vh {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Vw(p0) => format!("Vw {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Ch(p0) => format!("Ch {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Fr(p0) => format!("Fr {}", IpeStringify::ipe_argument(p0)),
+            IpeCssLength::Num(p0) => format!("Num {}", IpeStringify::ipe_argument(p0)),
             IpeCssLength::LenAuto => "LenAuto".to_string(),
             IpeCssLength::LenZero => "LenZero".to_string(),
-            IpeCssLength::LenRaw(p0) => format!("LenRaw {}", IpeStringify::ipe_show(p0)),
+            IpeCssLength::LenRaw(p0) => format!("LenRaw {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -69,36 +69,36 @@ pub(crate) enum IpeCssColor {
 impl IpeStringify for IpeCssColor {
     fn ipe_show(&self) -> String {
         match self {
-            IpeCssColor::Hex(p0) => format!("Hex {}", IpeStringify::ipe_show(p0)),
+            IpeCssColor::Hex(p0) => format!("Hex {}", IpeStringify::ipe_argument(p0)),
             IpeCssColor::Rgb(p0, p1, p2) => format!(
                 "Rgb {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
             IpeCssColor::Rgba(p0, p1, p2, p3) => format!(
                 "Rgba {} {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2),
-                IpeStringify::ipe_show(p3)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2),
+                IpeStringify::ipe_argument(p3)
             ),
             IpeCssColor::Hsl(p0, p1, p2) => format!(
                 "Hsl {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
             IpeCssColor::Hsla(p0, p1, p2, p3) => format!(
                 "Hsla {} {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2),
-                IpeStringify::ipe_show(p3)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2),
+                IpeStringify::ipe_argument(p3)
             ),
             IpeCssColor::ColorTransparent => "ColorTransparent".to_string(),
             IpeCssColor::ColorCurrent => "ColorCurrent".to_string(),
-            IpeCssColor::ColorRaw(p0) => format!("ColorRaw {}", IpeStringify::ipe_show(p0)),
+            IpeCssColor::ColorRaw(p0) => format!("ColorRaw {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -134,7 +134,7 @@ pub(crate) enum IpeCssOpacity {
 impl IpeStringify for IpeCssOpacity {
     fn ipe_show(&self) -> String {
         match self {
-            IpeCssOpacity::Opacity(p0) => format!("Opacity {}", IpeStringify::ipe_show(p0)),
+            IpeCssOpacity::Opacity(p0) => format!("Opacity {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }

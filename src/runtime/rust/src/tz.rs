@@ -167,6 +167,23 @@ impl Zone {
     }
 }
 
+/// A zone travels as its IANA name.
+#[cfg(feature = "json")]
+impl serde::Serialize for Zone {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.name)
+    }
+}
+
+/// Read back only through [`Zone::named`].
+#[cfg(feature = "json")]
+impl<'de> serde::Deserialize<'de> for Zone {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::named(&name).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{MAX_ZONE_NAME_BYTES, Zone, ZoneRefusal};
@@ -386,5 +403,32 @@ mod tests {
             rerun.is_ok(),
             "hostile host zone re-exec did not pass: {rerun:?}"
         );
+    }
+
+    #[test]
+    fn max_offset_is_jiffs() {
+        assert_eq!(
+            i64::from(jiff::tz::Offset::MAX.seconds()),
+            crate::instant::MAX_OFFSET_SECONDS
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn zone_serde_round_trips_through_named() {
+        for name in ["America/Sao_Paulo", "UTC"] {
+            let text = serde_json::to_string(&zone(name)).unwrap_or_default();
+            assert_eq!(text, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<Zone>(&text).ok(), Some(zone(name)));
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn zone_deserialize_refuses_unknown_and_path_names() {
+        let long = format!("\"{}\"", "a".repeat(MAX_ZONE_NAME_BYTES + 1));
+        for refused in ["\"../../etc/passwd\"", "\"\"", "\"Mars/Olympus\"", &long] {
+            assert!(serde_json::from_str::<Zone>(refused).is_err(), "{refused}");
+        }
     }
 }

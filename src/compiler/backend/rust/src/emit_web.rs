@@ -22,7 +22,7 @@
 //!   rather than silently substituting a zero-value default (§B-route-param).
 //! * Store kind / path are read from process env at call time, not compiled in.
 
-use ipe_diagnostics::{DResult, Diagnostic, LowerError, RoutePatternDefect, Span};
+use ipe_diagnostics::{DResult, Diagnostic, EmitSite, LowerError, RoutePatternDefect, Span};
 use ipe_intern::rust_str_lit;
 use ipe_ir::{Callee, Expr, FuncId, IrType, KernelFn, Program, UiCtor};
 
@@ -393,26 +393,14 @@ fn emit_web_app_inner(
     let view_e = lookup_field(ctx, fields, "view")?;
     let subs_e = lookup_field(ctx, fields, "subscriptions")?;
 
-    // seal: gate the Model type against `web_app`'s serde+Clone+PartialEq
-    // bound BEFORE emitting. A non-serialisable Model (e.g. a field of type
-    // `Cmd`/`Sub`/`Task`/`Decoder`/`Db`/function, or `Html`/`Element`/`Color`)
-    // would otherwise `ipe`-succeed and then `cargo`-fail on the missing trait.
-    // The gate converts that into a fail-closed `IPE-L0120` diagnostic.
-    if let Some(model_ty) = crate::emit_model_gate::model_ty_of_view(view_e) {
-        crate::emit_model_gate::check_admissible_model(
-            ctx,
-            model_ty,
-            ipe_diagnostics::AppShape::Web,
-        )?;
-    }
-
-    // seal: gate the Msg type against `web_app`'s Clone+Send+Sync+Debug
-    // bound. The predicate is ir_type_is_derivable (NOT serde) — Msg is never
-    // persisted, so Html-carrying Msg is accepted. A Cmd/Sub/Task/function in
-    // Msg would cargo-fail; the gate makes it a fail-closed IPE-L0122 error.
-    if let Some(msg_ty) = crate::emit_model_gate::msg_ty_of_update(update_e) {
-        crate::emit_model_gate::check_admissible_msg(ctx, msg_ty, ipe_diagnostics::AppShape::Web)?;
-    }
+    // seal: gate the Model against `web_app`'s serde+Clone+PartialEq bound and
+    // the Msg against its Clone+Send+Sync+Debug bound BEFORE emitting. A
+    // non-serialisable Model (e.g. a field of type `Cmd`/`Sub`/`Task`/
+    // `Decoder`/`Db`/function, or `Html`/`Element`/`Color`) would otherwise
+    // `ipe`-succeed and then `cargo`-fail (IPE-L0120). The Msg predicate is
+    // derivability, not serde: a `Secret`- or Html-carrying Msg is accepted and
+    // the debugger codec records it trace-only (IPE-L0125).
+    crate::emit_model_gate::check_app_roles(ctx, view_e, update_e, ipe_diagnostics::AppShape::Web)?;
 
     let tag_const = schema_tag_const(ctx, view_e)?;
 
@@ -454,8 +442,10 @@ fn emit_web_app_inner(
         }
 
         // Browser target: the same cfg drives the client sink. No session store
-        // (the model lives in the tab), so no store args and no schema tag.
+        // (the model lives in the tab), so no store args and no schema tag. The
+        // mount base the shell is served at is the entry's first argument.
         crate::emit_settings::LeafHost::Browser => {
+            let base = rust_str_lit(ctx.mount_base.prefix());
             if let Some((model_ty, page_ty)) = routed_page_field(ctx, view_e) {
                 // Routed app: emit `wasm_app_routed` with routes, notFound, and
                 // a generated `set_page` closure. The History-API `popstate`
@@ -482,6 +472,7 @@ fn emit_web_app_inner(
                 let page_of = page_of_closure(&model_ty_s);
                 let call = format!(
                     "ipe_runtime::wasm::wasm_app_routed(\
+                 {base}, \
                  {init_s}, \
                  {handler}, \
                  {view_s}, \
@@ -502,7 +493,7 @@ fn emit_web_app_inner(
                 }));
             }
             return Ok(Some(format!(
-                "ipe_runtime::wasm::wasm_app({init_s}, {update_s}, {view_s}, {subs_s})"
+                "ipe_runtime::wasm::wasm_app({base}, {init_s}, {update_s}, {view_s}, {subs_s})"
             )));
         }
         crate::emit_settings::LeafHost::Served => {}
@@ -519,10 +510,11 @@ fn emit_web_app_inner(
     // `routes` and `notFound` are always present as required cfg fields
     // (constrain.rs kernel scheme) but are only forwarded to the runtime in the
     // routed branch — single-page apps pass them as structural no-ops.
+    let codec_s = crate::emit_console::session_codec_suffix(ctx, update_e, view_e)?;
     if let Some((model_ty, page_ty)) = routed_page_field(ctx, view_e) {
         return emit_routed_web_leaf(
             ctx, fields, &tag_const, mountable, model_ty, page_ty, &init_s, &update_s, &view_s,
-            &subs_s, indent, child, generics,
+            &subs_s, &codec_s, indent, child, generics,
         );
     }
 
@@ -530,11 +522,14 @@ fn emit_web_app_inner(
     // present in the cfg but not forwarded to the runtime entry. Delegated to a
     // helper to keep this function within the line budget.
     Ok(Some(emit_single_page_web_leaf(
-        ctx, &tag_const, mountable, update_e, &init_s, &update_s, &view_s, &subs_s,
+        ctx, &tag_const, mountable, update_e, &init_s, &update_s, &view_s, &subs_s, &codec_s,
     )))
 }
 
-/// The env-read store kind + path and the schema-tag const every served web entry takes last.
+/// The env-read store kind + path and the schema-tag const of every served web entry.
+///
+/// They close the argument list, except under `--debugger`, where the session
+/// codec follows them.
 ///
 /// Both reads go through the runtime's overlay-first accessor
 /// (`system::system_getenv_or`, the one `System.getenvOr` uses), so a value the
@@ -571,6 +566,7 @@ fn emit_routed_web_leaf(
     update_s: &str,
     view_s: &str,
     subs_s: &str,
+    codec_s: &str,
     indent: usize,
     child: u16,
     generics: GenericScope,
@@ -602,7 +598,7 @@ fn emit_routed_web_leaf(
     let page_of = page_of_closure(&model_ty_s);
     let args = format!(
         "{init_s}, {handler}, {view_s}, {subs_s}, {routes_s}, {not_found_s}, {set_page}, \
-         {page_of}, {render_s}, {store_args}",
+         {page_of}, {render_s}, {store_args}{codec_s}",
         store_args = web_store_args()
     );
     let handle = if mountable {
@@ -643,9 +639,10 @@ fn emit_single_page_web_leaf(
     update_s: &str,
     view_s: &str,
     subs_s: &str,
+    codec_s: &str,
 ) -> String {
     let args = format!(
-        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}",
+        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}{codec_s}",
         store_args = web_store_args()
     );
     let handle = if mountable {
@@ -683,10 +680,14 @@ fn emit_single_page_web_leaf(
 /// | `IrType`  | emitted expression (inside `Option<Page>` closure) |
 /// |-----------|---------------------------------------------------|
 /// | `Str`     | `params.get({i}).cloned()?` |
-/// | `Int`     | `params.get({i}).and_then(\|s\| s.parse::<i64>().ok())?` |
-/// | `Float`   | `params.get({i}).and_then(\|s\| s.parse::<f64>().ok())?` |
+/// | `Int`     | `params.get({i}).filter(\|s\| !s.starts_with('+')).and_then(\|s\| s.parse::<i64>().ok())?` |
+/// | `Float`   | `params.get({i}).filter(\|s\| !s.starts_with('+') \|\| s.as_str() == "+Inf").and_then(\|s\| s.parse::<f64>().ok())?` |
 /// | `Bool`    | `params.get({i})?.parse::<bool>().ok()?` |
 /// | other     | compile-time error (unsupported payload type) |
+///
+/// A numeric segment follows `String.toInt` / `String.toFloat`: the standard
+/// parse refuses surrounding whitespace, and the filter refuses the leading
+/// `+` it would admit, save [`FLOAT_PLUS_SPELLING`].
 ///
 /// This is a sanctioned divergence, which assumes
 /// all route payloads are `String` and silently substitutes zero-values on
@@ -694,12 +695,13 @@ fn emit_single_page_web_leaf(
 fn route_param_get(field_ty: &IrType, i: usize) -> DResult<String> {
     Ok(match field_ty {
         IrType::Str => format!("params.get({i}).cloned()?"),
-        IrType::Int => {
-            format!("params.get({i}).and_then(|s| s.parse::<i64>().ok())?")
-        }
-        IrType::Float => {
-            format!("params.get({i}).and_then(|s| s.parse::<f64>().ok())?")
-        }
+        IrType::Int => format!(
+            "params.get({i}).filter(|s| !s.starts_with('+')).and_then(|s| s.parse::<i64>().ok())?"
+        ),
+        IrType::Float => format!(
+            "params.get({i}).filter(|s| !s.starts_with('+') || s.as_str() == {plus}).and_then(|s| s.parse::<f64>().ok())?",
+            plus = rust_str_lit(FLOAT_PLUS_SPELLING),
+        ),
         // `parse::<bool>()` accepts "true"/"false" exactly (Rust stdlib),
         // which matches the Ipê runtime's Bool string convention.
         IrType::Bool => format!("params.get({i})?.parse::<bool>().ok()?"),
@@ -713,6 +715,15 @@ fn route_param_get(field_ty: &IrType, i: usize) -> DResult<String> {
             });
         }
     })
+}
+
+/// A nullary top-level binding whose body is a literal list of `Web.route`
+/// calls.
+pub struct RouteTable {
+    /// The route calls the binding lists.
+    pub items: Vec<Expr>,
+    /// The binding, naming it in a refusal of its routes.
+    pub site: EmitSite,
 }
 
 /// The `Web.route` items of a routed app's `routes` table: an inline list
@@ -729,7 +740,7 @@ fn recover_route_table<'a>(ctx: &'a EmitCtx, routes_e: &'a Expr) -> DResult<&'a 
         } if args.is_empty() => ctx
             .route_tables
             .get(id)
-            .map(Vec::as_slice)
+            .map(|table| table.items.as_slice())
             .ok_or_else(|| route_refusal(LowerError::RouteTableOpaque)),
         _ => Err(route_refusal(LowerError::RouteTableOpaque)),
     }
@@ -761,14 +772,20 @@ fn equivalent(a: &[SegmentShape], b: &[SegmentShape]) -> bool {
         })
 }
 
+/// The one `+`-led spelling a `Float` route `:param` admits: positive
+/// infinity as `String.fromFloat` writes it, which `String.toFloat` reads back.
+const FLOAT_PLUS_SPELLING: &str = "+Inf";
+
 /// Whether a route `:param` of type `field_ty` decodes `text`: the same
-/// standard-library parse [`route_param_get`] emits for that type, so the
-/// table check and the emitted builder accept one set of segments.
+/// sign filter and standard-library parse [`route_param_get`] emits for that
+/// type, so the table check and the emitted builder accept one set of segments.
 fn param_decodes(field_ty: &IrType, text: &str) -> bool {
     match field_ty {
         IrType::Str => true,
-        IrType::Int => text.parse::<i64>().is_ok(),
-        IrType::Float => text.parse::<f64>().is_ok(),
+        IrType::Int => !text.starts_with('+') && text.parse::<i64>().is_ok(),
+        IrType::Float => {
+            (!text.starts_with('+') || text == FLOAT_PLUS_SPELLING) && text.parse::<f64>().is_ok()
+        }
         IrType::Bool => text.parse::<bool>().is_ok(),
         // Every other payload type is refused by `route_param_get` (IPE-L0123);
         // claiming no coverage here never accepts a table that check refuses.
@@ -936,12 +953,13 @@ fn emit_route_render(
     {
         return Ok(plan.name.clone());
     }
-    let arms = route_render_arms(
-        ctx,
-        recover_route_table(ctx, routes_e)?,
-        page_ty,
-        "&__routes",
-    )?;
+    let items = recover_route_table(ctx, routes_e)?;
+    // A refusal over a named table names the binding that lists its routes.
+    let table = crate::kernel_walk::nullary_func(routes_e).and_then(|id| ctx.route_tables.get(&id));
+    let arms = route_render_arms(ctx, items, page_ty, "&__routes").map_err(|diag| match table {
+        Some(table) => crate::emit_expr::in_definition(&table.site, diag),
+        None => diag,
+    })?;
     Ok(format!(
         "{{ let __routes = {routes_s}; \
          move |__page: &{page_ty_s}| -> ::std::result::Result<\
@@ -1068,7 +1086,7 @@ pub fn page_renderer_item<'c>(ctx: &'c EmitCtx<'_>) -> &'c str {
 /// (IPE-L0123, IPE-L0157, IPE-L0158, IPE-L0159).
 pub fn plan_page_link_table(ctx: &EmitCtx, program: &Program) -> DResult<Option<PageLinkTable>> {
     let mut link_ids: Vec<FuncId> = Vec::new();
-    crate::kernel_walk::each_kernel_site(program, &mut |site| {
+    crate::kernel_walk::each_kernel_site(program, ctx.interner, &mut |site| {
         match site {
             crate::kernel_walk::KernelSite::Value(KernelFn::WebPageLink) => {
                 return Err(route_refusal(LowerError::PageLinkTableOpaque));
@@ -1095,17 +1113,29 @@ pub fn plan_page_link_table(ctx: &EmitCtx, program: &Program) -> DResult<Option<
     let id = match link_ids.as_slice() {
         [] => return Ok(None),
         [id] => *id,
-        _ => return Err(route_refusal(LowerError::PageLinkTableNotAppRoutes)),
+        [_, second, ..] => {
+            let diag = route_refusal(LowerError::PageLinkTableNotAppRoutes);
+            return Err(match ctx.route_tables.get(second) {
+                Some(table) => crate::emit_expr::in_definition(&table.site, diag),
+                None => diag,
+            });
+        }
     };
-    crate::kernel_walk::each_kernel_site(program, &mut |site| {
+    crate::kernel_walk::each_kernel_site(program, ctx.interner, &mut |site| {
         if app_routes_differ(ctx, site, id)? {
             return Err(route_refusal(LowerError::PageLinkTableNotAppRoutes));
         }
         Ok(())
     })?;
-    let (items, page_ty) = closed_route_table(ctx, program, id)?;
-    let page_ty_s = render_type(ctx, page_ty, GenericScope::new(&[]))?;
-    let arms = route_render_arms(ctx, items, page_ty, "__routes")?;
+    let table = ctx
+        .route_tables
+        .get(&id)
+        .ok_or_else(|| route_refusal(LowerError::PageLinkTableOpaque))?;
+    // Every refusal of the table's own shape names the binding that lists it.
+    let in_table = |diag| crate::emit_expr::in_definition(&table.site, diag);
+    let (items, page_ty) = closed_route_table(ctx, program, id).map_err(in_table)?;
+    let page_ty_s = render_type(ctx, page_ty, GenericScope::new(&[])).map_err(in_table)?;
+    let arms = route_render_arms(ctx, items, page_ty, "__routes").map_err(in_table)?;
     let table = crate::emit_expr::callee_name(ctx, &Callee::Func(id))?;
     let route_s = format!("ipe_runtime::web::route::Route<{page_ty_s}>");
     let ident = format!("__ipe_render_page_{}", id.as_raw());
@@ -1183,6 +1213,7 @@ fn closed_route_table<'p>(
     let items = ctx
         .route_tables
         .get(&id)
+        .map(|table| table.items.as_slice())
         .ok_or_else(|| route_refusal(LowerError::PageLinkTableOpaque))?;
     let func = program
         .modules
@@ -1650,7 +1681,7 @@ const fn ir_type_display_name(ty: &IrType) -> &'static str {
         IrType::Set(_) => "Set",
         IrType::Bytes => "Bytes",
         IrType::Json => "Json",
-        IrType::Decoder(_) => "Decoder",
+        IrType::Decoder { .. } => "Decoder",
         IrType::Db => "Db",
         IrType::Cmd(_) => "Cmd",
         IrType::Sub(_) => "Sub",
@@ -1700,6 +1731,10 @@ const fn ir_type_display_name(ty: &IrType) -> &'static str {
         IrType::CryptoKey => "Key",
         IrType::CryptoMac => "Mac",
         IrType::CryptoDigest => "Digest",
+        IrType::CryptoAad => "Aad",
+        IrType::CryptoCiphertext => "Ciphertext",
+        IrType::CryptoPublicKey => "PublicKey",
+        IrType::CryptoSignature => "Signature",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",
@@ -1824,6 +1859,7 @@ mod schema_tag_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -1913,6 +1949,7 @@ mod schema_tag_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -2063,6 +2100,7 @@ mod hot_appearance_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         Ok((program, view))
@@ -4195,7 +4233,7 @@ mod hot_appearance_tests {
 mod route_table_tests {
     use ipe_ir::IrType;
 
-    use super::{covers, param_decodes};
+    use super::{FLOAT_PLUS_SPELLING, covers, param_decodes, route_param_get};
     use crate::route_grammar::SegmentShape;
 
     fn lit(text: &str) -> SegmentShape {
@@ -4209,9 +4247,10 @@ mod route_table_tests {
         let earlier = [lit("n"), SegmentShape::Param];
         for (field, text) in [
             (IrType::Int, "7"),
-            (IrType::Int, "+007"),
+            (IrType::Int, "007"),
             (IrType::Float, "1.5"),
             (IrType::Float, "inf"),
+            (IrType::Float, "+Inf"),
             (IrType::Bool, "true"),
             (IrType::Str, "anything"),
         ] {
@@ -4234,7 +4273,9 @@ mod route_table_tests {
         for (field, text) in [
             (IrType::Int, "latest"),
             (IrType::Int, "1.5"),
+            (IrType::Int, "+007"),
             (IrType::Float, "x"),
+            (IrType::Float, "+1.5"),
             (IrType::Bool, "True"),
         ] {
             assert!(
@@ -4263,6 +4304,40 @@ mod route_table_tests {
         assert!(!param_decodes(&IrType::Bool, "1"));
         assert!(param_decodes(&IrType::Float, "NaN"));
         assert!(!param_decodes(&IrType::Unit, "x"));
+    }
+
+    /// A numeric segment follows `String.toInt` / `String.toFloat`: no
+    /// surrounding whitespace and no leading `+`, save `+Inf` for a `Float`.
+    #[test]
+    fn numeric_params_refuse_a_plus_and_surrounding_space() {
+        for text in ["+7", "+0", "+-7", "+", " 7", "7 ", "\t7"] {
+            assert!(!param_decodes(&IrType::Int, text), "Int {text:?}");
+        }
+        for text in ["+1.5", "+0", "+inf", "+Infinity", "+nan", " 1.5", "1.5\n"] {
+            assert!(!param_decodes(&IrType::Float, text), "Float {text:?}");
+        }
+        assert!(param_decodes(&IrType::Int, "-7"));
+        assert!(param_decodes(&IrType::Float, FLOAT_PLUS_SPELLING));
+        assert!(param_decodes(&IrType::Float, "-Inf"));
+        assert!(param_decodes(&IrType::Float, "1e+3"));
+    }
+
+    /// The emitted builder carries the same sign filter `param_decodes` applies.
+    #[test]
+    fn emitted_numeric_params_filter_the_plus() {
+        let int = route_param_get(&IrType::Int, 0).ok();
+        assert!(
+            int.as_deref()
+                .is_some_and(|s| s.contains(".filter(|s| !s.starts_with('+'))")),
+            "{int:?}"
+        );
+        let float = route_param_get(&IrType::Float, 1).ok();
+        assert!(
+            float.as_deref().is_some_and(|s| {
+                s.contains(".filter(|s| !s.starts_with('+') || s.as_str() == \"+Inf\")")
+            }),
+            "{float:?}"
+        );
     }
 }
 

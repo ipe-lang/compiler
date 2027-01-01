@@ -51,6 +51,7 @@ const DEV_VERBS: &[&str] = &["build", "run", "watch"];
 const SECTIONS: &[&str] = &[
     "Development",
     "Quality",
+    "Dependencies",
     "Package authoring",
     "Foreign-function interface (FFI)",
     "Tools",
@@ -115,23 +116,22 @@ fn top_level_help_lists_every_command_and_section() {
 }
 
 #[test]
-fn package_authoring_section_holds_package_and_external_packages_holds_add_remove() {
+fn package_authoring_holds_package_and_dependencies_holds_add_remove() {
     let r = run(&["--help"]);
     assert!(r.ok);
 
-    // Slice the two adjacent sections out of the screen by their headings so we
-    // can assert which commands live under each.
+    // Slice the sections out of the screen by their headings so we can assert
+    // which commands live under each.
     let authoring = section_body(&r.stdout, "Package authoring");
     assert!(
         authoring.contains("ipe package"),
         "`package` must sit under `Package authoring`, got:\n{authoring}"
     );
 
-    // `add`/`remove` are de-advertised: still dispatchable, but never shown on
-    // the top-level screen.
+    let dependencies = section_body(&r.stdout, "Dependencies");
     assert!(
-        !r.stdout.contains("ipe add ") && !r.stdout.contains("ipe remove "),
-        "`add`/`remove` must not be advertised on the top-level screen, got:\n{}",
+        dependencies.contains("ipe add") && dependencies.contains("ipe remove"),
+        "`add`/`remove` must sit under `Dependencies`, got:\n{}",
         r.stdout
     );
 }
@@ -185,6 +185,24 @@ fn command_help_page_is_indented_by_the_gutter() {
 }
 
 #[test]
+fn dev_run_help_says_what_replay_checks() {
+    let r = run(&["dev", "run", "--help"]);
+    assert!(r.ok, "{}", r.stderr);
+    let replay = r
+        .stdout
+        .lines()
+        .find(|line| line.contains("[--replay"))
+        .unwrap_or_default();
+    for said in [
+        "a different `Msg` type is refused",
+        "starts from a recorded model of a different `Model` type",
+        "no other change to the program is detected",
+    ] {
+        assert!(replay.contains(said), "missing {said:?}: {replay:?}");
+    }
+}
+
+#[test]
 fn no_args_prints_top_level_help_and_succeeds() {
     let r = run(&[]);
     assert!(r.ok, "no args must exit 0");
@@ -217,7 +235,7 @@ fn mistyped_command_suggests_the_nearest_match() {
         r.stderr
     );
     assert!(
-        r.stderr.contains("maybe `verify`?"),
+        r.stderr.contains("maybe `ipe verify`?"),
         "a near-miss must suggest the closest command, got:\n{}",
         r.stderr
     );
@@ -304,6 +322,27 @@ fn help_word_alone_and_help_of_unknown_both_succeed() {
         "`ipe help <unknown>` must fall back to the top-level, exit 0"
     );
     assert!(r.stdout.contains("Ipê language"));
+    assert!(
+        r.stdout.contains("unknown command `no-such-command`"),
+        "the fallback must say the name is unknown, got:\n{}",
+        r.stdout
+    );
+    assert!(!run(&["help"]).stdout.contains("unknown command"));
+}
+
+#[test]
+fn help_of_a_grouped_verb_is_that_verbs_own_page() {
+    for (group, verb) in [("dev", "build"), ("release", "run")] {
+        let named = run(&["help", group, verb]);
+        let flagged = run(&[group, verb, "--help"]);
+        assert!(named.ok && flagged.ok);
+        assert_eq!(
+            named.stdout, flagged.stdout,
+            "`help {group} {verb}` and `{group} {verb} --help` must agree"
+        );
+    }
+    let r = run(&["help", "dev", "nonesuch"]);
+    assert!(r.stdout.contains("unknown command `dev nonesuch`"));
 }
 
 #[test]
@@ -452,4 +491,22 @@ fn help_json_is_never_framed() {
     assert!(r.ok);
     assert!(r.stdout.starts_with('{'), "flush JSON:\n{}", r.stdout);
     assert!(!r.stdout.contains("Ipê language - v"), "no frame header");
+}
+
+/// `type-check --help` says what the check leaves out, and `init --help` says
+/// what tells a served web app from a client one.
+#[test]
+fn help_explains_check_coverage_and_the_web_runtimes() {
+    let check = run(&["type-check", "--help"]);
+    assert!(check.ok, "{}", check.stderr);
+    assert!(
+        check.stdout.contains("It does not run tests"),
+        "{}",
+        check.stdout
+    );
+    let init = run(&["init", "--help"]);
+    assert!(init.ok, "{}", init.stderr);
+    for phrase in ["Served (the default)", "Client compiles", "guide:delivery"] {
+        assert!(init.stdout.contains(phrase), "{phrase}:\n{}", init.stdout);
+    }
 }

@@ -196,6 +196,9 @@ impl Distance {
     /// can produce.
     pub const CEILING: Self = Self(64);
 
+    /// One insertion, deletion, substitution or transposition.
+    pub const ONE_EDIT: Self = Self(1);
+
     /// The distance as a count of edits.
     #[must_use]
     pub const fn get(self) -> u8 {

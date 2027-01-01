@@ -13,6 +13,8 @@ at the top and follow the links; each page assumes only the ones before it.
    and how `Maybe` and `Result` make absence and failure explicit.
 4. [The Elm Architecture](the-elm-architecture.md) — how a program that reacts
    to input over time is structured.
+5. [A web form over a database table](web-crud.md) — a complete app that
+   creates, lists, edits and deletes records.
 
 ## Tooling
 
@@ -23,17 +25,23 @@ at the top and follow the links; each page assumes only the ones before it.
 - [Linting](lint.md) — `ipe lint` (+ `--fix`): the idiom, consistency, and
   safety-by-convention checks over code that already type-checks, the
   Ipê-native `lint.ipe` config, and inline suppression.
-- [Faster builds](faster-builds.md) — a fast linker (mold/lld), sccache, a
-  shared build target, and dev-profile flags; what `ipe health` configures and
-  how to apply each step manually.
+- [Faster builds](faster-builds.md) — a fast linker (mold/lld), sccache, shared
+  build directories and the dev profile; what `ipe health` configures and how
+  to apply each step manually.
 - [Delivering an app](delivery.md) — shape vs delivery, then packaging a `Web`
   app into a desktop bundle (`ipe release build web desktop`) and a mobile
   system-webview shell (`ipe release build web client ios|android`) through the one
   delivery grammar.
+- [Getting started with packages](getting-started-packages.md) — write, check
+  and test a library, and what using one looks like today.
 - [Publishing a package](publishing.md) — turn a library into a package other
   developers can `ipe add`: how the curated registry works, the one-time
   `ipe login` + signing-key setup, the `ipe package audit` Tier-1 gate, and
   `ipe package publish`.
+- [The package manifest](package.md) — `package.ipe` as inert, typed data:
+  what it declares about a project.
+- [Record and replay](replay.md) — record a TEA session and replay it with no
+  input and no effects.
 
 ## Standard-library guides
 
@@ -59,9 +67,10 @@ cross-link where topics meet.
   [Compression](compression.md) (gzip/zstd over bytes), [Binary
   formats](binary-formats.md) (bounded, deterministic walkers for a
   binary-format package).
-- **Serialization** — [Codec](codec.md) (one bidirectional codec for JSON and
-  storage; the round-trip law by construction), [Database codecs](db-codec.md)
-  (that one codec as a database row and back).
+- **Serialization** — [JSON](json.md) (typed decoders and encoders),
+  [Codec](codec.md) (one bidirectional codec for JSON and storage; the
+  round-trip law by construction), [Database codecs](db-codec.md) (that one
+  codec as a database row and back).
 - **Files and configuration** — [Files](file.md) (typed paths, effects as tasks),
   [Paths](path.md) (opaque, lexically sealed filesystem paths),
   [Configuration](config.md) (typed TOML/YAML/JSON decoders), [CSV](csv.md).
@@ -71,7 +80,7 @@ cross-link where topics meet.
   [Bitwise operations](bitwise.md) (an `Int` as a vector of bits),
   [Durations](duration.md) (unit-explicit time spans), [Byte sizes](bytesize.md)
   (unit-explicit byte quantities).
-- **Exact quantities and money** — [Decimal](decimal.md) (arbitrary-precision
+- **Exact quantities and money** — [Decimal](decimal.md) (exact
   decimal arithmetic), [Money](money.md) (currency-typed amounts, fair splits).
 - **Randomness and identifiers** — [Randomness](random.md) (entropy vs seeded),
   [UUIDs](uuid.md) (random and time-ordered ids).
@@ -96,13 +105,19 @@ cross-link where topics meet.
   with the app's own auth), [Pub/sub](pubsub.md) (in-process typed broadcast),
   [Browser ports](js.md) (the typed Ipê↔JS seam).
 - **Cryptography** — [Cryptography](crypto.md) (hashes, HMAC, AEAD, and the typed
-  `Key` that makes key/message confusion a compile error).
+  `Key` that makes key/message confusion a compile error),
+  [Passwords](passwords.md) (`Secret` passwords, Argon2id hashing, register and
+  login).
 - **Network and the web** — [HTTP client](http.md) (typed requests to a typed
   `Url`, SSRF-guarded), [WebSockets](websocket.md) (long-lived bidirectional
   frames on a typed `WsUrl`).
 - **Building interfaces** — [Interface elements](ui.md) (the `Element` tree:
-  layout, events, and accessibility roles), [Styling](css.md) (typed CSS values
-  and rules).
+  layout, events, and accessibility roles), [Forms](forms.md) (one declaration
+  that draws the inputs and checks the submit), [Styling](css.md) (typed CSS
+  values and rules), [Accessibility](accessibility.md) (the accessibility
+  surface of `Ipe.Ui` and `Ipe.Html`).
+- **Calling Rust** — [Calling Rust](rust-ffi.md) (generated crate bindings,
+  asserted calls, wrapper crates, and the grant a release needs).
 - **Escape hatches** — the surfaces that bypass a safe default behind a disclosed
   `unsafe` capability: [the unsafe database surface](db-unsafe.md) (raw SQL,
   untyped column reads), [the unsafe Store surface](db-store-unsafe.md)

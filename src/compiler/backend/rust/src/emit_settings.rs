@@ -9,17 +9,18 @@
 
 use crate::{
     BuildIntent, CargoPackageName, CrateIdentity, DbDriver, FfiEmit, MountBase, RuntimeDep,
-    ServedInstall, ServerOrigins, WebViewWindow,
+    RuntimeDepPlacement, ServedInstall, ServerOrigins, WebViewWindow,
 };
 use ipe_runtime_rust::encoding::{FrameOriginEntries, FrameOriginEntry};
 
 /// The emitted crate's `[package] name`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CrateName {
-    /// A single-file build with no manifest: the fixed `ipe-app` name.
+    /// A compile with no project (the in-browser compiler, the default
+    /// settings): the fixed `ipe-app` name.
     SingleFile,
-    /// A single-file build whose caller pinned a unique name
-    /// (`IPE_EMIT_PACKAGE_NAME`).
+    /// A name fixed by the caller: the project's own name for a tree handed to
+    /// its owner.
     Pinned(CargoPackageName),
     /// A manifest project: the sanitized name joined with the project's
     /// canonical-path digest, built only by [`crate::crate_identity`].
@@ -42,7 +43,7 @@ impl CrateName {
     }
 }
 
-/// The crate name of a single-file build with no pinned name.
+/// The crate name of a compile with no project.
 pub const SINGLE_FILE_CRATE_NAME: &str = "ipe-app";
 
 /// The crate name of the `ipe test` runner.
@@ -169,7 +170,7 @@ pub struct EmitSettings {
 }
 
 impl EmitSettings {
-    /// The settings of a bare single-file release emit, for in-crate tests and
+    /// The settings of a release emit with no project, for in-crate tests and
     /// the internal sweeps that need an emit context but no build.
     #[must_use]
     pub(crate) const fn unconfigured() -> Self {
@@ -269,15 +270,11 @@ impl EmitSettings {
             &[u8::from(*wasm_hydrate_mode)],
         );
 
-        let mut payload = Vec::new();
-        match runtime_dep {
-            None => payload.push(0),
-            Some(dep) => {
-                payload.push(1);
-                push_framed(&mut payload, dep.content.as_bytes());
-            }
-        }
-        emit_field(sink, FieldTag::RuntimeDep, &payload);
+        emit_field(
+            sink,
+            FieldTag::RuntimeDep,
+            &runtime_dep_payload(runtime_dep.as_ref()),
+        );
 
         emit_field(sink, FieldTag::Debugger, &[u8::from(*debugger)]);
 
@@ -503,6 +500,26 @@ pub fn drives_webview(program: &ipe_ir::Program, host: &EmitHost) -> bool {
     host_drives || program.modules.iter().any(|m| m.uses_webview)
 }
 
+/// The [`FieldTag::RuntimeDep`] payload of `runtime_dep`.
+fn runtime_dep_payload(runtime_dep: Option<&RuntimeDep>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    match runtime_dep {
+        None => payload.push(0),
+        Some(RuntimeDep { content, placement }) => {
+            payload.push(1);
+            push_framed(&mut payload, content.as_bytes());
+            match placement {
+                RuntimeDepPlacement::Bundled => payload.push(0),
+                RuntimeDepPlacement::Shared(path) => {
+                    payload.push(1);
+                    push_framed(&mut payload, path.as_str().as_bytes());
+                }
+            }
+        }
+    }
+    payload
+}
+
 /// The [`FieldTag::Host`] payload of `host`.
 fn host_payload(host: &EmitHost) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -617,12 +634,56 @@ mod tests {
 
     /// The unconfigured settings linking a runtime whose digest is `bytes`.
     fn linked(bytes: [u8; 16]) -> EmitSettings {
+        linked_at(bytes, RuntimeDepPlacement::Bundled)
+    }
+
+    /// The unconfigured settings linking the runtime `bytes` at `placement`.
+    fn linked_at(bytes: [u8; 16], placement: RuntimeDepPlacement) -> EmitSettings {
         EmitSettings {
-            runtime_dep: Some(crate::RuntimeDep {
+            runtime_dep: Some(RuntimeDep {
                 content: crate::RuntimeContentId::from_digest_bytes(bytes),
+                placement,
             }),
             ..EmitSettings::unconfigured()
         }
+    }
+
+    /// The shared placement naming the absolute `path`.
+    fn shared(path: &str) -> Option<RuntimeDepPlacement> {
+        crate::TomlPath::absolute(std::path::Path::new(path)).map(RuntimeDepPlacement::Shared)
+    }
+
+    /// The placement keys the settings: a bundled and a shared runtime of the
+    /// same bytes, or two shared directories, never share an emit.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_placement_splits_the_key() {
+        let base = [7_u8; 16];
+        let (Some(one), Some(two)) = (shared("/ipe/runtime/a"), shared("/ipe/runtime/b")) else {
+            assert!(shared("/ipe/runtime/a").is_some());
+            return;
+        };
+        let bundled = records(&linked(base));
+        let at_one = records(&linked_at(base, one.clone()));
+        assert_ne!(bundled, at_one);
+        assert_ne!(at_one, records(&linked_at(base, two)));
+        assert_eq!(at_one, records(&linked_at(base, one)));
+        let mut expected = vec![1_u8];
+        push_framed(&mut expected, &base);
+        expected.push(1);
+        push_framed(&mut expected, b"/ipe/runtime/a");
+        assert_eq!(
+            shared("/ipe/runtime/a").and_then(|p| runtime_dep_payload(&linked_at(base, p))),
+            Some(expected),
+        );
+    }
+
+    /// Only an absolute path has a manifest representation.
+    #[test]
+    fn a_relative_runtime_path_has_no_representation() {
+        assert_eq!(shared("ipe_runtime_dep"), None);
+        assert_eq!(shared(""), None);
+        assert_eq!(shared("./runtime"), None);
     }
 
     /// The `RuntimeDep` record of `settings`: its payload bytes.
@@ -648,10 +709,11 @@ mod tests {
         );
         let mut expected = vec![1_u8];
         push_framed(&mut expected, &base);
+        expected.push(0);
         assert_eq!(
             runtime_dep_payload(&linked(base)),
             Some(expected),
-            "the dependency record is the presence byte and the framed digest alone",
+            "the dependency record is the presence byte, the framed digest and the bundled placement alone",
         );
     }
 
@@ -878,6 +940,7 @@ mod tests {
             Program {
                 imports_unsafe_submodule: false,
                 imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
                 modules: vec![ipe_ir::Module {
                     name: module,
                     types: vec![],

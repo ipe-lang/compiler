@@ -8,8 +8,8 @@ module Main exposing (main)
 -- `requestAnimationFrame` poll. Each event arrives as a typed `GamepadEvent`
 -- via the `events` subscription and is rendered on screen.
 --
--- `Ipe.Browser.Gamepad` discloses `js-port:gamepad` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.Gamepad` discloses `js-port:gamepad` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- A missing Gamepad API arrives as `GamepadUnavailable` — a typed variant,
 -- never a thrown error or a silently dropped frame.

@@ -8,9 +8,9 @@ Ipe.Uuid — UUID generation and parsing.
 
 `v4` and `v7` draw fresh entropy on each call, so they return
 `Task Error String` — the same effect tier as `Time.now ()`.
-`parse` is pure: it validates an existing string without drawing
-entropy and returns `Nothing` when the input is not a well-formed
-UUID.
+`parse` is pure: it reads an existing string without drawing
+entropy and returns the UUID in canonical form, or `Nothing` when
+the input is not a well-formed UUID.
 
 ## `v4`
 
@@ -39,7 +39,10 @@ Fails with an `Unavailable` error when the OS random source is unavailable.
 parse : String -> Maybe String
 ```
 
-`parse s` — validate that `s` is a well-formed UUID string in any
-standard textual form.  Returns `Just s` on success, `Nothing` on
-any malformed input.
+`parse s` — read `s` as a UUID.  It accepts 32 hex digits, the
+hyphenated `8-4-4-4-12` form, that form in braces, and that form after
+`urn:uuid:`, with hex digits of either case.  The result is `Just` the
+same UUID in canonical lowercase hyphenated form, which can differ from
+`s`; any other input is `Nothing`.  The version and variant bits are not
+checked.
 

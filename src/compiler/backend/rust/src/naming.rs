@@ -62,9 +62,13 @@ fn disambiguate_user_fn_name(default_snake: &str) -> Option<String> {
 /// Convert a Ipê module-prefixed name to `UpperCamelCase` (used for type names).
 ///
 /// `Ipe_Core_Error_Error` → `IpeCoreErrorError`, `Main_Msg` → `MainMsg`.
-/// An underscore is dropped and the following character upper-cased; a trailing
-/// underscore with no successor is kept verbatim (mirrors the reference compiler pattern
-/// `go ('_':c:cs)` falling through to `go (c:cs)` when there is no `c`).
+/// A run of underscores is dropped and the following character upper-cased, so
+/// no underscore is left beside a cased character or beside another underscore
+/// for rustc's `non_camel_case_types` to warn on (`Rec_of__on`, from fields
+/// `of_` and `on`, → `RecOfOn`). A trailing run with no successor leaves one
+/// underscore, which that lint ignores. Every caller guards the fold's
+/// collisions: record structs by suffix, enums by `disambiguated_rust_name`,
+/// field witnesses by `assert_row_witness_names_disjoint`.
 #[must_use]
 pub fn to_camel_case(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -77,15 +81,19 @@ pub fn to_camel_case(s: &str) -> String {
     };
     while let Some(&c) = chars.get(i) {
         if c == '_' {
-            if let Some(&n) = chars.get(i + 1) {
+            let mut next = i + 1;
+            while chars.get(next) == Some(&'_') {
+                next += 1;
+            }
+            if let Some(&n) = chars.get(next) {
                 out.extend(n.to_uppercase());
-                i += 2;
+                i = next + 1;
                 continue;
             }
             out.push('_');
-        } else {
-            out.push(c);
+            break;
         }
+        out.push(c);
         i += 1;
     }
     out
@@ -230,21 +238,28 @@ pub fn enum_name(module: &[&str], ty: &str) -> String {
     mangle_reserved(to_camel_case(&format!("{}_{}", module_prefix(module), ty)))
 }
 
+/// [`ENTRY_FN`] as a literal, for the `concat!`-built epilogue lines: the one
+/// spelling of the entry function's name.
+macro_rules! entry_fn {
+    () => {
+        "ipe_main"
+    };
+}
+pub(crate) use entry_fn;
+
 /// The Rust name of the program entry function the epilogue's `fn main` calls.
-pub const ENTRY_FN: &str = "ipe_main";
+///
+/// Only the function the IR names as the entry ([`ipe_ir::ProgramEntry`]) takes
+/// it; a value's own spelling never does.
+pub const ENTRY_FN: &str = entry_fn!();
 
 /// The Rust function name for a top-level value: `module_value(["Main"],
 /// "update")` → `main_update`.
 ///
-/// The program entry `main` in module `Main` is special-cased to
-/// [`ENTRY_FN`] (the fixed `fn main` entry-point in the epilogue calls
-/// `ipe_main()`), matching the reference compiler `rustName` rule in
-/// `ModuleEmitter.hs`.
+/// The program entry is the exception, named [`ENTRY_FN`] by its IR identity
+/// rather than through this function.
 #[must_use]
 pub fn module_value(module: &[&str], name: &str) -> String {
-    if name == "main" && module == ["Main"] {
-        return ENTRY_FN.to_owned();
-    }
     // A record type-alias auto-constructor is the ONLY top-level value
     // whose Ipê name begins with an uppercase letter (the parser forces every
     // other value / function name lowercase). Snake-casing it would fold the
@@ -417,9 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn entry_main_is_ipe_main() {
-        assert_eq!(module_value(&["Main"], "main"), "ipe_main");
-        // `main` outside the `Main` module is NOT the entry.
+    fn a_value_name_never_takes_the_entry_name_by_spelling() {
+        assert_eq!(module_value(&["Main"], "main"), "main_main");
         assert_eq!(module_value(&["Other"], "main"), "other_main");
     }
 
@@ -518,6 +532,10 @@ mod tests {
         assert_eq!(kernel_name(KernelFn::HttpGet), "http_get");
         assert_eq!(kernel_name(KernelFn::HttpPost), "http_post");
         assert_eq!(kernel_name(KernelFn::HttpRequest), "http_request");
+        assert_eq!(
+            kernel_name(KernelFn::HttpRequestBytes),
+            "http_request_bytes"
+        );
         assert_eq!(kernel_name(KernelFn::HttpParseQuery), "http_parse_query");
         assert_eq!(
             kernel_name(KernelFn::HttpDefaultRequest),
@@ -526,6 +544,10 @@ mod tests {
         assert_eq!(kernel_name(KernelFn::HttpWithMethod), "http_with_method");
         assert_eq!(kernel_name(KernelFn::HttpWithTimeout), "http_with_timeout");
         assert_eq!(kernel_name(KernelFn::HttpWithBody), "http_with_body");
+        assert_eq!(
+            kernel_name(KernelFn::HttpWithBodyBytes),
+            "http_with_body_bytes"
+        );
         assert_eq!(kernel_name(KernelFn::HttpWithHeader), "http_with_header");
         assert_eq!(kernel_name(KernelFn::HttpWithUrl), "http_with_url");
         assert_eq!(
@@ -563,6 +585,38 @@ mod tests {
             record_struct_name(&["a".to_owned(), "b".to_owned()]),
             "RecAB"
         );
+    }
+
+    /// A field name ending in an underscore never leaves an underscore inside
+    /// a synthesised type name, where rustc's `non_camel_case_types` warns.
+    #[test]
+    fn a_trailing_underscore_field_names_types_in_camel_case() {
+        use super::{
+            field_setter_witness_trait_name, field_witness_assoc_type_name,
+            field_witness_trait_name, record_struct_name,
+        };
+        let rec = |fields: &[&str]| {
+            record_struct_name(&fields.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(rec(&["of_", "on"]), "RecOfOn");
+        assert_eq!(rec(&["type_", "x"]), "RecTypeX");
+        assert_eq!(rec(&["a__b", "c"]), "RecABC");
+        assert_eq!(rec(&["name", "x_"]), "RecNameX_");
+        assert_eq!(field_witness_assoc_type_name("a__b"), "AB");
+        assert_eq!(field_witness_trait_name("a__b"), "IpeHasAB");
+        assert_eq!(field_setter_witness_trait_name("a__b"), "IpeWithAB");
+        for name in [
+            rec(&["of_", "on"]),
+            rec(&["a__b", "c_"]),
+            rec(&["match_", "self_", "z"]),
+            field_witness_trait_name("x__"),
+        ] {
+            let inner = name.trim_end_matches('_');
+            assert!(
+                !inner.contains('_'),
+                "`{name}` keeps an inner underscore rustc warns on"
+            );
+        }
     }
 
     #[test]

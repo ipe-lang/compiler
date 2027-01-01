@@ -56,11 +56,10 @@ use source_tree::rust_sources;
 /// The exact `From<String>` / `From<&str>` count of each file still bridged,
 /// as its path relative to `src/` and the count.
 const TRANSITIONAL_FROM_STRING: &[(&str, usize)] = &[
-    ("auth.rs", 9),
+    ("auth.rs", 6),
     ("cache.rs", 8),
     ("core.rs", 5),
-    ("crypto.rs", 10),
-    ("crypto_core.rs", 8),
+    ("crypto_core.rs", 1),
     ("db.rs", 41),
     ("decimal.rs", 3),
     ("dsn.rs", 3),
@@ -74,8 +73,7 @@ const TRANSITIONAL_FROM_STRING: &[(&str, usize)] = &[
     ("money.rs", 3),
     ("random.rs", 1),
     ("revocation.rs", 4),
-    ("server.rs", 17),
-    ("server_stream.rs", 3),
+    ("server_stream.rs", 2),
     ("system.rs", 1),
     ("tea.rs", 2),
     ("tui/app.rs", 3),
@@ -101,6 +99,14 @@ struct Unclassified {
 
 /// Every production `Unexpected` the runtime builds, with its reason.
 const UNCLASSIFIED_SITES: &[Unclassified] = &[
+    Unclassified {
+        file: "auth/password.rs",
+        function: "into_error",
+        needle: "IpeError::unexpected",
+        count: 1,
+        reason: "a key derivation refusing parameters and lengths the runtime itself \
+                 chose or already parsed: a defect in runtime code",
+    },
     Unclassified {
         file: "core.rs",
         function: "ipe_error_from_unwind",

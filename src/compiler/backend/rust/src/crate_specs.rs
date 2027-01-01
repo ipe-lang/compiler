@@ -39,6 +39,16 @@ pub struct PinnedCrate {
 }
 
 impl PinnedCrate {
+    /// `spec` with its default features and no others.
+    #[must_use]
+    pub const fn plain(spec: CrateSpec) -> Self {
+        Self {
+            spec,
+            default_features: true,
+            features: &[],
+        }
+    }
+
     /// The `name = ...` dependency line, enabling `features` followed by
     /// `extra` (program-specific additions the caller owns, such as the
     /// database drivers).
@@ -378,6 +388,14 @@ pub const RSA: PinnedCrate = PinnedCrate {
     default_features: true,
     features: &["sha2"],
 };
+pub const X509_CERT: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "x509-cert",
+        version: "0.2.5",
+    },
+    default_features: false,
+    features: &[],
+};
 // The crates only an on-demand vendored runtime module compiles against: the
 // vendored manifest names each exactly when a `MOD_APPENDS` row declaring a
 // module that uses it is emitted.
@@ -392,6 +410,24 @@ pub const UUID: CrateSpec = CrateSpec {
 pub const BCRYPT: CrateSpec = CrateSpec {
     name: "bcrypt",
     version: "0.17",
+};
+/// Argon2id password hashing; `zeroize` wipes the KDF's memory blocks.
+pub const ARGON2: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "argon2",
+        version: "0.6",
+    },
+    default_features: false,
+    features: &["alloc", "zeroize"],
+};
+/// NFC normalization of passwords before hashing and checking.
+pub const ICU_NORMALIZER: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "icu_normalizer",
+        version: "2",
+    },
+    default_features: false,
+    features: &["compiled_data"],
 };
 pub const FUTURES_UTIL: CrateSpec = CrateSpec {
     name: "futures-util",
@@ -458,9 +494,12 @@ pub const ALL: &[CrateSpec] = &[
     JSONWEBTOKEN,
     URL,
     RSA.spec,
+    X509_CERT.spec,
     REGEX,
     UUID,
     BCRYPT,
+    ARGON2.spec,
+    ICU_NORMALIZER.spec,
     FUTURES_UTIL,
     CHRONO,
     RUST_DECIMAL,
@@ -484,7 +523,10 @@ pub const ALL_PINNED: &[PinnedCrate] = &[
     AXUM,
     TOWER_HTTP,
     RSA,
+    X509_CERT,
     SERDE_JSON,
+    ARGON2,
+    ICU_NORMALIZER,
 ];
 
 #[cfg(test)]
@@ -505,7 +547,7 @@ mod tests {
             assert!(!spec.name.is_empty(), "empty crate name in ALL");
             assert!(!spec.version.is_empty(), "empty version for {}", spec.name);
         }
-        assert_eq!(ALL.len(), 42, "expected 42 surgery-emitted crate specs");
+        assert_eq!(ALL.len(), 45, "expected 45 surgery-emitted crate specs");
         for pinned in ALL_PINNED {
             assert!(
                 ALL.iter().any(|spec| spec.name == pinned.spec.name),

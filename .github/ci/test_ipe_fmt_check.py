@@ -25,6 +25,8 @@ ipe_fmt_check = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(ipe_fmt_check)
 
 STEP_RUN = "python3 tools/scripts/ipe-fmt-check.py"
+# The one condition the step may carry: the release-only skip of a trivial-pass job.
+RELEASE_SKIP = "needs.changes.outputs.release_only != 'true'"
 FLOOR_JOB = "first-party-check-floor"
 FLOOR_CONTEXT = "first-party check floor (ipe type-check only)"
 
@@ -219,13 +221,13 @@ class TestEmptyDiscovery(unittest.TestCase):
 
 
 class TestCiStepAndManifestAgree(unittest.TestCase):
-    """The check runs unconditionally in the required floor job, mirrored by the local gate."""
+    """The check runs unmasked in the required floor job, mirrored by the local gate."""
 
     def _load(self, *rel: str) -> object:
         with open(os.path.join(ipe_fmt_check.ROOT, *rel)) as f:
             return strict_yaml.safe_load(f)
 
-    def test_ci_step_is_unconditional_in_the_required_floor_job(self) -> None:
+    def test_ci_step_skips_only_release_only_in_the_required_floor_job(self) -> None:
         ci = self._load(".github", "workflows", "ci.yml")
         assert isinstance(ci, dict)
         job = ci["jobs"][FLOOR_JOB]
@@ -234,8 +236,9 @@ class TestCiStepAndManifestAgree(unittest.TestCase):
         steps = [s for s in job["steps"] if isinstance(s, dict) and s.get("run", "").strip() == STEP_RUN]
         self.assertEqual(len(steps), 1, steps)
         step = steps[0]
-        for key in ("if", "continue-on-error", "working-directory", "shell"):
+        for key in ("continue-on-error", "working-directory", "shell"):
             self.assertNotIn(key, step)
+        self.assertEqual(step.get("if"), RELEASE_SKIP)
         self.assertEqual(step.get("env"), {"IPE_BIN": "${{ runner.temp }}/ipe-release/ipe"})
 
     def test_manifest_gate_mirrors_the_ci_step(self) -> None:

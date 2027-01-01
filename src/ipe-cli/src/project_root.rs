@@ -37,9 +37,9 @@ mod tree;
 pub use tree::{DEFAULT_NAME, ScratchRoot, SourceTree, TreeRefusal};
 
 /// The directory holding a project's modules.
-const SRC_DIR: &str = "src";
+pub(crate) const SRC_DIR: &str = "src";
 /// The directory holding a project's test modules.
-const TESTS_DIR: &str = "tests";
+pub(crate) const TESTS_DIR: &str = "tests";
 /// The module a project with no declared program builds.
 const DEFAULT_ENTRY: &str = "Main";
 
@@ -257,6 +257,7 @@ impl RootArg {
                 Ok(Self::at(&joined))
             }
             Err(source) => Err(CliError::Io {
+                role: crate::PathRole::Entry,
                 path: joined,
                 source,
             }),
@@ -337,13 +338,13 @@ impl ProjectRoot {
     pub fn resolve(arg: RootArg) -> Result<Self, CliError> {
         let RootArg { dir: path } = arg;
         let fs_root = ipe_fs_open::HeldDir::open_root(&path)
-            .map_err(|r| io_bounded::refusal_error(&path, r))?;
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &path, r))?;
         let source = read_manifest(&fs_root, &path)?;
-        let dir =
-            HeldDir::open_following(&path)?.ok_or_else(|| CliError::no_manifest(path.clone()))?;
+        let dir = HeldDir::open_following(&path, crate::PathRole::Project)?
+            .ok_or_else(|| CliError::no_manifest(path.clone()))?;
         let fs_id = fs_root
             .id()
-            .map_err(|r| io_bounded::refusal_error(&path, r))?;
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &path, r))?;
         if dir.id()? != fs_id {
             return Err(OutputRefusal::Replaced(path).into());
         }
@@ -477,6 +478,12 @@ impl ProjectRoot {
         }
     }
 
+    /// The held project directory, proven to be the one the manifest was read through.
+    #[must_use]
+    pub(crate) const fn held_dir(&self) -> &HeldDir {
+        &self.dir
+    }
+
     /// The held `src/` directory.
     #[must_use]
     pub(crate) const fn src(&self) -> &HeldDir {
@@ -515,7 +522,7 @@ impl ProjectRoot {
     ) -> Result<AnalysisTarget<'_>, CliError> {
         let outside = || CliError::FileOutsideRoot {
             arg: arg.path.clone(),
-            root: suggested_root(&arg.path),
+            root: self.other_root(&arg.path),
         };
         let Some(rel) = self.below_root(&arg.path)? else {
             return Err(outside());
@@ -549,10 +556,23 @@ impl ProjectRoot {
             }),
             Located::Link(path) => Err(CliError::SymlinkInSource { path }),
             Located::Missing => Err(CliError::Io {
+                role: crate::PathRole::Entry,
                 path: arg.path.clone(),
                 source: std::io::ErrorKind::NotFound.into(),
             }),
         }
+    }
+
+    /// The project directory the spelling of `arg` shows, when it is not this one.
+    fn other_root(&self, arg: &Path) -> Option<PathBuf> {
+        let shown = suggested_root(arg)?;
+        let this = self.dir.path();
+        let same = shown == this
+            || matches!(
+                (ResolvedPath::of(&shown), ResolvedPath::of(this)),
+                (Ok(a), Ok(b)) if a.as_path() == b.as_path()
+            );
+        (!same).then_some(shown)
     }
 
     /// The path of `arg` below the project directory, or `None` when it lies outside.
@@ -563,6 +583,7 @@ impl ProjectRoot {
             return Ok(Some(rel.to_path_buf()));
         }
         let canonical_root = ResolvedPath::of(root).map_err(|source| CliError::Io {
+            role: crate::PathRole::Project,
             path: root.to_path_buf(),
             source,
         })?;
@@ -573,6 +594,7 @@ impl ProjectRoot {
             return Ok(None);
         };
         let canonical_parent = ResolvedPath::of(parent).map_err(|source| CliError::Io {
+            role: crate::PathRole::Entry,
             path: arg.to_path_buf(),
             source,
         })?;
@@ -592,12 +614,14 @@ fn read_manifest(root: &ipe_fs_open::HeldDir, dir: &Path) -> Result<String, CliE
     match root.open_regular(&name) {
         Ok(file) => file
             .read_utf8(MANIFEST_CAP)
-            .map_err(|r| io_bounded::refusal_error(&manifest_path, r)),
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &manifest_path, r)),
         Err(OpenRefusal::Absent) => {
             let legacy = EntryName::new(OsStr::new(IPE_TOML))
                 .map(|toml| root.kind_of(&toml))
                 .transpose()
-                .map_err(|r| io_bounded::refusal_error(&dir.join(IPE_TOML), r))?
+                .map_err(|r| {
+                    io_bounded::refusal_error(crate::PathRole::Project, &dir.join(IPE_TOML), r)
+                })?
                 .flatten();
             match legacy {
                 Some(FileKind::Regular | FileKind::Symlink) => {
@@ -616,7 +640,11 @@ fn read_manifest(root: &ipe_fs_open::HeldDir, dir: &Path) -> Result<String, CliE
         Err(OpenRefusal::Link) => Err(CliError::SymlinkInSource {
             path: manifest_path,
         }),
-        Err(refusal) => Err(io_bounded::refusal_error(&manifest_path, refusal)),
+        Err(refusal) => Err(io_bounded::refusal_error(
+            crate::PathRole::Project,
+            &manifest_path,
+            refusal,
+        )),
     }
 }
 
@@ -721,7 +749,7 @@ fn module_of(rel: &Path) -> Option<ModulePath> {
 }
 
 /// Walk `module`'s file under `dir`, never following a link.
-fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliError> {
+pub(crate) fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliError> {
     let Some((leaf, parents)) = module.split_last() else {
         return Ok(Located::Missing);
     };
@@ -750,10 +778,11 @@ fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliError> {
     })
 }
 
-/// The directory to run ipe from for `arg`: the parent of its last `src` or `tests` component.
+/// The project directory `arg` is spelled under: the parent of its last `src` or `tests`
+/// component, or `None` when it has neither.
 ///
-/// Lexical only; failing such a component, the file's own directory.
-fn suggested_root(arg: &Path) -> PathBuf {
+/// Lexical only.
+fn suggested_root(arg: &Path) -> Option<PathBuf> {
     let mut root = None;
     let mut prefix = PathBuf::new();
     for component in arg.components() {
@@ -764,8 +793,7 @@ fn suggested_root(arg: &Path) -> PathBuf {
         }
         prefix.push(component);
     }
-    root.or_else(|| arg.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+    root
 }
 
 /// The directory a build command should be pointed at instead of the file `arg`.
@@ -1179,7 +1207,7 @@ mod tests {
             (
                 CliError::FileOutsideRoot {
                     arg: p.join("other/Main.ipe"),
-                    root: p.clone(),
+                    root: Some(p.clone()),
                 },
                 ipe_diagnostics::IPE_E0011,
             ),
@@ -1308,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_outside_src_and_tests_is_refused_naming_the_root() {
+    fn a_file_outside_src_and_tests_is_refused_with_no_directory_to_change_into() {
         let s = app("outside-root");
         s.write("other/Thing.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
@@ -1316,8 +1344,31 @@ mod tests {
         let err = root
             .target(&file_arg(arg.clone()), WholeProject::ProgramsAndTests)
             .expect_err("refused");
-        assert!(matches!(&err, CliError::FileOutsideRoot { arg: a, .. } if *a == arg));
+        assert!(matches!(
+            &err,
+            CliError::FileOutsideRoot { arg: a, root: None } if *a == arg
+        ));
         assert!(err.to_string().contains("IPE-E0011"));
+        assert!(!err.to_string().contains("cd into"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_file_of_this_project_never_says_to_cd_into_it() {
+        let s = app("same-root");
+        s.write("src/notes.txt", "notes");
+        let root = resolve(s.path()).expect("project resolves");
+        for arg in ["nope.ipe", "src/notes.txt"] {
+            let err = root
+                .target(
+                    &file_arg(s.path().join(arg)),
+                    WholeProject::ProgramsAndTests,
+                )
+                .expect_err("refused");
+            assert!(
+                matches!(&err, CliError::FileOutsideRoot { root: None, .. }),
+                "{arg}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1348,7 +1399,8 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(
             &err,
-            CliError::FileOutsideRoot { root, .. } if *root == s.path().join("vendor/pkg")
+            CliError::FileOutsideRoot { root: Some(root), .. }
+                if *root == s.path().join("vendor/pkg")
         ));
         assert!(
             err.to_string()
@@ -1370,7 +1422,7 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(
             err,
-            CliError::FileOutsideRoot { root, .. } if root == other.path()
+            CliError::FileOutsideRoot { root: Some(root), .. } if root == other.path()
         ));
     }
 

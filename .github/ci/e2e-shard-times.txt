@@ -114,8 +114,9 @@ ipe::diff_cli 1
 ipe::doc_subcommand 30
 ipe::e2e_scratch_dir_scan 1
 ipe::elm_coverage_additions 6
-ipe::emit_settings_paths 51
+ipe::emit_settings_paths 171
 ipe::emit_settings_paths eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime 1
+ipe::emit_settings_paths ejected_served_web_builds 120
 ipe::emit_settings_scan 1
 ipe::emitted_cargo_build_scan 2
 ipe::env_read_scan 21
@@ -235,7 +236,8 @@ ipe::user_file_write_scan 2
 ipe::verb_prose_ratchet 1
 ipe::verify 34
 ipe::wasi_target_seal 17
-ipe::wasm_target_gate 102
+ipe::wasm_target_gate 170
+ipe::wasm_target_gate an_applied_lambda_reading_a_cmd_builds_for_the_client 68
 ipe::wasm_target_gate hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm 32
 ipe::wasm_target_gate routed_web_app_compiles_for_wasm 68
 ipe::wasm_widget_adapter 1
@@ -281,7 +283,7 @@ ipe_backend_rust::tail_call 1
 ipe_backend_rust::template_exit_funnel_scan 1
 ipe_backend_rust::tuple_patterns 5
 ipe_backend_rust::user_local_escape_scan 1
-ipe_backend_rust::vendored_clippy_config 1
+ipe_backend_rust::vendored_root_files 1
 ipe_backend_rust::wasm_dep_floor 1
 ipe_backend_rust::wasm_featureset_closure 1
 ipe_backend_rust::wasm_hydration_gate 1
@@ -320,7 +322,6 @@ ipe_docs::bin/gen-capabilities-docs 1
 ipe_docs::bin/gen-env-docs 1
 ipe_docs::bin/gen-requirements-docs 1
 ipe_docs::bin/gen-stdlib-docs 1
-ipe_docs::bin/gen_site 1
 ipe_docs::fmt_keeps_docs 1
 ipe_docs::html_escape_contract 1
 ipe_docs::string_doc_examples 1

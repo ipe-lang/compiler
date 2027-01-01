@@ -1073,6 +1073,29 @@ fn alias_row_arg_label_clash() {
     assert_rejected("alias_row_arg_label_clash", &src, "IPE-N0053");
 }
 
+/// A `module` line exposing a name the module does not declare.
+#[test]
+fn exposing_an_undeclared_name() {
+    let src = "module Main exposing (main, greting)\n\n\
+               greeting : Int\ngreeting =\n    1\n\n\
+               main : ()\nmain =\n    ()\n";
+    assert_rejected("exposing_an_undeclared_name", src, "IPE-N0062");
+}
+
+/// A `let` that binds a name a second time.
+#[test]
+fn let_rebind_refused() {
+    let src = format!("{HEAD}main =\n    let\n        x = 1\n\n        x = x + 1\n    in\n    x\n");
+    assert_rejected("let_rebind_refused", &src, "IPE-N0054");
+}
+
+/// A `let` binding that uses a name the same `let` binds below it.
+#[test]
+fn let_used_before_bound_refused() {
+    let src = format!("{HEAD}main =\n    let\n        y = x + 1\n\n        x = 5\n    in\n    y\n");
+    assert_rejected("let_used_before_bound_refused", &src, "IPE-N0055");
+}
+
 /// A record type naming the same label twice.
 #[test]
 fn record_type_duplicate_label() {
@@ -2240,6 +2263,78 @@ fn custom_element_web_entry_with_its_file_compiles() {
     }
 }
 
+/// Build a project depending on the `depPath` library `s-lib`, whose `SLib`
+/// module is `library`, with a `widget.js` beside both the entry and the library
+/// sources.
+fn build_with_widget_library(name: &str, main: &str, library: &str) -> Result<(), CliError> {
+    const HOOK: &str = "export function mount(host, emit) { return {}; }\n";
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-ce-dep")
+        .join(name);
+    e2e_support::scratch::fresh(&base);
+    let files = [
+        (
+            "project/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"app\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+        ),
+        ("project/src/Main.ipe", main),
+        ("project/src/widget.js", HOOK),
+        (
+            "s-lib/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+        ),
+        ("s-lib/src/SLib.ipe", library),
+        ("s-lib/src/widget.js", HOOK),
+    ];
+    for (rel, contents) in files {
+        let path = base.join(rel);
+        if let Some(parent) = path.parent() {
+            crate::support::expect_scratch_step(name, std::fs::create_dir_all(parent));
+        }
+        crate::support::expect_scratch_step(name, std::fs::write(&path, contents));
+    }
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    ipe::build_held_fixture(&base.join("project"), &base.join("out"), &runtime)
+}
+
+/// A dependency's `CustomElement.fromFile` is refused, naming the dependency,
+/// even when the project holds a file at the path it names (IPE-N0044).
+#[test]
+fn a_dependency_widget_from_file_is_refused() {
+    let main = format!("{HEAD}import SLib\n{WEB_ENTRY}");
+    let library = "module SLib exposing (editor)\n\n\
+         import Ipe.Ffi.Js.CustomElement as CustomElement\n\n\n\
+         editor : CustomElement Int String\n\
+         editor =\n    CustomElement.fromFile \"widget.js\"\n";
+    let name = "custom_element_dependency_widget";
+    assert_cause(
+        name,
+        custom_element_cause(build_with_widget_library(name, &main, library)),
+        &ipe_diagnostics::CustomElementRefusal::FromDependency {
+            package: "s-lib".into(),
+        },
+    );
+}
+
+/// The control for the dependency refusal: the project's own widget compiles
+/// beside the same library once the library declares none.
+#[test]
+fn a_project_widget_beside_a_library_compiles() {
+    let main = format!(
+        "{HEAD}import SLib\n\
+         import Ipe.Ffi.Js.CustomElement as CustomElement\n\
+         {WEB_ENTRY}\
+         editor : CustomElement Int String\n\
+         editor = CustomElement.fromFile \"widget.js\"\n"
+    );
+    let library = "module SLib exposing (value)\n\n\nvalue : Int\nvalue =\n    1\n";
+    let built = build_with_widget_library("custom_element_project_widget", &main, library);
+    assert!(
+        built.is_ok(),
+        "the project's own widget must compile beside a library: {built:?}"
+    );
+}
+
 /// (d) `customElement "../escape.js"` is rejected by the shared path seal — a `..`
 /// that climbs out of the project root is refused at build (IPE-P0063).
 #[test]
@@ -3311,10 +3406,11 @@ fn lower_lambda_mapper_passing_wide_stored_function_refused() {
 /// A `case` that does not cover every constructor is non-exhaustive.
 #[test]
 fn type_non_exhaustive_case() {
-    let src = format!(
-        "{HEAD}type Color = Red | Green | Blue\n\
+    let src = String::from(
+        "module Main exposing (describe)\n\
+         type Color = Red | Green | Blue\n\
          describe : Color -> Int\n\
-         describe c =\n    case c of\n        Red -> 1\n        Green -> 2\n"
+         describe c =\n    case c of\n        Red -> 1\n        Green -> 2\n",
     );
     assert_rejected("type_non_exhaustive", &src, "IPE-T0010");
 }
@@ -3326,9 +3422,10 @@ fn type_non_exhaustive_case() {
 /// BEFORE lowering, so the missing `([], _)` branch is rejected, never emitted.
 #[test]
 fn type_non_exhaustive_tuple_refutable_column() {
-    let src = format!(
-        "{HEAD}firstOrNothing : ( List Int, List Int ) -> Int\n\
-         firstOrNothing pair =\n    case pair of\n        ( [ x ], _ ) -> x\n"
+    let src = String::from(
+        "module Main exposing (firstOrNothing)\n\
+         firstOrNothing : ( List Int, List Int ) -> Int\n\
+         firstOrNothing pair =\n    case pair of\n        ( [ x ], _ ) -> x\n",
     );
     assert_rejected("type_non_exhaustive_tuple_refutable", &src, "IPE-T0010");
 }
@@ -3593,6 +3690,50 @@ fn type_record_no_such_field() {
     assert_rejected("type_no_such_field", &src, "IPE-T0012");
 }
 
+/// `Http.withBody` takes a text: a `Bytes` body goes through
+/// `Http.withBodyBytes`.
+#[test]
+fn type_http_with_body_refuses_bytes() {
+    let src = format!(
+        "{HEAD}import Ipe.Bytes as Bytes\nimport Ipe.Http as Http\nimport Ipe.Io as Io\n\n\
+         main =\n    case Http.defaultRequestFromString \"https://example.com\" of\n        \
+         Ok req ->\n            \
+         Io.println (Http.withBody Bytes.empty req).url\n\n        \
+         Err _ ->\n            Io.println \"blocked\"\n"
+    );
+    assert_rejected("type_http_with_body_refuses_bytes", &src, "IPE-T0001");
+}
+
+/// `Http.withBodyBytes` takes `Bytes`: a text body goes through
+/// `Http.withBody`.
+#[test]
+fn type_http_with_body_bytes_refuses_string() {
+    let src = format!(
+        "{HEAD}import Ipe.Http as Http\nimport Ipe.Io as Io\n\n\
+         main =\n    case Http.defaultRequestFromString \"https://example.com\" of\n        \
+         Ok req ->\n            \
+         Io.println (Http.withBodyBytes \"hello\" req).url\n\n        \
+         Err _ ->\n            Io.println \"blocked\"\n"
+    );
+    assert_rejected(
+        "type_http_with_body_bytes_refuses_string",
+        &src,
+        "IPE-T0001",
+    );
+}
+
+/// A server request has no `body` field: the body is bytes, read through
+/// `Server.bodyBytes` or `Server.body`.
+#[test]
+fn type_server_request_has_no_body_field() {
+    let src = format!(
+        "{HEAD}import Ipe.Http.Server as Server\nimport Ipe.Task\n\n\
+         main =\n    Server.listen 8000\n        \
+         [ Server.post \"/\" (\\req -> Task.succeed (Server.text req.body)) ]\n"
+    );
+    assert_rejected("type_server_request_has_no_body_field", &src, "IPE-T0012");
+}
+
 /// A field the record settled through a higher-order kernel's callback result
 /// does not have: waiting on the result variable never invents the field.
 #[test]
@@ -3703,10 +3844,11 @@ main =
 /// A constructor pattern binding the wrong number of payload fields.
 #[test]
 fn type_ctor_pattern_wrong_arity() {
-    let src = format!(
-        "{HEAD}type Box = Box Int\n\
+    let src = String::from(
+        "module Main exposing (unwrap)\n\
+         type Box = Box Int\n\
          unwrap : Box -> Int\n\
-         unwrap b =\n    case b of\n        Box x y -> x\n"
+         unwrap b =\n    case b of\n        Box x y -> x\n",
     );
     assert_rejected("type_ctor_pat_arity", &src, "IPE-T0013");
 }
@@ -3762,10 +3904,30 @@ fn effect_illtyped_event_handler() {
          import Ipe.Html.Events as Event\n\
          type Msg = SetChecked Bool\n\
          view : Html.Html Msg\n\
-         view =\n    Html.input [ Event.onInput (\\b -> SetChecked b) ] []\n\
+         view =\n    Html.input [ Event.onInput (\\b -> SetChecked b) ]\n\
          main = 1\n"
     );
     assert_rejected("effect_illtyped_event", &src, "IPE-T0001");
+}
+
+/// `Ipe.Html.Events.onSubmit` must build the view's own message type, whether
+/// the handler is a fixed value or a payload decoder.
+#[test]
+fn effect_onsubmit_handler_of_another_msg_type() {
+    for (name, handler) in [
+        ("effect_onsubmit_fixed", "\"x\""),
+        ("effect_onsubmit_decoder", "(\\_ -> \"x\")"),
+    ] {
+        let src = format!(
+            "{HEAD}import Ipe.Html as Html\n\
+             import Ipe.Html.Events as Event\n\
+             type Msg = Saved\n\
+             view : Html.Html Msg\n\
+             view =\n    Html.form [ Event.onSubmit {handler} ] []\n\
+             main = 1\n"
+        );
+        assert_rejected(name, &src, "IPE-T0001");
+    }
 }
 
 /// A `Secret` concatenated with `++` into a plain `String` — `Secret` does not
@@ -4078,6 +4240,37 @@ fn lower_dict_update_over_function_value_gated() {
          main =\n    Io.println (String.fromInt (Dict.size (Dict.update \"inc\" (\\m -> m) table)))\n"
     );
     assert_rejected("lower_dict_update_fn_value", &src, "IPE-L0134");
+}
+
+/// The IPE-L0134 refusal carries the kernel that refused the element, so its
+/// message names that operation and no other.
+#[test]
+fn lower_dict_update_refusal_names_the_kernel() {
+    let src = format!(
+        "{HEAD}import Ipe.Dict as Dict\n\
+         import Ipe.Io as Io\n\
+         import Ipe.String as String\n\
+         table : Dict String (Int -> Int)\n\
+         table =\n    Dict.fromList [ ( \"inc\", \\n -> n + 1 ) ]\n\
+         main : Task Error ()\n\
+         main =\n    Io.println (String.fromInt (Dict.size (Dict.update \"inc\" (\\m -> m) table)))\n"
+    );
+    let refusal = match build_with_files("lower_dict_update_names_kernel", &src, &[]) {
+        Err(CliError::Pipeline { diag, .. }) => match *diag {
+            ipe_diagnostics::Diagnostic::Lower {
+                msg: ipe_diagnostics::LowerError::FunctionElementRefused { kernel, reason },
+                ..
+            } => Some((kernel, reason)),
+            _ => None,
+        },
+        _ => None,
+    };
+    assert_eq!(
+        refusal
+            .as_ref()
+            .map(|(kernel, reason)| (&**kernel, *reason)),
+        Some(("Dict.update", ipe_diagnostics::ElementRefusal::OpenMapper))
+    );
 }
 
 /// A PARTIAL `Dict.update` over a function-valued dict, bound point-free:
@@ -5262,10 +5455,10 @@ const PAGE_LINK_NO_APP_MAIN: &str = "module Main exposing (main)\n\
      import View\n\
      main = Io.println (Html.render (Ui.layout [] View.link))\n";
 
-/// Compile a crate with no `Web.tea` whose `View` module builds the page link
-/// `link` over the table `table` (a top-level declaration of `linkRoutes`).
-fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome {
-    let view = format!(
+/// A `View` module building the page link `link` over the table `table` (a
+/// top-level declaration of `linkRoutes`).
+fn page_link_view_module(table: &str, link: &str) -> String {
+    format!(
         "module View exposing (Msg(..), Page(..), link)\n\
          import Ipe.Tea.Web as Web\n\
          import Ipe.Ui as Ui\n\
@@ -5274,7 +5467,13 @@ fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome
          {table}\n\
          link : Element Msg\n\
          link = {link}\n"
-    );
+    )
+}
+
+/// Compile a crate with no `Web.tea` whose entry renders the page link of
+/// [`page_link_view_module`].
+fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome {
+    let view = page_link_view_module(table, link);
     compile_project(
         name,
         &[("Main.ipe", PAGE_LINK_NO_APP_MAIN), ("View.ipe", &view)],
@@ -5486,6 +5685,41 @@ fn page_link_table_without_route_refused() {
         "Web.pageLink linkRoutes [] { to = AboutPage, current = HomePage, label = Ui.text \"About\" }",
         "IPE-L0159",
     );
+}
+
+/// A refusal of a table declared outside the entry module frames against that
+/// module's file, with its snippet on the table's binding.
+#[test]
+#[allow(clippy::expect_used)]
+fn page_link_table_refusal_names_its_module() {
+    let view = page_link_view_module(
+        "linkRoutes : List (WebRoute Page)\nlinkRoutes = [ Web.route \"/\" HomePage ]",
+        "Web.pageLink linkRoutes [] { to = AboutPage, current = HomePage, label = Ui.text \"About\" }",
+    );
+    let tree = ipe::project_root::SourceTree::new()
+        .module("Main", PAGE_LINK_NO_APP_MAIN)
+        .module("View", &view);
+    let fixture = ipe::RootFixture::from_tree(&tree).expect("scratch fixture");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-proj-out")
+        .join("page_link_table_refusal_names_its_module");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime);
+    let framed = match &built {
+        Err(CliError::Pipeline { file, src, diag }) => {
+            let span = diag.primary_span();
+            let lo = usize::try_from(span.lo).unwrap_or(usize::MAX);
+            let hi = usize::try_from(span.hi).unwrap_or(usize::MAX);
+            Some((
+                diag.code().as_str(),
+                file.ends_with("View.ipe"),
+                src.get(lo..hi),
+            ))
+        }
+        _ => None,
+    };
+    assert_eq!(framed, Some(("IPE-L0159", true, Some("linkRoutes"))));
 }
 
 /// In a routed app, a `Web.pageLink` table that is not the app's `routes`
@@ -6408,4 +6642,323 @@ fn lower_user_generic_task_refused() {
          \x20   ident (Io.println \"x\")\n"
     );
     assert_rejected("user_generic_task", &src, "IPE-L0164");
+}
+
+/// A `WebReq` is not a row: the stringly accessors, reached through a wildcard
+/// `any` helper, would read a misspelt key as `""`. Its typed record fields are
+/// the only way to read it.
+///
+/// The accessor's row argument pins the helper's wildcard to `Dict String
+/// String`, so the use at `WebReq` is a type mismatch; the `IpeRow` bound in
+/// lowering is the second boundary.
+#[test]
+fn lower_web_req_as_unsafe_row_refused() {
+    let src = format!(
+        "{HEAD}import Ipe.Db.Unsafe as Unsafe\n\
+         import Ipe.Tea.Web as Web\n\
+         import Ipe.Ui as Ui\n\
+         import Ipe.Tea.Web.Cmd\n\
+         import Ipe.Tea.Web.Sub\n\
+         type Page = HomePage\n\
+         type Msg = Noop\n\
+         type alias Model = {{ page : Page, path : String }}\n\
+         pathOf : any -> String\n\
+         pathOf row = Unsafe.unsafeGetString \"pth\" row\n\
+         init : WebReq -> ( Model, Cmd Msg )\n\
+         init req = ( {{ page = HomePage, path = pathOf req }}, Cmd.none )\n\
+         update : Msg -> Model -> ( Model, Cmd Msg )\n\
+         update _msg model = ( model, Cmd.none )\n\
+         view : Model -> any\n\
+         view model = Ui.text model.path\n\
+         subscriptions : Model -> Sub Msg\n\
+         subscriptions _model = Sub.none\n\
+         main =\n\
+         \x20   Web.tea\n\
+         \x20       {{ init = init, update = update, view = view\n\
+         \x20       , subscriptions = subscriptions\n\
+         \x20       , routes = [ Web.route \"/\" HomePage ]\n\
+         \x20       , notFound = HomePage\n\
+         \x20       }}\n"
+    );
+    let fixture = write_fixture(&src);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-out")
+        .join("web_req_as_unsafe_row");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, &BuildOptions::default());
+    assert!(
+        matches!(
+            &built,
+            Err(CliError::Pipeline { diag, .. })
+                if diag.code().as_str() == "IPE-T0001" && format!("{diag:?}").contains("WebReq")
+        ),
+        "a `WebReq` passed as a row must be a type mismatch naming it, got {:?}",
+        built.err()
+    );
+}
+
+// ===========================================================================
+// An `onSubmit` handler's argument must decode from a form — IPE-L0167. A
+// submitted form is named text values, so the decoder builds `()`, an ignored
+// open argument, a `Dict String String`, or a record of text-parsed scalars and `Maybe`s of them; any
+// other argument is refused at ipe time rather than failing `cargo build` on
+// the emitted `T: DeserializeOwned` bound or dropping every submit.
+// ===========================================================================
+
+/// A page-free `Web.tea` app whose view is one form submitting through
+/// `on_submit`, with `defs` (the form record and its handler) in scope.
+fn form_fixture(defs: &str, on_submit: &str) -> String {
+    format!(
+        r#"module Main exposing (main)
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Html exposing (..)
+import Ipe.Html.Attributes exposing (..)
+import Ipe.Html.Events as Events
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+type Msg = Got String | Noop
+type alias Model = {{ last : String }}
+{defs}
+init : WebReq -> ( Model, Cmd Msg )
+init _req = ( {{ last = "" }}, Cmd.none )
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Got s -> ( {{ model | last = s }}, Cmd.none )
+        Noop -> ( model, Cmd.none )
+view : Model -> Element Msg
+view _model = {on_submit}
+subscriptions : Model -> Sub Msg
+subscriptions _model = Sub.none
+main =
+    Web.tea
+        {{ init = init, update = update, view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }}
+"#
+    )
+}
+
+/// [`form_fixture`] with the `Dict` type in scope.
+fn dict_form_fixture(defs: &str, on_submit: &str) -> String {
+    form_fixture(defs, on_submit).replacen(
+        "import Ipe.Ui as Ui\n",
+        "import Ipe.Ui as Ui\nimport Ipe.Dict exposing (Dict)\n",
+        1,
+    )
+}
+
+/// `Ui.onSubmit handler` on a `Ui.form` with a named input and a submit.
+fn ui_form(handler: &str) -> String {
+    format!(
+        "Ui.form [ Ui.onSubmit {handler} ] [ Ui.input [ Ui.name \"email\" ], Ui.input [ Ui.htmlAttribute \"type\" \"submit\" ] ]"
+    )
+}
+
+/// `Ipe.Html.Events.onSubmit handle` on an HTML form with a named input and a
+/// submit button.
+const HTML_FORM: &str = "Ui.html (form [ Events.onSubmit handle ] [ input [ name \"email\" ], button [ type_ \"submit\" ] [ text \"Go\" ] ])";
+
+/// A record field with no form encoding (`Secret`, `List String`, a nested
+/// record, a `Maybe` of a list) and a non-record argument (`String`) are each
+/// refused with IPE-L0167, through `Ui.onSubmit` and
+/// `Ipe.Html.Events.onSubmit` alike.
+#[test]
+fn undecodable_form_handler_refused() {
+    let cases = [
+        (
+            "form_secret_field",
+            "type alias Login = { email : String, password : Secret }\n\
+             handle : Login -> Msg\n\
+             handle login = Got login.email\n",
+        ),
+        (
+            "form_list_field",
+            "type alias Tags = { email : String, tags : List String }\n\
+             handle : Tags -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_nested_record_field",
+            "type alias Inner = { city : String }\n\
+             type alias Outer = { email : String, address : Inner }\n\
+             handle : Outer -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_maybe_list_field",
+            "type alias Opt = { email : String, tags : Maybe (List String) }\n\
+             handle : Opt -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_payload_custom_type_field",
+            "type Plan = Free | Paid Int\n\
+             type alias Pick = { email : String, plan : Plan }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_string_argument",
+            "handle : String -> Msg\n\
+             handle s = Got s\n",
+        ),
+        (
+            "form_dict_of_int_argument",
+            "handle : Dict String Int -> Msg\n\
+             handle _ = Noop\n",
+        ),
+    ];
+    for (name, defs) in cases {
+        assert_rejected(
+            name,
+            &dict_form_fixture(defs, &ui_form("handle")),
+            "IPE-L0167",
+        );
+        assert_rejected(
+            &format!("{name}_html"),
+            &dict_form_fixture(defs, HTML_FORM),
+            "IPE-L0167",
+        );
+    }
+}
+
+/// Every shape the form decoder builds still compiles: a record of each
+/// scalar and a `Maybe` of one (a checkbox as `Bool`, a `<select>` as a
+/// payload-free custom type), a wildcard handler that ignores the form, and a
+/// bare `Msg` through `Ipe.Html.Events.onSubmit`.
+#[test]
+fn decodable_form_handler_compiles() {
+    assert_compiles(
+        "form_scalar_record",
+        &form_fixture(
+            "type alias Signup = { email : String, age : Int, score : Float, grade : Char, agree : Bool, note : Maybe String, count : Maybe Int }\n\
+             handle : Signup -> Msg\n\
+             handle signup = Got signup.email\n",
+            &ui_form("handle"),
+        ),
+    );
+    assert_compiles(
+        "form_select_custom_type",
+        &form_fixture(
+            "type Tier = Free | Pro\n\
+             type alias Pick = { email : String, tier : Tier, backup : Maybe Tier }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
+            &ui_form("handle"),
+        ),
+    );
+    assert_compiles(
+        "form_wildcard_handler",
+        &form_fixture("", &ui_form("(\\_ -> Noop)")),
+    );
+    assert_compiles(
+        "form_bare_msg",
+        &form_fixture("", &HTML_FORM.replace("onSubmit handle", "onSubmit Noop")),
+    );
+}
+
+/// `Ui.onSubmit` takes a function of the submitted record, so a bare `Msg` is a
+/// type mismatch.
+#[test]
+fn ui_on_submit_bare_msg_refused() {
+    assert_rejected(
+        "form_ui_bare_msg",
+        &form_fixture("", &ui_form("Noop")),
+        "IPE-T0001",
+    );
+}
+
+/// A `Dict String String` handler receives every submitted name and value,
+/// through `Ui.onSubmit` and `Ipe.Html.Events.onSubmit` alike.
+#[test]
+fn dict_form_handler_compiles() {
+    let defs = "handle : Dict String String -> Msg\n\
+                handle _ = Noop\n";
+    let form = ui_form("handle");
+    for (name, on_submit) in [("form_dict", form.as_str()), ("form_dict_html", HTML_FORM)] {
+        assert_compiles(name, &dict_form_fixture(defs, on_submit));
+    }
+}
+
+/// A union parameter its payload holds as a function result, bound to a
+/// function type, is refused by `ipe`: the flat closure of the value cannot
+/// fill the generic payload. The same union at a non-function type builds.
+#[test]
+fn codomain_parameter_bound_to_a_function() {
+    let program = |arg: &str, make: &str, apply: &str| {
+        format!(
+            "module Main exposing (main)\n\
+             \n\
+             import Ipe.Io as Io\n\
+             \n\
+             type Parser a\n\
+             \x20   = Parser (String -> a)\n\
+             \n\
+             make : Parser {arg}\n\
+             make =\n\
+             \x20   Parser {make}\n\
+             \n\
+             run : Parser {arg} -> String\n\
+             run p =\n\
+             \x20   case p of\n\
+             \x20       Parser f ->\n\
+             \x20           {apply}\n\
+             \n\
+             main =\n\
+             \x20   Io.println (run make)\n"
+        )
+    };
+    let refused = program(
+        "(String -> String)",
+        "(\\s -> \\t -> s ++ t)",
+        "f \"a\" \"b\"",
+    );
+    assert_rejected("codomain_param_fn", &refused, "IPE-L0107");
+    let accepted = program("String", "(\\s -> s)", "f \"a\"");
+    assert_compiles("codomain_param_value", &accepted);
+}
+
+/// The same union built with no annotation naming the instantiation is refused:
+/// a `let`-bound lambda is monomorphic, so the constructor inside it carries the
+/// function type, and a generic wrapper is refused at the reference that binds
+/// its variable to a function.
+#[test]
+fn codomain_parameter_bound_to_a_function_through_a_wrapper() {
+    // The value is matched inside `main`, so no signature names the union's
+    // instantiation.
+    let program = |wrapper: &str, bind: &str, make: &str, apply: &str| {
+        format!(
+            "module Main exposing (main)\n\
+             \n\
+             import Ipe.Io as Io\n\
+             \n\
+             type Parser a\n\
+             \x20   = Parser (String -> a)\n\
+             \n\
+             {wrapper}\
+             main =\n\
+             {bind}\
+             \x20   case wrap {make} of\n\
+             \x20       Parser f ->\n\
+             \x20           Io.println ({apply})\n"
+        )
+    };
+    let local = "    let\n        wrap =\n            \\f -> Parser f\n    in\n";
+    let annotated = "wrap : (String -> a) -> Parser a\nwrap f =\n    Parser f\n\n\n";
+    let inferred = "wrap f =\n    Parser f\n\n\n";
+    for (name, wrapper, bind) in [
+        ("codomain_fn_local_lambda", "", local),
+        ("codomain_fn_annotated_wrapper", annotated, ""),
+        ("codomain_fn_inferred_wrapper", inferred, ""),
+    ] {
+        let refused = program(wrapper, bind, "(\\s -> \\t -> s ++ t)", "f \"a\" \"b\"");
+        assert_rejected(name, &refused, "IPE-L0107");
+    }
+    let accepted = program(annotated, "", "(\\s -> s)", "f \"a\"");
+    assert_compiles("codomain_value_wrapper", &accepted);
 }

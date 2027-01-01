@@ -52,7 +52,7 @@ view model =
     Ui.column
         [ Ui.spacing 1, Ui.padding 2 ]
         [ Ui.el [ Ui.bold ] (Ui.text "Ipê counter")
-        , Ui.el [ Ui.reverse ] (Ui.text ("count = " ++ String.fromInt model.count))
+        , Ui.el [ Ui.reverse ] (Ui.text <| "count = " ++ String.fromInt model.count)
         , Ui.el [ Ui.dim ] (Ui.text "(Up +, Down -, q quit)")
         ]
 

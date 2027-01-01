@@ -4,19 +4,14 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Html.Unsafe — the trusted-HTML / inline-script escape hatch.
+Ipe.Html.Unsafe — the raw-HTML and inline-script escape hatch.
 
-This submodule is the one home for the raw-HTML and inline-`<script>`
-injection surfaces. Importing it discloses the `unsafe` capability
-program-wide, so a dependency's raw sink is visible before the program runs.
-The safe default is `Html.text`, escaped by construction; `unsafeRaw` and
-`unsafeScript` bypass that escaping for trusted, verbatim content only.
+`Html.text` escapes its content; `unsafeRaw` and `unsafeScript` do not, and
+the page receives the text exactly as given. Only pass trusted content that
+you wrote: anything from a user here is a cross-site scripting hole.
 
-Each member is a point-free `Kernel.kernel "Html_*"` alias to a retained kernel
-(runtime: `ipe_runtime::ui::helpers::html_raw_node_` /
-`html_script_node_`). The render sink emits the body verbatim, so the caller
-owns the XSS / code-injection invariant: the input must be trusted,
-author-controlled content.
+Importing this module makes the program need the `unsafe` capability, so a
+dependency's use of raw HTML is visible before the program runs.
 
 ## `unsafeRaw`
 

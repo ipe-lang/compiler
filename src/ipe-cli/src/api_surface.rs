@@ -21,7 +21,15 @@ use std::path::{Path, PathBuf};
 use ipe_diagnostics::{Diagnostic, TyDoc, render_ty};
 use ipe_types::{Ty, TypedInterface, VarNamer, canon_type_to_doc, ty_to_doc};
 
+use crate::dep_library::DepRefusalKind;
+use crate::driver::SnapshotRoot;
+use crate::package_name::PackageName;
 use crate::project;
+use crate::project_root::{ProjectRoot, RootArg, SourceDir};
+use crate::published_version::PublishedVersion;
+use crate::source_snapshot::{
+    ClosureModules, Limits, SnapshotModule, SourceOrigin, SourceSnapshot,
+};
 
 /// A module path as dot-free segments (`["Lib", "Utils"]`), the key space of a
 /// [`PublicApi`]'s modules.
@@ -107,6 +115,12 @@ pub enum DiffError {
     OpenInterface { module: ModulePath },
     /// The tree carries no `.ipe` modules to compare.
     Empty { path: PathBuf },
+    /// A locked dependency's tree is not in the package cache, and the command
+    /// reading it fetches nothing.
+    DependencyNotFetched {
+        name: PackageName,
+        version: PublishedVersion,
+    },
     /// Reading the source tree was refused for a typed reason other than I/O.
     ///
     /// A discovery limit or a refused source keeps its own cause, so it never
@@ -136,6 +150,11 @@ impl std::fmt::Display for DiffError {
             Self::Empty { path } => {
                 write!(f, "no Ipê modules found under {}", path.display())
             }
+            Self::DependencyNotFetched { name, version } => write!(
+                f,
+                "{}",
+                crate::text::msg::dependency_not_fetched(&name.as_str(), version, &"ipe dev build")
+            ),
             Self::FloorOverflow(overflow) => write!(f, "{overflow}"),
             Self::Source(refusal) => write!(f, "{refusal}"),
         }
@@ -147,7 +166,7 @@ impl std::error::Error for DiffError {}
 impl From<crate::CliError> for DiffError {
     fn from(err: crate::CliError) -> Self {
         match err {
-            crate::CliError::Io { path, source } => Self::Io { path, source },
+            crate::CliError::Io { path, source, .. } => Self::Io { path, source },
             other => Self::Source(Box::new(other)),
         }
     }
@@ -190,9 +209,9 @@ pub struct WalkedTree {
 /// `root` may be a directory (walked for `*.ipe`) or a single `.ipe` file
 /// (taken as a one-module `Main`-shaped package).
 ///
-/// Public so `ipe doc` (which documents the same tree `ipe diff` compares) reads
-/// modules through the identical discovery rule — one `src/`-aware walk, one
-/// single-file fallback — rather than a divergent second copy.
+/// Public so `ipe doc` reads a bare tree or file through the identical discovery
+/// rule `ipe diff` does. `ipe doc` never documents a package through this walk
+/// (see `DocTree`).
 ///
 /// The walk reads the package's own `src/` without reading `package.ipe`, so
 /// no declared dependency joins the tree. The extraction over it type-checks
@@ -226,7 +245,11 @@ pub fn read_tree(root: &Path) -> Result<WalkedTree, DiffError> {
         let src = if walked_dir {
             crate::io_bounded::read_walked_source(m.path())?
         } else {
-            crate::io_bounded::read_user_named(m.path(), crate::io_bounded::SOURCE_CAP)?
+            crate::io_bounded::read_user_named(
+                crate::PathRole::Entry,
+                m.path(),
+                crate::io_bounded::SOURCE_CAP,
+            )?
         };
         let (path, module_path) = m.into_paths();
         sources.insert(module_path, (path, src));
@@ -240,6 +263,132 @@ pub fn read_tree(root: &Path) -> Result<WalkedTree, DiffError> {
         root: walked,
         modules: sources,
     })
+}
+
+/// The modules `ipe doc` documents, with the source they are type-checked from.
+///
+/// A package is read once through [`SourceSnapshot`], the reader every build
+/// compiles from, so the documented surface is the project's own modules plus
+/// each locked dependency module the project may import. A directory with no
+/// `package.ipe`, or a single file, holds no dependency and is read by
+/// [`read_tree`].
+#[derive(Debug)]
+pub(crate) struct DocTree {
+    /// The documented modules, and the root a command writing beside them must stay clear of.
+    pub(crate) documented: WalkedTree,
+    /// The package owning each documented dependency module; a project module has no entry.
+    pub(crate) owners: BTreeMap<ModulePath, String>,
+    /// Every module a package's build compiles; `None` for a bare tree or file.
+    build: Option<BTreeMap<ModulePath, SnapshotModule>>,
+}
+
+impl DocTree {
+    /// Read the tree at `path`: a directory holding `package.ipe` as a package,
+    /// anything else by [`read_tree`].
+    ///
+    /// # Errors
+    /// Every refusal of [`ProjectRoot::resolve`] and [`Self::of_project`] for a
+    /// package; every refusal of [`read_tree`] otherwise.
+    pub(crate) fn read(path: &Path) -> Result<Self, DiffError> {
+        if path.is_dir() && project::manifest_in_dir(path).is_some() {
+            return Self::of_project(&ProjectRoot::resolve(RootArg::at(path))?);
+        }
+        Ok(Self {
+            documented: read_tree(path)?,
+            owners: BTreeMap::new(),
+            build: None,
+        })
+    }
+
+    /// Read the package at `root` as its build would, fetching nothing.
+    ///
+    /// # Errors
+    /// Every refusal of [`SourceSnapshot::read`], with a locked dependency
+    /// absent from the package cache as [`DiffError::DependencyNotFetched`];
+    /// [`DiffError::Empty`] when there is no module to document.
+    pub(crate) fn of_project(root: &ProjectRoot) -> Result<Self, DiffError> {
+        let snapshot = SourceSnapshot::read(root, Limits::DEFAULT).map_err(documented_refusal)?;
+        let build = snapshot.modules().clone();
+
+        let mut modules = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        for (module, held) in &build {
+            match held.origin() {
+                SourceOrigin::Own(SourceDir::Src) => {}
+                SourceOrigin::Dependency => {
+                    let Some(owner) = importable_owner(held, module) else {
+                        continue;
+                    };
+                    owners.insert(module.clone(), owner);
+                }
+                SourceOrigin::Own(SourceDir::Tests)
+                | SourceOrigin::Stdlib
+                | SourceOrigin::FfiInterface => continue,
+            }
+            modules.insert(
+                module.clone(),
+                (held.path().to_path_buf(), held.text().to_owned()),
+            );
+        }
+        if modules.is_empty() {
+            return Err(DiffError::Empty {
+                path: root.path().to_path_buf(),
+            });
+        }
+        Ok(Self {
+            documented: WalkedTree {
+                root: tree_walk_root(root.path()),
+                modules,
+            },
+            owners,
+            build: Some(build),
+        })
+    }
+
+    /// The public API of exactly the documented modules, type-checked under the
+    /// package boundaries the build enforces.
+    ///
+    /// # Errors
+    /// [`DiffError`] on a typecheck failure or an open interface.
+    pub(crate) fn extract(&self) -> Result<PublicApi, DiffError> {
+        let Some(build) = &self.build else {
+            return extract_walked(&self.documented);
+        };
+        let targets: BTreeSet<Vec<String>> = self.documented.modules.keys().cloned().collect();
+        crate::threads::run_compile(move || {
+            let SnapshotRoot {
+                db, source_root, ..
+            } = crate::driver::snapshot_root(build);
+            extract_from_db(&db, source_root, &targets)
+        })?
+    }
+}
+
+/// The package owning dependency module `module`, when the project may import it.
+fn importable_owner(held: &SnapshotModule, module: &[String]) -> Option<String> {
+    let scope = held.dep_scope()?;
+    let owner = scope.package.name().to_owned();
+    ipe_db::import_refusal(
+        &ipe_db::PackageScope::Project,
+        &ipe_db::PackageScope::Dependency(scope),
+        &module.join("."),
+    )
+    .is_none()
+    .then_some(owner)
+}
+
+/// A snapshot refusal as a command that fetches nothing reports it: a locked
+/// tree absent from the package cache names the command that fetches it.
+fn documented_refusal(err: crate::CliError) -> DiffError {
+    if let crate::CliError::DependencyRefused(refusal) = &err
+        && let DepRefusalKind::NotFetched { version, .. } = refusal.kind()
+    {
+        return DiffError::DependencyNotFetched {
+            name: refusal.name().clone(),
+            version: version.clone(),
+        };
+    }
+    DiffError::from(err)
 }
 
 /// Render a generalized scheme's [`Ty`] into its resolved [`TyDoc`].
@@ -377,8 +526,13 @@ impl CtorVars {
 }
 
 /// Render a canon-level [`ipe_canon::ast::Type`] (a constructor's declared
-/// argument) into a stable signature string, α-canonicalising its variables.
-fn type_signature(
+/// argument or an alias body) into a stable signature string, α-canonicalising
+/// its variables.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when a symbol of `ty` has no backing string in
+/// `interner`.
+pub fn type_signature(
     ty: &ipe_canon::ast::Type,
     interner: &ipe_intern::Interner,
 ) -> Result<String, Diagnostic> {
@@ -522,7 +676,31 @@ pub fn extract_sources(sources: &project::ModuleSources) -> Result<PublicApi, Di
         .map(|(p, (path, _))| project::DiscoveredModule::user(path.clone(), p.clone()))
         .collect();
     let user_modules: BTreeSet<Vec<String>> = sources.keys().cloned().collect();
-    extract_on_compile_stack(sources.clone(), discovered, &user_modules)
+    extract_on_compile_stack(
+        sources.clone(),
+        discovered,
+        &user_modules,
+        project::CompiledDeps::none(),
+    )
+}
+
+/// [`extract_sources`] of a package compiled against its index `closure`, whose
+/// modules are read under their package scopes and never projected.
+///
+/// # Errors
+/// As [`extract_sources`].
+pub(crate) fn extract_compiled(
+    sources: &project::ModuleSources,
+    closure: &ClosureModules,
+) -> Result<PublicApi, DiffError> {
+    let mut prepared = sources.clone();
+    let mut discovered: Vec<project::DiscoveredModule> = sources
+        .iter()
+        .map(|(p, (path, _))| project::DiscoveredModule::user(path.clone(), p.clone()))
+        .collect();
+    let user_modules: BTreeSet<Vec<String>> = sources.keys().cloned().collect();
+    let deps = closure.join(&mut prepared, &mut discovered);
+    extract_on_compile_stack(prepared, discovered, &user_modules, deps)
 }
 
 /// Inject `prepared`'s stdlib closure, then project the public API of
@@ -539,10 +717,12 @@ fn extract_on_compile_stack(
     mut prepared: BTreeMap<Vec<String>, (PathBuf, String)>,
     mut discovered: Vec<project::DiscoveredModule>,
     targets: &BTreeSet<Vec<String>>,
+    deps: project::CompiledDeps,
 ) -> Result<PublicApi, DiffError> {
     crate::threads::run_compile(move || {
         let injected = project::inject_compiled_std_closure(&mut prepared, &mut discovered);
-        let db = ipe_db::IpeDatabase::new();
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(deps.scopes().clone());
         let source_root = crate::create_source_root(&db, &prepared, &injected, &BTreeSet::new());
         extract_from_db(&db, source_root, targets)
     })?
@@ -578,7 +758,7 @@ pub fn extract_stdlib_module(segments: &[String], source: &str) -> Result<Public
     // Project only the target module — its injected dependencies are not part of
     // the surface being documented.
     let target: BTreeSet<Vec<String>> = std::iter::once(segments.to_vec()).collect();
-    extract_on_compile_stack(prepared, discovered, &target)
+    extract_on_compile_stack(prepared, discovered, &target, project::CompiledDeps::none())
 }
 
 /// Project the public API of `user_modules` out of an already-populated database.

@@ -103,7 +103,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.classify({"brand-new-dir/thing.txt": "x\n"}), dict.fromkeys(ALL_SCOPES, True))
 
     def test_read_markdown_is_not_prose(self) -> None:
-        for path in ("README.md", "AGENTS.md", "PRINCIPLES.md", "docs/constructs/let.md", "CHANGELOG.md"):
+        for path in (
+            "README.md",
+            "AGENTS.md",
+            "PRINCIPLES.md",
+            "docs/constructs/let.md",
+            "docs/guide/install.md",
+            "docs/topics/shapes.md",
+            "CHANGELOG.md",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(self.classify({path: "changed\n"})["code"])
 
@@ -159,6 +167,15 @@ class ClassifyTest(unittest.TestCase):
                 result = self.classify({path: "x\n"})
                 self.assertTrue(result["sanitize"])
                 self.assertFalse(result["emit"])
+
+    def test_reference_page_runs_only_the_scopes_that_read_it(self) -> None:
+        result = self.classify({"docs/reference/cli.md": "x\n"})
+        for scope in ("code", "sanitize", "playground"):
+            with self.subTest(scope=scope):
+                self.assertTrue(result[scope])
+        for scope in ("emit", "wasm", "editors", "panic_scan", "grammar", "mobile"):
+            with self.subTest(scope=scope):
+                self.assertFalse(result[scope])
 
     def test_empty_diff_runs_every_scope(self) -> None:
         self.assertEqual(self.classify({}), dict.fromkeys(ALL_SCOPES, True))
@@ -614,6 +631,21 @@ RELEVANCE_CASES: tuple[tuple[str, tuple[str, ...], dict[str, tuple[str, ...]] | 
     ("browser runtime", ("src/runtime/rust/src/browser_open.rs",), {"e2e-all": ("browser-e2e",)}, ()),
     ("registry", ("src/ipe-cli/src/registry.rs",), {"registry-admission": ("registry-admission-run",)}, ()),
     ("prose only", ("CONTRIBUTING.md", "docs/adr/0999-x.md"), {}, CODE_CONTEXTS),
+    (
+        "CLI change with its regenerated reference page",
+        ("src/ipe-cli/src/commands.rs", "src/ipe-cli/help/clean.md", "docs/reference/cli.md"),
+        {},
+        ("runtime-feature-combos", "runtime-full-features", "wasm-floor"),
+    ),
+    (
+        "runtime change with a reference page",
+        ("src/runtime/rust/src/lib.rs", "docs/reference/cli.md"),
+        {
+            "runtime-feature-combos": ("runtime-feature-combos-run",),
+            "runtime-full-features": ("runtime-full-features-run",),
+        },
+        (),
+    ),
     ("unknown path", ("brand-new-dir/thing.txt",), ALL, ()),
     ("empty diff", (), ALL, ()),
 )

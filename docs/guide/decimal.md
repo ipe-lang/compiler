@@ -1,6 +1,6 @@
 # Decimal
 
-`Ipe.Decimal` is arbitrary-precision decimal arithmetic — the number type for
+`Ipe.Decimal` is exact decimal arithmetic — the number type for
 money, tax, and any quantity where a lost or invented fraction is a bug. Unlike a
 binary `Float`, a `Decimal` represents `0.1` *exactly*, so decimal sums and
 percentages come out right.
@@ -24,6 +24,10 @@ Three knots.
   drops the tail with no rounding. Which one is correct depends on the domain — tax
   rules, accounting standards — so the choice is a named function, never a silent
   default.
+
+No operation clamps an out-of-range result or swaps in a default. `add`, `sub`,
+`mul` and `toMinor` stop the program with a typed error, as `Int` overflow does,
+when the exact answer has no representation.
 
 ## A worked example: exactness, safe division, and rounding
 

@@ -154,6 +154,7 @@ fn empty_program() -> Program {
         modules: vec![],
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
     }
 }
 
@@ -269,6 +270,37 @@ fn nested_lambda_arm_is_not_wired() -> DResult<()> {
     Ok(())
 }
 
+/// A `case` in a `Task` continuation is inside a `move` closure: it is not an
+/// overlay arm, and the arming is restored after the continuation.
+#[test]
+fn task_seq_continuation_arm_is_not_wired() -> DResult<()> {
+    let mut interner = Interner::new();
+    let [m, t, f, msg] = [
+        interner.intern("m")?,
+        interner.intern("t")?,
+        interner.intern("f")?,
+        interner.intern("msg")?,
+    ];
+    let backend = RustBackend::new(&interner).with_hot_appearance(true);
+    let program = empty_program();
+    let ctx = backend.emit_ctx_for_tests(&program)?;
+    let seq = Expr::TaskSeq {
+        effect: Box::new(Expr::Var(t)),
+        rest: Box::new(perform_case(msg, m, t, f)?),
+    };
+    let (string, doc) = emit_armed(&ctx, m, &seq)?;
+    assert!(
+        !string.contains("fire_cmd_wiring") && !doc.contains("fire_cmd_wiring"),
+        "a `case` in a task continuation is not an overlay arm, got:\n{string}\n{doc}"
+    );
+    assert_eq!(
+        ctx.transition_model_param(),
+        None,
+        "the arming is restored after the continuation"
+    );
+    Ok(())
+}
+
 /// With `hot_appearance` off nothing is armed, so the lambda emits the same text
 /// whether or not the caller tried to arm the rewrite.
 #[test]
@@ -352,12 +384,7 @@ fn no_kernel_is_curried_as_a_bare_succeed_payload() -> DResult<()> {
         .iter()
         .copied()
         .flat_map(|k| {
-            [
-                KernelFn::JsonDecSucceed,
-                KernelFn::DbDecSucceed,
-                KernelFn::ConfigSucceed,
-            ]
-            .map(|succeed| (succeed, k))
+            [KernelFn::JsonDecSucceed, KernelFn::DbDecSucceed].map(|succeed| (succeed, k))
         })
         .filter(|&(succeed, k)| {
             let call = Expr::Call {

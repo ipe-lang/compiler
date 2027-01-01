@@ -50,10 +50,13 @@ pub struct Program {
     /// (not per module, not a kernel visit), union-folded across every linked
     /// module by `ipe_canon::link` and threaded here by the lowerer. Read by
     /// `program_capabilities_scan`, which inserts one `Capability::JsPort(w)` per
-    /// member so a browser import discloses its specific `js-port:<axis>` axis on
-    /// top of the raw kernel floor. Importing the module is the signal, regardless
-    /// of dead code.
+    /// member so a browser import discloses its specific `js-port:<axis>` axis.
+    /// Importing the module is the signal, regardless of dead code.
     pub imported_web_capabilities: BTreeSet<ipe_kernels::WebCapability>,
+    /// Every auto-trait bound the emitted crate places on a value holding an
+    /// effect carrier, recorded by the lowerer and judged for the configured
+    /// target at admission ([`crate::auto_traits::first_unmet`]).
+    pub effect_demands: Vec<crate::auto_traits::EffectDemand>,
 }
 
 /// A single module: its declared types and functions, plus an optional entry
@@ -358,9 +361,8 @@ pub struct Module {
     /// `true` when the lowerer detected an `Ipe.Auth.subject` call (any kernel
     /// that touches the opaque `Principal` runtime type).
     ///
-    /// The backend reads this flag to append `pub mod principal;` to the emitted
-    /// `ipe_runtime/mod.rs` so the `Principal` type + `principal_subject`
-    /// accessor resolve.
+    /// The backend reads this flag to declare the `revocation` runtime module;
+    /// `principal` itself is in the base module set.
     pub uses_principal: bool,
     /// `true` when the lowerer detected at least one outbound
     /// `Ipe.WebSocket` client kernel call (`WebSocket.connect` /
@@ -553,19 +555,19 @@ pub struct Variant {
 #[derive(
     Clone, Copy, PartialEq, Eq, Debug, Default, Hash, serde::Serialize, serde::Deserialize,
 )]
-pub struct BoundSet(u16);
+pub struct BoundSet(u32);
 
 impl BoundSet {
-    const ADD: u16 = 1 << 0;
-    const SUB: u16 = 1 << 1;
-    const MUL: u16 = 1 << 2;
-    const ORD: u16 = 1 << 3;
-    const COPY: u16 = 1 << 4;
-    const CLONE: u16 = 1 << 5;
-    const EQ: u16 = 1 << 6;
-    const ORD_TOTAL: u16 = 1 << 7;
-    const HASH: u16 = 1 << 8;
-    const SHOW: u16 = 1 << 9;
+    const ADD: u32 = 1 << 0;
+    const SUB: u32 = 1 << 1;
+    const MUL: u32 = 1 << 2;
+    const ORD: u32 = 1 << 3;
+    const COPY: u32 = 1 << 4;
+    const CLONE: u32 = 1 << 5;
+    const EQ: u32 = 1 << 6;
+    const ORD_TOTAL: u32 = 1 << 7;
+    const HASH: u32 = 1 << 8;
+    const SHOW: u32 = 1 << 9;
     /// The SQL-bind-parameter bound: realises the type checker's
     /// `TyBounds::sql_param` obligation as Rust `Into<ipe_runtime::db::SqlParam>`
     /// — a generic wrapper around `Db.exec` / `Db.query` / `Db.queryDecode`
@@ -574,7 +576,7 @@ impl BoundSet {
     /// body's `SqlParam::from`-style projection type-checks for the CALLER's
     /// concrete element type, not just the one instantiation the function
     /// happened to be lowered against.
-    const SQL_PARAM: u16 = 1 << 10;
+    const SQL_PARAM: u32 = 1 << 10;
     /// The `IpeRow` bound: a wildcard `any` generic that flows into a
     /// `Db.get*` field accessor (`Db.getString`/`getInt`/`getBool`/`getField`)
     /// gains `ipe_runtime::db::IpeRow` so the generic body type-checks and
@@ -585,14 +587,14 @@ impl BoundSet {
     /// &payload)` call cannot prove `payload: IpeRow` (E0277). Added ONLY to the
     /// wildcard `any` variable and ONLY when the body actually calls a `db_get_*`
     /// — no blast radius on genuine named type variables (`a`, `msg`).
-    const IPE_ROW: u16 = 1 << 11;
+    const IPE_ROW: u32 = 1 << 11;
     /// The interpolation bound: realises the type checker's
     /// `TyBounds::interpolable` obligation (`{{…}}` / `Log.*With` attributes) as
     /// the runtime's sealed `IpeInterpolate`, implemented for exactly the closed
     /// scalar set `String` / `Int` / `Float` / `Bool` / `Char`. A generic that
     /// interpolates its parameter carries this bound so every caller's concrete
     /// type is re-checked by `rustc` against the same closed set.
-    const INTERPOLABLE: u16 = 1 << 12;
+    const INTERPOLABLE: u32 = 1 << 12;
     /// The `'static` lifetime bound: a generic type-param that flows,
     /// INSIDE the function body, into a value boxed as a boxed `dyn Fn` trait
     /// object (`Box<dyn Fn(..) -> .. + Send + 'static>`, or the `Arc` +Sync
@@ -617,7 +619,7 @@ impl BoundSet {
     /// (no lifetime concern). NOT a new SEAL violation: it only
     /// relocates the pre-existing E0310 from the callee body to a bound that
     /// makes acceptance-by-`ipe` prove the box coercion type-checks.
-    const STATIC: u16 = 1 << 13;
+    const STATIC: u32 = 1 << 13;
     /// The `Send` auto-trait bound: a generic type-param whose VALUE is moved
     /// into a runtime consumer that requires `Send` — a `Sub` message value
     /// stored in a `IpeSub::Source` closure that is itself `Box<dyn FnOnce(..) +
@@ -628,7 +630,7 @@ impl BoundSet {
     /// `STATIC` (a moved value that must be `Send` for a spawned/boxed consumer
     /// is also `'static`). Satisfied by every concrete Ipê type (emitted values
     /// own their data and never borrow), so no caller-side failure.
-    const SEND: u16 = 1 << 14;
+    const SEND: u32 = 1 << 14;
     /// The `Sync` auto-trait bound: a generic type-param whose VALUE is captured
     /// behind a `Send + Sync` shared carrier that itself requires the element
     /// `Sync` — the optional-decoder runtime slots (`decode_pipeline_optional`,
@@ -642,7 +644,12 @@ impl BoundSet {
     /// slot (`decode_list`) gains `Send` but NOT `Sync`. Satisfied by every
     /// concrete Ipê type (emitted values own their data and are trivially `Sync`),
     /// so no caller-side failure.
-    const SYNC: u16 = 1 << 15;
+    const SYNC: u32 = 1 << 15;
+    /// The submitted-form payload bound, the runtime's `basics::FormTarget`
+    /// (`DeserializeOwned` in a web build): a generic form handler's parameter
+    /// decodes from the posted form, so every instantiation must be a
+    /// decodable form shape.
+    const FORM_TARGET: u32 = 1 << 16;
 
     /// The empty bound set: an unconstrained, structurally-parametric variable.
     pub const UNBOUNDED: Self = Self(0);
@@ -685,8 +692,13 @@ impl BoundSet {
     /// bind-parameter bound does not.
     #[must_use]
     pub const fn met_by_json(self) -> bool {
-        let json_traits =
-            Self::CLONE | Self::EQ | Self::HASH | Self::STATIC | Self::SEND | Self::SYNC;
+        let json_traits = Self::CLONE
+            | Self::EQ
+            | Self::HASH
+            | Self::STATIC
+            | Self::SEND
+            | Self::SYNC
+            | Self::FORM_TARGET;
         self.0 & !json_traits == 0
     }
 
@@ -705,7 +717,8 @@ impl BoundSet {
             | Self::SHOW
             | Self::STATIC
             | Self::SEND
-            | Self::SYNC;
+            | Self::SYNC
+            | Self::FORM_TARGET;
         self.0 & !unit_traits == 0
     }
 
@@ -885,6 +898,41 @@ impl BoundSet {
     #[must_use]
     pub const fn has_static(self) -> bool {
         self.0 & Self::STATIC != 0
+    }
+
+    /// This set with the submitted-form payload bound (and `'static`, since the
+    /// decoder outlives the call in the handler) — see [`Self::FORM_TARGET`].
+    #[must_use]
+    pub const fn with_form_target(self) -> Self {
+        Self(self.0 | Self::FORM_TARGET | Self::STATIC)
+    }
+
+    /// Whether the submitted-form payload bound is set — see
+    /// [`Self::FORM_TARGET`].
+    #[must_use]
+    pub const fn has_form_target(self) -> bool {
+        self.0 & Self::FORM_TARGET != 0
+    }
+
+    /// The auto-trait and lifetime bounds of this set (`Sync`, `Send`,
+    /// `'static`): what a variable inherits from any callee it may reach.
+    #[must_use]
+    pub const fn auto_traits(self) -> Self {
+        Self(self.0 & (Self::STATIC | Self::SEND | Self::SYNC))
+    }
+
+    /// The bounds of this set a caller inherits where its variable instantiates
+    /// the callee's: the auto traits, and the obligations no kernel scheme
+    /// carries through inference.
+    #[must_use]
+    pub const fn propagated(self) -> Self {
+        Self(self.0 & (Self::STATIC | Self::SEND | Self::SYNC | Self::FORM_TARGET))
+    }
+
+    /// Every bound of this set and of `other`.
+    #[must_use]
+    pub const fn with_all_of(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
@@ -1138,6 +1186,10 @@ pub fn collect_generics(ty: &IrType, out: &mut Vec<Symbol>) {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is monomorphic — no generics to collect.
         | IrType::Locale
@@ -1399,7 +1451,20 @@ pub enum IrType {
     /// `Decoder<T>` using the emitted project's preamble type alias:
     /// `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
     /// Built only through [`Self::decoder`], which puts a function payload
-    /// on its [`Self::FnOnceChain`] carrier.
+    /// on its [`Self::FnOnceChain`] carrier: outside this crate the variant
+    /// cannot be constructed directly.
+    ///
+    /// ```compile_fail,E0603
+    /// use ipe_ir::IrType;
+    /// let _ = IrType::Decoder(Box::new(IrType::Int));
+    /// ```
+    ///
+    /// ```
+    /// use ipe_ir::IrType;
+    /// let decoder = IrType::decoder(IrType::Int);
+    /// assert!(matches!(decoder, IrType::Decoder { .. }));
+    /// ```
+    #[non_exhaustive]
     Decoder(Box<Self>),
     /// The `Db` connection pool type — an opaque handle to an open database
     /// connection pool (`Ipe.Db`).
@@ -1576,7 +1641,7 @@ pub enum IrType {
     /// with name `"HttpMethod"` and empty module path folds to this variant.
     HttpMethod,
 
-    /// `Ipe.Decimal` — arbitrary-precision decimal arithmetic.
+    /// `Ipe.Decimal` — exact decimal arithmetic.
     ///
     /// Renders as `ipe_runtime::decimal::Decimal` (newtype around
     /// `rust_decimal::Decimal`).  Carries Copy + serde semantics; used as
@@ -1849,7 +1914,7 @@ pub enum IrType {
 
     /// Opaque role-typed HMAC output (`ipe_runtime::crypto::Mac`).
     ///
-    /// Produced by `hmacSha256WithKey` / `hmacSha512WithKey`, or parsed once by
+    /// Produced by `hmacSha256WithKey` / `hmacSha512WithKey` / `hmacSha1`, or parsed once by
     /// `Mac.fromHex` (a 32- or 64-byte tag in hex). Extracted via `Mac.toHex` —
     /// the single greppable extraction boundary. The runtime holds the raw tag
     /// bytes tagged with their algorithm width; `PartialEq` is constant-time;
@@ -1863,6 +1928,26 @@ pub enum IrType {
     /// The runtime holds the fixed-width output tagged with its algorithm;
     /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
     CryptoDigest,
+    /// `Ipe.Crypto.Aad` — AEAD associated data.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::Aad`.
+    /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
+    CryptoAad,
+    /// `Ipe.Crypto.Ciphertext` — a sealed AEAD value.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::Ciphertext`.
+    /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
+    CryptoCiphertext,
+    /// `Ipe.Crypto.PublicKey` — a parsed public verification key.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::PublicKey`.
+    /// `Clone` + `PartialEq` + redacted `Debug`. Non-serde.
+    CryptoPublicKey,
+    /// `Ipe.Crypto.Signature` — unverified signature bytes.
+    ///
+    /// Backed by `ipe_runtime::crypto_core::Signature`.
+    /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
+    CryptoSignature,
 
     // ── Ipe.Email.EmailAddress ─────────────────────────────────────────────
     /// Opaque validated email address (`ipe_runtime::email::EmailAddress`).
@@ -2226,6 +2311,10 @@ pub fn ir_type_is_derivable(
         // constant-time (same posture as `CryptoKey`/`Secret`).
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         // `EmailAddress` derives Clone+PartialEq+Debug — fully derivable.
         | IrType::EmailAddress
         // `Locale` derives Clone+PartialEq+Debug — fully derivable.
@@ -2341,231 +2430,40 @@ pub fn ir_type_is_derivable(
 /// Total predicate: does the Rust type that [`IrType`] renders to derive
 /// `serde::Serialize` **and** `serde::de::DeserializeOwned`?
 ///
-/// This is the authoritative admissibility gate for a `Ipe.Web` / `Ipe.Web`
-/// **Model**: the live runtime persists the Model to the session store, so
-/// `web_app` bounds it "Serialize + `DeserializeOwned` + Clone + `PartialEq`".
-/// Without this gate a well-typed program that stores a non-serialisable value
-/// in its Model `ipe`-succeeds and then `cargo`-fails on the missing `serde`
-/// bound (the seal hole this gate closes).
+/// This is the authoritative admissibility gate for a web **Model**: the live
+/// runtime persists the Model to the session store, so `web_app` bounds it
+/// "Serialize + `DeserializeOwned` + Clone + `PartialEq`". Without this gate a
+/// well-typed program that stores a non-serialisable value in its Model
+/// `ipe`-succeeds and then `cargo`-fails on the missing `serde` bound.
 ///
-/// The serde-OK leaf set is a **strict subset** of the derivable leaf set
-/// ([`ir_type_is_derivable`]): every serde-OK leaf is also derivable, so
-/// `ir_type_is_serde(t) ⇒ ir_type_is_derivable(t)` structurally (the two arms
-/// that differ both demote to `false` here). Consequently a serde-admissible
-/// Model automatically satisfies the `Clone + PartialEq` half of the bound too —
-/// the Web gate needs only this one predicate.
+/// The answer follows [`IrType::show_shape`]:
 ///
-/// serde-OK leaves (render to a `serde`-deriving Rust type):
-/// * primitives `Int` / `Float` / `Bool` / `Str` / `Char` / `Unit`,
-/// * `Bytes` (`Vec<u8>`), `Json` (`serde_json::Value` — itself `serde`),
-/// * `Generic(_)` — the derive macro adds a per-parameter `T: Serialize` /
-///   `T: DeserializeOwned` bound, so the frame stays admissible (a concrete
-///   Model never carries a free generic anyway).
+/// * a leaf is serde exactly when [`crate::SERDE_LEAVES`] lists it; the build
+///   asserts that list against the runtime's, and the runtime pins each name to
+///   a type implementing both traits,
+/// * a carrier is serde when every child is (a tuple wider than
+///   [`crate::MAX_SHOWN_TUPLE_ARITY`] is not),
+/// * a type parameter is serde: the derive adds a per-parameter bound,
+/// * a named enum is serde when `enum_serde` says so and every argument is. The
+///   caller resolves the enum-to-enum fixpoint before consulting it.
 ///
-/// NON-serde leaves — the full non-derivable set (functions, the opaque
-/// effect/handle wrappers, the two `Clone`-only `Ipe.Html` carriers) PLUS the
-/// derivable-but-not-`serde` UI value types:
-/// * every [`IrType::Ui`] carrier (`Html` / `Element` / ui-`Attribute` and the
-///   two `html` carriers) — verified: `src/runtime/rust/src/{html,ui}` derive
-///   only `Clone, Debug, PartialEq`, never `Serialize` / `Deserialize`,
-/// * every [`IrType::UiPlain`] value type (`Length` / `Color` / `HAlign` / … →
-///   `ipe_runtime::ui::element::*`) — verified: no `serde` derive in
-///   `src/runtime/rust/src/ui`.
+/// Every serde-OK leaf is also derivable ([`ir_type_is_derivable`]), so a
+/// serde-admissible Model satisfies the `Clone + PartialEq` half of the bound.
 ///
-/// A non-serde leaf poisons every transparent carrier that reaches it and every
-/// user enum whose payload reaches it. `enum_serde` answers the same question
-/// for a referenced user [`IrType::Enum`]; the caller resolves the enum-to-enum
-/// fixpoint before consulting it (see the backend `EmitCtx`, which computes an
-/// `enum_serde` fixpoint parallel to `enum_derivable`).
-///
-/// The match is deliberately exhaustive with no wildcard arm: a new [`IrType`]
-/// variant must make an explicit serde decision here (walker-arm rule).
+/// Values that must never round-trip through a session store (`Secret`,
+/// `Principal`, `CryptoKey`, a `Dsn`) stay off the list, which makes such a
+/// Model field a compile-time IPE-L0120 rather than a leak or a forged identity.
 #[must_use]
 pub fn ir_type_is_serde(ty: &IrType, enum_serde: &impl Fn(&ModPath, Symbol) -> bool) -> bool {
-    match ty {
-        IrType::Int
-        | IrType::Float
-        | IrType::Bool
-        | IrType::Str
-        | IrType::Char
-        | IrType::Unit
-        | IrType::Bytes
-        | IrType::Json
-        | IrType::Generic(_)
-        // A row generic resolves to a concrete struct at each call site; serde
-        // over the whole record, if the body needs it, is carried by the
-        // witness bound set exactly as for a plain generic.
-        | IrType::RowGeneric(_)
-        // `Order` (LT/EQ/GT) is a plain no-payload enum; IpeOrder derives serde.
-        // `Decimal` is a Copy newtype; rust_decimal supports serde via feature.
-        // `IpeErrorKind`/`IpeError`/`IpeErrorDetails` derive serde — `Error`
-        // must serialize to round-trip through a Web session store (e.g. a
-        // Model's `historyError : Maybe Error` field). The nominal payload
-        // types `IpeErrorInfo`/`IpePanicInfo`/`IpeTypeInfo` derive serde for
-        // the same reason (they ride inside `Error`; SEAL fix).
-        // `HttpMethod` derives serde in the ungated `http_method` leaf
-        // (unit-variant enum, maps to/from string).
-        | IrType::Order
-        | IrType::HttpMethod
-        | IrType::Decimal
-        | IrType::ErrorKind
-        | IrType::Error
-        | IrType::ErrorDetails
-        | IrType::ErrorInfo
-        | IrType::PanicInfo
-        | IrType::TypeInfo
-        // `SessionHandle` renders to a bare `i64` (the session-registry key), which
-        // is natively serde. Round-tripping it through a Web/SPA Model store is
-        // harmless: every session op validates the id fail-closed (an unknown or
-        // stale id yields an inert frame stream / a typed `Err`), so a rehydrated id
-        // that names no live session is safe by construction. Opacity — no Ipê
-        // constructor — still makes a MEANINGFUL handle unforgeable in source.
-        | IrType::SessionHandle => true,
-        // All non-serde leaves collapse to `false`:
-        //   * `UiPlain` value types (`Length`/`Color`/… → `ui::element::*`) and
-        //     every `Ui` carrier (`Html`/`Element`/`Attribute`) derive only
-        //     Clone/Debug/PartialEq, never serde — the two arms where serde is
-        //     STRICTER than `ir_type_is_derivable` (there they are `true`);
-        //   * the opaque effect/handle wrappers + first-class functions (also
-        //     non-derivable) — a `Box<dyn Fn>` / future / handle is not serde.
-        IrType::UiPlain(_)
-        | IrType::Ui { .. }
-        | IrType::Task(_)
-        | IrType::Cmd(_)
-        | IrType::Sub(_)
-        | IrType::Decoder(_)
-        | IrType::Db
-        // External connection handle + its phantom access-mode markers — opaque
-        // runtime types, same posture as `Db` (not derivable, not serde).
-        | IrType::Connection
-        | IrType::ConnReadOnly
-        | IrType::ConnReadWrite
-        // Runtime-config carrier + shape markers — non-serde (may carry a
-        // `Secret`), so a `Setting` in a Web Model field is a compile-time
-        // rejection (`IPE-L0120`), never a session-store leak.
-        | IrType::Setting
-        | IrType::ShapeWeb
-        | IrType::ShapeWebView
-        | IrType::ShapeTerminal
-        | IrType::Fun(_, _)
-        // Same family as `Fun` — the `Arc<dyn Fn>` promoted carrier is never serde.
-        | IrType::SharedFun(_, _)
-        // Same family as `Fun` — a boxed `FnOnce` chain is never serde.
-        | IrType::FnOnceChain(_, _)
-        | IrType::ServerRequest
-        | IrType::ServerResponse
-        | IrType::ServerRoute
-        | IrType::ServerCookie
-        // `StreamWriter` is an opaque handle; not serde.
-        | IrType::StreamWriter
-        // `HttpRequest` is an opaque handle; not serde.
-        | IrType::HttpRequest
-        // `Regex` is an opaque compiled-pattern handle; `regex::Regex` is not
-        // serde, so a `Regex` never round-trips through a session store.
-        | IrType::Regex
-        // `SqlFragment` is a query-building value, never persisted to a Web
-        // session store — derivable (see `ir_type_is_derivable`) but not serde.
-        | IrType::SqlFragment
-        // `Secret` must NEVER round-trip through serde (session store, JSON
-        // encode, anything) — derivable (see `ir_type_is_derivable`) but not
-        // serde. This is the load-bearing gate that makes a `Ipe.Web` Model
-        // field of type `Secret` a compile-time IPE-L0120, not a session-store
-        // leak.
-        | IrType::Secret
-        // `Path` is a filesystem-boundary value, not a serialisable Model
-        // field — derivable (see `ir_type_is_derivable`) but NOT serde. The
-        // runtime `ipe_runtime::path::Path` deliberately has no serde impl, so
-        // a `Ipe.Web` Model field of type `Path` is a compile-time IPE-L0120
-        // rather than a mismatch at emit — a filesystem path has no place in a
-        // client-hydrated session Model.
-        | IrType::Path
-        // `Url` is a request-boundary value, not a serialisable Model field —
-        // derivable but NOT serde (the runtime `ipe_runtime::url::Url` has no
-        // serde impl), so a `Ipe.Web` Model field of type `Url` is a
-        // compile-time IPE-L0120 rather than a mismatch at emit, same posture
-        // as `Path`.
-        | IrType::Url
-        // `Relative` is a same-origin href projection, never a serialisable
-        // Model field — derivable but NOT serde, same posture as `Url`.
-        | IrType::UrlRelative
-        // `Dsn` is a connection-descriptor value carrying a `Secret`, never a
-        // serialisable Model field — derivable but NOT serde (the runtime
-        // `ipe_runtime::dsn::Dsn` has no serde impl), so a Model field of type
-        // `Dsn` is a compile-time IPE-L0120, same posture as `Url` / `Secret`.
-        | IrType::Dsn
-        | IrType::DbLocation
-        // Cache config / stats + Csv document + process-run config are
-        // kernel-boundary data records — derivable (see `ir_type_is_derivable`)
-        // but never persisted to a session store, so not serde.
-        | IrType::ProcessRunWithCfg
-        | IrType::ProcessRunInPtyCfg
-        | IrType::CacheCfg
-        | IrType::WebSocketClientCfg
-        | IrType::CacheStats
-        | IrType::CsvDoc
-        // Ipe.Email runtime structs + EmailProvider enum are kernel-boundary
-        // values (`email_send`), never persisted to a session store — the
-        // runtime types carry no serde derive.
-        | IrType::EmailMessage
-        | IrType::EmailAttachment
-        | IrType::EmailSesConfig
-        | IrType::EmailSmtpConfig
-        | IrType::EmailProvider
-        // `WsHandle` / `WsServerCfg` are opaque handles; not serde.
-        | IrType::WebSocketServer
-        | IrType::WebSocketServerCfg
-        | IrType::WebReq
-        // `BackoffStrategy` is not a session datum — kernel-boundary value, no serde derive.
-        | IrType::BackoffStrategy
-        // Typed-key newtypes must NEVER round-trip through serde — a `Key`
-        // in a Web Model session store would be a secret-material leak; a
-        // `Mac` in a session store is unnecessary exposure; an `EmailAddress`
-        // in a session store is fine in principle but the runtime type carries
-        // no serde derive (additive expansion is straightforward when needed).
-        | IrType::CryptoKey
-        | IrType::CryptoMac
-        | IrType::CryptoDigest
-        | IrType::EmailAddress
-        // `Locale` is a transient runtime value, not a session datum; the
-        // runtime type carries no serde derive.
-        | IrType::Locale
-        // `Principal` must NEVER round-trip through serde — a client-hydrated
-        // Web Model field of type `Principal` would let a client forge an
-        // authenticated identity by supplying the session datum. Non-serde makes
-        // that a compile-time IPE-L0120 rather than a mint bypass, the same
-        // posture as `Secret`.
-        | IrType::Principal
-        // `AuthConfig` carries a `Secret`; `TokenSource` is a transient
-        // routing descriptor. Neither is a session datum — never serde.
-        | IrType::AuthConfig
-        | IrType::TokenSource
-        // `Route<Page>` holds an `Arc<dyn Fn>` builder — never derivable/serde
-        // regardless of its page argument.
-        | IrType::WebRoute(_)
-        // The widget handle is never a session datum and never crosses the
-        // seam; the runtime type carries no serde derive.
-        | IrType::CustomElement { .. }
-        // Opaque shape app leaves — live runtime handles wrapping event loops;
-        // they cannot be serialised. A shape app handle in a Web Model field is
-        // a compile-time IPE-L0120 rejection.
-        | IrType::WebApp
-        | IrType::TuiApp
-        | IrType::CliApp
-        | IrType::WorkerApp => false,
-        // Transparent carriers: serde-OK iff every carried element is.
-        IrType::Maybe(e) | IrType::List(e) | IrType::Set(e) => ir_type_is_serde(e, enum_serde),
-        IrType::Result(a, b) | IrType::Dict(a, b) => {
-            ir_type_is_serde(a, enum_serde) && ir_type_is_serde(b, enum_serde)
+    let serde = |child: &IrType| ir_type_is_serde(child, enum_serde);
+    match ty.show_shape() {
+        crate::ShowShape::Leaf(leaf) => crate::SERDE_LEAVES.contains(&leaf),
+        crate::ShowShape::Carrier(children) => children.into_iter().all(serde),
+        crate::ShowShape::Param => true,
+        crate::ShowShape::Named { home, name, args } => {
+            enum_serde(home, name) && args.iter().all(serde)
         }
-        // Kept within the derivable width, so serde-OK still implies derivable.
-        IrType::Tuple(es) => {
-            es.len() <= crate::MAX_SHOWN_TUPLE_ARITY
-                && es.iter().all(|e| ir_type_is_serde(e, enum_serde))
-        }
-        IrType::Record(fields) => fields.values().all(|f| ir_type_is_serde(f, enum_serde)),
-        IrType::Enum { home, name, args } => {
-            enum_serde(home, *name) && args.iter().all(|a| ir_type_is_serde(a, enum_serde))
-        }
+        crate::ShowShape::TooWide => false,
     }
 }
 
@@ -2576,7 +2474,7 @@ pub fn ir_type_is_serde(ty: &IrType, enum_serde: &impl Fn(&ModPath, Symbol) -> b
 /// deliberately provider-agnostic: it names only the runtime cargo features a
 /// *type mention* can force (the leaf renders to an `ipe_runtime::<module>` path
 /// the runtime crate `#[cfg(feature = …)]`-gates), NOT the kernel-call or
-/// build-mode features (`async`, `debugger`) that no type carries. The backend
+/// build-mode features (`debugger`) that no type carries. The backend
 /// maps each variant to its concrete `RuntimeFeature` at the SSOT boundary
 /// ([`RuntimeFeatureId::feature_name`] is that exact cargo name), so the IR crate
 /// stays free of a backend dependency while the mapping remains a total function
@@ -2606,8 +2504,8 @@ pub enum RuntimeFeatureId {
     Email,
     /// `crypto-core` — the `ipe_runtime::crypto_core::{Key, Mac}` typed newtypes.
     CryptoCore,
-    /// `db` — the `ipe_runtime::db`/`dsn`/`external_conn` types (`SqlFragment`,
-    /// `Dsn`, the external `Connection` handle).
+    /// `db` — the `ipe_runtime::db`/`dsn`/`external_conn` types (the `Db` pool,
+    /// `SqlFragment`, `Dsn`, the external `Connection` handle).
     Db,
     /// `server` — the `ipe_runtime::server`/`server_stream` opaque handles
     /// (`ServerRequest` / `ServerResponse` / `ServerRoute` / `ServerCookie` /
@@ -2617,8 +2515,13 @@ pub enum RuntimeFeatureId {
     /// `http_client` — the `ipe_runtime::http_client::HttpRequest` outbound-client
     /// type.
     HttpClient,
-    /// `web` — the `ipe_runtime::web::{WebReq, route::Route}` app types.
+    /// `web` — the `ipe_runtime::web::route::Route` table type.
     Web,
+    /// `async` — the tokio spine the `ipe_runtime::tea` module compiles under:
+    /// the `Cmd` / `Sub` effect carriers and the shape app handles.
+    Tea,
+    /// `tui` — the `ipe_runtime::tui` terminal views and attributes.
+    Tui,
 }
 
 impl RuntimeFeatureId {
@@ -2644,6 +2547,8 @@ impl RuntimeFeatureId {
             Self::Server => "server",
             Self::HttpClient => "http_client",
             Self::Web => "web",
+            Self::Tea => "async",
+            Self::Tui => "tui",
         }
     }
 }
@@ -2707,21 +2612,27 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::EmailSmtpConfig
         | IrType::EmailProvider
         | IrType::EmailAddress => Some(RuntimeFeatureId::Email),
-        // ── `crypto-core` — the typed Key / Mac / Digest newtypes ─────────────────────
-        IrType::CryptoKey | IrType::CryptoMac | IrType::CryptoDigest => {
-            Some(RuntimeFeatureId::CryptoCore)
-        }
+        // ── `crypto-core` — the typed Key / Mac / Digest / AEAD newtypes ──────────
+        IrType::CryptoKey
+        | IrType::CryptoMac
+        | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature => Some(RuntimeFeatureId::CryptoCore),
         // ── `db` — the Db query fragment + connection descriptors ────────────
         // `SqlFragment` renders `ipe_runtime::db::SqlFragment`; `Dsn` /
         // `Connection` render the `dsn` / `external_conn` modules; all three are
         // `#[cfg(feature = "db")]`. The phantom access-mode markers never render
         // standalone but share `Connection`'s gate (fail-closed).
+        // The app pool `Db` renders `ipe_runtime::db::Db`, in the same module.
         IrType::SqlFragment
         | IrType::Dsn
         | IrType::DbLocation
         | IrType::Connection
         | IrType::ConnReadOnly
-        | IrType::ConnReadWrite => Some(RuntimeFeatureId::Db),
+        | IrType::ConnReadWrite
+        | IrType::Db => Some(RuntimeFeatureId::Db),
         // ── `server` — the opaque server-side handles ────────────────────────
         IrType::ServerRequest
         | IrType::ServerResponse
@@ -2735,8 +2646,23 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // ── `http_client` — the outbound-client request type ─────────────────
         // It renders behind `pub use http_client::*` (gated `http_client`).
         IrType::HttpRequest => Some(RuntimeFeatureId::HttpClient),
-        // ── `web` — the Live web app request + route types ───────────────────
-        IrType::WebReq | IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
+        // ── `web` — the Live web app route table ─────────────────────────────
+        // `WebReq` is not here: it renders to the ungated `dom::req` module.
+        IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
+        // ── `async` — the `tea` module (gated on tokio) ──────────────────────
+        // The effect carriers render the module's `IpeCmd` / `IpeSub`; their
+        // message type is visited by the transitive walk.
+        IrType::Cmd(_)
+        | IrType::Sub(_)
+        | IrType::WebApp
+        | IrType::TuiApp
+        | IrType::CliApp
+        | IrType::WorkerApp => Some(RuntimeFeatureId::Tea),
+        // ── `tui` — the terminal views and attributes ────────────────────────
+        IrType::Ui {
+            ctor: UiCtor::Cells | UiCtor::TuiAttribute | UiCtor::CliLines | UiCtor::CliAttribute,
+            ..
+        } => Some(RuntimeFeatureId::Tui),
         // ── ungated leaves: primitives, always-compiled runtime types, and the
         // transparent CARRIERS (their own node renders to an ungated container;
         // element leaves are visited by the transitive walk, not here). ────────
@@ -2747,9 +2673,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::Char
         | IrType::Unit
         | IrType::Bytes
-        // `Db` (the app connection pool) is re-exported ungated; the `db`-gated
-        // reach is the `SqlFragment` / `Dsn` / `Connection` set above.
-        | IrType::Db
         | IrType::BackoffStrategy
         // `SessionHandle` renders to a plain `i64` (the session-registry key) — no
         // gated runtime type, so it is ungated like the primitives.
@@ -2764,7 +2687,11 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::PanicInfo
         | IrType::TypeInfo
         | IrType::Path
+        // `Principal` renders to the always-compiled, dependency-free
+        // `principal` module.
         | IrType::Principal
+        // `WebReq` renders to the always-compiled `dom::req` module.
+        | IrType::WebReq
         // The runtime-config carrier + its phantom shape markers render to the
         // always-compiled `app_config` module.
         | IrType::Setting
@@ -2777,14 +2704,20 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // always-compiled `system` module.
         | IrType::ProcessRunWithCfg
         | IrType::ProcessRunInPtyCfg
-        // The shape app leaves render to the always-compiled `tea` module.
-        | IrType::WebApp
-        | IrType::TuiApp
-        | IrType::CliApp
-        | IrType::WorkerApp
-        // The `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
+        // The other `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
         // `ui` / `html` modules; their message parameter is visited by the walk.
-        | IrType::Ui { .. }
+        | IrType::Ui {
+            ctor:
+                UiCtor::Html
+                | UiCtor::Element
+                | UiCtor::UiAttribute
+                | UiCtor::HtmlAttribute
+                | UiCtor::HtmlEvent
+                | UiCtor::Label
+                | UiCtor::Placeholder
+                | UiCtor::RadioOption,
+            ..
+        }
         | IrType::UiPlain(_)
         // The widget handle renders to the always-compiled `ui::widget` module.
         | IrType::CustomElement { .. }
@@ -2795,8 +2728,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // Transparent carriers + effect wrappers: the node renders to an ungated
         // container / alias; the transitive walk visits the carried leaves.
         | IrType::Task(_)
-        | IrType::Cmd(_)
-        | IrType::Sub(_)
         | IrType::Maybe(_)
         | IrType::List(_)
         | IrType::Set(_)
@@ -2926,6 +2857,10 @@ pub fn carrier_leaf(ty: &IrType) -> CarrierLeaf<'_> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` wraps a `String` — derives `Clone`.
         | IrType::Locale
@@ -2981,6 +2916,112 @@ pub fn carrier_leaf(ty: &IrType) -> CarrierLeaf<'_> {
             name: *name,
             args,
         }),
+    }
+}
+
+/// Is the emitted Rust type of `ty` unconditionally `Copy`?
+///
+/// The one `Copy` fact: the lowerer's clone classifier and the backend's
+/// field-read emission both read it. `true` for a non-`Copy` type drops a needed
+/// `.clone()` (E0382 after `ipe` accepts), so the `true` set is exactly the
+/// leaves whose runtime type derives `Copy`, plus a tuple of such parts. Every
+/// named composite is `false`, and so is a type variable, whose emitted bound is
+/// `Clone` only.
+#[must_use]
+pub fn ir_type_is_copy(ty: &IrType) -> bool {
+    match ty {
+        IrType::Int
+        | IrType::Float
+        | IrType::Bool
+        | IrType::Char
+        | IrType::Unit
+        | IrType::BackoffStrategy
+        | IrType::Order
+        | IrType::HttpMethod
+        | IrType::Decimal
+        | IrType::ErrorKind
+        | IrType::StreamWriter
+        | IrType::WebSocketServer => true,
+        IrType::Tuple(parts) => parts.iter().all(ir_type_is_copy),
+        IrType::Str
+        | IrType::Bytes
+        | IrType::Json
+        | IrType::Db
+        | IrType::UiPlain(_)
+        | IrType::WebReq
+        | IrType::SessionHandle
+        | IrType::CustomElement { .. }
+        | IrType::Error
+        | IrType::ErrorDetails
+        | IrType::ErrorInfo
+        | IrType::PanicInfo
+        | IrType::TypeInfo
+        | IrType::SqlFragment
+        | IrType::Secret
+        | IrType::Path
+        | IrType::Url
+        | IrType::UrlRelative
+        | IrType::Dsn
+        | IrType::DbLocation
+        | IrType::Connection
+        | IrType::ConnReadOnly
+        | IrType::ConnReadWrite
+        | IrType::Setting
+        | IrType::ShapeWeb
+        | IrType::ShapeWebView
+        | IrType::ShapeTerminal
+        | IrType::ServerRequest
+        | IrType::ServerResponse
+        | IrType::ServerRoute
+        | IrType::ServerCookie
+        | IrType::HttpRequest
+        | IrType::Regex
+        | IrType::WebSocketServerCfg
+        | IrType::ProcessRunWithCfg
+        | IrType::ProcessRunInPtyCfg
+        | IrType::CacheCfg
+        | IrType::WebSocketClientCfg
+        | IrType::CacheStats
+        | IrType::CsvDoc
+        | IrType::EmailMessage
+        | IrType::EmailAttachment
+        | IrType::EmailSesConfig
+        | IrType::EmailSmtpConfig
+        | IrType::EmailProvider
+        | IrType::CryptoKey
+        | IrType::CryptoMac
+        | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
+        | IrType::EmailAddress
+        | IrType::Locale
+        | IrType::Principal
+        | IrType::AuthConfig
+        | IrType::TokenSource
+        | IrType::SharedFun(_, _)
+        | IrType::Decoder(_)
+        | IrType::Fun(_, _)
+        | IrType::FnOnceChain(_, _)
+        | IrType::Task(_)
+        | IrType::Cmd(_)
+        | IrType::Sub(_)
+        | IrType::Generic(_)
+        | IrType::RowGeneric(_)
+        | IrType::WebApp
+        | IrType::TuiApp
+        | IrType::CliApp
+        | IrType::WorkerApp
+        | IrType::Maybe(_)
+        | IrType::List(_)
+        | IrType::Set(_)
+        | IrType::Result(_, _)
+        | IrType::Dict(_, _)
+        | IrType::Record(_)
+        | IrType::Enum { .. }
+        | IrType::Ui { .. }
+        | IrType::WebRoute(_) => false,
     }
 }
 
@@ -3085,15 +3126,32 @@ pub fn carrier_is_clone_bounded(ty: &IrType, payloads: &crate::EnumPayloadTable)
 /// Does a value of `ty` hold a `Task` / `Cmd` / `Sub` effect carrier anywhere?
 ///
 /// Every effect carrier renders to a runtime value with no `Clone` impl, so a
-/// value of such a type is move-only: the lowerer's non-`Clone` reuse gate and
-/// the emitter's field-read move share this one predicate. It is one leaf test
-/// over [`crate::ir_type_holds`], so it descends the same carriers, including
-/// every named enum's variant payloads looked up in `payloads`.
+/// value of such a type is move-only. It is one leaf test over
+/// [`crate::ir_type_holds`], so it descends the same carriers, including every
+/// named enum's variant payloads looked up in `payloads`. A field read's
+/// ownership is decided by [`field_read_moves`], which covers this set.
 #[must_use]
 pub fn ir_type_has_effect_carrier(ty: &IrType, payloads: &crate::EnumPayloadTable) -> bool {
     crate::ir_type_holds(ty, payloads, &|t| {
         matches!(t, IrType::Task(_) | IrType::Cmd(_) | IrType::Sub(_))
     })
+}
+
+/// Is a read of a record field whose value type is `field_ty` a move out of the record?
+///
+/// The one ownership fact every field read consults: the emitter's
+/// `.clone()`-or-move choice, the borrow analysis's verdict on the record
+/// parameter, the lowerer's partial-move walk, and its row-parameter gate.
+///
+/// A field moves exactly when its STORED carrier has no `Clone` impl under the
+/// emitted generic bounds ([`carrier_is_clone_bounded`]). The stored carrier is
+/// the field type itself, except for a function directly in the field: a record
+/// stores it on the `Clone` `Arc<dyn Fn>` carrier ([`IrType::SharedFun`]), so
+/// its read clones. Every composite inside `field_ty` already carries its own
+/// storage carriers, since the lowerer flips them when it lowers the type.
+#[must_use]
+pub fn field_read_moves(field_ty: &IrType, payloads: &crate::EnumPayloadTable) -> bool {
+    !matches!(field_ty, IrType::Fun(_, _)) && !carrier_is_clone_bounded(field_ty, payloads)
 }
 
 /// Is a BINDING of this type eligible for the `Arc<dyn Fn>` carrier promotion
@@ -4055,6 +4113,53 @@ impl Arm {
     }
 }
 
+impl Pat {
+    /// Every name the pattern binds, recursively: the names it shadows in the
+    /// arm or destructure body.
+    #[must_use]
+    pub fn binders(&self) -> Vec<Symbol> {
+        let mut out = Vec::new();
+        self.push_binders(&mut out);
+        out
+    }
+
+    /// Append every name the pattern binds to `out`.
+    pub fn push_binders(&self, out: &mut Vec<Symbol>) {
+        match self {
+            Self::Var(s) => out.push(*s),
+            Self::Alias(inner, s) => {
+                out.push(*s);
+                inner.push_binders(out);
+            }
+            Self::Ctor { args, .. } | Self::Tuple(args) => {
+                for p in args {
+                    p.push_binders(out);
+                }
+            }
+            Self::Record(fields) => {
+                for (_, p) in fields {
+                    p.push_binders(out);
+                }
+            }
+            Self::Slice { prefix, rest, .. } => {
+                for p in prefix {
+                    p.push_binders(out);
+                }
+                if let Some(p) = rest {
+                    p.push_binders(out);
+                }
+            }
+            // A `SharedAlts` alternative is binder-free.
+            Self::Wildcard
+            | Self::Int(_)
+            | Self::Bool(_)
+            | Self::Char(_)
+            | Self::Str(_)
+            | Self::Or(_) => {}
+        }
+    }
+}
+
 /// A pattern.
 ///
 /// A constructor pattern ([`Pat::Ctor`]) carries payload sub-patterns; a
@@ -4287,6 +4392,31 @@ pub fn is_irrefutable(pat: &Pat) -> bool {
         // produces an empty-`prefix` open `[rest @ ..]`, which would be the lone
         // irrefutable slice shape — a whole-list binder stays a [`Pat::Var`].)
         | Pat::Slice { .. } => false,
+    }
+}
+
+/// Whether an arm head is a slice pattern, under any number of aliases.
+///
+/// The one predicate deciding whether a `match` column is matched as a list
+/// view: the lowerer's by-value alias gate and the emitter's scrutinee coercion
+/// both read it, so an aliased list head (`xs @ [x, ..]`) gets the same view in
+/// each.
+#[must_use]
+pub fn heads_slice(pat: &Pat) -> bool {
+    match pat {
+        Pat::Slice { .. } => true,
+        Pat::Alias(inner, _) => heads_slice(inner),
+        // A `SharedAlts` alternative holds no slice.
+        Pat::Or(_)
+        | Pat::Var(_)
+        | Pat::Wildcard
+        | Pat::Int(_)
+        | Pat::Bool(_)
+        | Pat::Char(_)
+        | Pat::Str(_)
+        | Pat::Ctor { .. }
+        | Pat::Tuple(_)
+        | Pat::Record(_) => false,
     }
 }
 
@@ -4538,7 +4668,7 @@ impl Match {
             let variant = *variant;
             if !expected.contains(&variant) {
                 return Err(Diagnostic::CompilerBug {
-                    where_: "ipe_ir::Match::new",
+                    where_: "ir.match.unknown_variant",
                     detail: format!(
                         "match arm covers variant {} not in the scrutinee's enum",
                         variant.as_raw()
@@ -4552,7 +4682,7 @@ impl Match {
 
         if covered != expected {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new",
+                where_: "ir.match.non_exhaustive",
                 detail: format!(
                     "non-exhaustive match: top constructors cover {} of {} variants",
                     covered.len(),
@@ -4599,7 +4729,7 @@ impl Match {
     pub fn new_flat(scrutinee: Expr, arms: Vec<Arm>) -> DResult<Self> {
         let Some(last) = arms.last() else {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new_flat",
+                where_: "ir.match.non_exhaustive",
                 detail: "flat match has no arms".to_owned(),
             });
         };
@@ -4618,13 +4748,12 @@ impl Match {
         let all_ctor_headed = arms.iter().all(|a| is_ctor_headed(&a.pat));
         // A list `case`: every arm is list-shaped (a slice / cons pattern, an
         // irrefutable whole-list binder, or an alias over those) and at least one
-        // is a genuine slice pattern. The List type is the closed `Nil | Cons`
+        // is a genuine slice pattern, bare or aliased. The List type is the closed `Nil | Cons`
         // type, so a `[]` arm plus an `_ :: _`-shaped arm covers it; that coverage
         // was proven UPSTREAM by the Maranget usefulness check (IPE-T0010), so an
         // arm set in this shape with no trailing catch-all (`x :: rest` then `[]`)
         // is still sound here.
-        let all_list_shaped =
-            heads().all(is_list_shaped) && heads().any(|h| matches!(h, Pat::Slice { .. }));
+        let all_list_shaped = heads().all(is_list_shaped) && heads().any(heads_slice);
         // A multi-arm tuple `case`: every arm is product-shaped (a tuple pattern,
         // an irrefutable whole-tuple binder, or an alias over those) and at least
         // one is a genuine tuple pattern. A product type is inhabited only by its
@@ -4640,7 +4769,7 @@ impl Match {
             && !all_product_shaped
         {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new_flat",
+                where_: "ir.match.non_exhaustive",
                 detail: "flat match is not structurally exhaustive (no trailing \
                          catch-all, not a complete Bool cover, not a \
                          constructor-headed cover, not a list cover, and not a \
@@ -4772,6 +4901,59 @@ mod tests {
         Ok((ty, inc, dec))
     }
 
+    /// A field read moves exactly the non-`Clone` stored carriers.
+    ///
+    /// Every move-only leaf that is not an effect carrier (a shape-app handle, a
+    /// consume-once chain, a `Box` function under `Maybe`) moves, so the emitter
+    /// never calls `.clone()` on a type with no `Clone` impl. A function directly
+    /// in the field is stored on `Arc` and a generic carries the emitted `Clone`
+    /// bound, so both clone.
+    #[test]
+    fn a_field_read_moves_exactly_the_non_clone_stored_carriers() {
+        let payloads = crate::EnumPayloadTable::new();
+        let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+        let moves = [
+            IrType::Task(Box::new(IrType::Int)),
+            IrType::Cmd(Box::new(IrType::Unit)),
+            IrType::Sub(Box::new(IrType::Unit)),
+            IrType::WebApp,
+            IrType::TuiApp,
+            IrType::CliApp,
+            IrType::WorkerApp,
+            IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Int)),
+            IrType::Maybe(Box::new(fun())),
+            IrType::Result(Box::new(IrType::Str), Box::new(fun())),
+            IrType::Maybe(Box::new(IrType::WebApp)),
+        ];
+        for ty in &moves {
+            assert!(field_read_moves(ty, &payloads), "{ty:?} must move");
+            assert!(!carrier_is_clone_bounded(ty, &payloads), "{ty:?}");
+        }
+        let clones = [
+            IrType::Int,
+            IrType::Str,
+            fun(),
+            IrType::SharedFun(vec![IrType::Int], Box::new(IrType::Int)),
+            IrType::List(Box::new(IrType::SharedFun(
+                vec![IrType::Int],
+                Box::new(IrType::Int),
+            ))),
+            IrType::Generic(Symbol::from_raw(0)),
+            IrType::Maybe(Box::new(IrType::Generic(Symbol::from_raw(0)))),
+            IrType::Decoder(Box::new(IrType::Int)),
+        ];
+        for ty in &clones {
+            assert!(!field_read_moves(ty, &payloads), "{ty:?} must clone");
+        }
+        // Every effect-carrier field moves: the field-read fact covers the
+        // effect set it replaces.
+        for ty in moves.iter().chain(clones.iter()) {
+            if ir_type_has_effect_carrier(ty, &payloads) {
+                assert!(field_read_moves(ty, &payloads), "{ty:?}");
+            }
+        }
+    }
+
     /// A function payload of a decoder is carried as one curried `FnOnce` chain; any other payload is kept.
     #[test]
     fn decoder_carries_a_function_payload_as_a_once_chain() {
@@ -4846,15 +5028,20 @@ mod tests {
             (IrType::CryptoKey, RuntimeFeatureId::CryptoCore),
             (IrType::CryptoMac, RuntimeFeatureId::CryptoCore),
             (IrType::CryptoDigest, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoAad, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoCiphertext, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoPublicKey, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoSignature, RuntimeFeatureId::CryptoCore),
             (IrType::SqlFragment, RuntimeFeatureId::Db),
             (IrType::Dsn, RuntimeFeatureId::Db),
             (IrType::DbLocation, RuntimeFeatureId::Db),
             (IrType::Connection, RuntimeFeatureId::Db),
+            (IrType::Db, RuntimeFeatureId::Db),
             (IrType::ServerRequest, RuntimeFeatureId::Server),
             (IrType::StreamWriter, RuntimeFeatureId::Server),
             (IrType::AuthConfig, RuntimeFeatureId::Server),
+            (IrType::TuiApp, RuntimeFeatureId::Tea),
             (IrType::HttpRequest, RuntimeFeatureId::HttpClient),
-            (IrType::WebReq, RuntimeFeatureId::Web),
             (
                 IrType::WebRoute(Box::new(IrType::Unit)),
                 RuntimeFeatureId::Web,
@@ -4877,7 +5064,7 @@ mod tests {
             IrType::Int,
             IrType::Str,
             IrType::Bytes,
-            IrType::Db,
+            IrType::WebReq,
             IrType::Order,
             IrType::HttpMethod,
             IrType::Error,
@@ -4885,7 +5072,6 @@ mod tests {
             IrType::Principal,
             IrType::Setting,
             IrType::Locale,
-            IrType::TuiApp,
             IrType::UiPlain(UiPlain::Color),
             IrType::Generic(Symbol::from_raw(0)),
             // Carriers: `Some` requirement only ever comes from carried leaves,
@@ -5108,7 +5294,7 @@ mod tests {
             guard: None,
         }];
         let r = Match::new(Expr::Var(i.intern("msg")?), arms, &[inc, dec]);
-        assert!(matches!(r, Err(Diagnostic::CompilerBug { .. })));
+        assert!(matches!(r, Err(d) if d.code() == ipe_diagnostics::IPE_I0102));
         Ok(())
     }
 
@@ -5221,7 +5407,7 @@ mod tests {
             },
         ];
         let r = Match::new(Expr::Var(i.intern("msg")?), arms, &[inc, dec]);
-        assert!(matches!(r, Err(Diagnostic::CompilerBug { .. })));
+        assert!(matches!(r, Err(d) if d.code() == ipe_diagnostics::IPE_I0100));
         Ok(())
     }
 
@@ -5881,6 +6067,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -6441,6 +6628,7 @@ mod serde_persistence_tests {
         Ok(Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -6536,6 +6724,7 @@ mod serde_persistence_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![f]),
                 types: vec![],
@@ -6889,5 +7078,36 @@ mod capture_clone_tests {
         );
         assert!(text.contains("CaptureClones b, a"), "{text}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod copy_fact_tests {
+    use super::{IrType, ir_type_is_copy};
+
+    /// A tuple is `Copy` iff every part is; no named composite is, even over
+    /// `Copy` parts, and no heap-backed leaf is.
+    #[test]
+    fn copy_holds_for_scalar_tuples_only() {
+        assert!(ir_type_is_copy(&IrType::Int));
+        assert!(ir_type_is_copy(&IrType::Tuple(vec![])));
+        assert!(ir_type_is_copy(&IrType::Tuple(vec![
+            IrType::Bool,
+            IrType::Tuple(vec![IrType::Char, IrType::Decimal]),
+        ])));
+        for refused in [
+            IrType::Str,
+            IrType::Tuple(vec![IrType::Int, IrType::Str]),
+            IrType::Tuple(vec![
+                IrType::Int,
+                IrType::Tuple(vec![IrType::List(Box::new(IrType::Int))]),
+            ]),
+            IrType::List(Box::new(IrType::Int)),
+            IrType::Maybe(Box::new(IrType::Int)),
+            IrType::Result(Box::new(IrType::Int), Box::new(IrType::Int)),
+            IrType::Task(Box::new(IrType::Int)),
+        ] {
+            assert!(!ir_type_is_copy(&refused), "{refused:?} must not be Copy");
+        }
     }
 }

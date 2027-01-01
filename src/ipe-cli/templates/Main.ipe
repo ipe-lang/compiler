@@ -68,7 +68,7 @@ view model =
                 , Ui.centerY
                 , Font.center
                 ]
-                (Ui.text (String.fromInt model.count))
+                (model.count |> String.fromInt |> Ui.text)
             , Ui.button
                 [ Ui.padding 12
                 , Ui.width (Ui.px 44)

@@ -418,3 +418,38 @@ fn a_plain_program_is_admitted_on_every_target() {
         assert!(admitted.is_ok(), "{target:?}: {admitted:?}");
     }
 }
+
+/// `Main` reaches the native-only `Crypto.hmacSha1` kernel.
+const HMAC_SHA1_MAIN: &str = "module Main exposing (main, sign)\n\n\
+    import Ipe.Bytes as Bytes\n\
+    import Ipe.Crypto as Crypto exposing (Key, Mac)\n\
+    import Ipe.List as List\n\
+    import Ipe.Task as Task\n\n\
+    sign : Key -> Mac\n\
+    sign key = Crypto.hmacSha1 key (Bytes.fromString \"x\")\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed (List.map sign []))\n";
+
+#[test]
+fn wasm_client_admission_refuses_hmac_sha1() {
+    let db = IpeDatabase::new();
+    let main = file(&db, &["Main"], HMAC_SHA1_MAIN);
+    let root = root_of(&db, &[("Main", main)]);
+    let wasm = config(&db, Target::WasmClient, BuildIntent::Release);
+    let refused = ipe_db::emit_manifest(&db, root, main, wasm).clone();
+    assert!(
+        matches!(&refused, Err((Diagnostic::Name {
+            msg: NameError::ServerOnlyKernelForWasm { name, .. },
+            ..
+        }, _)) if &**name == "hmacSha1"),
+        "WasmClient must refuse Crypto.hmacSha1 with IPE-N0029: {refused:?}"
+    );
+    let native = config(&db, Target::Native, BuildIntent::Release);
+    let admitted = ipe_db::emit_manifest(&db, root, main, native).clone();
+    assert!(
+        admitted.is_ok(),
+        "Native admits Crypto.hmacSha1: {:?}",
+        admitted.err()
+    );
+}

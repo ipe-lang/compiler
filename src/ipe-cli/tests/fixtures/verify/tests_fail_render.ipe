@@ -1,0 +1,29 @@
+module Main exposing (main)
+
+-- Failing cases whose messages must show each value as Ipê writes it.
+
+import Ipe.Test as Test exposing (Test)
+
+
+type E
+    = E { a : Int, b : Int }
+
+
+payload : Int -> Result E Int
+payload b =
+    Err (E { a = 1, b = b })
+
+
+tests : List Test
+tests =
+    [ Test.test "record payload"
+        (\_ -> Test.equal (payload 2) (payload 3))
+    , Test.test "text in a list"
+        (\_ -> Test.equal [ "a b" ] [ "a", "b" ])
+    , Test.test "nested negative"
+        (\_ -> Test.equal (Just ( -1, [ Just 2 ] )) Nothing)
+    ]
+
+
+main =
+    Test.runMain tests

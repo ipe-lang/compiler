@@ -26,7 +26,9 @@ use crate::web::console::{CONSOLE_CSS, CONSOLE_JS};
 use crate::debugger::server::OVERLAY_JS;
 
 #[cfg(feature = "web")]
-use crate::web_page_core::{BASE_CSS, STATUS_CSS};
+use crate::page_style::PAGE_CSS;
+#[cfg(feature = "web")]
+use crate::web_page_core::STATUS_CSS;
 
 /// The response header, and the `<meta http-equiv>` name, a policy travels in.
 pub const HEADER_NAME: &str = "Content-Security-Policy";
@@ -818,17 +820,17 @@ fn overlay_hash() -> &'static CspHash {
 /// The hashes of the page shell's two inline style constants.
 #[cfg(feature = "web")]
 struct PageStyleHashes {
-    base: CspHash,
+    page: CspHash,
     status: CspHash,
 }
 
-/// The page-shell style hashes, computed once from [`BASE_CSS`] and
+/// The page-shell style hashes, computed once from [`PAGE_CSS`] and
 /// [`STATUS_CSS`].
 #[cfg(feature = "web")]
 fn page_style_hashes() -> &'static PageStyleHashes {
     static CELL: std::sync::OnceLock<PageStyleHashes> = std::sync::OnceLock::new();
     CELL.get_or_init(|| PageStyleHashes {
-        base: CspHash::of(BASE_CSS),
+        page: CspHash::of(PAGE_CSS),
         status: CspHash::of(STATUS_CSS),
     })
 }
@@ -991,7 +993,7 @@ impl<'a> ContentSecurityPolicy<'a> {
             vec![
                 S::SelfOrigin,
                 S::Nonce(nonce),
-                S::Hash(&shell.base),
+                S::Hash(&shell.page),
                 S::Hash(&shell.status),
             ]
         };
@@ -1261,7 +1263,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             STANDARD.encode(Sha256::digest(text.as_bytes()))
         };
-        let (base, status) = (digest(BASE_CSS), digest(STATUS_CSS));
+        let (base, status) = (digest(PAGE_CSS), digest(STATUS_CSS));
         let guard = Guarded::sample(Profile::WebPage, 0xab);
         let nonce = "ab".repeat(STYLE_NONCE_BYTES);
         let styles = format!("'self' 'nonce-{nonce}' 'sha256-{base}' 'sha256-{status}'");
@@ -1287,20 +1289,20 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn page_style_constants_are_hash_admitted() {
-        assert!(!ends_raw_text_early(BASE_CSS) && !ends_raw_text_early(STATUS_CSS));
+        assert!(!ends_raw_text_early(PAGE_CSS) && !ends_raw_text_early(STATUS_CSS));
         let guard = Guarded::sample(Profile::WebPage, 1);
         let policy = ContentSecurityPolicy::for_guard(&guard, None);
         let shell = page_style_hashes();
         for directive in [Directive::StyleSrc, Directive::StyleSrcElem] {
             let sources = policy.sources(directive).unwrap_or(&[]);
-            for text in [BASE_CSS, STATUS_CSS] {
+            for text in [PAGE_CSS, STATUS_CSS] {
                 assert!(
                     sources.contains(&Source::Hash(&CspHash::of(text))),
                     "{directive:?}"
                 );
             }
-            assert!(!sources.contains(&Source::Hash(&CspHash::of(&format!("{BASE_CSS} ")))));
-            assert!(sources.contains(&Source::Hash(&shell.base)));
+            assert!(!sources.contains(&Source::Hash(&CspHash::of(&format!("{PAGE_CSS} ")))));
+            assert!(sources.contains(&Source::Hash(&shell.page)));
             assert!(sources.contains(&Source::Hash(&shell.status)));
         }
     }
@@ -1489,9 +1491,9 @@ mod tests {
         assert_ne!(hashes.style.as_str(), recompute(&mutated_css));
         assert_ne!(hashes.script, CspHash::of(&mutated_js));
         let shell = page_style_hashes();
-        assert_eq!(shell.base.as_str(), recompute(BASE_CSS));
+        assert_eq!(shell.page.as_str(), recompute(PAGE_CSS));
         assert_eq!(shell.status.as_str(), recompute(STATUS_CSS));
-        assert_ne!(shell.base.as_str(), recompute(&format!("{BASE_CSS} ")));
+        assert_ne!(shell.page.as_str(), recompute(&format!("{PAGE_CSS} ")));
         assert_ne!(shell.status.as_str(), recompute(&format!("{STATUS_CSS} ")));
         let policy = ContentSecurityPolicy::for_guard(&Guarded::Console, None);
         assert_eq!(

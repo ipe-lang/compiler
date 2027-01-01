@@ -251,6 +251,8 @@ fn template_of_at<M>(node: &Html<M>, depth: usize) -> Option<Template> {
                     Attribute::EventAttr(_) | Attribute::BoolAttr(..) | Attribute::NoAttr => {
                         return None;
                     }
+                    // A runtime marker has no wire form.
+                    Attribute::Marker(..) => return None,
                     // A page link renders under the session's base at the sink,
                     // never as a static string.
                     Attribute::PageHref(_) => return None,

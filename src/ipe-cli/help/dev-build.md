@@ -16,6 +16,7 @@ ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 - With no delivery args, `dev build` builds the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent) and ignores its static or cross target; when `ships` declares several, it refuses and lists the command for each.
 - `release build` builds every declared delivery.
 - Delivery args select a subset or override for this invocation only and never edit package.ipe.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 ## Options
 

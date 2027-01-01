@@ -14,6 +14,7 @@ Pure stdlib `unittest`, no network, no cargo.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.machinery
 import importlib.util
 import io
@@ -468,6 +469,29 @@ class Selection(unittest.TestCase):
     def test_full_is_the_workspace(self) -> None:
         self.assertIsNone(lg.select_packages(lg.Tier.FULL, ["src/core/a.rs"], workspace()).packages)
 
+    def test_a_reference_doc_selects_its_readers_not_the_workspace(self) -> None:
+        ws = dataclasses.replace(workspace(), reference_readers={"docs/reference/cli.md": frozenset({"cli"})})
+        changed = ["src/cli/commands.rs", "docs/reference/cli.md"]
+        with mock.patch.dict(lg.tree_walkers.WALKERS, {}, clear=True):
+            sel = lg.select_packages(lg.Tier.QUICK, changed, ws)
+        self.assertEqual(sel.packages, frozenset({"cli"}))
+
+    def test_a_walking_member_is_selected_without_its_dependents(self) -> None:
+        walk = {"src/core/tests/docs_scan.rs": lg.tree_walkers.Gated(reads=("docs/",), skips=())}
+        with mock.patch.dict(lg.tree_walkers.WALKERS, walk, clear=True):
+            sel = lg.select_packages(lg.Tier.AFFECTED, ["docs/reference/cli.md"], workspace())
+        self.assertEqual(sel.packages, frozenset({"core"}))
+
+    def test_a_reference_doc_nobody_reads_selects_the_workspace(self) -> None:
+        with mock.patch.dict(lg.tree_walkers.WALKERS, {}, clear=True):
+            sel = lg.select_packages(lg.Tier.QUICK, ["docs/reference/cli.md"], workspace())
+        self.assertIsNone(sel.packages)
+
+    def test_a_doc_outside_the_reference_tree_selects_the_workspace(self) -> None:
+        ws = dataclasses.replace(workspace(), reference_readers={"docs": frozenset({"cli"})})
+        sel = lg.select_packages(lg.Tier.QUICK, ["docs/guide/delivery.md"], ws)
+        self.assertIsNone(sel.packages)
+
 
 class SourceReaders(unittest.TestCase):
     """A crate reading another crate's file with no cargo edge is affected by it."""
@@ -478,7 +502,9 @@ class SourceReaders(unittest.TestCase):
         files = {
             "src/core/src/lib.rs": "",
             "src/core/data/table.txt": "",
-            "src/back/src/lib.rs": "",
+            "docs/reference/cli.md": "",
+            "src/core/src/route.rs": 'const R: &str = "/docs/";',
+            "src/back/src/lib.rs": 'const P: &str = "docs/reference/cli.md";',
             "src/back/rust/src/lib.rs": "",
             "src/back/rust/templates/main.rs": "",
             # include_str! relative to the file, and a manifest-dir concat.
@@ -510,6 +536,9 @@ class SourceReaders(unittest.TestCase):
             self.ws.readers,
             {"core": frozenset({"cli"}), "rust": frozenset({"cli"}), "cli": frozenset({"core"})},
         )
+
+    def test_only_a_literal_inside_the_reference_tree_names_a_reader(self) -> None:
+        self.assertEqual(self.ws.reference_readers, {"docs/reference/cli.md": frozenset({"back"})})
 
     def test_affected_selects_the_reader(self) -> None:
         sel = lg.select_packages(lg.Tier.AFFECTED, ["src/core/data/table.txt"], self.ws)

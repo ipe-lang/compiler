@@ -18,6 +18,7 @@
 //! opaque type, never an unsound transparent one.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::Deserialize;
 
@@ -146,6 +147,353 @@ impl TransparentType {
     }
 }
 
+/// Where a struct member or struct-variant member sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberContext {
+    /// A struct field.
+    Field,
+    /// A member of the named struct variant.
+    Variant(RustIdent),
+}
+
+impl fmt::Display for MemberContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Field => f.write_str("field"),
+            Self::Variant(name) => write!(f, "variant `{name}`"),
+        }
+    }
+}
+
+/// Where a `define` carrier sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefineSite {
+    /// A struct field.
+    Field(RustIdent),
+    /// A positional slot of an enum variant.
+    VariantSlot {
+        /// The variant.
+        variant: RustIdent,
+        /// The zero-based slot position.
+        index: usize,
+    },
+}
+
+impl fmt::Display for DefineSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Field(name) => write!(f, "field `{name}`"),
+            Self::VariantSlot { variant, index } => {
+                write!(f, "variant `{variant}` slot {index}")
+            }
+        }
+    }
+}
+
+/// Why a type stays an opaque handle instead of surfacing transparently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransparencyError {
+    /// A reported member name is not an identifier.
+    MemberNameIllegal {
+        /// The member's position.
+        context: MemberContext,
+        /// The reported name.
+        name: String,
+    },
+    /// A member name cannot be an Ipê record field.
+    MemberNotLowercase {
+        /// The member's position.
+        context: MemberContext,
+        /// The member.
+        name: RustIdent,
+    },
+    /// A member name is a Rust or Ipê keyword.
+    MemberReserved {
+        /// The member's position.
+        context: MemberContext,
+        /// The member.
+        name: RustIdent,
+    },
+    /// A member type is outside the identity carrier set.
+    MemberCarrier {
+        /// The member's position.
+        context: MemberContext,
+        /// The member.
+        name: RustIdent,
+        /// The reported Ipê spelling.
+        ipe: String,
+        /// The reported Rust spelling.
+        rust: String,
+    },
+    /// A reported variant name is not an identifier.
+    VariantNameIllegal {
+        /// The reported name.
+        name: String,
+    },
+    /// A variant name cannot be an Ipê union constructor.
+    VariantNotCapitalized {
+        /// The variant.
+        variant: RustIdent,
+    },
+    /// A unit variant reports members.
+    UnitVariantWithMembers {
+        /// The variant.
+        variant: RustIdent,
+    },
+    /// A tuple slot's reported name is not its position.
+    TupleSlotMisnamed {
+        /// The variant.
+        variant: RustIdent,
+        /// The zero-based slot position.
+        index: usize,
+        /// The reported name.
+        name: String,
+    },
+    /// A tuple slot type is outside the identity carrier set.
+    TupleSlotCarrier {
+        /// The variant.
+        variant: RustIdent,
+        /// The zero-based slot position.
+        index: usize,
+        /// The reported Ipê spelling.
+        ipe: String,
+        /// The reported Rust spelling.
+        rust: String,
+    },
+    /// A tuple variant reports no slots.
+    TupleWithoutSlots {
+        /// The variant.
+        variant: RustIdent,
+    },
+    /// A struct variant reports no members.
+    StructVariantWithoutMembers {
+        /// The variant.
+        variant: RustIdent,
+    },
+    /// A variant kind this decode does not know.
+    UnknownVariantKind {
+        /// The variant.
+        variant: RustIdent,
+        /// The reported kind.
+        kind: String,
+    },
+    /// The type is `#[non_exhaustive]`.
+    NonExhaustive,
+    /// The type has members the inspection cannot report.
+    HiddenMembers,
+    /// A reported type name is not an identifier.
+    TypeNameIllegal {
+        /// The reported name.
+        name: String,
+    },
+    /// A type name is not capitalized.
+    TypeNameNotCapitalized {
+        /// The type.
+        name: RustIdent,
+    },
+    /// A type name shadows an Ipê builtin type.
+    TypeNameShadowsBuiltin {
+        /// The type.
+        name: RustIdent,
+    },
+    /// A `define` type named `Self`.
+    SelfTypeName,
+    /// A reported Rust path is not an identifier path.
+    RustPathIllegal {
+        /// The reported path.
+        path: String,
+    },
+    /// An inspected Rust path without a crate qualifier.
+    RustPathUnqualified {
+        /// The path.
+        path: IdentPath,
+    },
+    /// A struct entry reporting variants.
+    StructWithVariants,
+    /// An inspected struct reporting no fields.
+    NoReportedFields,
+    /// A `define` struct declaring no fields.
+    NoDeclaredFields,
+    /// An enum entry reporting fields.
+    EnumWithFields,
+    /// An inspected enum reporting no variants.
+    NoVariants,
+    /// The one unit variant is named like its type.
+    SoleUnitPlaceholder {
+        /// The variant.
+        variant: RustIdent,
+    },
+    /// A type kind this decode does not know.
+    UnknownTypeKind {
+        /// The reported kind.
+        kind: String,
+    },
+    /// A `define` field name cannot be an Ipê record field.
+    DefineFieldNotLowercase {
+        /// The field.
+        name: RustIdent,
+    },
+    /// A `define` field name is a Rust or Ipê keyword.
+    DefineFieldReserved {
+        /// The field.
+        name: RustIdent,
+    },
+    /// A `define` carrier is outside the identity set.
+    DefineCarrier {
+        /// The carrier's position.
+        site: DefineSite,
+        /// The carrier's Ipê spelling.
+        ty: String,
+    },
+    /// A `define` variant named `Self`.
+    ReservedSelfVariant,
+    /// A `define` nominal that is not a legal path.
+    NominalNotPath {
+        /// The nominal.
+        name: RustIdent,
+    },
+    /// Two reported types claim one nominal.
+    DuplicateNominal {
+        /// The nominal.
+        name: String,
+    },
+    /// A transparent and a non-transparent type claim one nominal.
+    MixedNominal {
+        /// The nominal.
+        name: String,
+    },
+    /// Another `define` surface holds the type at a member seam.
+    HeldByDefineSurface,
+    /// An inspected foreign type claims the same nominal.
+    ClaimedByImport,
+}
+
+impl fmt::Display for TransparencyError {
+    #[allow(clippy::too_many_lines)] // one declarative arm per cause
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemberNameIllegal { context, name } => {
+                write!(
+                    f,
+                    "{context} member name {name:?} is not a legal identifier"
+                )
+            }
+            Self::MemberNotLowercase { context, name } => write!(
+                f,
+                "{context} member `{name}` is not lowercase-led (required of an Ipê record field)"
+            ),
+            Self::MemberReserved { context, name } => {
+                write!(f, "{context} member `{name}` is a reserved keyword")
+            }
+            Self::MemberCarrier {
+                context,
+                name,
+                ipe,
+                rust,
+            } => write!(
+                f,
+                "{context} member `{name}` type ({ipe}, {rust}) is outside the identity carrier set"
+            ),
+            Self::VariantNameIllegal { name } => {
+                write!(f, "variant name {name:?} is not a legal identifier")
+            }
+            Self::VariantNotCapitalized { variant } => write!(
+                f,
+                "variant `{variant}` is not capitalized (required of an Ipê union constructor)"
+            ),
+            Self::UnitVariantWithMembers { variant } => {
+                write!(f, "variant `{variant}` is unit-kind but reports members")
+            }
+            Self::TupleSlotMisnamed {
+                variant,
+                index,
+                name,
+            } => write!(
+                f,
+                "variant `{variant}` tuple slot {index} is misnamed {name:?}"
+            ),
+            Self::TupleSlotCarrier {
+                variant,
+                index,
+                ipe,
+                rust,
+            } => write!(
+                f,
+                "variant `{variant}` slot {index} type ({ipe}, {rust}) is outside the identity \
+                 carrier set"
+            ),
+            Self::TupleWithoutSlots { variant } => {
+                write!(f, "variant `{variant}` is tuple-kind but reports no slots")
+            }
+            Self::StructVariantWithoutMembers { variant } => write!(
+                f,
+                "variant `{variant}` is struct-kind but reports no members"
+            ),
+            Self::UnknownVariantKind { variant, kind } => {
+                write!(f, "variant `{variant}` has unknown kind {kind:?}")
+            }
+            Self::NonExhaustive => {
+                f.write_str("#[non_exhaustive]: the member set is not a stable contract")
+            }
+            Self::HiddenMembers => f.write_str("has private, hidden, or unreportable members"),
+            Self::TypeNameIllegal { name } => {
+                write!(f, "type name {name:?} is not a legal identifier")
+            }
+            Self::TypeNameNotCapitalized { name } => {
+                write!(f, "type name `{name}` is not capitalized")
+            }
+            Self::TypeNameShadowsBuiltin { name } => {
+                write!(f, "type name `{name}` shadows an Ipê builtin type")
+            }
+            Self::SelfTypeName => f.write_str("type name `Self` is reserved"),
+            Self::RustPathIllegal { path } => {
+                write!(f, "Rust path {path:?} is not a legal identifier path")
+            }
+            Self::RustPathUnqualified { path } => {
+                write!(f, "Rust path `{}` has no crate qualifier", path.as_str())
+            }
+            Self::StructWithVariants => f.write_str("struct entry reports enum variants"),
+            Self::NoReportedFields => f.write_str("reports no fields"),
+            Self::NoDeclaredFields => f.write_str("has no fields"),
+            Self::EnumWithFields => f.write_str("enum entry reports struct fields"),
+            Self::NoVariants => f.write_str("reports no variants"),
+            Self::SoleUnitPlaceholder { variant } => write!(
+                f,
+                "sole unit variant `{variant}` spells the opaque-handle placeholder declaration"
+            ),
+            Self::UnknownTypeKind { kind } => write!(f, "unknown type kind {kind:?}"),
+            Self::DefineFieldNotLowercase { name } => write!(
+                f,
+                "field `{name}` is not lowercase-led (required of an Ipê record field)"
+            ),
+            Self::DefineFieldReserved { name } => {
+                write!(f, "field `{name}` is a reserved keyword")
+            }
+            Self::DefineCarrier { site, ty } => {
+                write!(f, "{site} type `{ty}` is outside the identity carrier set")
+            }
+            Self::ReservedSelfVariant => f.write_str("variant name `Self` is reserved"),
+            Self::NominalNotPath { name } => write!(f, "nominal `{name}` is not a legal path"),
+            Self::DuplicateNominal { name } => {
+                write!(f, "two reported types claim the nominal `{name}`")
+            }
+            Self::MixedNominal { name } => write!(
+                f,
+                "the nominal `{name}` is also claimed by a non-transparent reported type"
+            ),
+            Self::HeldByDefineSurface => f.write_str(
+                "another define surface holds it as an opaque handle — a seam the conversion \
+                 glue does not cover",
+            ),
+            Self::ClaimedByImport => {
+                f.write_str("an inspected foreign type of the crate claims the same nominal")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransparencyError {}
+
 /// One coverage row for a reported type that stays opaque: the nominal and
 /// the disqualifying fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +501,7 @@ pub struct OpaqueTypeReason {
     /// The Ipê-visible nominal as reported (unvalidated — display only).
     pub name: String,
     /// Why the type stays an opaque handle.
-    pub reason: String,
+    pub reason: TransparencyError,
 }
 
 /// The decoded representation axis for one package: which reported types
@@ -205,7 +553,7 @@ impl ForeignTypeCatalog {
         for name in duplicated {
             transparent.remove(&name);
             opaque.push(OpaqueTypeReason {
-                reason: format!("two reported types claim the nominal `{name}`"),
+                reason: TransparencyError::DuplicateNominal { name: name.clone() },
                 name,
             });
         }
@@ -221,9 +569,7 @@ impl ForeignTypeCatalog {
         for name in mixed {
             transparent.remove(&name);
             opaque.push(OpaqueTypeReason {
-                reason: format!(
-                    "the nominal `{name}` is also claimed by a non-transparent reported type"
-                ),
+                reason: TransparencyError::MixedNominal { name: name.clone() },
                 name,
             });
         }
@@ -261,44 +607,49 @@ fn is_reserved_member_name(name: &str) -> bool {
 }
 
 /// Validate one named member (a struct field or a struct-variant member).
-fn named_member(context: &str, m: &WireTypeMember) -> Result<ForeignMember, String> {
-    let name = RustIdent::parse(&m.name).map_err(|_| {
-        format!(
-            "{context} member name {:?} is not a legal identifier",
-            m.name
-        )
+fn named_member(
+    context: &MemberContext,
+    m: &WireTypeMember,
+) -> Result<ForeignMember, TransparencyError> {
+    let name = RustIdent::parse(&m.name).map_err(|_| TransparencyError::MemberNameIllegal {
+        context: context.clone(),
+        name: m.name.clone(),
     })?;
     if !name.as_str().starts_with(|c: char| c.is_ascii_lowercase()) {
-        return Err(format!(
-            "{context} member `{name}` is not lowercase-led (required of an Ipê record field)"
-        ));
+        return Err(TransparencyError::MemberNotLowercase {
+            context: context.clone(),
+            name,
+        });
     }
     if is_reserved_member_name(name.as_str()) {
-        return Err(format!("{context} member `{name}` is a reserved keyword"));
+        return Err(TransparencyError::MemberReserved {
+            context: context.clone(),
+            name,
+        });
     }
-    let carrier = member_carrier(&m.ty, &m.rust_type).ok_or_else(|| {
-        format!(
-            "{context} member `{name}` type ({}, {}) is outside the identity carrier set",
-            m.ty, m.rust_type
-        )
-    })?;
+    let Some(carrier) = member_carrier(&m.ty, &m.rust_type) else {
+        return Err(TransparencyError::MemberCarrier {
+            context: context.clone(),
+            name,
+            ipe: m.ty.clone(),
+            rust: m.rust_type.clone(),
+        });
+    };
     Ok(ForeignMember { name, carrier })
 }
 
 /// Validate one enum variant against its declared kind.
-fn variant(v: &WireTypeVariant) -> Result<ForeignVariant, String> {
-    let name = RustIdent::parse(&v.name)
-        .map_err(|_| format!("variant name {:?} is not a legal identifier", v.name))?;
+fn variant(v: &WireTypeVariant) -> Result<ForeignVariant, TransparencyError> {
+    let name = RustIdent::parse(&v.name).map_err(|_| TransparencyError::VariantNameIllegal {
+        name: v.name.clone(),
+    })?;
     if !name.as_str().starts_with(|c: char| c.is_ascii_uppercase()) {
-        return Err(format!(
-            "variant `{name}` is not capitalized (required of an Ipê union constructor)"
-        ));
+        return Err(TransparencyError::VariantNotCapitalized { variant: name });
     }
-    let context = format!("variant `{name}`");
     let payload = match v.kind.as_str() {
         "unit" => {
             if !v.members.is_empty() {
-                return Err(format!("{context} is unit-kind but reports members"));
+                return Err(TransparencyError::UnitVariantWithMembers { variant: name });
             }
             ForeignVariantPayload::Unit
         }
@@ -308,25 +659,32 @@ fn variant(v: &WireTypeVariant) -> Result<ForeignVariant, String> {
                 // A tuple slot's reported name is its decimal position; a
                 // mismatch means the member list is not in declaration order.
                 if m.name != i.to_string() {
-                    return Err(format!("{context} tuple slot {i} is misnamed {:?}", m.name));
+                    return Err(TransparencyError::TupleSlotMisnamed {
+                        variant: name,
+                        index: i,
+                        name: m.name.clone(),
+                    });
                 }
-                let carrier = member_carrier(&m.ty, &m.rust_type).ok_or_else(|| {
-                    format!(
-                        "{context} slot {i} type ({}, {}) is outside the identity carrier set",
-                        m.ty, m.rust_type
-                    )
-                })?;
+                let Some(carrier) = member_carrier(&m.ty, &m.rust_type) else {
+                    return Err(TransparencyError::TupleSlotCarrier {
+                        variant: name,
+                        index: i,
+                        ipe: m.ty.clone(),
+                        rust: m.rust_type.clone(),
+                    });
+                };
                 carriers.push(carrier);
             }
             if carriers.is_empty() {
-                return Err(format!("{context} is tuple-kind but reports no slots"));
+                return Err(TransparencyError::TupleWithoutSlots { variant: name });
             }
             ForeignVariantPayload::Tuple(carriers)
         }
         "struct" => {
             if v.members.is_empty() {
-                return Err(format!("{context} is struct-kind but reports no members"));
+                return Err(TransparencyError::StructVariantWithoutMembers { variant: name });
             }
+            let context = MemberContext::Variant(name.clone());
             let members = v
                 .members
                 .iter()
@@ -334,53 +692,58 @@ fn variant(v: &WireTypeVariant) -> Result<ForeignVariant, String> {
                 .collect::<Result<Vec<_>, _>>()?;
             ForeignVariantPayload::Struct(members)
         }
-        other => return Err(format!("{context} has unknown kind {other:?}")),
+        other => {
+            return Err(TransparencyError::UnknownVariantKind {
+                kind: other.to_owned(),
+                variant: name,
+            });
+        }
     };
     Ok(ForeignVariant { name, payload })
 }
 
 /// Classify one reported type: transparent when every fact affirmatively
 /// qualifies, else the disqualifying reason.
-fn classify_one(w: &WireForeignType) -> Result<TransparentType, String> {
+fn classify_one(w: &WireForeignType) -> Result<TransparentType, TransparencyError> {
     if w.non_exhaustive {
-        return Err("#[non_exhaustive]: the member set is not a stable contract".to_owned());
+        return Err(TransparencyError::NonExhaustive);
     }
     if w.hidden_members {
-        return Err("has private, hidden, or unreportable members".to_owned());
+        return Err(TransparencyError::HiddenMembers);
     }
-    let name = RustIdent::parse(&w.name)
-        .map_err(|_| format!("type name {:?} is not a legal identifier", w.name))?;
+    let name = RustIdent::parse(&w.name).map_err(|_| TransparencyError::TypeNameIllegal {
+        name: w.name.clone(),
+    })?;
     if !name.as_str().starts_with(|c: char| c.is_ascii_uppercase()) {
-        return Err(format!("type name `{name}` is not capitalized"));
+        return Err(TransparencyError::TypeNameNotCapitalized { name });
     }
     if crate::naming::IPE_BUILTIN_HEADS.contains(&name.as_str()) {
-        return Err(format!("type name `{name}` shadows an Ipê builtin type"));
+        return Err(TransparencyError::TypeNameShadowsBuiltin { name });
     }
-    let rust_path = IdentPath::parse(&w.rust_path)
-        .map_err(|_| format!("Rust path {:?} is not a legal identifier path", w.rust_path))?;
+    let rust_path =
+        IdentPath::parse(&w.rust_path).map_err(|_| TransparencyError::RustPathIllegal {
+            path: w.rust_path.clone(),
+        })?;
     // A bare (single-segment) Rust path is reserved for define-defined types,
     // whose crate-local module path resolves downstream where the cache slug
     // is known. An inspected crate type always carries its crate qualifier, so
     // a bare import path is a malformed report, not a resolvable type.
     if !rust_path.as_str().contains("::") {
-        return Err(format!(
-            "Rust path `{}` has no crate qualifier",
-            rust_path.as_str()
-        ));
+        return Err(TransparencyError::RustPathUnqualified { path: rust_path });
     }
     match w.kind.as_str() {
         "struct" => {
             if !w.variants.is_empty() {
-                return Err("struct entry reports enum variants".to_owned());
+                return Err(TransparencyError::StructWithVariants);
             }
             if w.fields.is_empty() {
                 // An empty record surfaces nothing the opaque handle does not.
-                return Err("reports no fields".to_owned());
+                return Err(TransparencyError::NoReportedFields);
             }
             let fields = w
                 .fields
                 .iter()
-                .map(|m| named_member("field", m))
+                .map(|m| named_member(&MemberContext::Field, m))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TransparentType::Struct {
                 name,
@@ -390,10 +753,10 @@ fn classify_one(w: &WireForeignType) -> Result<TransparentType, String> {
         }
         "enum" => {
             if !w.fields.is_empty() {
-                return Err("enum entry reports struct fields".to_owned());
+                return Err(TransparencyError::EnumWithFields);
             }
             if w.variants.is_empty() {
-                return Err("reports no variants".to_owned());
+                return Err(TransparencyError::NoVariants);
             }
             let variants = w
                 .variants
@@ -410,10 +773,9 @@ fn classify_one(w: &WireForeignType) -> Result<TransparentType, String> {
                 && only.payload == ForeignVariantPayload::Unit
                 && only.name.as_str() == name.as_str()
             {
-                return Err(format!(
-                    "sole unit variant `{}` spells the opaque-handle placeholder declaration",
-                    only.name
-                ));
+                return Err(TransparencyError::SoleUnitPlaceholder {
+                    variant: only.name.clone(),
+                });
             }
             Ok(TransparentType::Enum {
                 name,
@@ -421,7 +783,9 @@ fn classify_one(w: &WireForeignType) -> Result<TransparentType, String> {
                 variants,
             })
         }
-        other => Err(format!("unknown type kind {other:?}")),
+        other => Err(TransparencyError::UnknownTypeKind {
+            kind: other.to_owned(),
+        }),
     }
 }
 
@@ -445,30 +809,30 @@ fn classify_one(w: &WireForeignType) -> Result<TransparentType, String> {
 /// `Bytes` and opaque handles are outside the identity set the record/union
 /// conversion glue moves field-for-field, so they disqualify transparency
 /// (the member is still a legal OPAQUE define carrier).
-fn identity_scalar(context: &str, c: &Carrier) -> Result<ScalarCarrier, String> {
+fn identity_scalar(site: DefineSite, c: &Carrier) -> Result<ScalarCarrier, TransparencyError> {
     match c {
         Carrier::Int => Ok(ScalarCarrier::Int),
         Carrier::Float => Ok(ScalarCarrier::Float),
         Carrier::Bool => Ok(ScalarCarrier::Bool),
         Carrier::Char => Ok(ScalarCarrier::Char),
         Carrier::Str => Ok(ScalarCarrier::Str),
-        Carrier::Bytes | Carrier::Opaque(_) => Err(format!(
-            "{context} type `{}` is outside the identity carrier set",
-            c.ipe_surface()
-        )),
+        Carrier::Bytes | Carrier::Opaque(_) => Err(TransparencyError::DefineCarrier {
+            site,
+            ty: c.ipe_surface().to_owned(),
+        }),
     }
 }
 
 /// Validate a define type's own nominal for the transparent surface.
-fn define_nominal(name: &RustIdent) -> Result<(), String> {
+fn define_nominal(name: &RustIdent) -> Result<(), TransparencyError> {
     if !name.as_str().starts_with(|c: char| c.is_ascii_uppercase()) {
-        return Err(format!("type name `{name}` is not capitalized"));
+        return Err(TransparencyError::TypeNameNotCapitalized { name: name.clone() });
     }
     if name.as_str() == "Self" {
-        return Err("type name `Self` is reserved".to_owned());
+        return Err(TransparencyError::SelfTypeName);
     }
     if crate::naming::IPE_BUILTIN_HEADS.contains(&name.as_str()) {
-        return Err(format!("type name `{name}` shadows an Ipê builtin type"));
+        return Err(TransparencyError::TypeNameShadowsBuiltin { name: name.clone() });
     }
     Ok(())
 }
@@ -479,31 +843,35 @@ fn define_nominal(name: &RustIdent) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// A message naming the first disqualifying fact.
-pub fn classify_define_struct(def: &StructDef) -> Result<TransparentType, String> {
+/// The first disqualifying fact.
+pub fn classify_define_struct(def: &StructDef) -> Result<TransparentType, TransparencyError> {
     define_nominal(&def.name)?;
     if def.fields.is_empty() {
         // An empty record surfaces nothing the opaque handle does not.
-        return Err("has no fields".to_owned());
+        return Err(TransparencyError::NoDeclaredFields);
     }
     let mut fields = Vec::with_capacity(def.fields.len());
     for (fname, carrier) in &def.fields {
         if !fname.as_str().starts_with(|c: char| c.is_ascii_lowercase()) {
-            return Err(format!(
-                "field `{fname}` is not lowercase-led (required of an Ipê record field)"
-            ));
+            return Err(TransparencyError::DefineFieldNotLowercase {
+                name: fname.clone(),
+            });
         }
         if is_reserved_member_name(fname.as_str()) {
-            return Err(format!("field `{fname}` is a reserved keyword"));
+            return Err(TransparencyError::DefineFieldReserved {
+                name: fname.clone(),
+            });
         }
-        let carrier = identity_scalar(&format!("field `{fname}`"), carrier)?;
+        let carrier = identity_scalar(DefineSite::Field(fname.clone()), carrier)?;
         fields.push(ForeignMember {
             name: fname.clone(),
             carrier,
         });
     }
-    let rust_path = IdentPath::parse(def.name.as_str())
-        .map_err(|_| format!("nominal `{}` is not a legal path", def.name))?;
+    let rust_path =
+        IdentPath::parse(def.name.as_str()).map_err(|_| TransparencyError::NominalNotPath {
+            name: def.name.clone(),
+        })?;
     Ok(TransparentType::Struct {
         name: def.name.clone(),
         rust_path,
@@ -517,8 +885,8 @@ pub fn classify_define_struct(def: &StructDef) -> Result<TransparentType, String
 ///
 /// # Errors
 ///
-/// A message naming the first disqualifying fact.
-pub fn classify_define_enum(def: &EnumDef) -> Result<TransparentType, String> {
+/// The first disqualifying fact.
+pub fn classify_define_enum(def: &EnumDef) -> Result<TransparentType, TransparencyError> {
     define_nominal(&def.name)?;
     let mut variants = Vec::with_capacity(def.variants.len());
     for v in &def.variants {
@@ -527,23 +895,23 @@ pub fn classify_define_enum(def: &EnumDef) -> Result<TransparentType, String> {
             .as_str()
             .starts_with(|c: char| c.is_ascii_uppercase())
         {
-            return Err(format!(
-                "variant `{}` is not capitalized (required of an Ipê union constructor)",
-                v.name
-            ));
+            return Err(TransparencyError::VariantNotCapitalized {
+                variant: v.name.clone(),
+            });
         }
         if v.name.as_str() == "Self" {
-            return Err("variant name `Self` is reserved".to_owned());
+            return Err(TransparencyError::ReservedSelfVariant);
         }
         let payload = if v.payload.is_empty() {
             ForeignVariantPayload::Unit
         } else {
             let mut carriers = Vec::with_capacity(v.payload.len());
             for (i, c) in v.payload.iter().enumerate() {
-                carriers.push(identity_scalar(
-                    &format!("variant `{}` slot {i}", v.name),
-                    c,
-                )?);
+                let site = DefineSite::VariantSlot {
+                    variant: v.name.clone(),
+                    index: i,
+                };
+                carriers.push(identity_scalar(site, c)?);
             }
             ForeignVariantPayload::Tuple(carriers)
         };
@@ -559,13 +927,14 @@ pub fn classify_define_enum(def: &EnumDef) -> Result<TransparentType, String> {
         && only.payload == ForeignVariantPayload::Unit
         && only.name.as_str() == def.name.as_str()
     {
-        return Err(format!(
-            "sole unit variant `{}` spells the opaque-handle placeholder declaration",
-            only.name
-        ));
+        return Err(TransparencyError::SoleUnitPlaceholder {
+            variant: only.name.clone(),
+        });
     }
-    let rust_path = IdentPath::parse(def.name.as_str())
-        .map_err(|_| format!("nominal `{}` is not a legal path", def.name))?;
+    let rust_path =
+        IdentPath::parse(def.name.as_str()).map_err(|_| TransparencyError::NominalNotPath {
+            name: def.name.clone(),
+        })?;
     Ok(TransparentType::Enum {
         name: def.name.clone(),
         rust_path,
@@ -736,6 +1105,50 @@ mod tests {
         assert_eq!(catalog.opaque_reasons().len(), 11);
     }
 
+    /// Each refused entry records its own typed cause, rendered in one place.
+    #[test]
+    fn each_refused_report_carries_its_typed_cause() {
+        let catalog = ForeignTypeCatalog::classify(&decode_types(&serde_json::json!([
+            {"name": "A", "rustPath": "tm::A", "kind": "struct", "nonExhaustive": true},
+            {"name": "B", "rustPath": "tm::B", "kind": "struct"},
+            {"name": "C", "rustPath": "tm::C", "kind": "union"},
+            {"name": "D", "rustPath": "tm::D", "kind": "struct",
+             "fields": [{"name": "x", "type": "Int", "rustType": "u64"}]}
+        ])));
+        let reasons: Vec<String> = catalog
+            .opaque_reasons()
+            .iter()
+            .map(|r| r.reason.to_string())
+            .collect();
+        assert!(
+            matches!(
+                catalog
+                    .opaque_reasons()
+                    .iter()
+                    .map(|r| &r.reason)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [
+                    TransparencyError::NonExhaustive,
+                    TransparencyError::NoReportedFields,
+                    TransparencyError::UnknownTypeKind { .. },
+                    TransparencyError::MemberCarrier { .. },
+                ]
+            ),
+            "{:?}",
+            catalog.opaque_reasons()
+        );
+        assert_eq!(
+            reasons,
+            [
+                "#[non_exhaustive]: the member set is not a stable contract",
+                "reports no fields",
+                "unknown type kind \"union\"",
+                "field member `x` type (Int, u64) is outside the identity carrier set",
+            ]
+        );
+    }
+
     #[test]
     fn placeholder_shaped_enum_stays_opaque() {
         // `enum Marker { Marker }` would render `type Marker = Marker` — the
@@ -747,10 +1160,8 @@ mod tests {
         let catalog = ForeignTypeCatalog::classify(&wire);
         assert!(catalog.transparent().is_empty());
         assert!(
-            catalog
-                .opaque_reasons()
-                .iter()
-                .any(|r| r.name == "Marker" && r.reason.contains("placeholder")),
+            catalog.opaque_reasons().iter().any(|r| r.name == "Marker"
+                && matches!(r.reason, TransparencyError::SoleUnitPlaceholder { .. })),
             "{:?}",
             catalog.opaque_reasons()
         );
@@ -781,7 +1192,7 @@ mod tests {
             catalog
                 .opaque_reasons()
                 .iter()
-                .any(|r| r.reason.contains("no crate qualifier")),
+                .any(|r| matches!(r.reason, TransparencyError::RustPathUnqualified { .. })),
             "{:?}",
             catalog.opaque_reasons()
         );
@@ -868,10 +1279,10 @@ mod tests {
         for kw in ["try", "gen"] {
             let rust_kw =
                 StructDef::parse("Kw", &[(kw.to_owned(), "i64".to_owned())], &[]).expect("parses");
-            let err = classify_define_struct(&rust_kw).err().unwrap_or_default();
+            let got = classify_define_struct(&rust_kw);
             assert!(
-                err.contains("reserved keyword"),
-                "{kw} field should be refused, got: {err:?}"
+                matches!(got, Err(TransparencyError::DefineFieldReserved { .. })),
+                "{kw} field should be refused, got: {got:?}"
             );
         }
         // The weak keyword `union` is a legal field name.
@@ -939,10 +1350,8 @@ mod tests {
             "an ambiguous nominal must not surface structure"
         );
         assert!(
-            catalog
-                .opaque_reasons()
-                .iter()
-                .any(|r| r.name == "Point" && r.reason.contains("claim the nominal")),
+            catalog.opaque_reasons().iter().any(|r| r.name == "Point"
+                && matches!(r.reason, TransparencyError::DuplicateNominal { .. })),
             "the ambiguity must be recorded"
         );
     }
@@ -969,10 +1378,8 @@ mod tests {
                 "a mixed nominal collision must not surface structure"
             );
             assert!(
-                catalog
-                    .opaque_reasons()
-                    .iter()
-                    .any(|r| r.name == "Point" && r.reason.contains("also claimed")),
+                catalog.opaque_reasons().iter().any(|r| r.name == "Point"
+                    && matches!(r.reason, TransparencyError::MixedNominal { .. })),
                 "the mixed ambiguity must be recorded"
             );
         }

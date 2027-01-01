@@ -61,17 +61,6 @@ use ipe_sandbox::{CanonicalPath, JailMounts, JailPathError};
 
 use crate::CliError;
 use crate::audit::{Check, Rejection};
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "windows"
-))]
-use crate::scratch::ScratchDir;
-
 /// The platform whose jail is wired and proven on THIS host, so Tier-2 may
 /// certify on it.
 ///
@@ -573,6 +562,263 @@ fn declared_but_unused(axis: TightenableAxis) -> Rejection {
     }
 }
 
+/// The directory, inside the emitted crate, that holds each staged wrapper copy.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+const STAGED_WRAPPERS_DIR: &str = "ipe-staged-wrappers";
+
+/// The reject of a wrapper crate the jailed build could only read by name.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn wrapper_unstageable(reason: &str) -> Rejection {
+    Rejection {
+        check: Check::NativeTier2,
+        message: format!(
+            "a wrapper crate could not be copied for the jailed build, which builds only a copy \
+             taken in one read: {reason}"
+        ),
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+/// `path` below `root` as a forward-slash tree-relative path of plain UTF-8
+/// components (empty for `root` itself); `None` for any other path.
+fn tree_relative(root: &Path, path: &Path) -> Option<String> {
+    let parts = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    Some(parts.join("/"))
+}
+
+/// Bind every wrapper crate the emitted `[dependencies]` name under the
+/// `captured` package's root to a copy, inside `emitted_dir`, written from one
+/// held read of it that must equal the capture's bytes.
+///
+/// The jailed build then compiles exactly the bytes the verdict judged and
+/// the digest pins: an edit to the package tree after the capture refuses,
+/// and one after the read cannot reach the build. Any other
+/// absolute path dependency left under `root`, in any table, is refused, so
+/// no wrapper is ever built from the package tree by name.
+///
+/// # Errors
+/// [`CliError::PackageAudit`] carrying a [`Check::NativeTier2`] [`Rejection`]
+/// for an unparseable emitted manifest, a wrapper path that does not resolve,
+/// a dependency key or copy path that cannot be spelled, or a path left
+/// under `root`; [`CliError::ProjectRefused`] for a wrapper file that is not
+/// the captured one; the refusals of [`crate::ffi::read_wrapper_crate`] and
+/// [`crate::ffi::HeldWrapperCrate::stage_at`]; [`CliError::Io`] on a write.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn stage_wrapper_copies(
+    emitted_dir: &Path,
+    captured: &crate::project::PackageSnapshot,
+) -> Result<(), CliError> {
+    let reject = |reason: &str| CliError::PackageAudit(wrapper_unstageable(reason));
+    let root = captured.manifest().root.as_path();
+    let manifest_path = emitted_dir.join("Cargo.toml");
+    let Some(text) = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
+        emitted_dir,
+        &[],
+        "Cargo.toml",
+        crate::io_bounded::SMALL_FILE_CAP,
+    )?
+    else {
+        return Ok(());
+    };
+    let root =
+        std::fs::canonicalize(root).map_err(|e| CliError::io(crate::PathRole::Project, root, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|_| reject("the emitted `Cargo.toml` is not a TOML document"))?;
+    let stage_root = emitted_dir.join(STAGED_WRAPPERS_DIR);
+    let mut staged = false;
+    if let Some(deps) = doc
+        .get_mut("dependencies")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (key, item) in deps.iter_mut() {
+            let Some(path) = item.get("path").and_then(toml_edit::Item::as_str) else {
+                continue;
+            };
+            let path = Path::new(path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|_| reject("a wrapper path dependency does not resolve"))?;
+            if !canonical.starts_with(&root) {
+                continue;
+            }
+            let name = key.get();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(reject(
+                    "a wrapper dependency key is not a Cargo package name",
+                ));
+            }
+            let held = crate::ffi::read_wrapper_crate(&canonical)?;
+            let prefix = tree_relative(&root, &canonical)
+                .ok_or_else(|| reject("the wrapper path is not a plain path below the package"))?;
+            held.require_captured(&prefix, |rel| captured.rust_file(rel))
+                .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
+            if !staged {
+                if stage_root.exists() {
+                    std::fs::remove_dir_all(&stage_root)
+                        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &stage_root, e))?;
+                }
+                std::fs::create_dir(&stage_root)
+                    .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &stage_root, e))?;
+                staged = true;
+            }
+            let dest = stage_root.join(name);
+            held.stage_at(&dest)?;
+            let dest = dest
+                .to_str()
+                .ok_or_else(|| reject("the staged wrapper path is not UTF-8"))?
+                .to_owned();
+            if let Some(slot) = item.get_mut("path") {
+                *slot = toml_edit::value(dest);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    toml_path_values(doc.as_item(), &mut paths);
+    for path in paths {
+        let path = Path::new(&path);
+        let under_root = path.is_absolute()
+            && std::fs::canonicalize(path)
+                .map_or_else(|_| path.starts_with(&root), |c| c.starts_with(&root));
+        if under_root {
+            return Err(reject(
+                "the emitted `Cargo.toml` names a path dependency inside the package outside \
+                 `[dependencies]`",
+            ));
+        }
+    }
+    let rewritten = doc.to_string();
+    if staged {
+        std::fs::write(&manifest_path, rewritten)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &manifest_path, e))?;
+    }
+    Ok(())
+}
+
+/// Every string value keyed `path` anywhere in the TOML `item`, decoded.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn toml_path_values(item: &toml_edit::Item, out: &mut Vec<String>) {
+    match item {
+        toml_edit::Item::Table(table) => {
+            for (key, value) in table {
+                if key == "path"
+                    && let Some(path) = value.as_str()
+                {
+                    out.push(path.to_owned());
+                }
+                toml_path_values(value, out);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(tables) => {
+            for table in tables {
+                for (key, value) in table {
+                    if key == "path"
+                        && let Some(path) = value.as_str()
+                    {
+                        out.push(path.to_owned());
+                    }
+                    toml_path_values(value, out);
+                }
+            }
+        }
+        toml_edit::Item::Value(value) => toml_value_path_values(value, out),
+        toml_edit::Item::None => {}
+    }
+}
+
+/// Every string value keyed `path` anywhere in the TOML `value`, decoded.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn toml_value_path_values(value: &toml_edit::Value, out: &mut Vec<String>) {
+    match value {
+        toml_edit::Value::InlineTable(table) => {
+            for (key, value) in table {
+                if key == "path"
+                    && let Some(path) = value.as_str()
+                {
+                    out.push(path.to_owned());
+                }
+                toml_value_path_values(value, out);
+            }
+        }
+        toml_edit::Value::Array(values) => {
+            for value in values {
+                toml_value_path_values(value, out);
+            }
+        }
+        toml_edit::Value::String(_)
+        | toml_edit::Value::Integer(_)
+        | toml_edit::Value::Float(_)
+        | toml_edit::Value::Boolean(_)
+        | toml_edit::Value::Datetime(_) => {}
+    }
+}
+
 /// Build the build-fails-in-jail reject (an ordinary compile/link/test error,
 /// distinct from a capability denial).
 fn build_failed(reason: &str) -> Rejection {
@@ -639,15 +885,22 @@ pub struct NativeAudit<'a> {
     pub declared: &'a BTreeSet<Capability>,
     /// Whether the manifest binds any `[rust.dependencies]` crate.
     pub has_rust_deps: bool,
-    /// The package root (the FFI wrapper cache lives under `.ipe/cache/ffi/rust`).
+    /// The package root. It names the probe's scratch directory; no judged
+    /// input is read below it.
     pub root: &'a Path,
+    /// The package capture the verdict judges: every wrapper crate the build
+    /// compiles must carry exactly its bytes.
+    pub captured: &'a crate::project::PackageSnapshot,
+    /// The FFI wrapper Rust the emitted app crate carries, as derived from the
+    /// captured package; `None` when it binds no crate.
+    pub bindings: Option<&'a str>,
     /// The directory the package's app crate was emitted into (`src/main.rs`,
     /// `src/ffi.rs` carrying the FFI wrappers, and `Cargo.toml`). The Tier-2 probe
     /// crate is emitted into it and its `cargo build` is the untrusted exercise.
     pub emitted_dir: &'a Path,
 }
 
-/// The static-scan reachability over the package's author FFI wrapper Rust.
+/// The static-scan reachability over the package's FFI wrapper Rust.
 ///
 /// Re-uses [`ipe_ffi::capability_scan`] — the laundering-path cross-check for the
 /// declared-but-unused reject. A wrapper the scan cannot enumerate (an opacity
@@ -659,50 +912,27 @@ pub struct WrapperScan {
 }
 
 impl WrapperScan {
-    /// Scan every `_bindings.rs` under the package's FFI cache. Any opacity
-    /// trigger (native FFI, unenumerable module, non-lexing source) is
-    /// conservatively read as reaching all tightenable axes.
+    /// Scan the wrapper Rust the app crate compiles. Any opacity trigger
+    /// (native FFI, unenumerable module, non-lexing source) is conservatively
+    /// read as reaching all tightenable axes.
     ///
-    /// Every level of the cache and every binding is opened from its parent's
-    /// handle without following a link, and a link or special file named as a
-    /// binding is refused, so no binding goes unscanned.
-    ///
-    /// # Errors
-    /// [`CliError::Io`] or [`CliError::SourceRefused`] on a failure to read the
-    /// FFI wrapper cache; [`CliError::FileTooLarge`] for a binding past its cap.
-    pub fn over_package(root: &Path) -> Result<Self, CliError> {
-        let Some(cache) =
-            crate::ffi::open_project_dir(root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS)?
-        else {
-            // No author wrapper Rust: the static scan sees no reachable axis, so
-            // it cannot veto a declared-but-unused reject. That is the correct
-            // conservative reading — with no wrapper source, a declared axis that
-            // the probe never demands is genuinely over-broad.
-            return Ok(Self {
-                reaches: BTreeSet::new(),
-            });
-        };
-        let sources: Vec<(String, String)> = crate::ffi::read_source_tree(
-            cache,
-            &crate::ffi::joined(root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS),
-            crate::ffi::BINDING_SOURCES,
-            crate::io_bounded::FFI_CACHE_CAP,
-            crate::ffi::Unreadable::Refuse,
-        )?
-        .into_iter()
-        .map(|(file, src)| (file.display().to_string(), src))
-        .collect();
-        let outcome = ipe_ffi::capability_scan::scan_sources(
-            sources.iter().map(|(f, s)| (f.as_str(), s.as_str())),
-        );
-        let mut reaches: BTreeSet<Capability> = outcome.proposed.clone();
+    /// It takes the derived text, never a path: a file written after the
+    /// capture can neither add a reach that vetoes a declared-but-unused reject
+    /// nor remove one.
+    #[must_use]
+    pub fn over_bindings(bindings: Option<&str>) -> Self {
+        // No wrapper Rust reaches no axis, so it vetoes no declared-but-unused
+        // reject: a declared axis the probe never demands is then over-broad.
+        let outcome =
+            ipe_ffi::capability_scan::scan_sources(bindings.map(|source| ("src/ffi.rs", source)));
+        let mut reaches: BTreeSet<Capability> = outcome.proposed;
         if !outcome.opacities.is_empty() {
             // An unenumerable wrapper: assume it reaches every tightenable axis
             // so it can never license a declared-but-unused reject.
             reaches.insert(Capability::Network);
             reaches.insert(Capability::Filesystem);
         }
-        Ok(Self { reaches })
+        Self { reaches }
     }
 }
 
@@ -932,6 +1162,7 @@ fn native_tier2_over(
     //    the binds, the build argv, and the payload env all derive from these.
     let scratch = probe_scratch_dir(audit.root)?;
     let emitted_dir = canonical_jail_path(audit.emitted_dir)?;
+    stage_wrapper_copies(emitted_dir.as_path(), audit.captured)?;
     let build_argv = emit_probe_and_build_argv(&emitted_dir, &link_paths, &scratch, roots)?;
     // Resolved after the unpack, so a `registry` tree the unpack created is bound.
     let toolchain = ToolchainHomes::from_roots(roots)?;
@@ -950,10 +1181,8 @@ fn native_tier2_over(
     // payload-writable scratch between runs.
     let wrapper = TrustedWrapper::embedded();
     let working_tree = scratch.as_path().join("worktree");
-    std::fs::create_dir_all(&working_tree).map_err(|e| CliError::Io {
-        path: working_tree.clone(),
-        source: e,
-    })?;
+    std::fs::create_dir_all(&working_tree)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &working_tree, e))?;
     let working_tree = canonical_jail_path(&working_tree)?;
 
     let scoped = scoped_profile(audit.declared).map_err(CliError::PackageAudit)?;
@@ -983,7 +1212,7 @@ fn native_tier2_over(
         vec![TightenableAxis::Network, TightenableAxis::Filesystem],
         exercise,
     )?;
-    let static_scan = WrapperScan::over_package(audit.root)?;
+    let static_scan = WrapperScan::over_bindings(audit.bindings);
 
     let verdict = reconcile_native(audit.declared, &runner, &static_scan, &scoped);
     // Best-effort scratch cleanup; a leftover scratch is inert.
@@ -1037,12 +1266,13 @@ fn native_tier2_on_platform(_audit: &NativeAudit) -> Result<Tier2Outcome, CliErr
     }))
 }
 
-/// Create and return an exclusive Tier-2 probe scratch directory under the OS
-/// temp root, in canonical form.
+/// Create and return an exclusive Tier-2 probe scratch directory, a
+/// [`crate::scratch::gate_scratch`], in canonical form.
 ///
 /// The name is unpredictable (128-bit OS entropy) so a same-user attacker
-/// cannot pre-seed or symlink it. A temp root reached through a symlink
-/// (`/tmp` on macOS) is resolved here, so the jail binds and the payload names
+/// cannot pre-seed or symlink it, and no other user can write any directory
+/// above it, so nothing above it configures the jailed build. A base reached
+/// through a symlink is resolved here, so the jail binds and the payload names
 /// the same directory.
 #[cfg(any(
     all(
@@ -1062,10 +1292,7 @@ fn probe_scratch_dir(root: &Path) -> Result<CanonicalPath, CliError> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let prefix = format!("ipe-tier2-probe-{slug}");
-    let scratch = ScratchDir::new(&prefix).map_err(|e| CliError::Io {
-        path: std::path::PathBuf::from(&prefix),
-        source: e,
-    })?;
+    let scratch = crate::scratch::gate_scratch(&prefix)?;
     let path = canonical_jail_path(scratch.path())?;
     // The caller removes the scratch once the verdict is in.
     let _dir = scratch.into_path();
@@ -1191,12 +1418,15 @@ fn emitted_wrapper_paths(emitted_dir: &Path) -> Result<Vec<WrapperEntry>, CliErr
     let src_path = emitted_dir.join("src");
     let sidecar_path = src_path.join(FFI_WRAPPERS_SIDECAR);
     // With no `src` the package has no FFI surface — an empty set.
-    let Some(src) = crate::ffi::open_project_dir(emitted_dir, &["src"])? else {
+    let Some(src) =
+        crate::ffi::open_project_dir(crate::PathRole::BuildOutput, emitted_dir, &["src"])?
+    else {
         return Ok(Vec::new());
     };
     // The sidecar is read from the held `src` without following a link or
     // blocking: a link, FIFO or other non-regular sidecar is refused.
     let sidecar = crate::ffi::read_held_file(
+        crate::PathRole::BuildOutput,
         &src,
         &src_path,
         FFI_WRAPPERS_SIDECAR,
@@ -1208,7 +1438,9 @@ fn emitted_wrapper_paths(emitted_dir: &Path) -> Result<Vec<WrapperEntry>, CliErr
     // When neither the sidecar nor `src/ffi.rs` exists the package has no FFI
     // surface — an empty set, not a parse error. Any entry named `ffi.rs`, of
     // whatever kind, counts as present.
-    if crate::ffi::held_entry_kind(&src, &src_path, "ffi.rs")?.is_none() {
+    if crate::ffi::held_entry_kind(crate::PathRole::BuildOutput, &src, &src_path, "ffi.rs")?
+        .is_none()
+    {
         return Ok(Vec::new());
     }
     // A present `src/ffi.rs` with no sidecar means the emitted crate predates
@@ -1426,42 +1658,37 @@ fn emit_probe_and_build_argv(
 ) -> Result<Vec<OsString>, CliError> {
     let emitted_dir = emitted_dir.as_path();
     let scratch = scratch.as_path();
-    // The probe bin is its own crate root, so it does not inherit `main.rs`'s
-    // crate-root runtime prelude. `src/ffi.rs` opens with `use crate::*;` and
-    // names `IpeResult` / `IpeError` / `ok_res` / `ipe_error_from_panic`
-    // unqualified, expecting the crate root to re-export the runtime — exactly
-    // what `main.rs` provides. Re-export the SAME runtime prelude here (then
-    // `mod ffi;`, which re-reads the SSOT `src/ffi.rs`) so the shared wrappers
-    // resolve against the probe crate root too. The runtime is an extern crate in
-    // the emitted app crate (the dep-model emit the audit build produces), so the
-    // glob resolves against it directly.
-    let crate_prelude = "pub use ipe_runtime::*;\npub use ipe_runtime::error::IpeError;\nmod ffi;";
-    let probe_src = ipe_ffi::probe::emit_probe_main(wrapper_paths, crate_prelude);
+    // The probe bin is its own crate root, so it does not inherit `main.rs`'s.
+    // It takes the FFI crate scope the shipped crate carries, then `mod ffi;`
+    // over the shared `src/ffi.rs`, so a binding builds here exactly when it
+    // builds in the app.
+    let probe_src = ipe_ffi::probe::emit_probe_main(wrapper_paths, &ipe_intern::ffi_crate_root());
     let probe_file = emitted_dir.join("src").join("tier2_probe.rs");
-    std::fs::write(&probe_file, &probe_src).map_err(|e| CliError::Io {
-        path: probe_file.clone(),
-        source: e,
-    })?;
+    std::fs::write(&probe_file, &probe_src)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &probe_file, e))?;
 
     // Append the probe `[[bin]]` to the emitted manifest (idempotent: a re-audit
     // rewrites the whole file from the emitted base + this one appended target).
     let manifest_path = emitted_dir.join("Cargo.toml");
     let base = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
         emitted_dir,
         &[],
         "Cargo.toml",
         crate::io_bounded::SMALL_FILE_CAP,
     )?
     .ok_or_else(|| {
-        crate::io_bounded::refusal_error(&manifest_path, ipe_fs_open::OpenRefusal::Absent)
+        crate::io_bounded::refusal_error(
+            crate::PathRole::BuildOutput,
+            &manifest_path,
+            ipe_fs_open::OpenRefusal::Absent,
+        )
     })?;
     let bin_stanza = "\n[[bin]]\nname = \"tier2_probe\"\npath = \"src/tier2_probe.rs\"\n";
     if !base.contains("name = \"tier2_probe\"") {
         let patched = format!("{base}{bin_stanza}");
-        std::fs::write(&manifest_path, patched).map_err(|e| CliError::Io {
-            path: manifest_path.clone(),
-            source: e,
-        })?;
+        std::fs::write(&manifest_path, patched)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &manifest_path, e))?;
     }
 
     let target_dir = scratch.join("target");
@@ -1603,12 +1830,15 @@ pub const fn default_ro_binds() -> Vec<CanonicalPath> {
     Vec::new()
 }
 
-/// The toolchain homes Tier-2 reads, resolved once and spelled as resolved.
+/// The toolchain Tier-2 reads: its homes and the operator's selection, resolved
+/// once and spelled as resolved.
 ///
 /// The cargo home, the Rustup home and the user home every Tier-2 step uses:
 /// the host-side lock derivation and source unpack get them explicitly
 /// ([`Self::host_homes`]), and the jail's [`ToolchainHomes`] is resolved from
-/// the same value, so the host steps and the jail never name two homes.
+/// the same value, so the host steps and the jail never name two homes. The
+/// host steps inherit the operator's `RUSTUP_TOOLCHAIN`; the jail's payload
+/// names it too, so neither builds with a compiler the other does not.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1625,6 +1855,67 @@ struct ToolchainRoots {
     // The Windows jail exports no toolchain env, so only POSIX reads it.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     user: Option<crate::env_dir::HomeDir>,
+    // The Windows jail exports no toolchain env, so only POSIX reads it.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    selector: Option<ToolchainSelector>,
+}
+
+/// The operator's `RUSTUP_TOOLCHAIN`, parsed as a toolchain name.
+///
+/// `rustup` also reads a path there, resolved against the working directory:
+/// the host steps and the jail run in different directories over different
+/// binds, so a path could name one compiler on the host and another (the
+/// jail's cwd is the emitted crate, package bytes included) in the jail. Only
+/// a name resolves to one toolchain in both.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolchainSelector(String);
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+impl ToolchainSelector {
+    /// The selection `raw` makes: `None` when unset or empty (`rustup` picks).
+    ///
+    /// # Errors
+    /// [`CliError::PackageAudit`] carrying a [`Check::NativeTier2`]
+    /// [`Rejection`] when `raw` is set to anything but a toolchain name (a
+    /// path, non-UTF-8, or over the name cap).
+    fn parse(raw: Option<std::ffi::OsString>) -> Result<Option<Self>, CliError> {
+        let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        match raw.into_string() {
+            Ok(name) if crate::toolchain::is_toolchain_name(&name) => Ok(Some(Self(name))),
+            Ok(_) | Err(_) => Err(CliError::PackageAudit(Rejection {
+                check: Check::NativeTier2,
+                message: "the operator's `RUSTUP_TOOLCHAIN` is not a toolchain name; the jailed \
+                          build runs in another directory than the host steps, so only a name \
+                          (for example `1.98.1` or `stable`) selects one compiler in both"
+                    .to_owned(),
+            })),
+        }
+    }
+
+    /// The name, as the `RUSTUP_TOOLCHAIN` value.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn as_os_str(&self) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(&self.0)
+    }
 }
 
 #[cfg(any(
@@ -1657,6 +1948,7 @@ impl ToolchainRoots {
                 ".rustup",
             )?,
             user: user_home,
+            selector: ToolchainSelector::parse(ipe_env::registry::RUSTUP_TOOLCHAIN.var_os())?,
         })
     }
 
@@ -1700,6 +1992,9 @@ pub struct ToolchainHomes {
     /// its own scrubbed env instead.
     #[cfg(not(target_os = "windows"))]
     env: Vec<(&'static str, CanonicalPath)>,
+    /// The operator's `RUSTUP_TOOLCHAIN`, exported beside [`Self::env`].
+    #[cfg(not(target_os = "windows"))]
+    selector: Option<ToolchainSelector>,
 }
 
 #[cfg(any(
@@ -1727,11 +2022,15 @@ impl ToolchainHomes {
     /// # Errors
     /// As [`Self::from_homes`].
     fn from_roots(roots: &ToolchainRoots) -> Result<Self, CliError> {
-        Self::from_homes(
+        let homes = Self::from_homes(
             roots.cargo.clone(),
             roots.rustup.clone(),
             roots.user.clone(),
-        )
+        )?;
+        Ok(Self {
+            selector: roots.selector.clone(),
+            ..homes
+        })
     }
 
     /// The toolchain over the given homes, each resolved to its canonical form
@@ -1774,12 +2073,18 @@ impl ToolchainHomes {
         Ok(Self {
             ro_binds,
             env: cargo_home_env(cargo_home, rustup_home, user_home),
+            selector: None,
         })
     }
 
     /// The `NAME`/value pairs the payload exports for the toolchain.
     fn env(&self) -> &[(&'static str, CanonicalPath)] {
         &self.env
+    }
+
+    /// The operator's toolchain selection, `None` when `rustup` picks it.
+    fn selector(&self) -> Option<&std::ffi::OsStr> {
+        self.selector.as_ref().map(ToolchainSelector::as_os_str)
     }
 }
 
@@ -1862,6 +2167,7 @@ fn emitted_crate_ro_binds(emitted_dir: &CanonicalPath) -> Result<Vec<CanonicalPa
     let mut binds = vec![emitted_dir.clone()];
     // An unreadable manifest binds the crate alone: the narrower bind set.
     if let Ok(Some(text)) = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
         emitted_dir.as_path(),
         &[],
         "Cargo.toml",
@@ -1904,11 +2210,17 @@ fn cargo_workspace_root(crate_dir: &Path) -> Option<PathBuf> {
     // `None` when the manifest is refused, which ends the walk with the crate
     // bound alone, never a wider bind.
     let declares_workspace = |dir: &Path| -> Option<bool> {
-        crate::ffi::read_project_file(dir, &[], "Cargo.toml", crate::io_bounded::SMALL_FILE_CAP)
-            .ok()
-            .map(|text| {
-                text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace]")))
-            })
+        crate::ffi::read_project_file(
+            crate::PathRole::BuildOutput,
+            dir,
+            &[],
+            "Cargo.toml",
+            crate::io_bounded::SMALL_FILE_CAP,
+        )
+        .ok()
+        .map(|text| {
+            text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace]")))
+        })
     };
     if declares_workspace(crate_dir)? {
         return None;
@@ -2294,6 +2606,9 @@ impl JailProbeRunner<'_> {
         if let Some(toolchain) = self.exercise.toolchain() {
             for (name, home) in toolchain.env() {
                 invocation_prefix.push(assignment(name, home.as_path().as_os_str()));
+            }
+            if let Some(selector) = toolchain.selector() {
+                invocation_prefix.push(assignment("RUSTUP_TOOLCHAIN", selector));
             }
         }
         invocation_prefix.push(OsString::from("/bin/sh"));
@@ -3191,60 +3506,34 @@ mod tests {
         );
     }
 
-    /// The static scan refuses a linked binding, a linked directory in the
-    /// cache, and a linked cache level, never following or skipping one: a
-    /// binding the scan never reads is source the reachability cross-check
-    /// never weighs.
-    #[cfg(unix)]
+    /// The static scan weighs the captured wrapper Rust: the axes it reaches,
+    /// every axis when it cannot be enumerated, none when there is no wrapper.
     #[test]
-    #[allow(clippy::expect_used)] // test fixture: a failed write, rename or symlink IS the failure
-    fn the_static_scan_refuses_every_linked_cache_entry() {
-        let root = ipe_test_temp::temp_root()
-            .join(format!("ipe-scan-linked-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("cache dir");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&outside).expect("outside dir");
-        std::fs::write(outside.join("hidden_bindings.rs"), "pub fn h() {}\n")
-            .expect("write link target");
-        std::fs::write(cache.join("real_bindings.rs"), "pub fn g() {}\n").expect("write binding");
-        let regular = WrapperScan::over_package(&root).is_ok();
+    fn the_static_scan_weighs_the_captured_bindings() {
+        let reading =
+            WrapperScan::over_bindings(Some("pub fn f() { std::fs::read(\"x\").ok(); }\n"));
+        assert!(reading.reaches(TightenableAxis::Filesystem));
+        assert!(!reading.reaches(TightenableAxis::Network));
 
-        let file_link = cache.join("linked_bindings.rs");
-        std::os::unix::fs::symlink(outside.join("hidden_bindings.rs"), &file_link)
-            .expect("plant file link");
-        let file_refused = WrapperScan::over_package(&root).err();
-        std::fs::remove_file(&file_link).expect("remove file link");
+        let opaque = WrapperScan::over_bindings(Some("use std as s;\n"));
+        assert!(opaque.reaches(TightenableAxis::Filesystem));
+        assert!(opaque.reaches(TightenableAxis::Network));
 
-        let dir_link = cache.join("linked");
-        std::os::unix::fs::symlink(&outside, &dir_link).expect("plant dir link");
-        let dir_refused = WrapperScan::over_package(&root).err();
-        std::fs::remove_file(&dir_link).expect("remove dir link");
+        let absent = WrapperScan::over_bindings(None);
+        assert!(!absent.reaches(TightenableAxis::Filesystem));
+        assert!(!absent.reaches(TightenableAxis::Network));
+    }
 
-        let moved = root.join("moved-cache");
-        std::fs::rename(&cache, &moved).expect("move cache level");
-        std::os::unix::fs::symlink(&moved, &cache).expect("plant level link");
-        let level_refused = WrapperScan::over_package(&root).err();
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert!(regular, "a cache of regular bindings scans");
-        for (what, refused) in [
-            ("a linked binding", file_refused),
-            ("a linked cache directory", dir_refused),
-            ("a linked cache level", level_refused),
-        ] {
-            assert!(
-                matches!(
-                    refused,
-                    Some(CliError::SourceRefused {
-                        reason: crate::io_bounded::SourceRefusal::Symlink,
-                        ..
-                    })
-                ),
-                "{what} is refused as a symlink, got: {refused:?}"
-            );
-        }
+    /// A declared axis the probe never demands is rejected when the captured
+    /// wrapper Rust does not reach it.
+    #[test]
+    fn captured_bindings_that_reach_nothing_leave_an_unused_axis_rejected() {
+        let declared = set(&[Capability::Network]);
+        let runner = scripted(JailOutcome::Clean, &[("network", JailOutcome::Clean)]);
+        let captured = WrapperScan::over_bindings(Some("pub fn f() {}\n"));
+        let r = reconcile_native(&declared, &runner, &captured, &profile())
+            .expect_err("an unused declared axis must reject");
+        assert!(r.message.contains("over-broad"), "{}", r.message);
     }
 
     #[cfg(any(
@@ -3314,6 +3603,201 @@ mod tests {
             posix, windows,
             "the two platform wrappers are distinct sources"
         );
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    ))]
+    mod staged_wrapper_copy {
+        use super::*;
+        use crate::scratch::ScratchDir;
+
+        /// A scratch holding a package root with one wrapper crate `w`, and an
+        /// empty emitted crate directory.
+        fn fixture(label: &str) -> (ScratchDir, PathBuf, PathBuf) {
+            let dir = ScratchDir::new(label).expect("scratch");
+            let root = dir.path().join("pkg");
+            let wrapper = root.join("w");
+            std::fs::create_dir_all(wrapper.join("src")).expect("wrapper src");
+            std::fs::create_dir_all(root.join("src")).expect("package src");
+            std::fs::write(
+                wrapper.join("Cargo.toml"),
+                "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("wrapper manifest");
+            std::fs::write(wrapper.join("src").join("lib.rs"), "pub fn read() {}\n")
+                .expect("wrapper lib");
+            std::fs::write(
+                root.join("package.ipe"),
+                "module Package exposing (package)\n\npackage =\n    { name = \"pkg\" }\n",
+            )
+            .expect("package manifest");
+            std::fs::write(
+                root.join("src").join("Main.ipe"),
+                "module Main exposing (main)\nmain = 0\n",
+            )
+            .expect("package module");
+            let emitted = dir.path().join("emitted");
+            std::fs::create_dir_all(emitted.join("src")).expect("emitted src");
+            (dir, root, emitted)
+        }
+
+        fn write_emitted(emitted: &Path, body: &str) {
+            std::fs::write(emitted.join("Cargo.toml"), body).expect("emitted manifest");
+        }
+
+        fn captured(root: &Path) -> crate::project::PackageSnapshot {
+            crate::project::PackageSnapshot::capture(root).expect("the package captures")
+        }
+
+        /// A wrapper edited between the package capture and the staging read
+        /// is refused: the copy may carry only bytes the verdict judged.
+        #[test]
+        fn a_wrapper_edited_after_the_capture_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-captured");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let snapshot = captured(&root);
+            std::fs::write(
+                wrapper.join("src").join("lib.rs"),
+                "pub fn read() { std::fs::read(\"x\").ok(); }\n",
+            )
+            .expect("edit after the capture");
+            let refused = stage_wrapper_copies(&emitted, &snapshot);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CliError::ProjectRefused(m)) if m.to_string().contains("not the one the package capture read")
+                ),
+                "a wrapper changed since the capture is refused: {refused:?}"
+            );
+            assert!(
+                !emitted
+                    .join(STAGED_WRAPPERS_DIR)
+                    .join("w")
+                    .join("Cargo.toml")
+                    .exists(),
+                "nothing is staged for a refused wrapper"
+            );
+        }
+
+        /// A wrapper under a hidden directory is outside the package digest, so
+        /// the capture keeps none of its bytes and staging refuses it.
+        #[test]
+        fn a_wrapper_in_a_hidden_directory_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-hidden");
+            let hidden = root.join(".vendor");
+            std::fs::create_dir_all(&hidden).expect("hidden dir");
+            std::fs::rename(root.join("w"), hidden.join("w")).expect("move wrapper");
+            let wrapper = std::fs::canonicalize(hidden.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CliError::ProjectRefused(m)) if m.to_string().contains("not the one the package capture read")
+                ),
+                "a wrapper outside the digest is refused: {refused:?}"
+            );
+        }
+
+        #[test]
+        fn the_build_reads_the_copy_not_the_later_edited_package_tree() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-held");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n\n[workspace]\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            stage_wrapper_copies(&emitted, &captured(&root)).expect("a plain wrapper stages");
+            std::fs::write(
+                wrapper.join("src").join("lib.rs"),
+                "edited after the read\n",
+            )
+            .expect("edit original");
+            let copy = emitted.join(STAGED_WRAPPERS_DIR).join("w");
+            assert_eq!(
+                std::fs::read_to_string(copy.join("src").join("lib.rs")).expect("copy lib"),
+                "pub fn read() {}\n",
+                "the copy keeps the bytes the held read returned"
+            );
+            let manifest = std::fs::read_to_string(emitted.join("Cargo.toml")).expect("manifest");
+            assert!(
+                manifest.contains(copy.to_str().expect("utf-8")),
+                "the emitted manifest binds the copy: {manifest}"
+            );
+            assert!(
+                manifest_path_dependencies(&manifest)
+                    .iter()
+                    .all(|p| !p.starts_with(&wrapper)),
+                "no dependency still names the package tree: {manifest}"
+            );
+        }
+
+        #[test]
+        fn a_package_path_outside_dependencies_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-dev");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
+            assert!(
+                matches!(refused, Err(CliError::PackageAudit(ref r)) if matches!(r.check, Check::NativeTier2)),
+                "a wrapper bound by name outside `[dependencies]` is refused: {refused:?}"
+            );
+        }
+
+        #[test]
+        fn a_wrapper_inheriting_a_workspace_field_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-inherit");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            std::fs::write(
+                wrapper.join("Cargo.toml"),
+                "[package]\nname = \"w\"\nversion.workspace = true\nedition = \"2021\"\n",
+            )
+            .expect("inheriting manifest");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
+            assert!(
+                matches!(refused, Err(CliError::ProjectRefused(_))),
+                "a field the copy would lose is refused: {refused:?}"
+            );
+            assert!(
+                !emitted
+                    .join(STAGED_WRAPPERS_DIR)
+                    .join("w")
+                    .join("Cargo.toml")
+                    .exists(),
+                "nothing is staged for a refused wrapper"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3411,6 +3895,21 @@ mod tests {
 
         fn canonical(path: &Path) -> CanonicalPath {
             CanonicalPath::resolve(path).expect("canonical")
+        }
+
+        /// The probe's unjailed cargo children run below this directory, so it
+        /// is a gate scratch, never a leaf of the shared OS temp root.
+        #[test]
+        fn the_probe_scratch_is_a_gate_scratch() {
+            let scratch = probe_scratch_dir(Path::new("/pkg/probe-base")).expect("probe scratch");
+            let base = crate::resolve::default_cache_base()
+                .expect("cache base")
+                .join("ipe")
+                .join("gate");
+            let base = canonical(&base);
+            let under = scratch.as_path().starts_with(base.as_path());
+            let _ = std::fs::remove_dir_all(scratch.as_path());
+            assert!(under, "{scratch:?} is not under {base:?}");
         }
 
         /// A tool home over the absolute test path `path`, spelled as given.
@@ -3607,6 +4106,84 @@ mod tests {
                     "{what} at `/` contains the cargo home, so the jail refuses it"
                 );
             }
+        }
+
+        #[test]
+        fn the_payload_names_the_operators_toolchain_only_when_one_is_chosen() {
+            let tree = tree();
+            let link = &tree.link;
+            for chosen in [Some("1.98.1"), None] {
+                let roots = ToolchainRoots {
+                    cargo: Some(tool(&link.join("cargo"))),
+                    rustup: Some(tool(&link.join("rustup"))),
+                    user: Some(user(link)),
+                    selector: ToolchainSelector::parse(chosen.map(OsString::from))
+                        .expect("a toolchain name parses"),
+                };
+                let toolchain = ToolchainHomes::from_roots(&roots).expect("disjoint homes resolve");
+                let tools = inert_tools();
+                let exercise = ProbeExercise::real_build(vec![OsString::from("cargo")], toolchain)
+                    .expect("non-empty argv");
+                let runner = JailProbeRunner::new(
+                    &tools,
+                    TrustedWrapper { source: "exit 0" },
+                    canonical(link),
+                    canonical(&link.join("worktree")),
+                    Vec::new(),
+                    Vec::new(),
+                    exercise,
+                )
+                .expect("paths disjoint from the cargo home");
+                let payload =
+                    runner.probe_payload(std::ffi::OsStr::new("none"), &runner.escape_path());
+                let named: Vec<String> = payload
+                    .argv()
+                    .iter()
+                    .map(|token| token.to_string_lossy().into_owned())
+                    .filter(|token| token.starts_with("RUSTUP_TOOLCHAIN="))
+                    .collect();
+                let expected: Vec<String> = chosen
+                    .map(|name| format!("RUSTUP_TOOLCHAIN={name}"))
+                    .into_iter()
+                    .collect();
+                assert_eq!(named, expected);
+            }
+        }
+
+        #[test]
+        fn an_operator_toolchain_that_is_not_a_name_is_refused() {
+            for raw in [
+                "./toolchain",
+                "/opt/rust",
+                "ipe-staged-wrappers/x",
+                "a b",
+                "..\\tc",
+            ] {
+                let got = ToolchainSelector::parse(Some(OsString::from(raw)));
+                assert!(
+                    matches!(
+                        &got,
+                        Err(CliError::PackageAudit(Rejection { check: Check::NativeTier2, message }))
+                            if message.contains("not a toolchain name")
+                    ),
+                    "{raw}: {got:?}"
+                );
+            }
+            let too_long = "a".repeat(129);
+            assert!(ToolchainSelector::parse(Some(OsString::from(too_long))).is_err());
+            assert_eq!(
+                ToolchainSelector::parse(Some(OsString::new())).ok(),
+                Some(None)
+            );
+            assert_eq!(ToolchainSelector::parse(None).ok(), Some(None));
+            assert_eq!(
+                ToolchainSelector::parse(Some(OsString::from("stable-x86_64-unknown-linux-gnu")))
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map(ToolchainSelector::as_os_str),
+                Some(std::ffi::OsStr::new("stable-x86_64-unknown-linux-gnu"))
+            );
         }
 
         #[test]

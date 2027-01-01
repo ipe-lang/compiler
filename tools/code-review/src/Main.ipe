@@ -43,7 +43,7 @@ reviewApp settings =
         , update = App.update settings
         , view = View.view
         , subscriptions = subscriptions
-        , routes = [ Web.route "/" QueuePage, Web.route "/history" HistoryPage, Web.route "/unit/:uid" UnitPage ]
+        , routes = View.routes
         , notFound = QueuePage
         , onNavigate = Navigated
         }

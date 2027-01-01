@@ -33,7 +33,7 @@ fn production_part(text: &str) -> &str {
 }
 
 /// The builder chain of each spawn site in `text`, from the builder to its
-/// `.spawn(`.
+/// `.spawn(` or `.spawn_scoped(`.
 fn spawn_chains(text: &str) -> Vec<&str> {
     let mut chains = Vec::new();
     let mut rest = text;
@@ -41,7 +41,11 @@ fn spawn_chains(text: &str) -> Vec<&str> {
         let Some(site) = rest.get(at..) else {
             break;
         };
-        let end = site.find(".spawn(").unwrap_or(site.len());
+        let end = [".spawn(", ".spawn_scoped("]
+            .iter()
+            .filter_map(|call| site.find(call))
+            .min()
+            .unwrap_or(site.len());
         chains.push(site.get(..end).unwrap_or(site));
         rest = site.get(BUILDER.len()..).unwrap_or("");
     }

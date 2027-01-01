@@ -1,0 +1,56 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+-- `Bytes.toBase64Url` encodes with the `-_` alphabet and no padding (RFC 4648
+-- §5); `Bytes.fromBase64Url` refuses every other spelling: any `=`, `+` or
+-- `/`, whitespace, a final group of one symbol, and non-zero trailing bits.
+
+
+shownDecode : String -> String
+shownDecode text =
+    case Bytes.fromBase64Url text of
+        Just bytes ->
+            Bytes.toHex bytes
+
+        Nothing ->
+            "refused"
+
+
+shownEncodeHex : String -> String
+shownEncodeHex hex =
+    case Bytes.fromHex hex of
+        Just bytes ->
+            Bytes.toBase64Url bytes
+
+        Nothing ->
+            "bad hex"
+
+
+main =
+    let
+        vectors =
+            [ "", "f", "fo", "foo", "foob", "fooba", "foobar" ]
+
+        encoded =
+            List.map (\plain -> Bytes.toBase64Url (Bytes.fromString plain)) vectors
+    in
+    Io.println
+        (String.join " "
+            (encoded
+                ++ [ shownEncodeHex "fbff"
+                   , shownDecode "-_8"
+                   , shownDecode "Zm9vYmFy"
+                   , shownDecode "Zg=="
+                   , shownDecode "+/8"
+                   , shownDecode "Zh"
+                   , shownDecode "Z"
+                   , shownDecode "Zm9v "
+                   , shownDecode "Zm8="
+                   ]
+            )
+        )

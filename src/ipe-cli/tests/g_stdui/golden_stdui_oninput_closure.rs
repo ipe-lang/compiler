@@ -94,7 +94,7 @@ fn oninput_closure_arc_wrap_builds_and_runs() {
     );
     // The wrapping div from ui_layout must exist.
     assert!(
-        html.contains("display:flex"),
+        html.contains("display:flex;flex-direction:column;height:100vh"),
         "stdui_oninput_closure: ui_layout must emit flex container\n--- actual ---\n{html}"
     );
 

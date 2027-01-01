@@ -40,7 +40,8 @@ pub enum ThreadRole {
     WatchCargoWaiter,
     /// Enforces a WASI run's wall-clock ceiling.
     WasiWallClock,
-    /// Paints a stage or pending spinner on stdout or stderr while a slow step runs.
+    /// Paints a stage or pending spinner on stdout or stderr while a slow step
+    /// runs, or settles it before a signal ends the CLI.
     ProgressTicker,
 }
 

@@ -6,7 +6,7 @@ import Ipe.Result as Result
 import Ipe.Task as Task
 
 
--- Arbitrary-precision decimal arithmetic, exercising the three ideas `Ipe.Decimal`
+-- Exact decimal arithmetic, exercising the three ideas `Ipe.Decimal`
 -- turns on:
 --   • A `Decimal` from a STRING is exact — `0.1 + 0.2` is `0.3`, not the binary
 --     `0.30000000000000004` a `Float` gives.

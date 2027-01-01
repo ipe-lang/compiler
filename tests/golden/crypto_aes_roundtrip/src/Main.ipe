@@ -1,27 +1,33 @@
 module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
 import Ipe.Io as Io
-import Ipe.Crypto
+import Ipe.Task as Task
 
--- AES-GCM round-trip: encrypt then decrypt returns the original plaintext.
--- Keys are derived inline (PBKDF2 is deterministic, same inputs → same key).
--- The nonce is random so the ciphertext differs each run; only "ok" is tested.
+-- AES-GCM round-trip: sealing then opening under the same key and associated
+-- data returns the original bytes. The nonce is random, so only "ok" is
+-- printed.
+
+binding : Crypto.Aad
+binding =
+    Crypto.aadFromBytes (Bytes.fromString "users:ssn:1")
+
+
+opened : Crypto.Ciphertext -> String
+opened sealed =
+    case Crypto.aesGcmDecrypt (Crypto.aesKeyFromPassword "password" "salt") binding sealed of
+        Ok plaintext ->
+            if Bytes.toString plaintext == Just "hello" then
+                "ok"
+
+            else
+                "wrong"
+
+        Err _ ->
+            "decrypt-failed"
+
+
 main =
-    let
-        result =
-            case Crypto.aesGcmEncrypt (Crypto.aesKeyFromPassword "password" "salt") "hello" of
-                Ok ciphertext ->
-                    case Crypto.aesGcmDecrypt (Crypto.aesKeyFromPassword "password" "salt") ciphertext of
-                        Ok plaintext ->
-                            if plaintext == "hello" then
-                                "ok"
-
-                            else
-                                "wrong"
-
-                        Err _ ->
-                            "decrypt-failed"
-
-                Err _ ->
-                    "encrypt-failed"
-    in
-    Io.println result
+    Crypto.aesGcmEncrypt (Crypto.aesKeyFromPassword "password" "salt") binding (Bytes.fromString "hello")
+        |> Task.andThen (\sealed -> Io.println (opened sealed))

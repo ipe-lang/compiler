@@ -4,7 +4,7 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Http.StatusCode — a typed HTTP response status code (Layer 3 Ipe source).
+Ipe.Http.StatusCode — a typed HTTP response status code.
 
 A `StatusCode` wraps the raw integer code returned by `HttpResponse.status`.
 Any received integer is a valid status code (the set is open: servers may

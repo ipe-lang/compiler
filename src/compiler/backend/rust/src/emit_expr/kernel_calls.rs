@@ -1,10 +1,9 @@
 use super::{
     ArgPlan, Callee, DResult, Diagnostic, Expr, GenericScope, Guard, IrType, KernelClass, KernelFn,
-    LitKind, LowerError, NativeUiEmit, Span, Symbol, UiDelegate, UiEmitPlan,
-    appearance_literal_record_fields, callee_name, clone_targets_in_expr, emit_expr_at,
-    emit_lambda_unboxed, emit_shared_lambda, emit_sub_arm, float_literal, free_vars,
-    func_value_name, int_literal, kernel_name, once_closure_bug, render_type,
-    shape_appearance_literal_args, ui_call_shape,
+    LitKind, NativeUiEmit, Symbol, UiDelegate, UiEmitPlan, appearance_literal_record_fields,
+    callee_name, clone_targets_in_expr, emit_expr_at, emit_lambda_unboxed, emit_shared_lambda,
+    emit_sub_arm, float_literal, free_vars, func_value_name, int_literal, kernel_name,
+    once_closure_bug, render_type, shape_appearance_literal_args, ui_call_shape,
 };
 use crate::EmitCtx;
 use core::fmt::Write as _;
@@ -182,10 +181,11 @@ pub fn call_has_kernel_special_case(
 
 /// Handle Http kernel calls that require custom argument wrapping.
 ///
-/// Returns `Some(emitted)` for the three network-effect kernels
-/// (`HttpGet` / `HttpPost` / `HttpRequest`), which need a `task_map`
-/// closure that converts `ipe_runtime::HttpResponse` into the synthesised
-/// Ipê record struct for `{body, headers, status}`.
+/// Returns `Some(emitted)` for the network-effect kernels
+/// (`HttpGet` / `HttpPost` / `HttpRequest` / `HttpRequestBytes`), which need a
+/// `task_map` closure that converts the runtime response (`HttpResponse`, or
+/// `HttpBytesResponse` for `requestBytes`) into the synthesised Ipê record
+/// struct for `{body, headers, status}`.
 ///
 /// `HttpParseQuery` returns `IpeResult<IpeError, HashMap<String,String>>`,
 /// which is exactly `Result Error (Dict String String)` — the standard
@@ -196,10 +196,9 @@ pub fn call_has_kernel_special_case(
 /// redaction) live inside the runtime entry points; the emitter only
 /// wraps the response record.
 ///
-/// All three network kernels emit explicit `::<IpeError>` turbofish so
-/// Rust can infer the error channel even when the `Err` arm is discarded.
-/// The closure parameter is typed `|r: ipe_runtime::HttpResponse|` so
-/// the closure's input type is never ambiguous.
+/// Every network kernel emits an explicit `::<IpeError>` turbofish so Rust can
+/// infer the error channel even when the `Err` arm is discarded. The closure
+/// parameter is typed with the runtime response so it is never ambiguous.
 ///
 /// Factored out of `emit_expr_at` to keep that function's stack frame
 /// small (matching the `emit_json_decoder_call` pattern).
@@ -251,6 +250,33 @@ pub fn emit_http_typed_target_builder(
     }
 }
 
+/// The synthesised struct an HTTP response record renders as, selected by the
+/// `body` type: `HttpResponse` and `HttpBytesResponse` share their field names.
+fn http_response_struct(ctx: &EmitCtx, body: IrType) -> DResult<String> {
+    let missing = |what: &str| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::emit_http_call",
+        detail: format!(
+            "no synthesised struct for the HTTP response record {{body, headers, status}}: \
+             {what}; the lowerer must surface the response record type before emission"
+        ),
+    };
+    let key: Vec<String> = vec!["body".to_owned(), "headers".to_owned(), "status".to_owned()];
+    let headers = IrType::Dict(Box::new(IrType::Str), Box::new(IrType::Str));
+    let mut shape = std::collections::BTreeMap::new();
+    for (name, ty) in [
+        ("body", body),
+        ("headers", headers),
+        ("status", IrType::Int),
+    ] {
+        let sym = ctx.interner.lookup(name).ok_or_else(|| missing(name))?;
+        shape.insert(sym, ty);
+    }
+    let found = ctx
+        .record_struct_by_key(&key, Some(&shape))
+        .map_err(|_| missing("no struct admits the shape"))?;
+    Ok(found.name.clone())
+}
+
 #[inline(never)]
 pub fn emit_http_call(
     ctx: &EmitCtx,
@@ -260,7 +286,7 @@ pub fn emit_http_call(
     child: u16,
     generics: GenericScope,
 ) -> DResult<Option<String>> {
-    // The three network kernels plus the three typed-target builders need
+    // The network kernels plus the three typed-target builders need
     // special treatment: all carry an error channel that appears only in the
     // `Result Error _` / `Task Error _` result, so Rust cannot infer the `E`
     // type parameter when the `Err` arm is discarded. Each is emitted with an
@@ -273,31 +299,30 @@ pub fn emit_http_call(
     {
         return Ok(Some(emitted));
     }
-    let Callee::Kernel(k @ (KernelFn::HttpGet | KernelFn::HttpPost | KernelFn::HttpRequest)) =
-        callee
+    let Callee::Kernel(
+        k @ (KernelFn::HttpGet
+        | KernelFn::HttpPost
+        | KernelFn::HttpRequest
+        | KernelFn::HttpRequestBytes),
+    ) = callee
     else {
         return Ok(None);
     };
 
-    // Resolve the synthesised struct name for the HttpResponse field set
-    // {body, headers, status}. The field set is sorted alphabetically;
-    // these three names are already in alphabetical order.
-    let resp_key: Vec<String> = vec!["body".to_owned(), "headers".to_owned(), "status".to_owned()];
-    let resp_struct =
-        ctx.record_struct_by_key(&resp_key, None)
-            .map_err(|_| Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::emit_http_call",
-                detail: "no synthesised struct for HttpResponse fieldset {body, headers, status}; \
-                     the lowerer must surface the HttpResponse record type before emission"
-                    .to_owned(),
-            })?;
-    let resp_name = &resp_struct.name;
+    // The runtime response the call resolves to, and the `body` type that
+    // selects the synthesised struct it converts into.
+    let (runtime_resp, body_ty) = if matches!(k, KernelFn::HttpRequestBytes) {
+        ("HttpBytesResponse", IrType::Bytes)
+    } else {
+        ("HttpResponse", IrType::Str)
+    };
+    let resp_name = http_response_struct(ctx, body_ty)?;
 
-    // Build the task_map conversion closure shared by all three variants.
+    // Build the task_map conversion closure shared by every variant.
     // The closure is a pure field-for-field move — soundness note: all
-    // fields are owned (String / i64 / HashMap), no borrows, no boxing.
+    // fields are owned (String / Vec<u8> / i64 / HashMap), no borrows, no boxing.
     let conv = format!(
-        "|r: ipe_runtime::HttpResponse| {resp_name} {{ \
+        "|r: ipe_runtime::{runtime_resp}| {resp_name} {{ \
          body: r.body, headers: r.headers, status: r.status }}"
     );
 
@@ -333,8 +358,9 @@ pub fn emit_http_call(
                  ipe_runtime::http_client::http_post::<IpeError>({url_s}, {body_s}))"
             )))
         }
-        KernelFn::HttpRequest => {
+        KernelFn::HttpRequest | KernelFn::HttpRequestBytes => {
             // Http.request : HttpRequest -> Task Error HttpResponse
+            // Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse
             // args[0] = req : HttpRequest
             //
             // `HttpRequest` is the opaque nominal type `ir_type_from_ty`
@@ -347,14 +373,19 @@ pub fn emit_http_call(
             // no `record_struct_by_key` lookup needed here.
             let req_expr = args.first().ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_call",
-                detail: "HttpRequest expects exactly 1 argument (req record)".to_owned(),
+                detail: "Http.request expects exactly 1 argument (req record)".to_owned(),
             })?;
             let req_s = emit_expr_at(ctx, req_expr, indent, child, generics)?;
+            let send = if matches!(k, KernelFn::HttpRequestBytes) {
+                "http_request_bytes"
+            } else {
+                "http_request"
+            };
             // Bind the synthesised request struct once (`__req`) and move each
             // field exactly once into `ipe_runtime::HttpRequest`.
             Ok(Some(format!(
                 "({{ let __req = {req_s}; task_map(Box::new({conv}), \
-                 ipe_runtime::http_client::http_request::<IpeError>(\
+                 ipe_runtime::http_client::{send}::<IpeError>(\
                  ipe_runtime::HttpRequest {{ \
                  body: __req.body, headers: __req.headers, method: __req.method, \
                  redirects: __req.redirects, timeout: __req.timeout, \
@@ -491,7 +522,7 @@ pub fn emit_process_run_in_pty_call(
 /// http/https scheme narrowing and return `Result Error HttpRequest`.
 ///
 /// * **`HttpWithMethod m req`**, **`HttpWithTimeout t req`**,
-///   **`HttpWithBody b req`**, **`HttpWithRedirects p req`**
+///   **`HttpWithBody b req`** / **`HttpWithBodyBytes b req`**, **`HttpWithRedirects p req`**
 ///   — each emits a clone-and-reassign
 ///   block
 ///   (`{ let mut __ipe_rec = (req).clone(); __ipe_rec.field = val; __ipe_rec }`)
@@ -520,6 +551,7 @@ pub fn emit_http_builder_call(
         k @ (KernelFn::HttpWithMethod
         | KernelFn::HttpWithTimeout
         | KernelFn::HttpWithBody
+        | KernelFn::HttpWithBodyBytes
         | KernelFn::HttpWithHeader
         | KernelFn::HttpWithRedirects),
     ) = callee
@@ -586,21 +618,27 @@ pub fn emit_http_builder_call(
                  __ipe_rec.timeout = crate::{to_millis}({t_s}); __ipe_rec }}"
             )))
         }
-        KernelFn::HttpWithBody => {
+        KernelFn::HttpWithBody | KernelFn::HttpWithBodyBytes => {
             // withBody : String -> HttpRequest -> HttpRequest
+            // withBodyBytes : Bytes -> HttpRequest -> HttpRequest
             let b = args.first().ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_builder_call",
-                detail: "HttpWithBody expects 2 arguments (body, req)".to_owned(),
+                detail: "Http.withBody expects 2 arguments (body, req)".to_owned(),
             })?;
             let req = args.get(1).ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_builder_call",
-                detail: "HttpWithBody expects 2 arguments (body, req)".to_owned(),
+                detail: "Http.withBody expects 2 arguments (body, req)".to_owned(),
             })?;
             let b_s = emit_expr_at(ctx, b, indent, child, generics)?;
             let req_s = emit_expr_at(ctx, req, indent, child, generics)?;
+            let body_s = if matches!(k, KernelFn::HttpWithBody) {
+                format!("({b_s}).into_bytes()")
+            } else {
+                b_s
+            };
             Ok(Some(format!(
                 "{{ let mut __ipe_rec = ({req_s}).clone(); \
-                 __ipe_rec.body = {b_s}; __ipe_rec }}"
+                 __ipe_rec.body = {body_s}; __ipe_rec }}"
             )))
         }
         KernelFn::HttpWithRedirects => {
@@ -1923,7 +1961,7 @@ pub fn emit_tea_call(
         // The runtime symbol `sub_subscribe_stream` is defined in http_stream.rs.
         //
         // This arm passes the boxed handler through unchanged (`Ok(None)`).
-        // `to_msg` is moved exclusively into one detached `tokio::spawn` task,
+        // `to_msg` is moved exclusively into the subscription's one source task,
         // never shared behind an `Arc`, so `Sync` is not structurally required;
         // the runtime signature bounds the handler `Send`-only (matching
         // `sub_subscribe_topic` — see `sub_subscribe_stream`'s doc comment in
@@ -1988,7 +2026,7 @@ pub fn emit_tea_call(
         // error}`), passing only the socket id + toMsg (the `kind` arg is consumed
         // here, never emitted). Matches the
         // `ExprEmitter.hs` peephole. Each runtime fn moves `to_msg` into exactly
-        // one detached `tokio::spawn` task (never behind a shared `Arc`), so the
+        // one subscription source task (never behind a shared `Arc`), so the
         // generic `Box<dyn Fn(..) -> .. + Send + 'static>` codegen value passes
         // straight through — no re-wrap needed (unlike `StreamStream`).
         KernelFn::SubSubscribeWebSocket => {
@@ -2075,7 +2113,10 @@ pub fn emit_server_call(
         // Server.body   : Request -> String   — req is the only arg (index 0)
         // Server.path   : Request -> String   — req is the only arg (index 0)
         // Server.method : Request -> String   — req is the only arg (index 0)
-        KernelFn::ServerBody | KernelFn::ServerPath | KernelFn::ServerMethod => {
+        KernelFn::ServerBody
+        | KernelFn::ServerBodyBytes
+        | KernelFn::ServerPath
+        | KernelFn::ServerMethod => {
             let [req_e] = args else {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::emit_server_call",
@@ -2366,6 +2407,18 @@ pub struct AdaptedHandler<'e> {
     params: &'e [(Symbol, IrType)],
     ret: &'e IrType,
     body: &'e Expr,
+}
+
+/// Refuse a decoding form handler whose argument type a form cannot decode.
+fn check_form_handler_arg(ctx: &EmitCtx, handler: &Expr, where_: &'static str) -> DResult<()> {
+    let handler = AdaptedHandler::from_ir(handler, where_)?;
+    let Some((_, form_ty)) = handler.params.first() else {
+        return Err(Diagnostic::CompilerBug {
+            where_,
+            detail: "a decoding form handler takes no argument".to_owned(),
+        });
+    };
+    crate::emit_model_gate::check_decodable_form(ctx, form_ty)
 }
 
 /// One leading binding of an [`AdaptedHandler`].
@@ -2943,8 +2996,8 @@ pub fn emit_ui_call(
 /// A [`ArgPlan::Positional`] plan emits each argument in order and formats them
 /// into the plan's runtime path — the uniform shape that subsumes the majority
 /// of UI kernels. A [`ArgPlan::Native`] plan dispatches to the bespoke emission
-/// for that capability or security leaf. The single [`Guard::RejectInWebShape`]
-/// check runs first, fail-closed.
+/// for that capability or security leaf. The shape guards run first,
+/// fail-closed.
 #[allow(clippy::too_many_lines)] // the capability-leaf emitters, gathered under one native dispatch
 #[allow(clippy::many_single_char_names)] // r/g/b/a are the conventional colour-channel names in moved arms
 #[allow(clippy::too_many_arguments)] // the emit thread-through (ctx, callee, on_form, indent, child, generics)
@@ -2959,29 +3012,18 @@ pub fn emit_ui_plan(
     child: u16,
     generics: GenericScope,
 ) -> DResult<String> {
-    // Guard first — fail closed. `Ui.cells` paints raw terminal cells and has
-    // no browser denotation; in a Web/WebView build its runtime helper degrades
-    // to plain text, so it would ipe-succeed and silently render wrong. Reject
-    // it here — the one point it is emitted — converting a wrong render into a
-    // shape-keyed ipe error.
+    // Guards first — fail closed. `Ui.cells` paints raw terminal cells and has
+    // no browser or line-view denotation. The placement front gate (IPE-L0132 /
+    // IPE-L0153, run inside `lower_program`) refuses every reached reference in
+    // such a program, so one arriving here is a compiler defect.
     if plan.guard == Guard::RejectInWebShape
         && (ctx.uses_web || ctx.uses_webview || ctx.uses_console)
     {
-        let app = if ctx.uses_webview {
-            ipe_diagnostics::AppShape::WebView
-        } else if ctx.uses_web {
-            ipe_diagnostics::AppShape::Web
-        } else {
-            ipe_diagnostics::AppShape::Cli
-        };
-        let msg = if ctx.uses_console {
-            LowerError::UiCellsInCliShape(app)
-        } else {
-            LowerError::UiCellsInWebShape(app)
-        };
-        return Err(Diagnostic::Lower {
-            span: Span::DUMMY,
-            msg,
+        return Err(Diagnostic::CompilerBug {
+            where_: "ipe_backend_rust::emit_ui_plan",
+            detail: "`Ui.cells` reached emit in a build that cannot paint a character grid; \
+                     the IPE-L0132 / IPE-L0153 placement front gate should have refused it"
+                .to_owned(),
         });
     }
 
@@ -3973,6 +4015,11 @@ pub fn emit_ui_plan(
             // onSubmit kernel and fails closed rather than guessing.
             let call = match on_form {
                 ipe_ir::OnFormKind::Decoder => {
+                    check_form_handler_arg(
+                        ctx,
+                        handler_expr,
+                        "ipe_backend_rust::emit_ui_call::UiOnSubmit",
+                    )?;
                     let handler_s = emit_adapted_closure(
                         ctx,
                         handler_expr,
@@ -4089,6 +4136,7 @@ pub fn emit_ui_plan(
                         )
                     }
                     ipe_ir::OnFormKind::Decoder => {
+                        check_form_handler_arg(ctx, payload_e, HTML_EVENT)?;
                         let payload_s = emit_adapted_closure(
                             ctx, payload_e, HTML_EVENT, indent, child, generics,
                         )?;
@@ -4398,23 +4446,16 @@ pub fn emit_json_decoder_call(
                     // `Json.Decode.value` — the identity decoder carries the
                     // same free `E: From<String>` and needs the turbofish.
                     | ipe_ir::KernelFn::JsonDecValue
-                    // `Config.{string,int,float,bool}` share the JSON primitive
-                    // decoder fns — same arity-0 turbofish treatment.
-                    | ipe_ir::KernelFn::ConfigString
-                    | ipe_ir::KernelFn::ConfigInt
-                    | ipe_ir::KernelFn::ConfigFloat
-                    | ipe_ir::KernelFn::ConfigBool
             )
         )
     {
         let name = callee_name(ctx, callee)?;
         return Ok(Some(format!("{name}::<IpeError>()")));
     }
-    // ── succeed(arg) — JsonDecSucceed / DbDecSucceed / ConfigSucceed share
-    //    decode_succeed (Config over the same carrier).
+    // ── succeed(arg) — JsonDecSucceed / DbDecSucceed share decode_succeed.
     if matches!(
         callee,
-        Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed)
+        Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
     ) && let Some(arg) = args.first()
     {
         match arg {
@@ -4477,29 +4518,27 @@ pub fn emit_json_decoder_call(
             }
         }
     }
-    // ── JsonDecList / ConfigList — forward the element decoder by value ───────
+    // ── JsonDecList — forward the element decoder by value ───────
     // `decode_list` takes `Decoder<E, T>` by value and borrows it across every
     // element of every document it runs (`Decoder::run` is `Fn`), so a stored
     // bare decoder (`Codec a`'s `dec`) is passed straight through — no reuse
     // factory closure that would have to move a non-`Copy` `Decoder` out of an
-    // `Fn` capture. Config shares the runtime fn.
-    if matches!(
-        callee,
-        Callee::Kernel(ipe_ir::KernelFn::JsonDecList | ipe_ir::KernelFn::ConfigList)
-    ) && let Some(inner) = args.first()
+    // `Fn` capture.
+    if matches!(callee, Callee::Kernel(ipe_ir::KernelFn::JsonDecList))
+        && let Some(inner) = args.first()
     {
         let inner_s = emit_expr_at(ctx, inner, indent, child, generics)?;
         return Ok(Some(format!("decode_list({inner_s})")));
     }
-    // ── ConfigKeyValuePairs / ConfigDict — same by-value element decoder as
+    // ── JsonDecKeyValuePairs / JsonDecDict — same by-value element decoder as
     // `decode_list`; both take `Decoder<E, T>` by value.
     if let Callee::Kernel(
-        k @ (ipe_ir::KernelFn::ConfigKeyValuePairs | ipe_ir::KernelFn::ConfigDict),
+        k @ (ipe_ir::KernelFn::JsonDecKeyValuePairs | ipe_ir::KernelFn::JsonDecDict),
     ) = callee
         && let Some(inner) = args.first()
     {
         let inner_s = emit_expr_at(ctx, inner, indent, child, generics)?;
-        let name = kernel_name(*k); // "decode_key_value_pairs" / "config_dict"
+        let name = kernel_name(*k); // "decode_key_value_pairs" / "decode_dict"
         return Ok(Some(format!("{name}({inner_s})")));
     }
     Ok(None)
@@ -4523,14 +4562,8 @@ mod tests {
         KernelFn::JsonDecList,
         KernelFn::JsonDecSucceed,
         KernelFn::DbDecSucceed,
-        KernelFn::ConfigString,
-        KernelFn::ConfigInt,
-        KernelFn::ConfigFloat,
-        KernelFn::ConfigBool,
-        KernelFn::ConfigList,
-        KernelFn::ConfigSucceed,
-        KernelFn::ConfigKeyValuePairs,
-        KernelFn::ConfigDict,
+        KernelFn::JsonDecKeyValuePairs,
+        KernelFn::JsonDecDict,
     ];
 
     /// Every kernel `emit_json_decoder_call` special-cases is reached by the

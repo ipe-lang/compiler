@@ -1,8 +1,8 @@
-//! JSON string escaping for display and log records, and for `<script>` embedding.
+//! JSON string escaping for display and log records.
 //!
 //! The compiler-side owner of the JSON display role: every `--json` record the
-//! CLI prints and every JSON fragment it embeds in a generated page escapes its
-//! strings here. The output is valid JSON that decodes to the input, with every
+//! CLI prints and every JSON file it generates escapes its strings here. The
+//! output is valid JSON that decodes to the input, with every
 //! terminal hazard (`Cc ∪ Cf ∪ Zl ∪ Zp`, the set [`crate::terminal`] owns)
 //! spelled as a `\u` escape, so a bidi override or a C1 control in source text
 //! never reaches a reader raw.
@@ -10,19 +10,6 @@
 use std::fmt::Write as _;
 
 use crate::terminal::is_denied_format_char;
-
-/// The characters a `<script>` element's data must not hold raw, with their JSON escapes.
-///
-/// `<` and `>` keep `</script>` and `<!--` out of the element, `&` keeps an
-/// entity out of XHTML parsing, and U+2028/U+2029 are line terminators in
-/// older JavaScript string grammar.
-const SCRIPT_EMBED_ESCAPES: [(char, &str); 5] = [
-    ('<', "\\u003c"),
-    ('>', "\\u003e"),
-    ('&', "\\u0026"),
-    ('\u{2028}', "\\u2028"),
-    ('\u{2029}', "\\u2029"),
-];
 
 /// Whether `c` is a terminal hazard: a control (`Cc`) or a denied format character.
 fn is_hazard(c: char) -> bool {
@@ -59,23 +46,6 @@ pub fn string_body_into(s: &str, out: &mut String) {
             c => out.push(c),
         }
     }
-}
-
-/// Already-encoded JSON text made safe to place inside a `<script>` element.
-///
-/// Each character of the five-entry script table becomes its `\u` escape. The
-/// table's characters occur in encoded JSON only inside string literals, so
-/// the result is valid JSON with the same decoded value.
-#[must_use]
-pub fn script_embed(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        match SCRIPT_EMBED_ESCAPES.iter().find(|(raw, _)| *raw == c) {
-            Some((_, escaped)) => out.push_str(escaped),
-            None => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -133,22 +103,6 @@ mod tests {
                 assert!(!body.contains(c), "{c:?} survived: {body:?}");
             }
             assert_eq!(decode(&body), input, "{c:?} did not round-trip");
-        }
-    }
-
-    /// `script_embed` leaves no table character raw and keeps the decoded value.
-    #[test]
-    fn script_embed_escapes_the_table() {
-        let embedded = script_embed("\"</script>\"");
-        assert!(!embedded.contains('<'), "{embedded:?}");
-        assert_eq!(embedded, "\"\\u003c/script\\u003e\"");
-        for (raw, escaped) in SCRIPT_EMBED_ESCAPES {
-            let json = format!("[\"a{raw}b\"]");
-            let embedded = script_embed(&json);
-            assert!(!embedded.contains(raw), "{raw:?} survived: {embedded:?}");
-            assert!(embedded.contains(escaped), "{raw:?} not spelled {escaped}");
-            let decoded: Vec<String> = serde_json::from_str(&embedded).expect("valid JSON array");
-            assert_eq!(decoded, vec![format!("a{raw}b")]);
         }
     }
 }

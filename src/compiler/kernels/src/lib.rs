@@ -22,6 +22,9 @@ pub use builtin_type::{
 mod capability;
 pub use capability::{BridgeCap, Capability, ElementCapability, UnknownCapability, WebCapability};
 
+mod derived;
+pub use derived::{CODEC_AUTO, DERIVED_MEMBERS, DerivedMember};
+
 mod served;
 pub use served::{ServedListener, ServedListenerKind, ServedPort, SourcePortLiteral};
 
@@ -472,6 +475,17 @@ pub enum BuiltinTag {
     CryptoMac,
     /// `CryptoDigest` — the nullary opaque algorithm-tagged digest output.
     CryptoDigest,
+    /// `CryptoAad` — the nullary opaque AEAD associated data (`Crypto.Aad`).
+    CryptoAad,
+    /// `CryptoCiphertext` — the nullary opaque sealed AEAD value
+    /// (`Crypto.Ciphertext`).
+    CryptoCiphertext,
+    /// `CryptoPublicKey` — the nullary opaque parsed verification key
+    /// (`Crypto.PublicKey`).
+    CryptoPublicKey,
+    /// `CryptoSignature` — the nullary opaque unverified signature bytes
+    /// (`Crypto.Signature`).
+    CryptoSignature,
     /// `EmailAddress` — the nullary opaque validated email address.
     EmailAddress,
     /// `Principal` — the nullary opaque authenticated subject. No Ipê
@@ -788,6 +802,25 @@ pub const HTTP_RESPONSE: TyShape = TyShape::Record {
     tail: RowTailShape::Closed,
 };
 
+/// `Ipe.Http`'s `HttpBytesResponse { body, headers, status }`, `body : Bytes`.
+pub const HTTP_BYTES_RESPONSE: TyShape = TyShape::Record {
+    fields: &[
+        (FieldTag::HttpBody, &TyShape::Con(BuiltinTag::Bytes, &[])),
+        (
+            FieldTag::HttpHeaders,
+            &TyShape::Con(
+                BuiltinTag::Dict,
+                &[
+                    TyShape::Con(BuiltinTag::String, &[]),
+                    TyShape::Con(BuiltinTag::String, &[]),
+                ],
+            ),
+        ),
+        (FieldTag::HttpStatus, &TyShape::Con(BuiltinTag::Int, &[])),
+    ],
+    tail: RowTailShape::Closed,
+};
+
 /// A type alias a stdlib kernel module exports.
 ///
 /// `module` is the canonical qualifier of the exporting module (`"Http"`);
@@ -803,11 +836,18 @@ pub struct KernelTypeAlias {
 }
 
 /// Every type alias a stdlib kernel module exports.
-pub const KERNEL_TYPE_ALIASES: &[KernelTypeAlias] = &[KernelTypeAlias {
-    module: "Http",
-    name: "HttpResponse",
-    body: &HTTP_RESPONSE,
-}];
+pub const KERNEL_TYPE_ALIASES: &[KernelTypeAlias] = &[
+    KernelTypeAlias {
+        module: "Http",
+        name: "HttpResponse",
+        body: &HTTP_RESPONSE,
+    },
+    KernelTypeAlias {
+        module: "Http",
+        name: "HttpBytesResponse",
+        body: &HTTP_BYTES_RESPONSE,
+    },
+];
 
 /// Byte equality of two strings, usable in a `const` context.
 const fn alias_str_eq(a: &str, b: &str) -> bool {
@@ -2787,7 +2827,7 @@ pub enum StdlibKernel {
     ErrorTimeout,
     ErrorNotFound,
     ErrorPermissionDenied,
-    // Render: `Error -> String` (reuses the `errorToString` runtime).
+    // Render: `Error -> String`.
     ErrorToString,
     // Modifier: `String -> Error -> Error` (replace the message).
     ErrorWithMessage,
@@ -2989,6 +3029,8 @@ pub enum StdlibKernel {
     BytesToBase64,
     BytesFromBase32,
     BytesToBase32,
+    BytesFromBase64Url,
+    BytesToBase64Url,
     BytesAppend,
     BytesFromList,
     BytesToList,
@@ -3012,6 +3054,8 @@ pub enum StdlibKernel {
     JsonEncList,
     JsonEncObject,
     JsonEncEncode,
+    /// `Json.Encode.canonical : Value -> Result Error String` — RFC 8785 text.
+    JsonEncCanonical,
     // ── Json.Decode ─────────────────────────────────────────────────────────
     JsonDecString,
     JsonDecInt,
@@ -3033,6 +3077,16 @@ pub enum StdlibKernel {
     JsonDecMap2,
     JsonDecMap3,
     JsonDecMap4,
+    JsonDecMap5,
+    JsonDecMap6,
+    JsonDecMap7,
+    JsonDecMap8,
+    /// `Json.Decode.keyValuePairs : Decoder a -> Decoder (List (String, a))`.
+    JsonDecKeyValuePairs,
+    /// `Json.Decode.maybe : Decoder a -> Decoder (Maybe a)` — `Nothing` on any failure.
+    JsonDecMaybe,
+    /// `Json.Decode.dict : Decoder a -> Decoder (Dict String a)`.
+    JsonDecDict,
     // ── Json.Decode.Pipeline ────────────────────────────────────────────────
     JsonDecPRequired,
     JsonDecPOptional,
@@ -3044,7 +3098,19 @@ pub enum StdlibKernel {
     CryptoSha1,
     CryptoMd5,
     CryptoRsaSha256Sign,
-    CryptoRsaSha256Verify,
+    /// `Crypto.publicKeyFromPem : String -> Result Error PublicKey`.
+    CryptoPublicKeyFromPem,
+    /// `Crypto.publicKeyFromDer : Bytes -> Result Error PublicKey`.
+    CryptoPublicKeyFromDer,
+    /// `Crypto.publicKeyFromCertificate : Bytes -> Result Error PublicKey` —
+    /// the certificate's subject key; no trust decision.
+    CryptoPublicKeyFromCertificate,
+    /// `Crypto.signatureFromBytes : Bytes -> Signature`.
+    CryptoSignatureFromBytes,
+    /// `Crypto.verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool`.
+    CryptoVerifyRsaSha256,
+    /// `Crypto.verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool`.
+    CryptoVerifyRsaPkcs1Digest,
     CryptoConstantTimeEqual,
     CryptoAesGcmEncrypt,
     CryptoAesGcmDecrypt,
@@ -3257,6 +3323,8 @@ pub enum StdlibKernel {
     HttpGet,
     HttpPost,
     HttpRequest,
+    /// `Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse`.
+    HttpRequestBytes,
     HttpParseQuery,
     /// `Http.defaultRequest : Url -> Result Error HttpRequest` — primary
     /// request constructor over a typed `Url`; narrows the scheme to
@@ -3269,6 +3337,8 @@ pub enum StdlibKernel {
     HttpWithMethod,
     HttpWithTimeout,
     HttpWithBody,
+    /// `Http.withBodyBytes : Bytes -> HttpRequest -> HttpRequest`.
+    HttpWithBodyBytes,
     HttpWithHeader,
     /// `Http.withUrl : Url -> HttpRequest -> Result Error HttpRequest` —
     /// retarget to a typed `Url`, re-narrowing the scheme (fail-closed).
@@ -3666,6 +3736,7 @@ pub enum StdlibKernel {
     ServerHeader,
     ServerGetCookie,
     ServerBody,
+    ServerBodyBytes,
     ServerPath,
     ServerMethod,
     ServerCookieNew,
@@ -4191,9 +4262,9 @@ pub enum StdlibKernel {
     // Ipe.Auth / Ipe.Auth — authentication helpers (fail-closed: no lower arm
     // yet → IPE-L0108 at lower time; qualified registration removes N0004).
     AuthHashPassword,
-    AuthHashPasswordCost,
+    AuthHashPasswordBcrypt,
     AuthVerifyPassword,
-    AuthPasswordStrength,
+    AuthCheckPassword,
     AuthSignToken,
     AuthVerifyToken,
     AuthRegister,
@@ -4376,7 +4447,7 @@ pub enum StdlibKernel {
     /// `Keyed.row : List (Attribute msg) -> List (String, Element msg) -> Element msg`
     KeyedRow,
 
-    // ── Ipe.Decimal — arbitrary-precision decimal arithmetic ──────────────
+    // ── Ipe.Decimal — exact decimal arithmetic ──────────────
     /// `Decimal.zero : Decimal`
     DecZero,
     /// `Decimal.one : Decimal`
@@ -4783,64 +4854,11 @@ pub enum StdlibKernel {
     CacheDestroyRaw,
 
     // ── Ipe.Config — typed TOML/YAML/JSON decoders ────────────────────
-    // Config shares the JSON `Decoder<E, T>` carrier and its `decode_*`
-    // combinator runtime fns: `string`/`int`/`float`/`bool`/`field`/`at`/
-    // `list`/`map`/`andThen`/`succeed`/`fail` route to the SAME runtime fns
-    // as the corresponding `JsonDec*` kernels (see `naming.rs`). Only the
-    // format front-ends (`decodeToml`/`decodeYaml`/`decodeJson`), `nullable`,
-    // and `loadFromFile` have Config-specific runtime fns
-    // (`ipe_runtime::config_decode::*`). Distinct variants keep
-    // `Config.<member>` resolution clean while reusing the shared decoder
-    // runtime. Class `Pure` (Task effect lives in the scheme, same as
-    // File/Io/Http).
-    /// `Config.string : Decoder String` — shares `json_decode_string`.
-    ConfigString,
-    /// `Config.int : Decoder Int` — shares `json_decode_int`.
-    ConfigInt,
-    /// `Config.float : Decoder Float` — shares `json_decode_float`.
-    ConfigFloat,
-    /// `Config.bool : Decoder Bool` — shares `json_decode_bool`.
-    ConfigBool,
-    /// `Config.nullable : Decoder a -> Decoder (Maybe a)`.
-    ConfigNullable,
-    /// `Config.field : String -> Decoder a -> Decoder a` — shares `decode_field`.
-    ConfigField,
-    /// `Config.at : List String -> Decoder a -> Decoder a` — shares `decode_at`.
-    ConfigAt,
-    /// `Config.list : Decoder a -> Decoder (List a)` — shares `decode_list`.
-    ConfigList,
-    /// `Config.succeed : a -> Decoder a` — shares `decode_succeed`.
-    ConfigSucceed,
-    /// `Config.fail : String -> Decoder a` — shares `decode_fail`.
-    ConfigFail,
-    /// `Config.map : (a -> b) -> Decoder a -> Decoder b` — shares `decode_map`.
-    ConfigMap,
-    /// `Config.andThen : (a -> Decoder b) -> Decoder a -> Decoder b` — shares `decode_and_then`.
-    ConfigAndThen,
-    /// `Config.map2`..`Config.map8` — combine 2..8 decoders with an N-ary
-    /// function; share the runtime `decode_map2`..`decode_map8`.
-    ConfigMap2,
-    ConfigMap3,
-    ConfigMap4,
-    ConfigMap5,
-    ConfigMap6,
-    ConfigMap7,
-    ConfigMap8,
-    /// `Config.oneOf : List (Decoder a) -> Decoder a` — first succeeding branch;
-    /// shares `decode_one_of`.
-    ConfigOneOf,
-    /// `Config.index : Int -> Decoder a -> Decoder a` — decode the n-th array
-    /// element; shares `decode_index`.
-    ConfigIndex,
-    /// `Config.keyValuePairs : Decoder a -> Decoder (List (String, a))` — decode
-    /// every object entry; shares `decode_key_value_pairs`.
-    ConfigKeyValuePairs,
-    /// `Config.maybe : Decoder a -> Decoder (Maybe a)` — `Just` on success,
-    /// `Nothing` on ANY failure (`config_maybe`).
-    ConfigMaybe,
-    /// `Config.dict : Decoder a -> Decoder (Dict String a)` — decode an object
-    /// into a `Dict String a` (`config_dict`).
-    ConfigDict,
+    // Only the format front-ends (`decodeToml`/`decodeYaml`/`decodeJson`) and
+    // `loadFromFile` are Config kernels (`ipe_runtime::config_decode::*`); the
+    // combinators `Ipe.Config` exposes are the `JsonDec` kernels, which it
+    // names with `Kernel.kernel "JsonDec_*"`. Class `Pure` (the Task effect
+    // lives in the scheme, as for File/Io/Http).
     /// `Config.decodeToml : String -> Decoder a -> Result Error a`.
     ConfigDecodeToml,
     /// `Config.decodeYaml : String -> Decoder a -> Result Error a`.
@@ -4868,18 +4886,30 @@ pub enum StdlibKernel {
     CryptoKeyFromString,
     /// `Key.fromBytes : String -> Key` — construction boundary for byte-string callers.
     CryptoKeyFromBytes,
-    /// `Mac.toHex : Mac -> String` — the single extraction boundary for MAC output.
+    /// `Mac.toHex : Mac -> String` — a stored or displayed MAC tag.
     CryptoMacToHex,
+    /// `Mac.toBytes : Mac -> Bytes` — the raw tag bytes, for HOTP truncation.
+    CryptoMacToBytes,
     /// `Crypto.digestToBytes : Digest -> Bytes` — the raw hash output.
     CryptoDigestToBytes,
     /// `Crypto.digestToHex : Digest -> String` — the hash output as lowercase hex.
     CryptoDigestToHex,
     /// `Mac.fromHex : String -> Maybe Mac` — the single parse boundary for a stored tag.
     CryptoMacFromHex,
+    /// `Crypto.aadFromBytes : Bytes -> Aad` — the associated data of an AEAD seal.
+    CryptoAadFromBytes,
+    /// `Crypto.ciphertextFromBytes : Bytes -> Maybe Ciphertext` — the single
+    /// parse boundary for a stored sealed value.
+    CryptoCiphertextFromBytes,
+    /// `Crypto.ciphertextToBytes : Ciphertext -> Bytes` — the stored form.
+    CryptoCiphertextToBytes,
     /// `Crypto.hmacSha256WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA256.
     CryptoHmacSha256WithKey,
     /// `Crypto.hmacSha512WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA512.
     CryptoHmacSha512WithKey,
+    /// `Crypto.hmacSha1 : Key -> Bytes -> Mac` — typed HMAC-SHA1
+    /// (HOTP/TOTP and legacy interop).
+    CryptoHmacSha1,
     /// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute, then
     /// compare in constant time.
     CryptoVerifyHmacSha256,
@@ -5367,6 +5397,8 @@ impl StdlibKernel {
         Self::BytesToBase64,
         Self::BytesFromBase32,
         Self::BytesToBase32,
+        Self::BytesFromBase64Url,
+        Self::BytesToBase64Url,
         Self::BytesAppend,
         Self::BytesFromList,
         Self::BytesToList,
@@ -5390,6 +5422,7 @@ impl StdlibKernel {
         Self::JsonEncList,
         Self::JsonEncObject,
         Self::JsonEncEncode,
+        Self::JsonEncCanonical,
         // Json.Decode
         Self::JsonDecString,
         Self::JsonDecInt,
@@ -5411,6 +5444,13 @@ impl StdlibKernel {
         Self::JsonDecMap2,
         Self::JsonDecMap3,
         Self::JsonDecMap4,
+        Self::JsonDecMap5,
+        Self::JsonDecMap6,
+        Self::JsonDecMap7,
+        Self::JsonDecMap8,
+        Self::JsonDecKeyValuePairs,
+        Self::JsonDecMaybe,
+        Self::JsonDecDict,
         // Json.Decode.Pipeline
         Self::JsonDecPRequired,
         Self::JsonDecPOptional,
@@ -5422,7 +5462,12 @@ impl StdlibKernel {
         Self::CryptoSha1,
         Self::CryptoMd5,
         Self::CryptoRsaSha256Sign,
-        Self::CryptoRsaSha256Verify,
+        Self::CryptoPublicKeyFromPem,
+        Self::CryptoPublicKeyFromDer,
+        Self::CryptoPublicKeyFromCertificate,
+        Self::CryptoSignatureFromBytes,
+        Self::CryptoVerifyRsaSha256,
+        Self::CryptoVerifyRsaPkcs1Digest,
         Self::CryptoConstantTimeEqual,
         Self::CryptoAesGcmEncrypt,
         Self::CryptoAesGcmDecrypt,
@@ -5561,12 +5606,14 @@ impl StdlibKernel {
         Self::HttpGet,
         Self::HttpPost,
         Self::HttpRequest,
+        Self::HttpRequestBytes,
         Self::HttpParseQuery,
         Self::HttpDefaultRequest,
         Self::HttpDefaultRequestFromString,
         Self::HttpWithMethod,
         Self::HttpWithTimeout,
         Self::HttpWithBody,
+        Self::HttpWithBodyBytes,
         Self::HttpWithHeader,
         Self::HttpWithUrl,
         Self::HttpWithRedirects,
@@ -5721,6 +5768,7 @@ impl StdlibKernel {
         Self::ServerHeader,
         Self::ServerGetCookie,
         Self::ServerBody,
+        Self::ServerBodyBytes,
         Self::ServerPath,
         Self::ServerMethod,
         Self::ServerCookieNew,
@@ -6064,9 +6112,9 @@ impl StdlibKernel {
         Self::TerminalAppLines,
         Self::TeaWorker,
         Self::AuthHashPassword,
-        Self::AuthHashPasswordCost,
+        Self::AuthHashPasswordBcrypt,
         Self::AuthVerifyPassword,
-        Self::AuthPasswordStrength,
+        Self::AuthCheckPassword,
         Self::AuthSignToken,
         Self::AuthVerifyToken,
         Self::AuthRegister,
@@ -6299,30 +6347,6 @@ impl StdlibKernel {
         Self::CacheSize,
         Self::CacheStats,
         Self::CacheDestroyRaw,
-        Self::ConfigString,
-        Self::ConfigInt,
-        Self::ConfigFloat,
-        Self::ConfigBool,
-        Self::ConfigNullable,
-        Self::ConfigField,
-        Self::ConfigAt,
-        Self::ConfigList,
-        Self::ConfigSucceed,
-        Self::ConfigFail,
-        Self::ConfigMap,
-        Self::ConfigAndThen,
-        Self::ConfigMap2,
-        Self::ConfigMap3,
-        Self::ConfigMap4,
-        Self::ConfigMap5,
-        Self::ConfigMap6,
-        Self::ConfigMap7,
-        Self::ConfigMap8,
-        Self::ConfigOneOf,
-        Self::ConfigIndex,
-        Self::ConfigKeyValuePairs,
-        Self::ConfigMaybe,
-        Self::ConfigDict,
         Self::ConfigDecodeToml,
         Self::ConfigDecodeYaml,
         Self::ConfigDecodeJson,
@@ -6333,11 +6357,16 @@ impl StdlibKernel {
         Self::CryptoKeyFromString,
         Self::CryptoKeyFromBytes,
         Self::CryptoMacToHex,
+        Self::CryptoMacToBytes,
         Self::CryptoDigestToBytes,
         Self::CryptoDigestToHex,
         Self::CryptoMacFromHex,
+        Self::CryptoAadFromBytes,
+        Self::CryptoCiphertextFromBytes,
+        Self::CryptoCiphertextToBytes,
         Self::CryptoHmacSha256WithKey,
         Self::CryptoHmacSha512WithKey,
+        Self::CryptoHmacSha1,
         Self::CryptoVerifyHmacSha256,
         // ── Ipe.Email.EmailAddress ─────────────────────────────────────
         Self::EmailAddressParse,
@@ -6762,14 +6791,233 @@ impl StdlibKernel {
     #[must_use]
     pub const fn sync_captured_args(self) -> &'static [usize] {
         match self {
-            Self::JsonDecSucceed
-            | Self::ConfigSucceed
-            | Self::DbDecSucceed
-            | Self::UiOnSubmit
-            | Self::HtmlOnSubmit => &[0],
+            Self::JsonDecSucceed | Self::DbDecSucceed | Self::UiOnSubmit | Self::HtmlOnSubmit => {
+                &[0]
+            }
             Self::JsonDecPOptional | Self::DbDecOptional => &[2],
             _ => &[],
         }
+    }
+
+    /// Whether a wasm-visible runtime function of this kernel bounds a value generic `Send`.
+    ///
+    /// The lowerer then records an `EffectDemand` for every scheme variable's
+    /// instance that holds an effect carrier, which a wasm32 build refuses.
+    /// `tests/kernel_row/runtime_bounds.rs` fails while this disagrees with
+    /// the runtime's signatures.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one flat pattern list, one line per kernel
+    pub const fn sends_instances(self) -> bool {
+        matches!(
+            self,
+            Self::TaskSucceed
+                | Self::LogInfo
+                | Self::LogDebug
+                | Self::LogWarn
+                | Self::LogError
+                | Self::LogInfoWith
+                | Self::LogDebugWith
+                | Self::LogWarnWith
+                | Self::LogErrorWith
+                | Self::JsonDecField
+                | Self::JsonDecAt
+                | Self::JsonDecIndex
+                | Self::JsonDecList
+                | Self::JsonDecNullable
+                | Self::JsonDecMap
+                | Self::JsonDecAndThen
+                | Self::JsonDecSucceed
+                | Self::JsonDecFail
+                | Self::JsonDecOneOf
+                | Self::JsonDecMap2
+                | Self::JsonDecMap3
+                | Self::JsonDecMap4
+                | Self::JsonDecMap5
+                | Self::JsonDecMap6
+                | Self::JsonDecMap7
+                | Self::JsonDecMap8
+                | Self::JsonDecKeyValuePairs
+                | Self::JsonDecMaybe
+                | Self::JsonDecDict
+                | Self::JsonDecPOptional
+                | Self::UuidV4
+                | Self::UuidV7
+                | Self::TaskFail
+                | Self::TaskMap
+                | Self::TaskMap2
+                | Self::TaskMap3
+                | Self::TaskMap4
+                | Self::TaskMap5
+                | Self::TaskAndThen
+                | Self::TaskMapError
+                | Self::TaskOnError
+                | Self::TaskFromResult
+                | Self::TaskAndThenResult
+                | Self::TaskSequence
+                | Self::TaskParallel
+                | Self::TaskLazy
+                | Self::TaskLoop
+                | Self::IoReadLine
+                | Self::IoReadSecret
+                | Self::IoWriteStdout
+                | Self::IoWriteStderr
+                | Self::IoPrintln
+                | Self::IoEprintln
+                | Self::TimeNow
+                | Self::TimeSleep
+                | Self::TimeUnixMillis
+                | Self::SystemArgs
+                | Self::SystemGetenv
+                | Self::SystemGetArg
+                | Self::SystemGetenvInt
+                | Self::SystemGetenvBool
+                | Self::SystemSetenv
+                | Self::SystemUnsetenv
+                | Self::SystemCwd
+                | Self::SystemGetcwd
+                | Self::SystemLoadEnv
+                | Self::RandomInt
+                | Self::RandomFloat
+                | Self::RandomChoice
+                | Self::RandomChoiceMaybe
+                | Self::RandomShuffle
+                | Self::RandomWeighted
+                | Self::FileReadFile
+                | Self::FileWriteFile
+                | Self::FileExists
+                | Self::FileRemove
+                | Self::FileMkdirAll
+                | Self::FileReadFileLimit
+                | Self::FileReadBytes
+                | Self::FileReadBytesBeneath
+                | Self::FileWriteBytes
+                | Self::FileAppendBytes
+                | Self::FileAppend
+                | Self::FileReadDir
+                | Self::FileIsDir
+                | Self::FileTempFile
+                | Self::FileTempDir
+                | Self::FileCopy
+                | Self::FileRename
+                | Self::FileDelete
+                | Self::FileWalk
+                | Self::FileWalkMatching
+                | Self::ProcessRun
+                | Self::ProcessRunWith
+                | Self::ProcessRunInPty
+                | Self::DbConnect
+                | Self::DbOpen
+                | Self::DbClose
+                | Self::DbConnOpen
+                | Self::DbConnClose
+                | Self::DbConnUnsafeExecRawOn
+                | Self::DbConnFindWhere
+                | Self::DbConnQueryDecode
+                | Self::DbConnGetById
+                | Self::DbExecRaw
+                | Self::DbExec
+                | Self::DbQuery
+                | Self::DbQueryDecode
+                | Self::DbInsertRow
+                | Self::DbGetById
+                | Self::DbUpdateById
+                | Self::DbDeleteById
+                | Self::DbFindOneByField
+                | Self::DbFindManyByField
+                | Self::DbFindByConditions
+                | Self::DbInsertFields
+                | Self::DbUpdateFields
+                | Self::DbInsertFieldsReturning
+                | Self::DbWithTransaction
+                | Self::DbMigrate
+                | Self::DbDecNullable
+                | Self::DbDecMap
+                | Self::DbDecAndThen
+                | Self::DbDecSucceed
+                | Self::DbDecFail
+                | Self::DbDecMap2
+                | Self::DbDecMap3
+                | Self::DbDecMap4
+                | Self::DbDecRequired
+                | Self::DbDecOptional
+                | Self::CmdPublish
+                | Self::CmdPublishNoEcho
+                | Self::SubSubscribeTopic
+                | Self::PubSubPublish
+                | Self::PubSubPublishNoEcho
+                | Self::ServerListen
+                | Self::MiddlewareWithCors
+                | Self::MiddlewareWithLogging
+                | Self::MiddlewareWithBasicAuth
+                | Self::MiddlewareWithRateLimit
+                | Self::MiddlewareWithCsrf
+                | Self::WebApp
+                | Self::WebEmbed
+                | Self::WebRenderStatic
+                | Self::TerminalAppScreen
+                | Self::AuthRegister
+                | Self::AuthLogin
+                | Self::AuthSetRole
+                | Self::AuthRevocationRevokeUser
+                | Self::AuthRevocationRevokeSession
+                | Self::AuthRevocationRestoreUser
+                | Self::AuthRevocationIsRevoked
+                | Self::StreamStream
+                | Self::StreamEmit
+                | Self::StreamFinish
+                | Self::StreamWithContentType
+                | Self::HttpStreamOpen
+                | Self::HttpStreamForEachChunk
+                | Self::HttpStreamClose
+                | Self::HttpStreamChunks
+                | Self::WsDefaultCfg
+                | Self::WsWithOnConnect
+                | Self::WsWithOnMessage
+                | Self::WsWithOnClose
+                | Self::WsWithOnError
+                | Self::WsWithMaxMessageBytes
+                | Self::WsWithOriginPatterns
+                | Self::WsUpgrade
+                | Self::WsSendToClient
+                | Self::WsSendBinaryToClient
+                | Self::WsBroadcast
+                | Self::WsCloseClient
+                | Self::JsSend
+                | Self::JsSendToSession
+                | Self::InputCheckbox
+                | Self::InputRadio
+                | Self::InputRadioRow
+                | Self::DbFindWhere
+                | Self::DbFindWhereMasked
+                | Self::DbFindJoin
+                | Self::DbFindProjection
+                | Self::DbFindJoinOrdered
+                | Self::DbFindProjectionOrdered
+                | Self::DbDeleteWhere
+                | Self::DbUpdateWhere
+                | Self::DbUpsertFields
+                | Self::DbInsertFieldsChecked
+                | Self::DbUpdateWhereChecked
+                | Self::PathAbsolute
+                | Self::TraceSpan
+                | Self::TraceEvent
+                | Self::TraceAttr
+                | Self::CompressionGzip
+                | Self::CompressionGunzip
+                | Self::CompressionZstdCompress
+                | Self::CompressionZstdDecompress
+                | Self::CsvParseStreamFromFile
+                | Self::CacheNewRaw
+                | Self::CacheGet
+                | Self::CachePut
+                | Self::CacheRemove
+                | Self::CacheClear
+                | Self::CacheSize
+                | Self::CacheStats
+                | Self::CacheDestroyRaw
+                | Self::ConfigLoadFromFile
+                | Self::EmailSend
+        )
     }
 
     /// The bounds this kernel's runtime function puts on each scheme variable ([`TyShape::Var`] index).
@@ -7179,12 +7427,14 @@ impl StdlibKernel {
             Self::HttpGet
                 | Self::HttpPost
                 | Self::HttpRequest
+                | Self::HttpRequestBytes
                 | Self::HttpParseQuery
                 | Self::HttpDefaultRequest
                 | Self::HttpDefaultRequestFromString
                 | Self::HttpWithMethod
                 | Self::HttpWithTimeout
                 | Self::HttpWithBody
+                | Self::HttpWithBodyBytes
                 | Self::HttpWithHeader
                 | Self::HttpWithUrl
                 | Self::HttpWithRedirects
@@ -7210,19 +7460,14 @@ impl StdlibKernel {
     /// `ipe_runtime/mod.rs` and add `toml` + `serde_yaml` to the emitted
     /// manifest.
     ///
-    /// The rest of the `Ipe.Config` surface (`string` / `int` / `field` / `map`
-    /// / `oneOf` / …) is NOT here: those combinators emit the shared
-    /// `json_decode_*` / `decode_*` symbols that live in the `json`
-    /// module, so a program using only them pulls neither `config_decode` nor
-    /// the `toml` / `serde_yaml` crates.
+    /// The `Ipe.Config` combinators are the `JsonDec` kernels and live in the
+    /// `json` module, so a program using only them pulls neither `config_decode`
+    /// nor the `toml` / `serde_yaml` crates.
     #[must_use]
     pub const fn is_config(self) -> bool {
         matches!(
             self,
-            Self::ConfigNullable
-                | Self::ConfigMaybe
-                | Self::ConfigDict
-                | Self::ConfigDecodeToml
+            Self::ConfigDecodeToml
                 | Self::ConfigDecodeYaml
                 | Self::ConfigDecodeJson
                 | Self::ConfigLoadFromFile
@@ -7262,6 +7507,7 @@ impl StdlibKernel {
                 | Self::JsonEncList
                 | Self::JsonEncObject
                 | Self::JsonEncEncode
+                | Self::JsonEncCanonical
                 | Self::JsonDecString
                 | Self::JsonDecInt
                 | Self::JsonDecFloat
@@ -7282,34 +7528,17 @@ impl StdlibKernel {
                 | Self::JsonDecMap2
                 | Self::JsonDecMap3
                 | Self::JsonDecMap4
+                | Self::JsonDecMap5
+                | Self::JsonDecMap6
+                | Self::JsonDecMap7
+                | Self::JsonDecMap8
+                | Self::JsonDecKeyValuePairs
+                | Self::JsonDecMaybe
+                | Self::JsonDecDict
                 | Self::JsonDecPRequired
                 | Self::JsonDecPOptional
                 | Self::JsonDecPCustom
                 | Self::JsonDecPRequiredAt
-                | Self::ConfigString
-                | Self::ConfigInt
-                | Self::ConfigFloat
-                | Self::ConfigBool
-                | Self::ConfigNullable
-                | Self::ConfigField
-                | Self::ConfigAt
-                | Self::ConfigList
-                | Self::ConfigSucceed
-                | Self::ConfigFail
-                | Self::ConfigMap
-                | Self::ConfigAndThen
-                | Self::ConfigMap2
-                | Self::ConfigMap3
-                | Self::ConfigMap4
-                | Self::ConfigMap5
-                | Self::ConfigMap6
-                | Self::ConfigMap7
-                | Self::ConfigMap8
-                | Self::ConfigOneOf
-                | Self::ConfigIndex
-                | Self::ConfigKeyValuePairs
-                | Self::ConfigMaybe
-                | Self::ConfigDict
                 | Self::ConfigDecodeToml
                 | Self::ConfigDecodeYaml
                 | Self::ConfigDecodeJson
@@ -7412,6 +7641,8 @@ impl StdlibKernel {
                 | Self::BytesToBase64
                 | Self::BytesFromBase32
                 | Self::BytesToBase32
+                | Self::BytesFromBase64Url
+                | Self::BytesToBase64Url
                 | Self::BytesAppend
                 | Self::BytesFromList
                 | Self::BytesToList
@@ -7576,7 +7807,7 @@ impl StdlibKernel {
     }
 
     /// `true` when this variant reaches the `decimal.rs` / `money.rs` runtime
-    /// modules — the `Ipe.Decimal` arbitrary-precision surface and the `Ipe.Money`
+    /// modules — the `Ipe.Decimal` exact-decimal surface and the `Ipe.Money`
     /// surface built on it. They are the sole consumers of the `rust_decimal`
     /// crate (and its `arrayvec` subtree), so both modules — and the crate — are
     /// behind the `decimal` feature. `money.rs` builds on `decimal.rs`'s `Decimal`
@@ -7680,9 +7911,9 @@ impl StdlibKernel {
         matches!(
             self,
             Self::AuthHashPassword
-                | Self::AuthHashPasswordCost
+                | Self::AuthHashPasswordBcrypt
                 | Self::AuthVerifyPassword
-                | Self::AuthPasswordStrength
+                | Self::AuthCheckPassword
                 | Self::AuthSignToken
                 | Self::AuthVerifyToken
                 | Self::AuthRegister
@@ -7712,12 +7943,18 @@ impl StdlibKernel {
             self,
             Self::CryptoSha1
                 | Self::CryptoMd5
-                // RSA sign/verify: emit into `crypto_core.rs` but their bodies are
-                // `#[cfg(feature = "crypto")]` (the `rsa` subtree), so they need the
+                | Self::CryptoHmacSha1
+                // The RSA signer emits into `crypto_core.rs` but its body is
+                // `#[cfg(feature = "crypto")]` (the `rsa` subtree), so it needs the
                 // heavy feature. `crypto` implies `crypto-core`, so the floor is
-                // still present for their `crypto_core`-resident symbol.
+                // still present for its `crypto_core`-resident symbol.
                 | Self::CryptoRsaSha256Sign
-                | Self::CryptoRsaSha256Verify
+                // Public-key parsers and RSA verifiers live in `crypto.rs`.
+                | Self::CryptoPublicKeyFromPem
+                | Self::CryptoPublicKeyFromDer
+                | Self::CryptoPublicKeyFromCertificate
+                | Self::CryptoVerifyRsaSha256
+                | Self::CryptoVerifyRsaPkcs1Digest
                 | Self::CryptoAesGcmEncrypt
                 | Self::CryptoAesGcmDecrypt
                 | Self::CryptoChacha20Encrypt
@@ -7733,15 +7970,19 @@ impl StdlibKernel {
     /// and their `Key`-typed `WithKey` forms), the constant-time compare, the
     /// entropy pair (`randomBytes`/`randomToken`), and the typed `Key`/`Mac`
     /// newtype kernels (`Key.fromString` / `Key.fromBytes` / `Mac.toHex` /
-    /// `Mac.fromHex`), the typed tag check `Crypto.verifyHmacSha256`, and the
+    /// `Mac.toBytes` / `Mac.fromHex`), the typed tag check
+    /// `Crypto.verifyHmacSha256`, the AEAD value constructors and extractor
+    /// (`Crypto.aadFromBytes` / `ciphertextFromBytes` / `ciphertextToBytes`),
+    /// `Crypto.signatureFromBytes`, and the
     /// `Digest` extractors (`Crypto.digestToBytes` / `Crypto.digestToHex`).
     ///
-    /// EXCLUDES RSA sign/verify: although their emit symbols reside in
-    /// `crypto_core.rs`, their bodies are `#[cfg(feature = "crypto")]` (they pull
-    /// the ~34-crate `rsa` subtree), so they need the heavy `crypto` feature — they
-    /// are classified by [`Self::is_crypto`], which implies `crypto-core`. Gating
+    /// EXCLUDES the RSA signer: although its emit symbol resides in
+    /// `crypto_core.rs`, its body is `#[cfg(feature = "crypto")]` (it pulls
+    /// the ~34-crate `rsa` subtree), so it needs the heavy `crypto` feature — it
+    /// is classified by [`Self::is_crypto`], which implies `crypto-core`. Gating
     /// an RSA-only program on `crypto-core` alone would drop the `#[cfg]`-off RSA
-    /// arm and ship an E0433.
+    /// arm and ship an E0433. The public-key parsers and RSA verifiers live in
+    /// `crypto.rs`, so they are [`Self::is_crypto`] too.
     ///
     /// Used by `ipe_lower` to detect `uses_crypto_core` and by the backend to
     /// select the `crypto-core` Cargo feature (which pulls `sha2` / `hmac` /
@@ -7765,10 +8006,15 @@ impl StdlibKernel {
                 | Self::CryptoKeyFromString
                 | Self::CryptoKeyFromBytes
                 | Self::CryptoMacToHex
+                | Self::CryptoMacToBytes
                 | Self::CryptoDigestToBytes
                 | Self::CryptoDigestToHex
                 | Self::CryptoMacFromHex
+                | Self::CryptoAadFromBytes
+                | Self::CryptoCiphertextFromBytes
+                | Self::CryptoCiphertextToBytes
                 | Self::CryptoVerifyHmacSha256
+                | Self::CryptoSignatureFromBytes
         )
     }
 
@@ -8367,6 +8613,15 @@ impl StdlibKernel {
                 | Self::TerminalAppLines
                 | Self::TeaWorker
         )
+    }
+
+    /// `true` when this kernel mounts a web app on a server route.
+    ///
+    /// The mounted app's pages are served only once a port listener is also
+    /// reached.
+    #[must_use]
+    pub const fn mounts_web_app(self) -> bool {
+        matches!(self, Self::ServerMountApp)
     }
 
     /// The app surface this app-entry kernel pins, when it is one.
@@ -9472,6 +9727,17 @@ mod tests {
         assert!(!slot_admits_function(T::Set, 0) && !slot_admits_function(T::Dict, 0));
     }
 
+    /// Only `Server.mountApp` mounts a web app: an embed builds a handle and serves nothing.
+    #[test]
+    fn mounting_kernels_are_exactly_server_mount_app() {
+        let mounting: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| k.mounts_web_app())
+            .collect();
+        assert_eq!(mounting, vec![StdlibKernel::ServerMountApp]);
+    }
+
     /// The listener column marks exactly the four serving kernels, each with its port source.
     #[test]
     fn serving_kernels_are_exactly_the_four() {
@@ -9561,6 +9827,14 @@ mod tests {
             (StdlibKernel::AuthSetRole, Some(Capability::Database)),
             (StdlibKernel::AuthSignToken, Some(Capability::Random)),
             (StdlibKernel::AuthVerifyToken, Some(Capability::Clock)),
+            // An AEAD seal draws its nonce; an open draws nothing.
+            (StdlibKernel::CryptoAesGcmEncrypt, Some(Capability::Random)),
+            (
+                StdlibKernel::CryptoChacha20Encrypt,
+                Some(Capability::Random),
+            ),
+            (StdlibKernel::CryptoAesGcmDecrypt, None),
+            (StdlibKernel::CryptoChacha20Decrypt, None),
         ];
 
         for (kernel, expected) in cases {
@@ -9800,17 +10074,11 @@ mod tests {
     }
 
     /// Every `Ipe.Config` kernel whose emitted symbol lives in the
-    /// `config_decode` runtime module MUST be reported by `is_config()` — that
-    /// predicate gates declaring `config_decode` and linking `toml` +
-    /// `serde_yaml`. The residency test is content-addressed: a `config_decode`
-    /// symbol is exactly one whose emit name starts with `config_`
-    /// (`config_nullable` / `config_maybe` / `config_dict` / `config_decode_*` /
-    /// `config_load_from_file`). The remaining `Config.*` combinators emit the
-    /// shared `json_decode_*` / `decode_*` symbols in the `json`
-    /// module and must NOT be `is_config()` — gating on them would pull `toml` /
-    /// `serde_yaml` into a program that only decodes JSON. Both directions are
-    /// asserted, so a new `Config.*` kernel added on either side of the split
-    /// fails this test the instant its emit symbol and predicate disagree.
+    /// `config_decode` runtime module MUST be reported by `is_config()`, which
+    /// gates declaring `config_decode` and linking `toml` + `serde_yaml`. A
+    /// `config_decode` symbol is exactly one whose emit name starts with
+    /// `config_`. Both directions are asserted, so a `Config` kernel whose emit
+    /// symbol and predicate disagree fails this test.
     #[test]
     fn config_predicate_tracks_config_decode_residency() {
         for k in StdlibKernel::ALL {
@@ -9829,6 +10097,25 @@ mod tests {
                 k.is_config(),
                 lives_in_config_decode,
             );
+        }
+    }
+
+    /// A format-independent decoder combinator has one registry row, under `JsonDec`: `Config` owns only the format front-ends.
+    #[test]
+    fn faces_share_one_decoder_row() {
+        for k in StdlibKernel::ALL {
+            if k.decl().qualifier == "Config" {
+                assert!(
+                    matches!(
+                        k,
+                        StdlibKernel::ConfigDecodeToml
+                            | StdlibKernel::ConfigDecodeYaml
+                            | StdlibKernel::ConfigDecodeJson
+                            | StdlibKernel::ConfigLoadFromFile
+                    ),
+                    "{k:?} is a decoder combinator: give it a `JsonDec` row and alias it from `Ipe.Config`"
+                );
+            }
         }
     }
 
@@ -10075,7 +10362,9 @@ mod tests {
             let emit = k.decl().emit;
             let lives_in_heavy_crypto = emit == "crypto_sha1"
                 || emit == "crypto_md5"
-                || emit.contains("rsa_sha256")
+                || emit.contains("hmac_sha1")
+                || emit.contains("rsa")
+                || emit.contains("public_key")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")
                 || emit.contains("_key_from_password");
@@ -10113,7 +10402,9 @@ mod tests {
             let qual = decl.qualifier;
             let heavy = emit == "crypto_sha1"
                 || emit == "crypto_md5"
-                || emit.contains("rsa_sha256")
+                || emit.contains("hmac_sha1")
+                || emit.contains("rsa")
+                || emit.contains("public_key")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")
                 || emit.contains("_key_from_password");
@@ -10209,7 +10500,7 @@ mod tests {
     }
 
     /// The `WasmClient` allowlist is default-deny: every server-effect family
-    /// is denied and the pure floor + render surface is allowed.
+    /// is denied.
     #[test]
     fn wasm_client_allowlist_is_default_deny() {
         use super::Target;
@@ -10248,6 +10539,18 @@ mod tests {
             // NOT a qualifier-wide allow — see `wasm_client_available`).
             StdlibKernel::CryptoSha256,
             StdlibKernel::CryptoAesGcmEncrypt,
+            StdlibKernel::CryptoAesGcmDecrypt,
+            StdlibKernel::CryptoChacha20Encrypt,
+            StdlibKernel::CryptoChacha20Decrypt,
+            StdlibKernel::CryptoAadFromBytes,
+            StdlibKernel::CryptoCiphertextFromBytes,
+            StdlibKernel::CryptoCiphertextToBytes,
+            StdlibKernel::CryptoPublicKeyFromPem,
+            StdlibKernel::CryptoPublicKeyFromDer,
+            StdlibKernel::CryptoPublicKeyFromCertificate,
+            StdlibKernel::CryptoSignatureFromBytes,
+            StdlibKernel::CryptoVerifyRsaSha256,
+            StdlibKernel::CryptoVerifyRsaPkcs1Digest,
             StdlibKernel::CryptoAesKeyFromPassword,
             // `Path.absolute` reads the process working directory, which a
             // browser tab has no denotation for, despite the `Path` family allow.
@@ -10258,6 +10561,12 @@ mod tests {
                 "{denied:?} must have no wasm-client denotation"
             );
         }
+    }
+
+    /// The `WasmClient` allowlist admits the pure floor and the render surface.
+    #[test]
+    fn wasm_client_allowlist_admits_the_pure_floor() {
+        use super::Target;
         // The floor + the headline render surface + the M4 Cmd/Sub browser
         // effects bridge (Log/Random/Http/WebSocket substitutes, timers,
         // in-tab pub/sub) + client-side router.
@@ -10287,6 +10596,7 @@ mod tests {
             StdlibKernel::HttpGet,
             StdlibKernel::HttpPost,
             StdlibKernel::HttpRequest,
+            StdlibKernel::HttpRequestBytes,
             StdlibKernel::HttpParseQuery,
             // `Http.get`/`post` take a typed `Url`; the `url` crate parser has a
             // wasm build, so the constructor + accessors are client-available.
@@ -10422,6 +10732,18 @@ mod tests {
             // Heavy crypto (only the entropy pair is on the floor).
             StdlibKernel::CryptoSha256,
             StdlibKernel::CryptoAesGcmEncrypt,
+            StdlibKernel::CryptoAesGcmDecrypt,
+            StdlibKernel::CryptoChacha20Encrypt,
+            StdlibKernel::CryptoChacha20Decrypt,
+            StdlibKernel::CryptoAadFromBytes,
+            StdlibKernel::CryptoCiphertextFromBytes,
+            StdlibKernel::CryptoCiphertextToBytes,
+            StdlibKernel::CryptoPublicKeyFromPem,
+            StdlibKernel::CryptoPublicKeyFromDer,
+            StdlibKernel::CryptoPublicKeyFromCertificate,
+            StdlibKernel::CryptoSignatureFromBytes,
+            StdlibKernel::CryptoVerifyRsaSha256,
+            StdlibKernel::CryptoVerifyRsaPkcs1Digest,
             // Auth (jsonwebtoken + secret consumers) + subprocess spawn (no WASI
             // spawn mapping — but these are `Ffi`/`Server`-shaped, denied).
             StdlibKernel::AuthSignToken,
@@ -11075,7 +11397,7 @@ mod tests {
         assert_eq!(StdlibKernel::MaybeAndMap.hof_result_vars(), only(1));
         assert!(!StdlibKernel::TaskMap.hof_result_vars().is_empty());
         assert!(!StdlibKernel::JsonDecMap.hof_result_vars().is_empty());
-        assert!(!StdlibKernel::ConfigMap3.hof_result_vars().is_empty());
+        assert!(!StdlibKernel::JsonDecMap3.hof_result_vars().is_empty());
         assert!(!StdlibKernel::UiOnInput.hof_result_vars().is_empty());
         assert!(StdlibKernel::MaybeAndThen.hof_result_vars().is_empty());
         for k in StdlibKernel::ALL {
@@ -11093,7 +11415,7 @@ mod tests {
             StdlibKernel::ListMap,
             StdlibKernel::MaybeMap2,
             StdlibKernel::TaskMap,
-            StdlibKernel::ConfigMap3,
+            StdlibKernel::JsonDecMap3,
             StdlibKernel::JsonDecMap2,
             StdlibKernel::DbDecMap3,
             StdlibKernel::CmdMap,

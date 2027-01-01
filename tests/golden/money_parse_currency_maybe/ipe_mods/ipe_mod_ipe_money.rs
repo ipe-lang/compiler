@@ -125,7 +125,7 @@ impl IpeStringify for IpeMoneyCurrency {
             IpeMoneyCurrency::USDT => "USDT".to_string(),
             IpeMoneyCurrency::USDC => "USDC".to_string(),
             IpeMoneyCurrency::CurrencyRaw(p0) => {
-                format!("CurrencyRaw {}", IpeStringify::ipe_show(p0))
+                format!("CurrencyRaw {}", IpeStringify::ipe_argument(p0))
             }
         }
     }

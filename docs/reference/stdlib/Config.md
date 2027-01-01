@@ -11,8 +11,10 @@ config document.  Compose with `field` / `at` / `nullable` / `map`
 / `andThen`; run via `decodeToml` / `decodeYaml` / `decodeJson`
 or `loadFromFile` (which detects the format by extension).
 
-Shape mirrors `Ipe.Json.Decode` — code that already does
-JSON decoding gets a consistent vocabulary for TOML and YAML.
+A `Config` decoder is a `Json.Decode` decoder: every combinator here is
+the `Ipe.Json.Decode` one under a second name, so TOML and YAML share one
+vocabulary and one behaviour with JSON. Only `decodeToml`, `decodeYaml`,
+`decodeJson` and `loadFromFile` are specific to this module.
 
 Example:
 
@@ -80,6 +82,12 @@ string : Decoder String
 int : Decoder Int
 ```
 
+`int` decodes a whole number in the 64-bit `Int` range.  A number written
+with a decimal point or an exponent (`1000.0`, `1e3`) decodes when it is
+whole and its magnitude is below `2^53`.  A fraction, a number outside the
+`Int` range and a larger number in that form are decode errors, each with its
+own message.
+
 ## `float`
 
 ```ipe
@@ -91,6 +99,14 @@ float : Decoder Float
 ```ipe
 bool : Decoder Bool
 ```
+
+## `value`
+
+```ipe
+value : Decoder Value
+```
+
+Take the value at this position as it is, as a `Value`.
 
 ## `nullable`
 
@@ -143,7 +159,7 @@ keyValuePairs : Decoder a -> Decoder (List ( String, a ))
 ```
 
 `keyValuePairs decoder` — decode every entry of an object into a list of
-`(key, value)` pairs, applying `decoder` to each value.
+`(key, value)` pairs in document order, applying `decoder` to each value.
 
 ## `dict`
 
@@ -152,7 +168,7 @@ dict : Decoder a -> Decoder (Dict String a)
 ```
 
 `dict decoder` — decode an object into a `Dict String a`, applying
-`decoder` to each value.
+`decoder` to each value. A `Dict` is walked in sorted key order.
 
 ## `succeed`
 
@@ -180,9 +196,7 @@ map2 : (a -> b -> c) -> Decoder a -> Decoder b -> Decoder c
 
 `map2`..`map8` — combine 2..8 decoders over the SAME value with an N-ary
 function; the first failing decoder short-circuits. Load-bearing for record
-decoding. Each shares the runtime `decode_mapN` (a captured `Decoder` cannot
-be forwarded through a Rust closure — IPE-L0126 — so these are kernels, not
-pure `andThen`/`map` compositions).
+decoding.
 
 ## `map3`
 
@@ -254,6 +268,9 @@ decodeToml : String -> Decoder a -> Result Error a
 
 Run a decoder against a TOML document.
 
+A float `inf` or `nan` is refused with its position: every number a decoder
+reads is finite.
+
 ## `decodeYaml`
 
 ```ipe
@@ -283,6 +300,10 @@ decodeJson : String -> Decoder a -> Result Error a
 
 Run a decoder against a JSON document.  Alias for
 `Ipe.Json.Decode.decodeString` from the Config namespace.
+
+The whole document is parsed before the decoder runs, so a number outside
+the 64-bit float range, such as `1e1000`, is refused with its position even
+in a field no decoder reads.
 
 ## `loadFromFile`
 

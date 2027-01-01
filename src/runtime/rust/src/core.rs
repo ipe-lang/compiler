@@ -1284,6 +1284,91 @@ pub enum RuntimeTrip {
         /// The kernel that refused the argument.
         op: TimeOp,
     },
+    /// An `Ipe.Decimal` or `Ipe.Money` kernel was asked for a value a `Decimal`
+    /// cannot give: one outside its range, or one it could only reach by
+    /// dropping or changing digits of the operands.
+    #[non_exhaustive]
+    DecimalDomain {
+        /// The refused computation.
+        op: DecimalOp,
+    },
+    /// `Db.Unsafe.unsafeGetInt` met a field whose text reads as no `Int`.
+    #[non_exhaustive]
+    UnreadableIntField {
+        /// Why the text reads as no `Int`.
+        refusal: IntFieldRefusal,
+    },
+    /// `Db.Unsafe.unsafeGetBool` met a field whose text spells no `Bool`.
+    UnreadableBoolField,
+}
+
+/// Why a stored field reads as no `Int`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntFieldRefusal {
+    /// The text is not a whole number written in digits.
+    NotWhole,
+    /// A whole number outside the 64-bit `Int` range.
+    OutOfRange,
+}
+
+/// Declares [`DecimalOp`], [`DecimalOp::ALL`] and each refusal's message from
+/// one list.
+macro_rules! decimal_ops {
+    ($($(#[$meta:meta])* $variant:ident => $message:literal,)+) => {
+        /// The refusals of the `Ipe.Decimal` and `Ipe.Money` kernels.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum DecimalOp {
+            $($(#[$meta])* $variant,)+
+        }
+
+        impl DecimalOp {
+            /// Every refusal, once each, in declaration order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$variant),+];
+
+            const COUNT: usize = [$(Self::$variant),+].len();
+
+            const fn message(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $message,)+
+                }
+            }
+        }
+    };
+}
+
+decimal_ops! {
+    /// A sum outside the range.
+    Add => "`Decimal.add`: the result is outside the Decimal range",
+    /// A difference outside the range.
+    Sub => "`Decimal.sub`: the result is outside the Decimal range",
+    /// A product outside the range.
+    Mul => "`Decimal.mul`: the result is outside the Decimal range",
+    /// A percentage whose computation leaves the range.
+    PercentOf => "`Decimal.percentOf`: the computation is outside the Decimal range",
+    /// An increase whose computation leaves the range.
+    AddPercent => "`Decimal.addPercent`: the computation is outside the Decimal range",
+    /// A decrease whose computation leaves the range.
+    SubPercent => "`Decimal.subPercent`: the computation is outside the Decimal range",
+    /// A `Float` that is NaN, infinite, past the range, or too small to hold.
+    FromFloat => "`Decimal.fromFloat`: the Float has no Decimal value",
+    /// A negative place count, or a value finer than a `Decimal` holds.
+    FromMinor => "`Decimal.fromMinor`: the places and minor units name no Decimal value",
+    /// A negative precision.
+    Round => "`Decimal.round`: the decimal places must not be negative",
+    /// A negative precision.
+    RoundHalfUp => "`Decimal.roundHalfUp`: the decimal places must not be negative",
+    /// A negative precision.
+    Truncate => "`Decimal.truncate`: the decimal places must not be negative",
+    /// A width outside what a `Decimal` spells.
+    ToStringFixed => "`Decimal.toStringFixed`: the decimal places must be 0 to 28",
+    /// A width outside what a `Decimal` spells.
+    FormatWith => "`Decimal.formatWith`: the decimal places must be 0 to 28",
+    /// A negative scale.
+    ToMinorScale => "`Decimal.toMinor`: the scale must not be negative",
+    /// An amount with non-zero digits below the minor unit asked for.
+    ToMinorInexact => "`Decimal.toMinor`: the amount has digits below the minor unit",
+    /// Shares a `Decimal` cannot hold.
+    Allocate => "`Money.allocate`: the amount is outside the range of its minor unit",
 }
 
 /// Declares [`TimeOp`] and [`TimeOp::ALL`] from one list.
@@ -1417,6 +1502,8 @@ ceiling_kernels! {
     StringPadRight,
     /// `String.pad`: the requested width, in characters (code points).
     StringPad,
+    /// `Money.allocate`: the count of parts.
+    MoneyAllocate,
 }
 
 impl CeilingKernel {
@@ -1430,6 +1517,7 @@ impl CeilingKernel {
             Self::ListRepeat | Self::ListRange => 10_000_000,
             Self::StringRepeat => 64 * 1024 * 1024,
             Self::StringPadLeft | Self::StringPadRight | Self::StringPad => 16_000_000,
+            Self::MoneyAllocate => 100_000,
         }
     }
 
@@ -1437,7 +1525,7 @@ impl CeilingKernel {
     #[must_use]
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::ListRepeat | Self::ListRange => "element",
+            Self::ListRepeat | Self::ListRange | Self::MoneyAllocate => "element",
             Self::StringRepeat => "byte",
             Self::StringPadLeft | Self::StringPadRight | Self::StringPad => "character",
         }
@@ -1480,6 +1568,10 @@ pub enum IntOp {
     Product,
     /// A `Float` to `Int` conversion of a finite value beyond the `Int` range.
     FromFloat(FloatToIntOp),
+    /// `Decimal.toInt`.
+    DecimalToInt,
+    /// `Decimal.toMinor`.
+    DecimalToMinor,
 }
 
 /// The `Float` to `Int` conversions.
@@ -1530,6 +1622,9 @@ impl RuntimeTrip {
             Self::NonFiniteToInt { .. } => "NonFiniteToInt",
             Self::OutputCeiling { .. } => "OutputCeiling",
             Self::TimeDomain { .. } => "TimeDomain",
+            Self::DecimalDomain { .. } => "DecimalDomain",
+            Self::UnreadableIntField { .. } => "UnreadableIntField",
+            Self::UnreadableBoolField => "UnreadableBoolField",
         }
     }
 
@@ -1551,6 +1646,8 @@ impl RuntimeTrip {
                 IntOp::FromFloat(FloatToIntOp::Ceiling) => int_overflow_message!("ceil"),
                 IntOp::FromFloat(FloatToIntOp::Round) => int_overflow_message!("round"),
                 IntOp::FromFloat(FloatToIntOp::Truncate) => int_overflow_message!("trunc"),
+                IntOp::DecimalToInt => int_overflow_message!("Decimal.toInt"),
+                IntOp::DecimalToMinor => int_overflow_message!("Decimal.toMinor"),
             },
             Self::NonFiniteToInt { op } => match op {
                 FloatToIntOp::Floor => non_finite_message!("floor"),
@@ -1577,8 +1674,23 @@ impl RuntimeTrip {
                 CeilingKernel::StringPad => {
                     output_ceiling_message!("String.pad", "16000000", "character")
                 }
+                CeilingKernel::MoneyAllocate => {
+                    output_ceiling_message!("Money.allocate", "100000", "element")
+                }
             },
             Self::TimeDomain { op } => Self::time_domain_message(op),
+            Self::DecimalDomain { op } => op.message(),
+            Self::UnreadableIntField { refusal } => match refusal {
+                IntFieldRefusal::NotWhole => {
+                    "`Db.Unsafe.unsafeGetInt`: the field is not a whole number written in digits"
+                }
+                IntFieldRefusal::OutOfRange => {
+                    "`Db.Unsafe.unsafeGetInt`: the field is outside the 64-bit Int range"
+                }
+            },
+            Self::UnreadableBoolField => {
+                "`Db.Unsafe.unsafeGetBool`: the field does not spell a Bool"
+            }
         }
     }
 
@@ -1609,8 +1721,9 @@ impl RuntimeTrip {
 
     /// The typed error a catch boundary hands the program for this trip.
     ///
-    /// An arithmetic or calendar trip is `InvalidInput`: the operands admit no
-    /// result at any bound, so no larger limit would accept them. A recursion
+    /// An arithmetic, calendar, decimal or unreadable-field trip is `InvalidInput`:
+    /// the operands admit no result at any bound, so no larger limit would accept
+    /// them. A recursion
     /// or output-ceiling trip is `LimitExceeded`: a larger declared bound would
     /// accept the same input.
     #[must_use]
@@ -1619,7 +1732,12 @@ impl RuntimeTrip {
             Self::RecursionLimit | Self::OutputCeiling { .. } => {
                 crate::IpeError::limit_exceeded(self.message().to_owned())
             }
-            Self::IntOverflow { .. } | Self::NonFiniteToInt { .. } | Self::TimeDomain { .. } => {
+            Self::IntOverflow { .. }
+            | Self::NonFiniteToInt { .. }
+            | Self::TimeDomain { .. }
+            | Self::DecimalDomain { .. }
+            | Self::UnreadableIntField { .. }
+            | Self::UnreadableBoolField => {
                 crate::IpeError::invalid_input(self.message().to_owned())
             }
         }
@@ -2537,6 +2655,20 @@ mod tests {
                 "NonFiniteToInt",
                 "`floor` of NaN or an infinity has no Int value",
             ),
+            (
+                RuntimeTrip::IntOverflow {
+                    op: IntOp::DecimalToInt,
+                },
+                "IntOverflow",
+                "Int overflow: the result of `Decimal.toInt` is outside the 64-bit Int range",
+            ),
+            (
+                RuntimeTrip::IntOverflow {
+                    op: IntOp::DecimalToMinor,
+                },
+                "IntOverflow",
+                "Int overflow: the result of `Decimal.toMinor` is outside the 64-bit Int range",
+            ),
         ];
         for (fault, label, message) in trips {
             if fault.label() != label || fault.message() != message {
@@ -2554,6 +2686,37 @@ mod tests {
                 let err: crate::IpeError = ipe_error_from_unwind(boundary, payload);
                 if err != fault.to_ipe_error() {
                     return Err("an arithmetic trip keeps its kind at every boundary");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Every decimal refusal names its kernel, never an operand, and converts
+    // to `InvalidInput` at every boundary.
+    #[test]
+    fn decimal_domain_trips_are_typed_invalid_input() -> Result<(), String> {
+        for op in DecimalOp::ALL {
+            let fault = RuntimeTrip::DecimalDomain { op };
+            let message = fault.message();
+            if fault.label() != "DecimalDomain"
+                || !(message.starts_with("`Decimal.") || message.starts_with("`Money."))
+            {
+                return Err(format!("{op:?}: {message:?} does not name its kernel"));
+            }
+            let crate::IpeError::Error(kind, _) = fault.to_ipe_error();
+            if kind != crate::IpeErrorKind::InvalidInput {
+                return Err(format!("{op:?}: a decimal trip converts to InvalidInput"));
+            }
+            for boundary in [
+                UnwindBoundary::Foreign("foreign call panicked"),
+                UnwindBoundary::Task("async task panicked"),
+            ] {
+                let payload: Box<dyn std::any::Any + Send> = Box::new(fault);
+                if ipe_error_from_unwind::<crate::IpeError>(boundary, payload)
+                    != fault.to_ipe_error()
+                {
+                    return Err(format!("{op:?}: a decimal trip keeps its kind"));
                 }
             }
         }
@@ -2619,6 +2782,7 @@ mod tests {
                 CeilingKernel::StringPadLeft => "`String.padLeft` ",
                 CeilingKernel::StringPadRight => "`String.padRight` ",
                 CeilingKernel::StringPad => "`String.pad` ",
+                CeilingKernel::MoneyAllocate => "`Money.allocate` ",
             };
             let fault = RuntimeTrip::OutputCeiling { kernel };
             let ceiling = format!(" {}-{} ceiling", kernel.ceiling(), kernel.unit());
@@ -2647,6 +2811,7 @@ mod tests {
     const fn ceiling_doc_site(kernel: CeilingKernel) -> (&'static str, &'static str) {
         const LIST: &str = include_str!("../../../stdlib/Ipe/List.ipe");
         const STRING: &str = include_str!("../../../stdlib/Ipe/String.ipe");
+        const MONEY: &str = include_str!("../../../stdlib/Ipe/Money.ipe");
         match kernel {
             CeilingKernel::ListRepeat => (LIST, "repeat"),
             CeilingKernel::ListRange => (LIST, "range"),
@@ -2654,6 +2819,7 @@ mod tests {
             CeilingKernel::StringPadLeft => (STRING, "padLeft"),
             CeilingKernel::StringPadRight => (STRING, "padRight"),
             CeilingKernel::StringPad => (STRING, "pad"),
+            CeilingKernel::MoneyAllocate => (MONEY, "allocate"),
         }
     }
 

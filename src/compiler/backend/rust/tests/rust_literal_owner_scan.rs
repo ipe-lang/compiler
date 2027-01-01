@@ -27,6 +27,9 @@ enum Breach {
     RawLiteral,
     /// A call of `escape_debug` / `escape_default`.
     EscapeMethod,
+    /// A string literal spelling the entry function's name, which only
+    /// `naming::entry_fn!` may spell.
+    EntryName,
 }
 
 /// Where a breach sits: the file relative to `src`, and the innermost named fn.
@@ -49,24 +52,20 @@ const ALLOWED: &[(&str, &str, Breach, usize)] = &[
         2,
     ),
     ("golden_form.rs", "golden_cargo_toml", Breach::HandQuote, 1),
+    ("naming.rs", "<file>", Breach::EntryName, 1),
     (
         "golden_form.rs",
         "normalize_crate_identity_hash",
         Breach::HandQuote,
         1,
     ),
+    ("project.rs", "append_default_entry", Breach::HandQuote, 1),
     ("project.rs", "apply_cargo_name", Breach::HandQuote, 1),
     ("project.rs", "compression_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "config_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "crypto_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "csv_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "json_string", Breach::LoneQuote, 2),
-    (
-        "project.rs",
-        "promote_default_feature",
-        Breach::HandQuote,
-        1,
-    ),
     ("project.rs", "jwt_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "locale_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "server_cargo_toml", Breach::HandQuote, 1),
@@ -82,12 +81,6 @@ const ALLOWED: &[(&str, &str, Breach, usize)] = &[
     ("project.rs", "webview_cargo_toml", Breach::HandQuote, 1),
     ("route_grammar.rs", "excerpt", Breach::EscapeMethod, 1),
     ("static_build.rs", "cargo_config", Breach::HandQuote, 1),
-    (
-        "static_build.rs",
-        "staticize_manifest",
-        Breach::LoneQuote,
-        1,
-    ),
 ];
 
 /// The value of a string literal token, `None` for any other token.
@@ -286,6 +279,9 @@ impl Scan<'_> {
             if str_value(tok).is_some_and(|value| value.contains("r#\"")) {
                 self.hit(func, Breach::RawLiteral);
             }
+            if str_value(tok).is_some_and(|value| value.contains("ipe_main")) {
+                self.hit(func, Breach::EntryName);
+            }
             if let TokenTree::Group(g) = tok {
                 let brace = g.delimiter() == Delimiter::Brace;
                 if !(brace && test_gated) {
@@ -370,7 +366,8 @@ fn backend_splices_text_only_through_the_literal_owner() -> Result<(), String> {
         unexpected.is_empty() && stale.is_empty(),
         "a text spliced into emitted Rust must go through an `ipe_intern::rust_literal` \
          renderer (`rust_str_lit`, `rust_char_lit`, `rust_fmt_str_lit`, \
-         `rust_comment_text`).\nunexpected (site, count): {unexpected:?}\nstale allowlist \
+         `rust_comment_text`), and the entry function's name through `naming::ENTRY_FN` or \
+         `naming::entry_fn!`.\nunexpected (site, count): {unexpected:?}\nstale allowlist \
          entries (site, count): {stale:?}"
     );
     Ok(())
@@ -387,7 +384,7 @@ fn synthetic(src: &str) -> Result<Vec<(String, Breach, usize)>, String> {
 /// Each hand-built literal shape goes red.
 #[test]
 fn each_hand_built_literal_shape_is_refused() -> Result<(), String> {
-    let cases: [(&str, Breach, usize); 6] = [
+    let cases: [(&str, Breach, usize); 7] = [
         (
             r#"fn emit(s: &str) -> String { let mut o = String::new(); o.push_str("\""); o.push_str(s); o.push_str("\""); o }"#,
             Breach::LoneQuote,
@@ -418,6 +415,11 @@ fn each_hand_built_literal_shape_is_refused() -> Result<(), String> {
             Breach::EscapeMethod,
             1,
         ),
+        (
+            r#"fn emit() -> &'static str { "match block_on_entry(ipe_main) {" }"#,
+            Breach::EntryName,
+            1,
+        ),
     ];
     for (src, breach, count) in cases {
         let found = synthetic(src)?;
@@ -437,6 +439,8 @@ fn owner_rendered_and_test_only_text_is_accepted() -> Result<(), String> {
         r#"fn ok(s: &str) -> bool { s.starts_with('"') || s == "\"\"" }"#,
         r#"#[cfg(test)] mod tests { fn t() -> String { format!("\"{}\"", 1) } }"#,
         r#"#[test] fn t() { let _ = format!("\"{}\"", 1); }"#,
+        r#"/// calls `ipe_main`
+           fn ok() -> &'static str { concat!("fn ", crate::naming::entry_fn!(), "()") }"#,
     ] {
         assert_eq!(synthetic(src)?, vec![], "{src}");
     }

@@ -79,7 +79,9 @@ pub fn collect(
 
     // Canonicalise dep-first. A module whose (transitive) dep already failed
     // is skipped: its `canonicalize` error would be the dep's own diagnostic
-    // replayed, and attributing that to the importer would be a mis-blame.
+    // replayed, and attributing that to the importer would be a mis-blame. A
+    // refused import is the importer's own diagnostic, which `canonicalize`
+    // returns, so an unresolvable module is never skipped here.
     for path in order.iter() {
         if failed.contains(path) {
             continue;
@@ -90,7 +92,7 @@ pub fn collect(
         let dep_tainted =
             ipe_db::resolve_imports(db, root, *file)
                 .as_ref()
-                .map_or(true, |resolutions| {
+                .is_ok_and(|resolutions| {
                     resolutions.iter().any(|(dep_path, resolution)| {
                         matches!(resolution, ImportResolution::Resolved(_))
                             && failed.contains(dep_path)

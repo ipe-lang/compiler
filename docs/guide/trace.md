@@ -97,7 +97,7 @@ drift-prone source of truth.
 
 - **Per-symbol reference:** `ipe doc Ipe.Trace` — `span`, `event`, `attr`.
   `ipe doc Ipe.Debug` — `log` (returning print), `todo` (mark an unfinished path),
-  `explain` (visible layout outlines, Web/WebView only).
+  `explain` (visible layout outlines, Web shape only).
 - **Sibling guides:** [Tasks](task.md) — the effect a span wraps and the discipline
   events and attributes sequence in. [Logging](log.md) — structured, levelled log
   records, the other half of observability. [Error](error.md) — the typed failure

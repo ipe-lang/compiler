@@ -57,6 +57,13 @@ and is exercised by the first-party examples sweep.
   only up to `2^53`; past that it rounds to the nearest `Float`, ties to even.
   `toFloat` is still total — it never fails and never panics.
 
+- **`Decode.int` and `Config.int` refuse a rounded float form.** A number
+  written with a decimal point or an exponent (`1000.0`, `1e3`) decodes as an
+  `Int` when it is whole and its magnitude is below `2^53`. From `2^53` on,
+  neighbouring integers read as one float, so such a number is a decode error,
+  where Elm returns the rounded value. A number written in digits alone keeps
+  the full 64-bit range.
+
 ## Hexadecimal literals (vs the Elm compiler)
 
 - **A hex literal is bounded to the 64-bit `Int`.** The Elm compiler accepts
@@ -83,3 +90,8 @@ and is exercised by the first-party examples sweep.
   `String.padRight`, or `String.pad` with a width past 16000000 characters,
   ends in a typed `LimitExceeded` error before anything is allocated — never a
   truncated or unpadded string.
+
+## `Money.allocate` ceiling (no `elm/core` counterpart)
+
+- **A split refuses more than 100000 parts.** `Money.allocate` ends in a typed
+  `LimitExceeded` error before anything is allocated — never an empty list.

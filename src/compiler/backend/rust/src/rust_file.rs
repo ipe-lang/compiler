@@ -433,6 +433,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let Partitioned { buckets, .. } = partition_items(&program, &interner);
@@ -488,6 +489,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let Partitioned { buckets, .. } = partition_items(&program, &interner);
@@ -529,6 +531,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let Partitioned { buckets, .. } = partition_items(&program, &interner);
@@ -598,6 +601,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let Partitioned { buckets, .. } = partition_items(&program, &interner);
@@ -673,6 +677,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![zeta, alpha],
         };
         let Partitioned {

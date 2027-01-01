@@ -47,9 +47,11 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use ipe_canon::const_str_eq;
+use ipe_fs_open::{ByteCap, OpenRefusal, RegularFile};
 use ipe_sandbox::VcsKind;
 
-use crate::{CliError, io_err, text};
+use crate::io_bounded::{self, FinalLink};
+use crate::{CliError, text};
 
 pub(crate) mod held;
 mod proven;
@@ -454,6 +456,12 @@ pub enum OutputRefusal {
     ///
     /// The result is handed to the user, so nothing already there may be replaced.
     NotFresh(PathBuf),
+    /// A tree about to be handed over holds no regular `Cargo.lock`.
+    ///
+    /// Without it, its first build resolves a dependency set ipe never tested.
+    HandoverUnlocked(PathBuf),
+    /// A tree about to be handed over holds ipe's build cache, named by a per-user secret.
+    HandoverCarriesCache(PathBuf),
     /// A product path held a component other than a plain name.
     UnsafeComponent(PathBuf),
     /// A file reached by a directory walk resolves outside the project.
@@ -552,6 +560,10 @@ impl std::fmt::Display for OutputRefusal {
             }
             Self::UnnameableEntry(p) => text::output_unnameable_entry(&p.display()),
             Self::NotFresh(p) => text::output_not_fresh(&p.display()),
+            Self::HandoverUnlocked(p) => text::output_handover_unlocked(&p.display()),
+            Self::HandoverCarriesCache(p) => {
+                text::output_handover_cache(&p.display(), &crate::cache::CACHE_DIR_NAME)
+            }
             Self::UnsafeComponent(p) => text::output_unsafe_component(&p.display()),
             Self::OutsideProject { path, root } => {
                 text::output_outside_project(&path.display(), &root.display())
@@ -633,7 +645,7 @@ impl OwnedDir {
     /// when it is a link or not a directory; [`CliError::Io`] on a filesystem
     /// failure.
     pub fn verify(&self) -> Result<(), CliError> {
-        match held::HeldDir::open(&self.path)? {
+        match held::HeldDir::open(&self.path, crate::PathRole::BuildOutput)? {
             Some(dir) if dir.id()? == self.id => Ok(()),
             Some(_) | None => Err(OutputRefusal::Replaced(self.path.clone()).into()),
         }
@@ -704,12 +716,14 @@ impl OwnedDir {
     /// [`OutputRefusal::Replaced`] when the path names another directory;
     /// [`CliError::Io`] when it is absent or on a filesystem failure.
     fn held(&self) -> Result<held::HeldDir, CliError> {
-        let dir = held::HeldDir::open(&self.path)?.ok_or_else(|| {
-            io_err(
-                &self.path,
-                std::io::Error::from(std::io::ErrorKind::NotFound),
-            )
-        })?;
+        let dir =
+            held::HeldDir::open(&self.path, crate::PathRole::BuildOutput)?.ok_or_else(|| {
+                CliError::io(
+                    crate::PathRole::BuildOutput,
+                    &self.path,
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                )
+            })?;
         if dir.id()? != self.id {
             return Err(OutputRefusal::Replaced(self.path.clone()).into());
         }
@@ -753,7 +767,8 @@ impl OwnedDir {
             .saturating_add(TEMP_SUFFIX_MAX_BYTES)
             > ENTRY_NAME_MAX_BYTES
         {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.path.join(name),
                 std::io::Error::from(std::io::ErrorKind::InvalidFilename),
             ));
@@ -762,7 +777,8 @@ impl OwnedDir {
         if let Some(aside) =
             parent.find_matching(|entry| leftover_of(name, entry) == Some(Leftover::Aside))?
         {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.path.join(aside.as_os_str()),
                 std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
@@ -772,7 +788,8 @@ impl OwnedDir {
         let staging_path = self.path.join(&staging);
         let (child, created) = parent.create_child(&staging)?;
         if !created {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &staging_path,
                 std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
@@ -984,7 +1001,7 @@ fn claim_owned(path: ProvenOutPath) -> Result<OwnedDir, CliError> {
 /// opened is the lexical one on every platform.
 #[cfg(test)]
 fn claim_held(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
-    if let Some(dir) = held::HeldDir::open(path.as_path())? {
+    if let Some(dir) = held::HeldDir::open(path.as_path(), crate::PathRole::BuildOutput)? {
         let _: held::Claimed = dir.claim()?;
         return Ok(dir);
     }
@@ -1000,7 +1017,8 @@ fn claim_held(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
 /// recursion is bounded by the path's component count.
 #[cfg(test)]
 fn hold_level(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
-    if let Some(dir) = held::HeldDir::open_following(path.as_path())? {
+    if let Some(dir) = held::HeldDir::open_following(path.as_path(), crate::PathRole::BuildOutput)?
+    {
         return Ok(dir);
     }
     let (Some(name), Some(parent_path)) = (path.as_path().file_name(), path.parent()) else {
@@ -1208,11 +1226,14 @@ impl OwnedPath {
 
     /// Replace the file with a copy of `source`, carrying its permission bits.
     ///
+    /// At most `cap` bytes are copied; a source past it is refused and the
+    /// target left as it was.
+    ///
     /// # Errors
-    /// [`CliError::OutputRefused`] for a symlink on the way; [`CliError::Io`] on a
-    /// filesystem failure.
-    pub fn copy_from(&self, source: &Path) -> Result<(), CliError> {
-        self.copy_with(source, |permissions| permissions)
+    /// [`CliError::FileTooLarge`] past `cap`; [`CliError::OutputRefused`] for a
+    /// symlink on the way; [`CliError::Io`] on a filesystem failure.
+    pub fn write_from(&self, source: CopySource, cap: ByteCap) -> Result<(), CliError> {
+        self.write_source(source, cap, |permissions| permissions)
     }
 
     /// Replace the file with a copy of `source`, its permission bits made executable.
@@ -1224,25 +1245,106 @@ impl OwnedPath {
     /// is never reached by path afterwards.
     ///
     /// # Errors
-    /// As [`OwnedPath::copy_from`].
-    pub fn copy_executable_from(&self, source: &Path) -> Result<(), CliError> {
-        self.copy_with(source, executable)
+    /// As [`OwnedPath::write_from`].
+    pub fn write_executable_from(&self, source: CopySource, cap: ByteCap) -> Result<(), CliError> {
+        self.write_source(source, cap, executable)
     }
 
     /// Replace the file with a copy of `source`, carrying its permission bits as `adjust` maps them.
-    fn copy_with(
+    ///
+    /// The permission bits and the content both come from the one held handle.
+    fn write_source(
         &self,
-        source: &Path,
+        source: CopySource,
+        cap: ByteCap,
         adjust: impl FnOnce(std::fs::Permissions) -> std::fs::Permissions,
     ) -> Result<(), CliError> {
-        let permissions = std::fs::metadata(source)
-            .map_err(|e| io_err(source, e))?
+        let CopySource { file, path } = source;
+        let too_large = || CliError::FileTooLarge {
+            path: path.clone(),
+            max: cap.get(),
+        };
+        if file.len() > cap.get() {
+            return Err(too_large());
+        }
+        let permissions = file
+            .metadata()
+            .map_err(|refusal| {
+                io_bounded::refusal_error(crate::PathRole::BuildOutput, &path, refusal)
+            })?
             .permissions();
-        let mut reader = std::fs::File::open(source).map_err(|e| io_err(source, e))?;
-        self.replace_with(Some(adjust(permissions)), |file| {
-            std::io::copy(&mut reader, file).map(|_| ())
-        })
+        let mut reader = file.into_reader(cap);
+        let mut grew = false;
+        let copied = self.replace_with(Some(adjust(permissions)), |out| {
+            std::io::copy(&mut reader, out)
+                .map(drop)
+                .inspect_err(|e| grew = over_cap(e))
+        });
+        if grew { Err(too_large()) } else { copied }
     }
+
+    /// The entry as a [`CopySource`], opened through the held level above it.
+    ///
+    /// `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// [`CliError::OutputRefused`] for a symlink on the way, the entry itself
+    /// included; [`CliError::Io`] for a non-regular entry or a filesystem failure.
+    pub fn open_source(&self) -> Result<Option<CopySource>, CliError> {
+        let Some((dir, name)) = self.held_parent(false)? else {
+            return Ok(None);
+        };
+        Ok(dir.open_regular_entry(name)?.map(|file| CopySource {
+            file,
+            path: self.path(),
+        }))
+    }
+}
+
+/// A regular file held open, to be copied into an [`OwnedPath`] under a byte cap.
+///
+/// Built only by a no-follow, non-blocking open proven regular on its own
+/// handle ([`CopySource::open`], [`OwnedPath::open_source`]), so a copy never
+/// follows a link and never blocks on a FIFO.
+#[derive(Debug)]
+pub struct CopySource {
+    file: RegularFile,
+    path: PathBuf,
+}
+
+impl CopySource {
+    /// Open the file at `path`, refusing a final link or a non-regular file.
+    ///
+    /// `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// [`CliError::SourceRefused`] for a link, a non-regular file or a denied
+    /// open; [`CliError::Io`] on another failure.
+    pub fn open(path: &Path) -> Result<Option<Self>, CliError> {
+        let role = crate::PathRole::BuildOutput;
+        match io_bounded::open_regular(role, path, FinalLink::Refuse) {
+            Ok(file) => io_bounded::prove_regular(role, file, path).map(|file| {
+                Some(Self {
+                    file,
+                    path: path.to_path_buf(),
+                })
+            }),
+            Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Whether `error` is a capped read passing its cap.
+fn over_cap(error: &std::io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<OpenRefusal>()),
+        Some(OpenRefusal::TooLarge(_))
+    )
 }
 
 /// `permissions` made readable and executable by everyone, with no set-ID or sticky bit.
@@ -1267,7 +1369,7 @@ impl OwnedPath {
     ///
     /// `Ok(None)` when absent.
     fn held_root(&self) -> Result<Option<held::HeldDir>, CliError> {
-        let Some(root) = held::HeldDir::open(&self.root)? else {
+        let Some(root) = held::HeldDir::open(&self.root, crate::PathRole::BuildOutput)? else {
             return Ok(None);
         };
         if root.id()? != self.root_id {
@@ -1305,7 +1407,8 @@ impl OwnedPath {
     /// Hold the directory above the final entry, creating every missing level.
     fn created_parent(&self) -> Result<HeldParent<'_>, CliError> {
         self.held_parent(true)?.ok_or_else(|| {
-            io_err(
+            CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.root,
                 std::io::Error::from(std::io::ErrorKind::NotFound),
             )
@@ -1497,7 +1600,7 @@ fn tolerated_entry(name: &std::ffi::OsStr, kind: ipe_fs_open::FileKind) -> Toler
 /// # Errors
 /// As [`held::HeldDir::open`] and [`held::HeldDir::owned_now`].
 pub fn owned_at(path: &Path) -> Result<bool, CliError> {
-    held::HeldDir::open(path)?.map_or(Ok(false), |dir| {
+    held::HeldDir::open(path, crate::PathRole::BuildOutput)?.map_or(Ok(false), |dir| {
         dir.owned_now().map(|owned| owned == held::OwnedNow::Owned)
     })
 }
@@ -1550,18 +1653,17 @@ pub const DEFAULT_OUTPUT_DIR: &str = "out";
 pub struct ProjectPaths {
     /// The project root.
     ///
-    /// The `package.ipe` directory, or a single-file entry's directory.
+    /// The `package.ipe` directory, or the directory of a path given to [`Self::of_file`].
     root: PathBuf,
     /// The recursive source trees the output must stay clear of.
     ///
     /// A manifest project's source root, plus any further tree a command reads
-    /// ([`Self::with_sources`]). A single-file build reads only its own
-    /// directory's files, so it starts with none.
+    /// ([`Self::with_sources`]). A tree without a manifest starts with none.
     sources: Vec<PathBuf>,
     /// Where the default `out/` goes.
     ///
     /// The project root of a manifest project, the working directory for a
-    /// single-file build.
+    /// tree without a manifest.
     default_base: PathBuf,
 }
 
@@ -1576,21 +1678,7 @@ impl ProjectPaths {
         }
     }
 
-    /// Derive the project paths for `entry`, a `.ipe` file or a project directory.
-    ///
-    /// The entry's `package.ipe` is read when one is found.
-    ///
-    /// # Errors
-    /// Manifest discovery / parse errors.
-    pub fn discover(entry: &Path) -> Result<Self, CliError> {
-        if let Some(manifest) = crate::driver::discover_manifest(entry)? {
-            let parsed = crate::project::parse_manifest(&manifest)?;
-            return Ok(Self::from_manifest(&parsed));
-        }
-        Ok(Self::of_file(entry))
-    }
-
-    /// The paths of a build without a manifest: `entry`'s own directory.
+    /// The paths of a source tree without a manifest: `entry`'s own directory.
     ///
     /// `entry` is a `.ipe` file or the directory holding it.
     #[must_use]
@@ -1616,6 +1704,13 @@ impl ProjectPaths {
         self.sources.push(sources.to_path_buf());
         self
     }
+
+    /// The directory the default output root goes in, and so the directory
+    /// whose Rust toolchain an in-tree build resolves.
+    #[must_use]
+    pub fn toolchain_anchor(&self) -> &Path {
+        &self.default_base
+    }
 }
 
 /// The CLI's output root, proven disjoint from the project and claimable by ipe.
@@ -1636,7 +1731,7 @@ impl OutputRoot {
     /// Resolve the output root from `--out <dir>` or the default `out/`.
     ///
     /// `requested` is relative to the working directory; the default sits under
-    /// the project root (the working directory for a single-file build).
+    /// the project root (the working directory for [`ProjectPaths::of_file`]).
     ///
     /// # Errors
     /// [`CliError::OutputRefused`] when the path is a symlink, overlaps the
@@ -1708,7 +1803,7 @@ impl OutputRoot {
     /// [`CliError::OutputRefused`] for an unclaimable existing level.
     pub fn area_path(&self, areas: &[OutputArea]) -> Result<PathBuf, CliError> {
         let mut path = self.path.as_path().to_path_buf();
-        let mut level = held::HeldDir::open(&path)?;
+        let mut level = held::HeldDir::open(&path, crate::PathRole::BuildOutput)?;
         check_claimable(level.as_ref(), &path)?;
         if let Some((leaf, above)) = areas.split_last() {
             for area in above {
@@ -1904,11 +1999,24 @@ pub enum EmitTarget {
     /// A product area, claimed (and proven again) when the project is written.
     Area(AreaClaim),
     /// A directory claimed earlier, proven still the same when written.
-    Claimed(OwnedDir),
+    Claimed {
+        /// The claimed directory.
+        dir: OwnedDir,
+        /// The project whose toolchain the crate written there must build
+        /// with; `None` for a tree ipe hands over without building.
+        project: Option<ProjectPaths>,
+    },
     /// A product area below a release member, claimed with its member when written.
     Member(MemberArea),
     /// The root of a private scratch directory.
     Scratch(ScratchArea),
+    /// The output root of an admission gate's build of a package.
+    ///
+    /// Written like [`Self::Area`], except the crate never carries the
+    /// package's toolchain file and is refused under any other: the gate
+    /// builds with the operator's compiler, never one the package under
+    /// review names ([`ToolchainOwner::Operator`]).
+    Gate(AreaClaim),
 }
 
 impl EmitTarget {
@@ -1922,6 +2030,15 @@ impl EmitTarget {
     /// As [`OutputRoot::resolve`].
     pub fn at(out_dir: &Path, project: &ProjectPaths) -> Result<Self, CliError> {
         Ok(Self::Area(OutputRoot::at(out_dir, project)?.area(&[])))
+    }
+
+    /// The output root at `out_dir` for an admission gate's build of the
+    /// package `project`, proven disjoint from it.
+    ///
+    /// # Errors
+    /// As [`OutputRoot::resolve`].
+    pub fn for_gate(out_dir: &Path, project: &ProjectPaths) -> Result<Self, CliError> {
+        Ok(Self::Gate(OutputRoot::at(out_dir, project)?.area(&[])))
     }
 
     /// The root of `scratch` as a target, proven disjoint from `project`.
@@ -1944,7 +2061,7 @@ impl EmitTarget {
     #[must_use]
     pub const fn bundle_role(&self) -> crate::runtime_embed::BundleRole {
         match self {
-            Self::Area(_) | Self::Claimed(_) | Self::Member(_) => {
+            Self::Area(_) | Self::Claimed { .. } | Self::Member(_) | Self::Gate(_) => {
                 crate::runtime_embed::BundleRole::Out
             }
             Self::Scratch(_) => crate::runtime_embed::BundleRole::Scratch,
@@ -1957,9 +2074,26 @@ impl EmitTarget {
     /// As [`OutputRoot::area_path`].
     pub fn path(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Area(area) | Self::Scratch(ScratchArea(area)) => area.path(),
-            Self::Claimed(dir) => Ok(dir.path().to_path_buf()),
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) | Self::Gate(area) => area.path(),
+            Self::Claimed { dir, .. } => Ok(dir.path().to_path_buf()),
             Self::Member(area) => area.path(),
+        }
+    }
+
+    /// Whose Rust toolchain the crate written here builds with.
+    #[must_use]
+    pub const fn toolchain_owner(&self) -> ToolchainOwner<'_> {
+        match self {
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) => {
+                ToolchainOwner::Project(&area.root.project)
+            }
+            Self::Member(area) => ToolchainOwner::Project(&area.member.root.project),
+            Self::Claimed {
+                project: Some(project),
+                ..
+            } => ToolchainOwner::Project(project),
+            Self::Claimed { project: None, .. } => ToolchainOwner::Unbuilt,
+            Self::Gate(_) => ToolchainOwner::Operator,
         }
     }
 
@@ -1969,8 +2103,8 @@ impl EmitTarget {
     /// As [`AreaClaim::claim`] and [`OwnedDir::verify`].
     pub fn claim(&self) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Area(area) | Self::Scratch(ScratchArea(area)) => area.claim(),
-            Self::Claimed(dir) => {
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) | Self::Gate(area) => area.claim(),
+            Self::Claimed { dir, .. } => {
                 dir.verify()?;
                 Ok(dir.clone())
             }
@@ -1997,6 +2131,17 @@ impl EmitTarget {
             Err(OutputRefusal::Replaced(out_dir.to_path_buf()).into())
         }
     }
+}
+
+/// Whose Rust toolchain an [`EmitTarget`]'s crate builds with.
+#[derive(Debug, Clone, Copy)]
+pub enum ToolchainOwner<'a> {
+    /// The project's: the toolchain an in-project build of it resolves.
+    Project(&'a ProjectPaths),
+    /// The operator's own (a gate's build): never one the judged package names.
+    Operator,
+    /// None: ipe hands the tree over without building it.
+    Unbuilt,
 }
 
 /// Claim the proven output when it already exists, refusing a link or user territory.
@@ -2135,10 +2280,21 @@ impl HandoverDir {
     /// Hand the directory over to the user by removing its ownership marker.
     ///
     /// ipe never treats it as its own again (an ejected project becomes user code).
+    /// A refused directory keeps its marker, so it never looks delivered.
     ///
     /// # Errors
-    /// [`CliError::Io`] when the marker cannot be removed.
+    /// [`OutputRefusal::HandoverUnlocked`] without a regular `Cargo.lock`;
+    /// [`OutputRefusal::HandoverCarriesCache`] while it holds ipe's build
+    /// cache; [`CliError::OutputRefused`] for a link on the way; [`CliError::Io`]
+    /// when an entry cannot be read or the marker cannot be removed.
     pub fn release_to_user(self) -> Result<PathBuf, CliError> {
+        if self.0.path_to("Cargo.lock")?.entry_kind()? != held::EntryKind::Other {
+            return Err(OutputRefusal::HandoverUnlocked(self.0.path).into());
+        }
+        let cache = self.0.owned_path(Path::new(crate::cache::CACHE_DIR_NAME))?;
+        if cache.entry_kind()? != held::EntryKind::Absent {
+            return Err(OutputRefusal::HandoverCarriesCache(self.0.path).into());
+        }
         self.0.unlink(OWNERSHIP_MARKER)?;
         Ok(self.0.path)
     }
@@ -2154,7 +2310,7 @@ impl HandoverDir {
 /// non-directory or a directory holding a foreign entry; [`CliError::Io`] on
 /// a filesystem failure.
 fn check_fresh(raw: &Path, path: &Path) -> Result<(), CliError> {
-    let dir = match held::HeldDir::open(path) {
+    let dir = match held::HeldDir::open(path, crate::PathRole::BuildOutput) {
         Ok(dir) => dir,
         Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => {
             return Err(OutputRefusal::NotFresh(raw.to_path_buf()).into());
@@ -2301,7 +2457,7 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
     let traversal = || OutputRefusal::ParentTraversal(raw.to_path_buf());
     let mut tail = Vec::new();
     let mut current = proven.as_path();
-    let mut found = held::HeldDir::open(current)?;
+    let mut found = held::HeldDir::open(current, crate::PathRole::BuildOutput)?;
     let dir = loop {
         if let Some(dir) = found {
             break dir;
@@ -2319,7 +2475,7 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
             }
         }
         current = current.parent().ok_or_else(traversal)?;
-        found = held::HeldDir::open_following(current)?;
+        found = held::HeldDir::open_following(current, crate::PathRole::BuildOutput)?;
     };
     tail.reverse();
     let real = canonical_of_held(raw, &dir)?;
@@ -2332,7 +2488,8 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
 /// [`OutputRefusal::Replaced`] when the path now names another directory;
 /// [`CliError::Io`] when it cannot be resolved.
 fn canonical_of_held(raw: &Path, dir: &held::HeldDir) -> Result<PathBuf, CliError> {
-    let real = std::fs::canonicalize(dir.path()).map_err(|e| io_err(dir.path(), e))?;
+    let real = std::fs::canonicalize(dir.path())
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, dir.path(), e))?;
     if dir.is_at(&real)? {
         Ok(real)
     } else {
@@ -2364,8 +2521,8 @@ fn check_disjoint(raw: &Path, project: &ProjectPaths) -> Result<Disjoint, CliErr
     }
     let (resolved, anchor) = resolve_anchored(raw, &absolute)?;
     check_no_reserved_component(raw, &resolved)?;
-    let project_root =
-        std::fs::canonicalize(&project.root).map_err(|e| io_err(&project.root, e))?;
+    let project_root = std::fs::canonicalize(&project.root)
+        .map_err(|e| CliError::io(crate::PathRole::Project, &project.root, e))?;
     if same_path(&resolved, &project_root) {
         return Err(OutputRefusal::ProjectRoot(raw.to_path_buf()).into());
     }
@@ -2445,6 +2602,157 @@ mod tests {
     use super::test_links::junction_in_place;
     use super::test_links::{plant_link, staging_leftovers};
     use super::*;
+    use crate::io_bounded::RELEASE_APP_CAP;
+
+    /// The file at `path`, opened as a copy source.
+    fn source_of(path: &Path) -> CopySource {
+        CopySource::open(path)
+            .expect("open source")
+            .expect("source exists")
+    }
+
+    /// A cap of `bytes`.
+    fn cap_of(bytes: u64) -> ByteCap {
+        ByteCap::new(bytes).expect("a non-zero cap")
+    }
+
+    /// A linked source is refused at its open, by path and through a held level.
+    #[cfg(unix)]
+    #[test]
+    fn write_from_refuses_a_linked_source() {
+        let base = scratch("source_link");
+        let victim = base.join("victim");
+        std::fs::write(&victim, "keep").expect("victim file");
+        let link = base.join("app");
+        plant_link(&victim, &link);
+        let opened = CopySource::open(&link);
+        assert!(
+            matches!(opened, Err(CliError::SourceRefused { .. })),
+            "{opened:?}"
+        );
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        plant_link(&victim, &out.path().join("staged"));
+        let staged = out.path_to("staged");
+        assert!(
+            matches!(
+                staged,
+                Err(CliError::OutputRefused(OutputRefusal::Symlink(_)))
+            ),
+            "control: a linked entry is refused at validation, {staged:?}"
+        );
+        let late = out.path_to("late").expect("late path");
+        plant_link(&victim, &out.path().join("late"));
+        let opened = late.open_source();
+        assert!(
+            matches!(
+                opened,
+                Err(CliError::OutputRefused(OutputRefusal::Symlink(_)))
+            ),
+            "{opened:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A FIFO source is refused without waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn write_from_refuses_a_fifo_unread() {
+        let base = scratch("source_fifo");
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        let fifo = out.path().join("app");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo creates the fixture");
+        let opened = CopySource::open(&fifo);
+        assert!(
+            matches!(opened, Err(CliError::SourceRefused { .. })),
+            "{opened:?}"
+        );
+        let held = out.path_to("app").expect("path").open_source();
+        assert!(matches!(held, Err(CliError::Io { .. })), "{held:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A source past the cap, at open or grown after it, leaves the target as it was.
+    #[test]
+    fn write_from_refuses_past_its_cap() {
+        let base = scratch("source_cap");
+        let out = OwnedDir::claim(&base.join("out")).expect("claim out");
+        let target = out.path_to("app").expect("path");
+        target.write(b"old").expect("first write");
+        let source = base.join("source");
+
+        std::fs::write(&source, b"123456789").expect("source past the cap");
+        let past = target.write_from(source_of(&source), cap_of(8));
+        assert!(
+            matches!(past, Err(CliError::FileTooLarge { max: 8, .. })),
+            "{past:?}"
+        );
+
+        std::fs::write(&source, b"123").expect("source under the cap");
+        let opened = source_of(&source);
+        std::fs::write(&source, b"123456789").expect("the source grows");
+        let grown = target.write_from(opened, cap_of(8));
+        assert!(
+            matches!(grown, Err(CliError::FileTooLarge { max: 8, .. })),
+            "{grown:?}"
+        );
+
+        assert!(matches!(target.holds(b"old"), Ok(true)), "target unchanged");
+        assert!(staging_leftovers(out.path()).is_empty());
+
+        std::fs::write(&source, b"12345678").expect("source at the cap");
+        target
+            .write_from(source_of(&source), cap_of(8))
+            .expect("a source at the cap is copied");
+        assert!(matches!(target.holds(b"12345678"), Ok(true)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// No [`OwnedPath`] method takes a path to read from: a copy source is an opened file.
+    #[test]
+    fn no_owned_path_method_takes_a_source_path() {
+        let mut inside = false;
+        let mut signature: Option<String> = None;
+        let mut seen = 0_usize;
+        for line in include_str!("output_dir.rs").lines() {
+            if line == "impl OwnedPath {" {
+                inside = true;
+                continue;
+            }
+            if line == "}" {
+                inside = false;
+            }
+            if !inside {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if signature.is_none()
+                && ["pub fn ", "pub(crate) fn ", "pub const fn "]
+                    .iter()
+                    .any(|head| trimmed.starts_with(head))
+            {
+                signature = Some(String::new());
+            }
+            let Some(mut declared) = signature.take() else {
+                continue;
+            };
+            declared.push_str(trimmed);
+            if !trimmed.ends_with('{') {
+                signature = Some(declared);
+                continue;
+            }
+            seen += 1;
+            let declared = declared.replace("impl Fn(&Path) -> bool", "");
+            let params = declared.split(" -> ").next().unwrap_or_default();
+            for source in ["&Path", "PathBuf", "path::Path", "<Path>"] {
+                assert!(!params.contains(source), "a path source in `{declared}`");
+            }
+        }
+        assert!(seen >= 9, "control: the scan reads the methods, saw {seen}");
+    }
 
     /// A hostile path in any refusal cannot carry an escape sequence or open a line.
     #[test]
@@ -3391,14 +3699,68 @@ mod tests {
 
         let new = base.join("ejected");
         let fresh = OutputRoot::fresh(&new.to_string_lossy(), &proj).expect("fresh dir");
-        let handed = fresh
-            .claim()
-            .expect("claim")
-            .release_to_user()
-            .expect("release");
+        let claimed = fresh.claim().expect("claim");
+        std::fs::write(claimed.path().join("Cargo.lock"), "version = 4\n").expect("lock");
+        let handed = claimed.release_to_user().expect("release");
         assert!(
             !handed.join(OWNERSHIP_MARKER).exists(),
             "handed-over dir is user-owned"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A claimed handover destination inside a fresh scratch project.
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn claimed_handover(label: &str) -> (PathBuf, HandoverDir) {
+        let base = scratch(label);
+        let proj = project(&base);
+        let claimed = OutputRoot::fresh(&base.join("ejected").to_string_lossy(), &proj)
+            .expect("fresh dir")
+            .claim()
+            .expect("claim");
+        (base, claimed)
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn release_refuses_an_unlocked_tree() {
+        for plant_dir in [false, true] {
+            let (base, claimed) = claimed_handover("unlocked");
+            let dir = claimed.path().to_path_buf();
+            if plant_dir {
+                std::fs::create_dir(dir.join("Cargo.lock")).expect("plant a directory");
+            }
+            let released = claimed.release_to_user();
+            assert!(
+                matches!(refused(&released), Some(OutputRefusal::HandoverUnlocked(_))),
+                "no lock file, no handover: {released:?}"
+            );
+            assert!(
+                owned_at(&dir).expect("read marker"),
+                "a refused tree stays ipe's"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn release_refuses_a_tree_holding_the_build_cache() {
+        let (base, claimed) = claimed_handover("cached");
+        let dir = claimed.path().to_path_buf();
+        std::fs::write(dir.join("Cargo.lock"), "version = 4\n").expect("lock");
+        std::fs::create_dir(dir.join(crate::cache::CACHE_DIR_NAME)).expect("plant cache");
+        let released = claimed.release_to_user();
+        assert!(
+            matches!(
+                refused(&released),
+                Some(OutputRefusal::HandoverCarriesCache(_))
+            ),
+            "the build cache never leaves: {released:?}"
+        );
+        assert!(
+            owned_at(&dir).expect("read marker"),
+            "a refused tree stays ipe's"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3462,7 +3824,7 @@ mod tests {
             ),
             "a write re-walks and refuses the planted link, got {wrote:?}"
         );
-        let copied = late.copy_from(&victim_file);
+        let copied = late.write_from(source_of(&victim_file), RELEASE_APP_CAP);
         assert!(
             matches!(
                 copied,
@@ -3576,7 +3938,8 @@ mod tests {
             Some("two")
         );
         let copy = out.path_to("copy.txt").expect("copy path");
-        copy.copy_from(&out.path().join("a/b/c.txt")).expect("copy");
+        copy.write_from(source_of(&out.path().join("a/b/c.txt")), RELEASE_APP_CAP)
+            .expect("copy");
         assert_eq!(
             std::fs::read_to_string(out.path().join("copy.txt"))
                 .ok()
@@ -3632,7 +3995,7 @@ mod tests {
     fn a_created_level_is_claimed_under_the_lock() {
         let base = scratch("created_level_lock");
         let level = base.join("level");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let second = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -3651,7 +4014,7 @@ mod tests {
                                 let _ = busy.send(());
                             }
                         })));
-                        held::HeldDir::open(&other)
+                        held::HeldDir::open(&other, crate::PathRole::BuildOutput)
                             .map_err(|e| format!("{e:?}"))
                             .and_then(|dir| dir.ok_or_else(|| "level vanished".to_owned()))
                             .and_then(|dir| dir.claim().map(|_| ()).map_err(|e| format!("{e:?}")))
@@ -3748,14 +4111,14 @@ mod tests {
     fn a_sibling_entering_a_created_level_waits_for_its_claim() {
         let base = scratch("sibling_enter_wait");
         let level = base.join("level");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let other_base = base.clone();
         let (entered, first, other) = race_at_first_lock(
             || enter_in(&parent, std::ffi::OsStr::new("level")),
             move || {
-                held::HeldDir::open(&other_base)
+                held::HeldDir::open(&other_base, crate::PathRole::BuildOutput)
                     .map_err(|e| format!("{e:?}"))
                     .and_then(|dir| dir.ok_or_else(|| "base vanished".to_owned()))
                     .and_then(|dir| {
@@ -3926,7 +4289,7 @@ mod tests {
         let level = base.join("level");
         std::fs::create_dir_all(&level).expect("make level");
         std::fs::write(level.join("notes.txt"), "mine").expect("user file");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let entered = enter_in(&parent, std::ffi::OsStr::new("level"));
@@ -4072,7 +4435,7 @@ mod tests {
         let dir = base.join("d");
         std::fs::create_dir_all(&dir).expect("make dir");
         std::fs::write(dir.join(".ipe-output-notes"), "mine").expect("user file");
-        let held = held::HeldDir::open(&dir)
+        let held = held::HeldDir::open(&dir, crate::PathRole::BuildOutput)
             .expect("open dir")
             .expect("dir exists");
         assert!(
@@ -4431,6 +4794,7 @@ mod tests {
             "the target is ipe's until release"
         );
         std::fs::write(claimed.path().join("main.rs"), "fn main() {}").expect("write product");
+        std::fs::write(claimed.path().join("Cargo.lock"), "version = 4\n").expect("lock");
         let handed = claimed.release_to_user().expect("release");
         assert!(
             !handed.join(OWNERSHIP_MARKER).exists(),
@@ -4620,7 +4984,7 @@ mod tests {
                 swap_when_held(held_parent, move || swap_for_link(&swapped, &link_target));
                 let result = match op {
                     "write" => target.write(b"payload"),
-                    "copy" => target.copy_from(&victim_file),
+                    "copy" => target.write_from(source_of(&victim_file), RELEASE_APP_CAP),
                     _ => target.remove(),
                 };
                 super::held::set_level_hook(None);
@@ -4824,7 +5188,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir_all(doomed.join("inner")).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -4874,7 +5238,7 @@ mod tests {
         std::fs::create_dir(base.join(full)).expect("make full");
         std::fs::write(base.join(full).join("keep.txt"), "keep").expect("user file");
         std::fs::create_dir(base.join(empty)).expect("make empty");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
 
@@ -4913,7 +5277,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir(&doomed).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -4945,7 +5309,7 @@ mod tests {
         let base = scratch("anchor_replaced");
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
-        let dir = super::held::HeldDir::open(&level)
+        let dir = super::held::HeldDir::open(&level, crate::PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         // Kept alive so the impostor cannot reuse the held inode.
@@ -4984,7 +5348,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir_all(doomed.join("inner")).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -5011,7 +5375,7 @@ mod tests {
         let base = scratch("anchor_held");
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
-        let dir = super::held::HeldDir::open(&level)
+        let dir = super::held::HeldDir::open(&level, crate::PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         assert!(
@@ -5084,7 +5448,7 @@ mod tests {
             });
             let result = match op {
                 "write" => target.write(b"payload"),
-                "copy" => target.copy_from(&source),
+                "copy" => target.write_from(source_of(&source), RELEASE_APP_CAP),
                 _ => target.remove(),
             };
             super::held::set_level_hook(None);
@@ -5600,7 +5964,10 @@ mod tests {
         let out = OutputRoot::resolve(None, &proj).expect("default out");
         let claimed = out.claim().expect("claim root");
         assert!(claimed.verify().is_ok(), "the untouched claim verifies");
-        let target = EmitTarget::Claimed(claimed.clone());
+        let target = EmitTarget::Claimed {
+            dir: claimed.clone(),
+            project: None,
+        };
         std::fs::rename(out.path(), base.join("aside")).expect("move the claim aside");
         std::fs::create_dir(out.path()).expect("recreate the path");
         let verified = claimed.verify();
@@ -6181,7 +6548,7 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                Err(CliError::Io { path, source })
+                Err(CliError::Io { path, source, .. })
                     if *path == aside && source.kind() == std::io::ErrorKind::AlreadyExists
             ),
             "{refused:?}"
@@ -6272,7 +6639,7 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                Err(CliError::Io { path, source })
+                Err(CliError::Io { path, source, .. })
                     if *path == dist.path().join(&past)
                         && source.kind() == std::io::ErrorKind::InvalidFilename
             ),
@@ -6301,7 +6668,8 @@ mod tests {
             "control: the source is set-user-ID"
         );
         let out = dist.path_to("app").expect("path");
-        out.copy_executable_from(&source).expect("copy");
+        out.write_executable_from(source_of(&source), RELEASE_APP_CAP)
+            .expect("copy");
         let mode = std::fs::metadata(out.path())
             .expect("copy")
             .permissions()

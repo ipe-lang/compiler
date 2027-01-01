@@ -270,7 +270,7 @@ fn millis_from_f64(t: f64) -> Option<u64> {
     mantissa.checked_shr(u32::try_from(shift).ok()?)
 }
 
-/// Ipe.Uuid.parse : String -> Maybe String  (canonicalise or Nothing)
+/// Ipe.Uuid.parse : String -> Maybe String  (canonical form or Nothing)
 ///
 /// PURE: no entropy, no effect — a real parser over an existing string. Kept off
 /// the Task tier deliberately (it is not the arity-0 entropy artifact).
@@ -287,6 +287,46 @@ pub fn uuid_parse(s: String) -> IpeMaybe<String> {
 mod tests {
     use super::*;
     use crate::{IpeError, IpeErrorKind};
+
+    /// Every accepted form reads as the one canonical spelling, so the result
+    /// is not the input.
+    #[test]
+    fn parse_returns_the_canonical_form_of_each_accepted_spelling() {
+        let canonical = "a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e6";
+        for input in [
+            canonical,
+            "A1A2A3A4-B1B2-4C1C-8D1D-E1E2E3E4E5E6",
+            "a1a2a3a4b1b24c1c8d1de1e2e3e4e5e6",
+            "{a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e6}",
+            "urn:uuid:a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e6",
+        ] {
+            assert_eq!(
+                uuid_parse(input.to_string()),
+                IpeMaybe::Just(canonical.to_string()),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_refuses_every_other_spelling() {
+        for input in [
+            "",
+            " a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e6",
+            "a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e6 ",
+            "{a1a2a3a4b1b24c1c8d1de1e2e3e4e5e6}",
+            "urn:uuid:a1a2a3a4b1b24c1c8d1de1e2e3e4e5e6",
+            "a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5e",
+            "a1a2a3a4-b1b2-4c1c-8d1d-e1e2e3e4e5eg",
+            "a1a2a3a4b1b2-4c1c-8d1d-e1e2e3e4e5e6",
+        ] {
+            assert_eq!(
+                uuid_parse(input.to_string()),
+                IpeMaybe::Nothing,
+                "{input:?}"
+            );
+        }
+    }
 
     /// Run one entropy Task to completion, keeping the Ok payload.
     async fn run(task: IpeTask<String, String>) -> Option<String> {

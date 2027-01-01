@@ -8,6 +8,7 @@ use crate::EmitCtx;
 use crate::render::{LayoutSpend, render_code};
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use ipe_diagnostics::EmitSite;
 use ipe_intern::rust_str_lit;
 use ipe_ir::once_closure::{ClosureSite, admitted_once_parts};
 
@@ -615,6 +616,12 @@ pub fn render_bounds(bounds: BoundSet, n: usize) -> String {
         // var and ONLY when the body calls `db_get_*` (see [`emit_func`]).
         traits.push("ipe_runtime::db::IpeRow".to_owned());
     }
+    if bounds.has_form_target() {
+        // A generic form handler's payload: the runtime's `FormTarget` is
+        // `DeserializeOwned` in a web build and blanket elsewhere, so one
+        // spelling serves every feature set.
+        traits.push("ipe_runtime::basics::FormTarget".to_owned());
+    }
     format!(": {}", traits.join(" + "))
 }
 
@@ -745,7 +752,7 @@ pub fn ipe_main_wrap_decision(
     elided_ret: Option<&IrType>,
     func_ret: &IrType,
 ) -> (bool, Option<IrType>) {
-    if name != "ipe_main" || elided_ret.is_some() {
+    if name != crate::naming::ENTRY_FN || elided_ret.is_some() {
         return (false, None);
     }
     match func_ret {
@@ -795,6 +802,19 @@ pub fn tea_update_model_param(func: &ipe_ir::Func) -> Option<Symbol> {
         return None;
     }
     func.params.last().map(|p| p.sym)
+}
+
+/// Whether `func` is a TEA `subscriptions` function whose `Msg` has a serde encoding.
+///
+/// The sub-description rewrite's reader decodes the baked `Msg`
+/// (`sub_every_hot` bounds `Msg: DeserializeOwned`), so a `Msg` with no
+/// encoding (a `Secret` in any variant) keeps the compiled `sub_every`.
+fn subs_msg_is_serde(ctx: &EmitCtx, func: &ipe_ir::Func) -> bool {
+    let IrType::Sub(msg) = &func.ret else {
+        return false;
+    };
+    is_tea_subs_function(func)
+        && ipe_ir::ir_type_is_serde(msg, &|home, name| ctx.enum_is_serde(home, name))
 }
 
 /// Whether `func` is a TEA `subscriptions` function — `Model -> Sub Msg`. The
@@ -854,65 +874,101 @@ pub fn emit_init_hot_for_func(
 /// `pub(crate)` form is seven columns wider than `pub`, so a borderline signature
 /// breaks under one and not the other.
 ///
-/// A nesting refusal raised anywhere in the body or signature leaves here
-/// naming this function (the `func` of [`LowerError::BackendNestingTooDeep`]
-/// and [`LowerError::BackendTypeTooDeep`]).
+/// A span-free refusal raised anywhere in the body or signature leaves here
+/// naming this function ([`name_refusal_site`]).
 pub fn emit_func_vis(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<String> {
-    emit_func_item(ctx, func, vis_prefix).map_err(|diag| name_nesting_site(ctx, func, diag))
+    emit_func_item(ctx, func, vis_prefix)
+        .map_err(|diag| name_refusal_site(ctx.interner, func, diag))
 }
 
-/// Name `func` on a nesting refusal its body raised, so the driver frames it
-/// against the function's own module and the message names the function.
+/// Name `func` as the definition a span-free lower refusal was raised in.
 ///
-/// Every other diagnostic passes through unchanged. A refusal that already
-/// names a function keeps it: the innermost function is the one that crossed
-/// the bound.
-fn name_nesting_site(ctx: &EmitCtx, func: &Func, diag: Diagnostic) -> Diagnostic {
+/// The IR carries no source spans, so the named definition is the only way the
+/// driver frames the refusal against its module's source. A refusal already
+/// naming a definition keeps it, so the innermost one wins; a diagnostic with a
+/// span of its own, or of another family, passes through.
+pub fn name_refusal_site(
+    interner: &ipe_intern::Interner,
+    func: &Func,
+    diag: Diagnostic,
+) -> Diagnostic {
     match diag {
-        Diagnostic::Lower {
-            span,
-            msg: LowerError::BackendNestingTooDeep { limit, func: None },
-        } => func.emit_site(ctx.interner).map_or_else(
-            || unresolved_site(func),
-            |site| Diagnostic::Lower {
-                span,
-                msg: LowerError::BackendNestingTooDeep {
-                    limit,
-                    func: Some(site),
-                },
-            },
-        ),
-        Diagnostic::Lower {
-            span,
-            msg: LowerError::BackendTypeTooDeep { limit, func: None },
-        } => func.emit_site(ctx.interner).map_or_else(
-            || unresolved_site(func),
-            |site| Diagnostic::Lower {
-                span,
-                msg: LowerError::BackendTypeTooDeep {
-                    limit,
-                    func: Some(site),
-                },
-            },
-        ),
+        Diagnostic::Lower { span, msg } => {
+            let named = |msg| Diagnostic::Lower { span, msg };
+            match msg {
+                LowerError::BackendNestingTooDeep { limit, func: None } => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| {
+                            named(LowerError::BackendNestingTooDeep {
+                                limit,
+                                func: Some(site),
+                            })
+                        },
+                    )
+                }
+                LowerError::BackendTypeTooDeep { limit, func: None } => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| {
+                            named(LowerError::BackendTypeTooDeep {
+                                limit,
+                                func: Some(site),
+                            })
+                        },
+                    )
+                }
+                msg @ (LowerError::BackendNestingTooDeep { .. }
+                | LowerError::BackendTypeTooDeep { .. }
+                | LowerError::InDefinition { .. }) => named(msg),
+                msg if span == ipe_diagnostics::Span::DUMMY => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| in_definition(&site, named(msg)),
+                    )
+                }
+                msg => named(msg),
+            }
+        }
         other => other,
     }
 }
 
-/// The compiler bug for a nesting refusal in a function whose name or home
+/// `diag` naming the definition `site`, when it is a span-free lower refusal
+/// that names none yet.
+pub fn in_definition(site: &EmitSite, diag: Diagnostic) -> Diagnostic {
+    match diag {
+        Diagnostic::Lower {
+            span,
+            msg: msg @ LowerError::InDefinition { .. },
+        } => Diagnostic::Lower { span, msg },
+        Diagnostic::Lower { span, msg } if span == ipe_diagnostics::Span::DUMMY => {
+            Diagnostic::Lower {
+                span,
+                msg: LowerError::InDefinition {
+                    site: site.clone(),
+                    refusal: Box::new(msg),
+                },
+            }
+        }
+        other => other,
+    }
+}
+
+/// The compiler bug for a refusal in a function whose name or home
 /// does not resolve through the build's interner.
 fn unresolved_site(func: &Func) -> Diagnostic {
     Diagnostic::CompilerBug {
         where_: "ipe_backend_rust::emit_func",
         detail: format!(
-            "function {} nests past the emit ceiling and its {} does not resolve",
+            "function {} is refused and its {} does not resolve",
             func.id.as_raw(),
             func.unresolved_symbols()
         ),
     }
 }
 
-/// [`emit_func_vis`] before the function is named on a nesting refusal.
+/// [`emit_func_vis`] before the function is named on a refusal.
 #[allow(
     clippy::too_many_lines,
     reason = "one linear emit pipeline (elision, wraps, per-function literal + transition + \
@@ -949,7 +1005,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     // EVERY leaf in tail position is a `Task.run` / `Task.perform` call — a
     // partial elision is never produced, so the rewritten body always has a
     // single uniform `Task<A>` shape.
-    let elided: Option<(Expr, IrType)> = if name == "ipe_main"
+    let elided: Option<(Expr, IrType)> = if name == crate::naming::ENTRY_FN
         && let IrType::Result(_, ok_ty) = &func.ret
     {
         elide_task_run_tail(&func.body).map(|body| (body, IrType::Task(ok_ty.clone())))
@@ -1032,7 +1088,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     // keeps the direct inline emission.
     let is_caf = func.params.is_empty()
         && func.type_params.is_empty()
-        && name != "ipe_main"
+        && name != crate::naming::ENTRY_FN
         && is_share_once_safe(ret_ty);
 
     // M is inferred bottom-up from concrete element/attrs types
@@ -1068,7 +1124,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     };
     let saved_transition = ctx.begin_transition_update(tea_update_param);
     // Arm the sub-description rewrite for a TEA `subscriptions` body; inert off.
-    let saved_subs_hot = ctx.begin_subs_hot(ctx.hot.logic() && is_tea_subs_function(func));
+    let saved_subs_hot = ctx.begin_subs_hot(ctx.hot.logic() && subs_msg_is_serde(ctx, func));
     let body = if is_caf {
         let call_line = emit_caf_get_or_init(ctx, body_expr, generics)?;
         format!(

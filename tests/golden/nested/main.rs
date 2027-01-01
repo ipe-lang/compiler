@@ -40,7 +40,7 @@ pub enum MainBox<T1> {
 impl<T1: IpeStringify> IpeStringify for MainBox<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            MainBox::Wrap(p0) => format!("Wrap {}", IpeStringify::ipe_show(p0)),
+            MainBox::Wrap(p0) => format!("Wrap {}", IpeStringify::ipe_argument(p0)),
             MainBox::Empty => "Empty".to_string(),
         }
     }
@@ -66,9 +66,9 @@ impl IpeStringify for MainTree {
         match self {
             MainTree::Node(p0, p1, p2) => format!(
                 "Node {} {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1),
-                IpeStringify::ipe_show(p2)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1),
+                IpeStringify::ipe_argument(p2)
             ),
             MainTree::Leaf => "Leaf".to_string(),
         }
@@ -93,9 +93,9 @@ pub struct RecXY {
 impl IpeStringify for RecXY {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.x),
-            IpeStringify::ipe_show(&self.y)
+            "{{ x = {}, y = {} }}",
+            IpeStringify::ipe_field(&self.x),
+            IpeStringify::ipe_field(&self.y)
         )
     }
 }
@@ -406,9 +406,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

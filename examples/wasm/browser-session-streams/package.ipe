@@ -13,13 +13,11 @@ package =
             [ JsPort Visibility
             , JsPort MediaQuery
             , JsPort Connectivity
-            , JsPort Raw
             ]
         , accepts =
             [ JsPort Visibility
             , JsPort MediaQuery
             , JsPort Connectivity
-            , JsPort Raw
             ]
         }
     }

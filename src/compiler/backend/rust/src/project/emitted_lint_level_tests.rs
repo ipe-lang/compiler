@@ -119,13 +119,23 @@ fn emitted_manifest_renders() -> Vec<(String, String)> {
         ("WASM_CARGO_TOML".to_owned(), WASM_CARGO_TOML.to_owned()),
         (
             "templates/Cargo.dep.toml".to_owned(),
-            substitute_dep_manifest_anchors(CARGO_DEP_TOML, &["json"], "lint-level test")
-                .expect("the dep template carries its anchor"),
+            substitute_dep_manifest_anchors(
+                CARGO_DEP_TOML,
+                &["json"],
+                &crate::RuntimeDepPlacement::Bundled,
+                "lint-level test",
+            )
+            .expect("the dep template carries its anchor"),
         ),
         (
             "templates/Cargo.wasm-dep.toml".to_owned(),
-            substitute_dep_manifest_anchors(CARGO_WASM_DEP_TOML, &["json"], "lint-level test")
-                .expect("the wasm dep template carries its anchor"),
+            substitute_dep_manifest_anchors(
+                CARGO_WASM_DEP_TOML,
+                &["json"],
+                &crate::RuntimeDepPlacement::Bundled,
+                "lint-level test",
+            )
+            .expect("the wasm dep template carries its anchor"),
         ),
     ];
     let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())

@@ -108,6 +108,61 @@ decode "urgent" -> rejected (unknown tag — fail-closed)
 For an untrusted body, `Codec.fromJsonSafe maxChars` rejects anything over a size
 limit *before* decoding — the door for request payloads and webhooks.
 
+### A record
+
+`Codec.auto` writes a record codec from a sample value with a record type
+annotation; `ipe doc Ipe.Codec` shows it. To choose the field names or the
+decoding rules yourself, apply the `Codec` constructor to an encoder `enc`, a
+decoder `mkDec` and a column list `shp`. The constructor is in scope only when
+the import exposes `Codec(..)`:
+
+```ipe
+import Ipe.Codec as Codec exposing (Codec(..), ColType(..), Shape(..))
+import Ipe.Json.Decode as Decode
+import Ipe.Json.Decode.Pipeline as Pipeline
+import Ipe.Json.Encode as Encode
+
+
+type alias Item =
+    { name : String, quantity : Int }
+
+
+itemCodec : Codec Item
+itemCodec =
+    Codec
+        { enc =
+            \item ->
+                Encode.object
+                    [ ( "name", Encode.string item.name )
+                    , ( "quantity", Encode.int item.quantity )
+                    ]
+        , mkDec = \_ -> itemDecoder
+        , shp = SRecord [ ( "name", CText ), ( "quantity", CInt ) ]
+        }
+
+
+itemDecoder : Decoder Item
+itemDecoder =
+    Decode.succeed makeItem
+        |> Pipeline.required "name" Decode.string
+        |> Pipeline.required "quantity" Decode.int
+
+
+makeItem : String -> Int -> Item
+makeItem name quantity =
+    { name = name, quantity = quantity }
+
+
+encoded : String
+encoded =
+    Codec.toJson itemCodec { name = "nut", quantity = 3 }
+
+
+decoded : Result Error Item
+decoded =
+    Codec.fromJson itemCodec encoded
+```
+
 ## The why
 
 Bundling both directions in one value is [make invalid states
@@ -138,6 +193,8 @@ stack.
   `Codec.money` encode exact amounts losslessly as a JSON string, never a `Float`.
   [Lists](list.md), [Maybe](maybe.md), [Dict](dict.md) — the containers the
   composite codecs lift over.
+- **Plain JSON without a codec:** [JSON](json.md) — encoders and decoders on
+  their own.
 - **Concepts:** [The parse-don't-validate idiom](../idioms/parse-dont-validate.md)
   — a codec is the boundary where untyped JSON becomes a typed value. [Types and
   inference](types.md) — how a codec's `a` is tracked.

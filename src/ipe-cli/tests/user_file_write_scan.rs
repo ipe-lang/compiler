@@ -12,8 +12,10 @@
 //! reached file with `syn`. An item, impl item or trait item marked `#[test]`,
 //! or whose `cfg` is `test`, an `all(..)` holding `test`, or an `any(..)` of
 //! test-only predicates, is test code; every other `cfg` is production. A
-//! source file the walk never reaches, a `#[path]` module and an `include!`
-//! are refused, since each would hide source.
+//! source file the walk never reaches, a production `#[path]` module and an
+//! `include!` are refused, since each would hide source. A test-only `#[path]`
+//! module is not followed: it holds no production code, and a file under
+//! `src/` only it reaches stays unreached.
 //!
 //! In production code a write is any of:
 //!
@@ -89,9 +91,14 @@ const SITES: &[Site] = &[
         "emit_probe_and_build_argv",
         SiteClass::Generated,
     ),
+    // The wrapper copies written into the emitted probe crate.
+    (
+        "audit_native.rs",
+        "stage_wrapper_copies",
+        SiteClass::Generated,
+    ),
     ("bin/gen_cli_docs.rs", "run", SiteClass::Generated),
     ("cache.rs", "create_salt", SiteClass::NewFile),
-    ("driver/commands.rs", "set_executable", SiteClass::Generated),
     (
         "driver/commands_pkg.rs",
         "build_and_run_test_entry",
@@ -112,8 +119,10 @@ const SITES: &[Site] = &[
         "store_test_lock",
         SiteClass::Cache,
     ),
+    ("ffi.rs", "HeldWrapperCrate::stage_at", SiteClass::NewFile),
     ("ffi.rs", "write_inspector_manifest", SiteClass::Cache),
     ("ffi.rs", "write_inspector_manifest_chunk", SiteClass::Cache),
+    ("file_lock.rs", "open_no_follow", SiteClass::Cache),
     ("login.rs", "logout_at", SiteClass::Cache),
     (
         "lsp.rs",
@@ -166,6 +175,11 @@ const SITES: &[Site] = &[
     ),
     ("project_root/tree.rs", "write_file", SiteClass::NewFile),
     ("publish.rs", "run_curl_on", SiteClass::NewFile),
+    ("runtime_embed/shared.rs", "build", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "discard", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "fill", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "private_root", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "set_aside", SiteClass::Cache),
     (
         "secret_file.rs",
         "OwnerDir::create_temp_for",
@@ -173,7 +187,7 @@ const SITES: &[Site] = &[
     ),
     ("secret_file.rs", "create_owner_dir", SiteClass::NewFile),
     ("target_dir.rs", "drop_shared_write", SiteClass::Cache),
-    ("target_dir.rs", "open_no_follow", SiteClass::Cache),
+    ("target_dir.rs", "ensure_private_dir", SiteClass::Cache),
     ("target_dir.rs", "remove_locked_dir", SiteClass::Cache),
 ];
 
@@ -637,10 +651,12 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         if item.attrs.iter().any(names_a_path) {
-            let file = self.file;
-            self.out
-                .refusals
-                .push(format!("{file}: a `#[path]` module"));
+            if self.production {
+                let file = self.file;
+                self.out
+                    .refusals
+                    .push(format!("{file}: a `#[path]` module"));
+            }
             return;
         }
         let name = name_of(&item.ident);
@@ -1020,6 +1036,29 @@ fn a_path_module_is_refused() {
     );
     assert!(
         refused_for(&found, "lib.rs", "a `#[path]` module"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_test_only_path_module_is_not_followed() {
+    let found = fixture(
+        "path_test_only",
+        &[
+            (
+                "lib.rs",
+                "#[cfg(test)]\n#[path = \"../elsewhere.rs\"]\nmod hidden;\n",
+            ),
+            ("elsewhere.rs", RAW_WRITE),
+        ],
+        &[],
+    );
+    assert!(
+        !found.iter().any(|line| line.contains("a `#[path]` module")),
+        "{found:?}"
+    );
+    assert!(
+        refused_for(&found, "elsewhere.rs", "no module declaration reaches"),
         "{found:?}"
     );
 }

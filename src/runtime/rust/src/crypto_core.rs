@@ -2,9 +2,9 @@
 //
 // This module holds the entropy pair (`crypto_random_bytes`/
 // `crypto_random_token`, emitted into every program via the kernel-wrapper
-// prelude), the SHA-2 hash + HMAC family, the typed `Key`/`Mac` role newtypes,
-// and the constant-time compare — the primitives the crypto floor keeps. The
-// RSA SHA-256 sign/verify pair is `cfg(feature = "crypto")`: it compiles (and
+// prelude), the SHA-2 hash + HMAC family, the typed `Key`/`Mac`/`Aad`/
+// `Ciphertext` role newtypes, and the constant-time compare — the primitives the crypto floor keeps. The
+// RSA SHA-256 signer is `cfg(feature = "crypto")`: it compiles (and
 // pulls the `rsa` crate) only when the program reaches the heavy crypto floor
 // (a `Crypto` kernel, a `Jwt` kernel, or the `Auth` surface). The heavier,
 // rarely-used primitives (legacy SHA-1/MD5, AES-GCM + ChaCha20-Poly1305 AEAD,
@@ -61,13 +61,14 @@ impl std::fmt::Debug for Key {
 crate::stringify::show_row!("CryptoKey", Redacted(Withhold), [] Key, |_| crate::stringify::REDACTED_SHOW.to_owned());
 
 /// `Crypto.Mac` — an opaque message authentication code returned by
-/// `Crypto.hmacSha256` / `Crypto.hmacSha512`, or parsed once by `Mac.fromHex`.
+/// `Crypto.hmacSha256` / `Crypto.hmacSha512` / `Crypto.hmacSha1`, or parsed
+/// once by `Mac.fromHex`.
 ///
 /// Distinct from `String` so a MAC output cannot be silently passed where a
 /// key or plaintext is expected. Holds the raw tag bytes in a `MacTag` whose
 /// variant fixes the width, so a malformed or wrong-width tag has no
-/// representation; `Mac.toHex` is the only extraction path so a reviewer can
-/// grep for every MAC-reveal site.
+/// representation; `Mac.toHex` and `Mac.toBytes` are the only extraction paths,
+/// so a reviewer can grep for every MAC-reveal site.
 ///
 /// `Clone`: derived. `Debug`: hand-written, renders `Mac(<redacted>)`, the
 /// same marker as its show row, so neither rendering reveals the tag; only the
@@ -84,11 +85,16 @@ pub struct Mac(MacTag);
 /// Only `Clone`: equality goes through `Mac`'s constant-time `PartialEq`, never
 /// a derived early-exit compare on the bytes.
 #[derive(Clone)]
-enum MacTag {
+pub(crate) enum MacTag {
     /// A 32-byte HMAC-SHA-256 tag.
     HmacSha256(hmac::digest::Output<hmac::Hmac<sha2::Sha256>>),
     /// A 64-byte HMAC-SHA-512 tag.
     HmacSha512(hmac::digest::Output<hmac::Hmac<sha2::Sha512>>),
+    /// A 20-byte HMAC-SHA-1 tag (HOTP/TOTP and legacy interop).
+    ///
+    /// Present only where `crypto::crypto_hmac_sha1_key` is compiled.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    HmacSha1(DigestOutput<U20>),
 }
 
 impl MacTag {
@@ -97,11 +103,20 @@ impl MacTag {
         match self {
             Self::HmacSha256(tag) => tag.as_slice(),
             Self::HmacSha512(tag) => tag.as_slice(),
+            #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+            Self::HmacSha1(tag) => tag.as_slice(),
         }
     }
 }
 
 impl Mac {
+    /// The `Mac` holding `tag`, for the HMAC kernel in `crypto.rs`.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) const fn new(tag: MacTag) -> Self {
+        Self(tag)
+    }
+
     /// The tag rendered as lowercase hex.
     fn to_hex(&self) -> String {
         hex::encode(self.0.as_bytes())
@@ -189,6 +204,13 @@ impl Digest {
         Self(tag)
     }
 
+    /// The algorithm-tagged output.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) const fn tag(&self) -> &DigestTag {
+        &self.0
+    }
+
     /// The output rendered as lowercase hex.
     fn to_hex(&self) -> String {
         hex::encode(self.0.as_bytes())
@@ -223,6 +245,196 @@ pub fn crypto_digest_to_bytes(digest: Digest) -> Vec<u8> {
 #[must_use]
 pub fn crypto_digest_to_hex(digest: Digest) -> String {
     digest.to_hex()
+}
+
+// ── AEAD roles ───────────────────────────────────────────────────────────────
+//
+// `Aad` and `Ciphertext` are the AEAD ciphers' remaining byte roles, so a
+// plaintext, an associated-data binding and a sealed value are never passable
+// for one another. Both hold public data. The sealed layout
+// `nonce || ciphertext || tag` is parsed here and nowhere else.
+
+/// The AES-256-GCM / ChaCha20-Poly1305 nonce width.
+pub(crate) const AEAD_NONCE_LEN: usize = 12;
+
+/// The AES-256-GCM / ChaCha20-Poly1305 authentication tag width.
+pub(crate) const AEAD_TAG_LEN: usize = 16;
+
+/// `Crypto.Aad` — the associated data an AEAD seal authenticates without
+/// storing: opening succeeds only under the same bytes.
+#[derive(Clone)]
+pub struct Aad(Vec<u8>);
+
+/// `Crypto.Ciphertext` — a sealed AEAD value, `nonce[12] || ciphertext ||
+/// tag[16]`.
+///
+/// Never shorter than a nonce and a tag: the seal builds it from a drawn nonce
+/// and a cipher output, and `ciphertextFromBytes` refuses a shorter buffer.
+#[derive(Clone)]
+pub struct Ciphertext(Vec<u8>);
+
+impl Aad {
+    /// The bytes the seal authenticates.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Ciphertext {
+    /// The sealed value of `body` (ciphertext and tag) under `nonce`.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn from_sealed(nonce: [u8; AEAD_NONCE_LEN], body: &[u8]) -> Self {
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(body);
+        Self(sealed)
+    }
+
+    /// The nonce, and the ciphertext-with-tag after it.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn split_nonce(&self) -> Option<(&[u8; AEAD_NONCE_LEN], &[u8])> {
+        self.0.split_first_chunk::<AEAD_NONCE_LEN>()
+    }
+}
+
+crate::ct_eq::impl_ct_eq!(Aad);
+crate::ct_eq::impl_ct_eq!(Ciphertext);
+
+impl std::fmt::Debug for Aad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Aad(<{} bytes>)", self.0.len())
+    }
+}
+
+impl std::fmt::Debug for Ciphertext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ciphertext(<{} bytes>)", self.0.len())
+    }
+}
+
+crate::stringify::show_row!(
+    "CryptoAad",
+    Redacted(Reveal),
+    [] Aad,
+    shown: |a| format!("<{} bytes>", a.0.len()),
+    dev: |a, _| crate::stringify::dev_bytes(&a.0),
+);
+
+crate::stringify::show_row!(
+    "CryptoCiphertext",
+    Redacted(Reveal),
+    [] Ciphertext,
+    shown: |c| format!("<{} bytes>", c.0.len()),
+    dev: |c, _| crate::stringify::dev_bytes(&c.0),
+);
+
+/// `Crypto.aadFromBytes : Bytes -> Aad` — any bytes, the empty ones included.
+#[must_use]
+pub fn crypto_aad_from_bytes(bytes: Vec<u8>) -> Aad {
+    Aad(bytes)
+}
+
+/// `Crypto.ciphertextFromBytes : Bytes -> Maybe Ciphertext` — the single parse
+/// boundary for a stored sealed value.
+///
+/// `Nothing` below 28 bytes, the width of a nonce and a tag. Whether the value
+/// is authentic is decided only by a decrypt.
+#[must_use]
+pub fn crypto_ciphertext_from_bytes(bytes: Vec<u8>) -> IpeMaybe<Ciphertext> {
+    if bytes.len() < AEAD_NONCE_LEN + AEAD_TAG_LEN {
+        return IpeMaybe::Nothing;
+    }
+    IpeMaybe::Just(Ciphertext(bytes))
+}
+
+/// `Crypto.ciphertextToBytes : Ciphertext -> Bytes` — the sealed bytes, for
+/// storage.
+#[must_use]
+pub fn crypto_ciphertext_to_bytes(ciphertext: Ciphertext) -> Vec<u8> {
+    ciphertext.0
+}
+
+// ── Signature verification roles ─────────────────────────────────────────────
+//
+// `PublicKey` and `Signature` keep a verification key, the signed bytes and a
+// signature from being passed for one another. A `PublicKey` is parsed once, in
+// `crypto`, so a verifier never meets an unparsed or out-of-policy key.
+
+/// `Crypto.PublicKey` — a parsed public verification key.
+#[derive(Clone, PartialEq)]
+pub struct PublicKey(PublicKeyKind);
+
+/// The algorithms a [`PublicKey`] is closed over.
+#[derive(Clone, PartialEq)]
+pub(crate) enum PublicKeyKind {
+    /// An RSA key inside the accepted modulus range.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    Rsa(rsa::RsaPublicKey),
+}
+
+/// `Crypto.Signature` — the raw bytes of a signature, unverified until a
+/// verifier accepts them.
+#[derive(Clone)]
+pub struct Signature(Vec<u8>);
+
+#[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+impl PublicKey {
+    /// The key holding `kind`; the parsers in `crypto` are the only callers.
+    #[must_use]
+    pub(crate) const fn new(kind: PublicKeyKind) -> Self {
+        Self(kind)
+    }
+
+    /// The algorithm-tagged key.
+    #[must_use]
+    pub(crate) const fn kind(&self) -> &PublicKeyKind {
+        &self.0
+    }
+}
+
+impl Signature {
+    /// The bytes a verifier checks.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+crate::ct_eq::impl_ct_eq!(Signature);
+
+impl std::fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PublicKey")
+            .field(&crate::redact::Redacted::new(()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Signature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Signature(<{} bytes>)", self.0.len())
+    }
+}
+
+crate::stringify::show_row!("CryptoPublicKey", Redacted(Withhold), [] PublicKey, |_| crate::stringify::REDACTED_SHOW.to_owned());
+
+crate::stringify::show_row!(
+    "CryptoSignature",
+    Redacted(Reveal),
+    [] Signature,
+    shown: |s| format!("<{} bytes>", s.0.len()),
+    dev: |s, _| crate::stringify::dev_bytes(&s.0),
+);
+
+/// `Crypto.signatureFromBytes : Bytes -> Signature` — any bytes; whether they
+/// are a signature is decided only by a verifier.
+#[must_use]
+pub fn crypto_signature_from_bytes(bytes: Vec<u8>) -> Signature {
+    Signature(bytes)
 }
 
 /// Crate-internal promotion of a derived 32-byte key to a `Key`.
@@ -268,6 +480,15 @@ pub fn crypto_mac_to_hex(m: Mac) -> String {
     m.to_hex()
 }
 
+/// `Mac.toBytes : Mac -> Bytes` — the raw tag bytes (20 for HMAC-SHA-1, 32
+/// for HMAC-SHA-256, 64 for HMAC-SHA-512), for truncation schemes such as
+/// HOTP. A tag is verified with `verifyHmacSha256`, never by comparing these
+/// bytes with `==`.
+#[must_use]
+pub fn crypto_mac_to_bytes(m: Mac) -> Vec<u8> {
+    m.0.as_bytes().to_vec()
+}
+
 /// `Mac.fromHex : String -> Maybe Mac` — the single parse boundary for a
 /// stored tag.
 ///
@@ -303,23 +524,21 @@ pub(crate) fn crypto_key_reveal(key: &Key) -> &[u8] {
     key.as_bytes()
 }
 
-// `Crypto.randomBytes : Int -> Task Error String`. Returns entropy as a
-// LOWERCASE HEX string — the Ipê signature is `String`, so the Rust side
-// must return a hex `String` (not a byte list).
+/// `Crypto.randomBytes : Int -> Task Error Bytes`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_random_bytes<E: From<String> + FromUnavailable + Send + 'static>(
+pub fn crypto_random_bytes<E: FromIpeError + FromUnavailable + Send + 'static>(
     n: i64,
-) -> IpeTask<E, String> {
+) -> IpeTask<E, Vec<u8>> {
     Box::pin(async move { random_bytes_with(crate::entropy::fill_entropy, n) })
 }
 
 /// Browser arm of `Crypto.randomBytes`: the same draw through
-/// [`crate::entropy::fill_entropy`] (`crypto.getRandomValues` in a browser),
-/// the same size guard and hex encoding, with no `Send` bound.
+/// [`crate::entropy::fill_entropy`] (`crypto.getRandomValues` in a browser)
+/// and the same size guard, with no `Send` bound.
 #[cfg(target_arch = "wasm32")]
-pub fn crypto_random_bytes<E: From<String> + FromUnavailable + 'static>(
+pub fn crypto_random_bytes<E: FromIpeError + FromUnavailable + 'static>(
     n: i64,
-) -> IpeTask<E, String> {
+) -> IpeTask<E, Vec<u8>> {
     Box::pin(async move { random_bytes_with(crate::entropy::fill_entropy, n) })
 }
 
@@ -328,10 +547,10 @@ const MAX_RANDOM_BYTES: usize = 1024;
 
 /// `n` bytes `fill` draws for the kernel `name`, or the kernel's refusal.
 ///
-/// SECURITY: a size outside `1..=1024` is refused before any allocation, so a
-/// caller cannot request an unbounded buffer. A refused draw fails with kind
-/// `Unavailable`; no bytes are produced from a weaker source.
-fn random_draw<E: From<String> + FromUnavailable>(
+/// SECURITY: a size outside `1..=1024` is refused (`InvalidInput`) before any
+/// allocation, so a caller cannot request an unbounded buffer. A refused draw
+/// fails with kind `Unavailable`; no bytes are produced from a weaker source.
+fn random_draw<E: FromIpeError + FromUnavailable>(
     name: &str,
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
@@ -340,7 +559,9 @@ fn random_draw<E: From<String> + FromUnavailable>(
         .ok()
         .filter(|c| (1..=MAX_RANDOM_BYTES).contains(c))
     else {
-        return Err(format!("{name}: size must be 1..{MAX_RANDOM_BYTES}").into());
+        return Err(E::from_ipe_error(crate::error::IpeError::invalid_input(
+            format!("{name}: size must be 1..{MAX_RANDOM_BYTES}"),
+        )));
     };
     let mut buf = vec![0_u8; count];
     match fill(&mut buf) {
@@ -352,27 +573,14 @@ fn random_draw<E: From<String> + FromUnavailable>(
 }
 
 /// `Crypto.randomBytes` over the draw `fill` makes.
-fn random_bytes_with<E: From<String> + FromUnavailable>(
+fn random_bytes_with<E: FromIpeError + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
-) -> IpeResult<E, String> {
+) -> IpeResult<E, Vec<u8>> {
     match random_draw("Crypto.randomBytes", fill, n) {
-        Ok(buf) => ok_res(hex_lower(&buf)),
+        Ok(buf) => ok_res(buf),
         Err(e) => IpeResult::Err(e),
     }
-}
-
-/// Lowercase hex encoding, byte-order + nibble-order identical to
-/// `hex.EncodeToString` (high nibble first, then low). Total: the `& 0x0f` index
-/// is always < 16 so `.get` never falls back.
-fn hex_lower(buf: &[u8]) -> String {
-    let hex = b"0123456789abcdef";
-    let mut out = String::with_capacity(buf.len() * 2);
-    for &b in buf {
-        out.push(hex.get(((b >> 4) & 0x0f) as usize).copied().unwrap_or(b'0') as char);
-        out.push(hex.get((b & 0x0f) as usize).copied().unwrap_or(b'0') as char);
-    }
-    out
 }
 
 /// URL-safe base64 WITHOUT padding, byte-identical to
@@ -417,7 +625,7 @@ fn base64url_no_pad(buf: &[u8]) -> String {
 // WITHOUT padding — the `-_` alphabet, no `=` pad. Width `n` is bytes of
 // ENTROPY; the returned string is longer (ceil(n*4/3) chars).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_random_token<E: From<String> + FromUnavailable + Send + 'static>(
+pub fn crypto_random_token<E: FromIpeError + FromUnavailable + Send + 'static>(
     n: i64,
 ) -> IpeTask<E, String> {
     Box::pin(async move { random_token_with(crate::entropy::fill_entropy, n) })
@@ -426,14 +634,14 @@ pub fn crypto_random_token<E: From<String> + FromUnavailable + Send + 'static>(
 /// Browser arm of `Crypto.randomToken`: the same draw as
 /// `crypto_random_bytes`, URL-safe-no-pad base64 encoded, with no `Send` bound.
 #[cfg(target_arch = "wasm32")]
-pub fn crypto_random_token<E: From<String> + FromUnavailable + 'static>(
+pub fn crypto_random_token<E: FromIpeError + FromUnavailable + 'static>(
     n: i64,
 ) -> IpeTask<E, String> {
     Box::pin(async move { random_token_with(crate::entropy::fill_entropy, n) })
 }
 
 /// `Crypto.randomToken` over the draw `fill` makes.
-fn random_token_with<E: From<String> + FromUnavailable>(
+fn random_token_with<E: FromIpeError + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
 ) -> IpeResult<E, String> {
@@ -489,35 +697,37 @@ pub(crate) fn crypto_hmac_sha256(key: String, msg: String) -> String {
         .collect()
 }
 
+/// The raw HMAC tag of `msg` under `key`, for the HMAC instance `M`.
+///
+/// The one keyed-MAC computation every typed `Crypto.hmac*` kernel shares.
+pub(crate) fn hmac_tag<M>(key: &Key, msg: &[u8]) -> hmac::digest::Output<M>
+where
+    M: hmac::Mac + hmac::digest::KeyInit,
+{
+    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha256` above.
+    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
+    #[allow(clippy::expect_used)]
+    let mut mac =
+        <M as hmac::Mac>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(msg);
+    mac.finalize().into_bytes()
+}
+
 /// `Crypto.hmacSha256 : Key -> Bytes -> Mac` — the HMAC-SHA-256 tag of `msg`.
 ///
 /// The key and the message are distinct roles (`Key`, `Bytes`), so passing one
 /// where the other is expected is a compile error.
 pub fn crypto_hmac_sha256_key(key: Key, msg: Vec<u8>) -> Mac {
-    use hmac::{Hmac, Mac as HmacMac};
-    use sha2::Sha256;
-    type HmacSha256 = Hmac<Sha256>;
-    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha256` above.
-    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
-    #[allow(clippy::expect_used)]
-    let mut mac =
-        HmacSha256::new_from_slice(key.as_bytes()).expect("Hmac<Sha256> accepts any key length");
-    mac.update(&msg);
-    Mac(MacTag::HmacSha256(mac.finalize().into_bytes()))
+    Mac(MacTag::HmacSha256(hmac_tag::<hmac::Hmac<sha2::Sha256>>(
+        &key, &msg,
+    )))
 }
 
 /// `Crypto.hmacSha512 : Key -> Bytes -> Mac` — the HMAC-SHA-512 tag of `msg`.
 pub fn crypto_hmac_sha512_key(key: Key, msg: Vec<u8>) -> Mac {
-    use hmac::{Hmac, Mac as HmacMac};
-    use sha2::Sha512;
-    type HmacSha512 = Hmac<Sha512>;
-    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha512` above.
-    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
-    #[allow(clippy::expect_used)]
-    let mut mac =
-        HmacSha512::new_from_slice(key.as_bytes()).expect("Hmac<Sha512> accepts any key length");
-    mac.update(&msg);
-    Mac(MacTag::HmacSha512(mac.finalize().into_bytes()))
+    Mac(MacTag::HmacSha512(hmac_tag::<hmac::Hmac<sha2::Sha512>>(
+        &key, &msg,
+    )))
 }
 
 /// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute the
@@ -536,6 +746,8 @@ pub fn crypto_verify_hmac_sha256(key: Key, msg: Vec<u8>, mac: Mac) -> bool {
             crate::ct_eq::ct_bytes_eq(computed.0.as_bytes(), expected.as_slice())
         }
         MacTag::HmacSha512(_) => false,
+        #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+        MacTag::HmacSha1(_) => false,
     }
 }
 
@@ -586,45 +798,6 @@ pub fn crypto_rsa_sha256_sign<E: From<String>>(
     IpeResult::Ok(STANDARD.encode(signature.to_bytes()))
 }
 
-/// Ipê `rsaSha256Verify : String -> String -> String -> Bool`
-/// (pemPublicKey, msg, base64Signature). Returns `false` on any failure — never panics.
-/// Accepts SPKI/PKIX public keys (`-----BEGIN PUBLIC KEY-----`, the common openssl form)
-/// and PKCS#1 public keys (`-----BEGIN RSA PUBLIC KEY-----`; tries PKIX first,
-/// then PKCS#1). Signature is standard base64 (with padding).
-#[cfg(feature = "crypto")]
-pub fn crypto_rsa_sha256_verify(key_pem: String, msg: String, sig_b64: String) -> bool {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use rsa::{
-        pkcs1::DecodeRsaPublicKey,
-        pkcs1v15::{Signature, VerifyingKey},
-        pkcs8::DecodePublicKey,
-        signature::Verifier,
-    };
-    use sha2::Sha256;
-
-    // Try SPKI/PKIX first (-----BEGIN PUBLIC KEY-----), then PKCS#1.
-    let pub_key = match rsa::RsaPublicKey::from_public_key_pem(&key_pem) {
-        Ok(k) => k,
-        _ => match rsa::RsaPublicKey::from_pkcs1_pem(&key_pem) {
-            Ok(k) => k,
-            _ => {
-                return false;
-            }
-        },
-    };
-    // Standard base64 (with `=` padding).
-    let sig_bytes = match STANDARD.decode(sig_b64.as_bytes()) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let verifying_key: VerifyingKey<Sha256> = VerifyingKey::<Sha256>::new(pub_key);
-    let signature = match Signature::try_from(sig_bytes.as_slice()) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    verifying_key.verify(msg.as_bytes(), &signature).is_ok()
-}
-
 /// Ipê `constantTimeEqual : String -> String -> Bool` — timing-safe byte compare.
 pub fn crypto_constant_time_equal(a: String, b: String) -> bool {
     crate::ct_eq::ct_bytes_eq(a.as_bytes(), b.as_bytes())
@@ -656,7 +829,7 @@ mod tests_core {
     fn random_bytes_refuse_unavailable() {
         use crate::entropy::EntropyError;
         use crate::{IpeError, IpeErrorKind};
-        let refused: IpeResult<IpeError, String> = random_bytes_with(|_| Err(EntropyError), 16);
+        let refused: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Err(EntropyError), 16);
         assert!(
             matches!(
                 &refused,
@@ -664,19 +837,36 @@ mod tests_core {
             ),
             "{refused:?}"
         );
-        let drawn: IpeResult<IpeError, String> = random_bytes_with(|_| Ok(()), 2);
+        let drawn: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Ok(()), 2);
         assert!(
-            matches!(&drawn, IpeResult::Ok(hex) if hex == "0000"),
+            matches!(&drawn, IpeResult::Ok(b) if *b == vec![0_u8, 0]),
             "{drawn:?}"
         );
-        let oversized: IpeResult<IpeError, String> = random_bytes_with(|_| Ok(()), 1025);
-        assert!(
-            matches!(
-                &oversized,
-                IpeResult::Err(IpeError::Error(kind, _)) if *kind != IpeErrorKind::Unavailable
-            ),
-            "{oversized:?}"
-        );
+        for size in [-1, 0, 1025, i64::MAX] {
+            let refused: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Ok(()), size);
+            assert!(
+                matches!(
+                    &refused,
+                    IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, _))
+                ),
+                "{size}: {refused:?}"
+            );
+        }
+    }
+
+    /// The floor's dependency-free token encoder agrees with the
+    /// `Bytes.toBase64Url` codec on every length class and symbol.
+    #[cfg(feature = "encoding")]
+    #[test]
+    fn token_encoder_matches_the_bytes_codec() {
+        let all: Vec<u8> = (0..=255).collect();
+        for len in [0, 1, 2, 3, 4, 255, 256] {
+            let input: Vec<u8> = all.iter().copied().take(len).collect();
+            assert_eq!(
+                base64url_no_pad(&input),
+                crate::bytes::bytes_to_base64_url(input.clone())
+            );
+        }
     }
 
     /// A token mint without entropy fails with kind `Unavailable`.
@@ -801,6 +991,8 @@ mod tests_core {
         assert_eq!(crypto_mac_to_hex(mac512), HMAC_SHA512_RFC1);
     }
 
+    /// A signing fixture too narrow for the verifiers' 2048-bit floor, so the
+    /// signer is checked against the `rsa` crate directly.
     #[cfg(feature = "crypto")]
     const RSA_PRIV_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIBOgIBAAJBAK1QGnsdSyVv+JT4WDnGIIr3QA75yZTiTsgxkiXH9sjXrPHT1hXn
@@ -812,42 +1004,31 @@ R/3PhF+J1YFX5QIgG9S7a5pNlAa78gW32+2GU4F56IMnk9mRCKksbvJVrd8CIFuA
 y7anow7/QOtvB1/UdyrxegB+sHZoBWA9+SsMl2zn
 -----END RSA PRIVATE KEY-----";
 
-    // SPKI/PKIX public key derived from RSA_PRIV_PEM (`openssl rsa -pubout`).
-    // Ipê's rsaSha256Verify takes a PUBLIC key — this is the correct pairing.
     #[cfg(feature = "crypto")]
-    const RSA_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----
-MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBAK1QGnsdSyVv+JT4WDnGIIr3QA75yZTi
-TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
------END PUBLIC KEY-----";
-
-    #[cfg(feature = "crypto")]
+    #[allow(clippy::expect_used)] // a failed sign or decode fails the test
     #[test]
-    fn test_rsa_sign_verify_roundtrip() {
+    fn rsa_signer_output_verifies_under_its_public_key() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rsa::pkcs1::DecodeRsaPrivateKey as _;
+        use sha2::Digest as _;
+
         let msg = "hello, ipe".to_string();
-        let sig: IpeResult<String, String> =
+        let signed: IpeResult<String, String> =
             crypto_rsa_sha256_sign(RSA_PRIV_PEM.to_string(), msg.clone());
-        // Sign returns standard base64 (implements base64.StdEncoding).
-        let sig_b64 = match sig {
-            IpeResult::Ok(s) => s,
-            IpeResult::Err(e) => panic!("sign failed: {}", e),
-        };
-        // Verify takes the PUBLIC key, not the private key (mirrors the spec).
-        assert!(crypto_rsa_sha256_verify(
-            RSA_PUB_PEM.to_string(),
-            msg,
-            sig_b64
-        ));
-    }
-
-    #[cfg(feature = "crypto")]
-    #[test]
-    fn test_rsa_verify_wrong_sig() {
-        // "deadbeef" is not valid standard base64 with padding → decodes to false.
-        assert!(!crypto_rsa_sha256_verify(
-            RSA_PUB_PEM.to_string(),
-            "hello".to_string(),
-            "deadbeef".to_string()
-        ));
+        let sig = match signed {
+            IpeResult::Ok(text) => STANDARD.decode(text).ok(),
+            IpeResult::Err(_) => None,
+        }
+        .expect("the test key signs");
+        let public = rsa::RsaPrivateKey::from_pkcs1_pem(RSA_PRIV_PEM)
+            .expect("the test key parses")
+            .to_public_key();
+        let hashed = sha2::Sha256::digest(msg.as_bytes());
+        assert!(
+            public
+                .verify(rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed, &sig)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1073,8 +1254,10 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let tail: String = tag.chars().skip(1).collect();
         let tag512 = HMAC_SHA512_RFC1;
         let short512: String = tag512.chars().take(127).collect();
-        let refused: [String; 17] = [
+        let refused: [String; 18] = [
             String::new(),
+            // A 20-byte (HMAC-SHA-1 width) tag: no parse path to a `Mac`.
+            "b617318655057264e28bc0b6fb378c8ef146be00".to_string(),
             "abc".to_string(),
             "0".to_string(),
             short.clone(),

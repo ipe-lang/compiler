@@ -65,6 +65,7 @@ impl ProjectLoader for WorkspaceLoader {
             lint_config_dir: workspace_roots
                 .first()
                 .map_or_else(|| ipe_lint::lint_config_dir(open_file), PathBuf::clone),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }
@@ -221,6 +222,7 @@ impl ProjectLoader for FixtureLoader {
             entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }
@@ -309,12 +311,14 @@ fn at_ceiling_fan_in() -> String {
 }
 
 /// The diagnostics worker compiles a program at the parser's ceiling on the
-/// declared compile stack and publishes its (clean) diagnostics; the server
-/// stays up to answer the shutdown that follows.
+/// declared compile stack and publishes its (clean) diagnostics, and the
+/// request loop answers hover and formatting over it on that stack too, from a
+/// caller whose own stack the parse alone would overflow.
 #[test]
 fn at_ceiling_program_publishes_diagnostics_from_the_worker() {
     let (server_side, client) = Connection::memory();
     let server = std::thread::Builder::new()
+        .stack_size(64 << 10)
         .spawn(move || ipe_lsp_server::run_with_connection(&server_side, &FixtureLoader))
         .expect("spawn test thread");
     client
@@ -362,11 +366,36 @@ fn at_ceiling_program_publishes_diagnostics_from_the_worker() {
         .sender
         .send(Message::Request(Request::new(
             RequestId::from(2),
+            "textDocument/hover".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 8, "character": 0 }
+            }),
+        )))
+        .expect("send hover");
+    let _ = recv_response(&client, 2);
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(3),
+            "textDocument/formatting".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }),
+        )))
+        .expect("send formatting");
+    let _ = recv_response(&client, 3);
+
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(4),
             "shutdown".to_owned(),
             serde_json::Value::Null,
         )))
         .expect("send shutdown");
-    let _ = recv_response(&client, 2);
+    let _ = recv_response(&client, 4);
     client
         .sender
         .send(Message::Notification(Notification::new(
@@ -605,6 +634,7 @@ impl ProjectLoader for CyclicLoader {
             entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }
@@ -1073,4 +1103,87 @@ fn opening_a_stdlib_copy_keeps_the_served_project() {
 
     shut_down(&client, server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `a |= b` desugars to a call whose head stands on the operator, so hovering
+/// `|=` answers the head's type at the operator's own range.
+#[test]
+#[allow(clippy::expect_used)] // one linear protocol script
+fn hover_on_a_parser_operator_answers_at_the_operator() {
+    const SOURCE: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.Parser as Parser exposing (Parser)\n\n\ncommaThenInt : Parser Int\ncommaThenInt =\n    Parser.symbol \",\" |= Parser.int\n\n\nmain : Task Error ()\nmain =\n    Io.println \"x\"\n";
+    let (server_side, client) = Connection::memory();
+    let server = std::thread::Builder::new()
+        .spawn(move || ipe_lsp_server::run_with_connection(&server_side, &FixtureLoader))
+        .expect("spawn test thread");
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(1),
+            "initialize".to_owned(),
+            serde_json::json!({ "capabilities": {} }),
+        )))
+        .expect("send initialize");
+    let _ = recv_response(&client, 1);
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            serde_json::json!({}),
+        )))
+        .expect("send initialized");
+
+    let uri = format!("file://{VIRTUAL_PATH}");
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            serde_json::json!({
+                "textDocument": {
+                    "uri": uri, "languageId": "ipe", "version": 1, "text": SOURCE
+                }
+            }),
+        )))
+        .expect("send didOpen");
+    // A clean module publishes no diagnostics, so none is awaited.
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(2),
+            "textDocument/hover".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 8, "character": 22 }
+            }),
+        )))
+        .expect("send hover");
+    let hover = recv_response(&client, 2);
+    assert_eq!(
+        hover.pointer("/range"),
+        Some(&serde_json::json!({
+            "start": { "line": 8, "character": 22 },
+            "end": { "line": 8, "character": 24 }
+        })),
+        "the operator carries the head's type: {hover}"
+    );
+
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(3),
+            "shutdown".to_owned(),
+            serde_json::Value::Null,
+        )))
+        .expect("send shutdown");
+    let _ = recv_response(&client, 3);
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            serde_json::Value::Null,
+        )))
+        .expect("send exit");
+    server
+        .join()
+        .expect("server thread joins")
+        .expect("server exits clean");
 }

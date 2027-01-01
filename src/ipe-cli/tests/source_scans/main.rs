@@ -12,8 +12,14 @@ mod cfg_scan;
 mod source_tree;
 
 mod db_manifest_ctor_agreement;
+mod docs_pages_paths;
+mod docs_single_source;
+mod example_grants;
 mod examples_remedy;
+mod ffi_snippets;
 mod lower_span_homing;
+mod module_names;
 mod request_target_log;
 mod sql_value_keyword_agreement;
 mod strict_json_decode;
+mod toolchain_floor;

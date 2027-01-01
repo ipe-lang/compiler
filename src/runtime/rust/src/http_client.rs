@@ -63,6 +63,32 @@ crate::redact::redacting_debug!(HttpResponse {
     masked: [body, headers],
 });
 
+/// Ipe.Http.HttpBytesResponse — `HttpResponse` with the body as received.
+#[derive(Clone)]
+pub struct HttpBytesResponse {
+    pub status: i64,
+    pub body: Vec<u8>,
+    pub headers: HashMap<String, String>,
+}
+
+crate::redact::redacting_debug!(HttpBytesResponse {
+    shown: [status],
+    masked: [body, headers],
+});
+
+/// The text view of a byte response; a body that is not UTF-8 is refused.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(target_arch = "wasm32", feature = "wasm-client")
+))]
+fn text_response<E: FromDecodeFailure>(resp: HttpBytesResponse) -> Result<HttpResponse, E> {
+    Ok(HttpResponse {
+        status: resp.status,
+        body: text_body(resp.body)?,
+        headers: resp.headers,
+    })
+}
+
 /// Redirect behaviour for an outbound `HttpRequest` — the Rust mirror of the
 /// `RedirectPolicy` ADT in `Ipe.Http`.  Variant names match the Ipê
 /// constructors verbatim so emitted match arms resolve through the
@@ -79,7 +105,9 @@ pub enum RedirectPolicy {
 
 crate::stringify::show_row!("RedirectPolicy", Value, [] RedirectPolicy, |p| match p {
     RedirectPolicy::NoRedirects => "NoRedirects".to_owned(),
-    RedirectPolicy::FollowRedirects(n) => format!("FollowRedirects {n}"),
+    RedirectPolicy::FollowRedirects(n) => {
+        format!("FollowRedirects {}", crate::stringify::IpeStringify::ipe_argument(n))
+    }
 });
 
 /// Convert an `HttpMethod` to a reqwest `Method`.  Infallible: every ADT
@@ -101,7 +129,7 @@ pub(crate) fn method_to_reqwest(m: HttpMethod) -> reqwest::Method {
 /// so every field is pub for external struct-literal construction.
 #[derive(Clone)]
 pub struct HttpRequest {
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub method: HttpMethod,
     pub redirects: RedirectPolicy,
@@ -120,7 +148,11 @@ crate::stringify::show_row!(
         crate::stringify::dev_record(
             "HttpRequest",
             &[
-                ("body", r.body.clone()),
+                (
+                    "body",
+                    std::str::from_utf8(&r.body)
+                        .map_or_else(|_| format!("<{} bytes>", r.body.len()), str::to_owned),
+                ),
                 ("headers", crate::stringify::dev_header_list(&r.headers)),
                 ("method", r.method.ipe_render(view)),
                 ("redirects", r.redirects.ipe_render(view)),
@@ -174,7 +206,7 @@ fn narrow_http_scheme(url: &crate::url::Url) -> Result<String, String> {
 /// in one place.
 fn http_request_with_target(target: String) -> HttpRequest {
     HttpRequest {
-        body: String::new(),
+        body: Vec::new(),
         headers: Vec::new(),
         method: HttpMethod::Get,
         redirects: RedirectPolicy::FollowRedirects(10),
@@ -486,13 +518,28 @@ fn timeout_refusal<E: FromIpeError>(refusal: TimeoutRefusal) -> E {
     )))
 }
 
+/// Sends `req` and decodes the response body as text.
+#[cfg(not(target_arch = "wasm32"))]
+async fn do_request_text<E: FromIpeError + Send + 'static>(
+    req: HttpRequest,
+) -> IpeResult<E, HttpResponse> {
+    let text = match do_request::<crate::error::IpeError>(req).await {
+        IpeResult::Ok(resp) => text_response::<crate::error::IpeError>(resp),
+        IpeResult::Err(e) => Err(e),
+    };
+    match text {
+        Ok(text) => ok_res(text),
+        Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+    }
+}
+
 /// Sends `req` under the process's dial policy and system resolver.
 #[cfg(not(target_arch = "wasm32"))]
 async fn do_request<
     E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
 >(
     req: HttpRequest,
-) -> IpeResult<E, HttpResponse> {
+) -> IpeResult<E, HttpBytesResponse> {
     let policy = DialPolicy::from_env();
     let gate = match VettingResolver::system() {
         Ok(gate) => gate,
@@ -514,7 +561,7 @@ async fn do_request_with<E, R>(
     req: HttpRequest,
     policy: DialPolicy,
     gate: VettingResolver<R>,
-) -> IpeResult<E, HttpResponse>
+) -> IpeResult<E, HttpBytesResponse>
 where
     E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
     R: HostResolver + Send + 'static,
@@ -576,13 +623,10 @@ where
         Err(refusal) => return IpeResult::Err(refusal.response_text().to_owned().into()),
     };
     let body = match read_body_capped::<E>(resp).await {
-        IpeResult::Ok(bytes) => match text_body(bytes) {
-            Ok(text) => text,
-            Err(refused) => return IpeResult::Err(refused),
-        },
+        IpeResult::Ok(bytes) => bytes,
         IpeResult::Err(e) => return IpeResult::Err(e),
     };
-    ok_res(HttpResponse {
+    ok_res(HttpBytesResponse {
         status,
         body,
         headers,
@@ -712,8 +756,8 @@ pub fn http_get<
 >(
     url: crate::url::Url,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_request(HttpRequest {
-        body: String::new(),
+    Box::pin(do_request_text(HttpRequest {
+        body: Vec::new(),
         headers: Vec::new(),
         method: HttpMethod::Get,
         redirects: RedirectPolicy::FollowRedirects(10),
@@ -734,8 +778,8 @@ pub fn http_post<
     url: crate::url::Url,
     body: String,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_request(HttpRequest {
-        body,
+    Box::pin(do_request_text(HttpRequest {
+        body: body.into_bytes(),
         headers: Vec::new(),
         method: HttpMethod::Post,
         redirects: RedirectPolicy::FollowRedirects(10),
@@ -751,7 +795,22 @@ pub fn http_request<
 >(
     req: HttpRequest,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_request(req))
+    Box::pin(do_request_text(req))
+}
+
+/// Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse
+///
+/// The same send path and body ceiling as [`http_request`], with no text decode.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn http_request_bytes<E: FromIpeError + Send + 'static>(
+    req: HttpRequest,
+) -> IpeTask<E, HttpBytesResponse> {
+    Box::pin(async move {
+        match do_request::<crate::error::IpeError>(req).await {
+            IpeResult::Ok(resp) => ok_res(resp),
+            IpeResult::Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+        }
+    })
 }
 
 /// `Http.parseQuery : String -> Result Error (Dict String String)` (pure).
@@ -958,7 +1017,7 @@ async fn do_fetch<
     E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
 >(
     req: HttpRequest,
-) -> IpeResult<E, HttpResponse> {
+) -> IpeResult<E, HttpBytesResponse> {
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
@@ -995,7 +1054,13 @@ async fn do_fetch<
         RedirectPolicy::NoRedirects => web_sys::RequestRedirect::Error,
     });
     if !req.body.is_empty() {
-        init.set_body(&JsValue::from_str(&req.body));
+        // A UTF-8 body goes as a string so the browser labels it as text;
+        // any other bytes go as a `Uint8Array`.
+        let body = match std::str::from_utf8(&req.body) {
+            Ok(text) => JsValue::from_str(text),
+            Err(_) => js_sys::Uint8Array::from(req.body.as_slice()).into(),
+        };
+        init.set_body(&body);
     }
 
     // Timeout via `AbortController` — the browser analogue of the native
@@ -1066,16 +1131,29 @@ async fn do_fetch<
         Ok(cap) => cap,
         Err(refusal) => return IpeResult::Err(FetchFailure::BodyCeiling(refusal).into_error()),
     };
-    let body = match read_wasm_body_capped(&resp, cap).await.and_then(text_body) {
-        Ok(text) => text,
+    let body = match read_wasm_body_capped(&resp, cap).await {
+        Ok(bytes) => bytes,
         Err(body_refusal) => return IpeResult::Err(body_refusal),
     };
 
-    ok_res(HttpResponse {
+    ok_res(HttpBytesResponse {
         status,
         body,
         headers: out_headers,
     })
+}
+
+/// [`do_fetch`] with the response body decoded as text.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
+async fn do_fetch_text<E: FromIpeError + 'static>(req: HttpRequest) -> IpeResult<E, HttpResponse> {
+    let text = match do_fetch::<crate::error::IpeError>(req).await {
+        IpeResult::Ok(resp) => text_response::<crate::error::IpeError>(resp),
+        IpeResult::Err(e) => Err(e),
+    };
+    match text {
+        Ok(text) => ok_res(text),
+        Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+    }
 }
 
 /// Read a `web_sys::Response` body incrementally, aborting the instant the running
@@ -1147,8 +1225,8 @@ pub fn http_get<
 >(
     url: crate::url::Url,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_fetch(HttpRequest {
-        body: String::new(),
+    Box::pin(do_fetch_text(HttpRequest {
+        body: Vec::new(),
         headers: Vec::new(),
         method: HttpMethod::Get,
         redirects: RedirectPolicy::FollowRedirects(10),
@@ -1165,8 +1243,8 @@ pub fn http_post<
     url: crate::url::Url,
     body: String,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_fetch(HttpRequest {
-        body,
+    Box::pin(do_fetch_text(HttpRequest {
+        body: body.into_bytes(),
         headers: Vec::new(),
         method: HttpMethod::Post,
         redirects: RedirectPolicy::FollowRedirects(10),
@@ -1182,7 +1260,20 @@ pub fn http_request<
 >(
     req: HttpRequest,
 ) -> IpeTask<E, HttpResponse> {
-    Box::pin(do_fetch(req))
+    Box::pin(do_fetch_text(req))
+}
+
+/// Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse (browser substitute)
+#[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
+pub fn http_request_bytes<E: FromIpeError + 'static>(
+    req: HttpRequest,
+) -> IpeTask<E, HttpBytesResponse> {
+    Box::pin(async move {
+        match do_fetch::<crate::error::IpeError>(req).await {
+            IpeResult::Ok(resp) => ok_res(resp),
+            IpeResult::Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1348,7 +1439,7 @@ mod tests {
     /// A request for `url` under `timeout` milliseconds.
     fn deadline_request(url: String, timeout: i64) -> HttpRequest {
         HttpRequest {
-            body: String::new(),
+            body: Vec::new(),
             headers: Vec::new(),
             method: HttpMethod::Get,
             redirects: RedirectPolicy::NoRedirects,
@@ -1360,7 +1451,7 @@ mod tests {
     /// `req` sent with no deny-private gate and a resolver that is never asked.
     async fn send_unrestricted(
         req: HttpRequest,
-    ) -> IpeResult<crate::error::IpeError, HttpResponse> {
+    ) -> IpeResult<crate::error::IpeError, HttpBytesResponse> {
         let gate = VettingResolver::new(
             std::sync::Arc::new(crate::ssrf::test_resolvers::NoDns),
             std::time::Duration::from_secs(5),
@@ -1435,7 +1526,7 @@ mod tests {
     #[test]
     fn request_and_response_debug_print_no_credential() {
         let req = HttpRequest {
-            body: "password=B0DYPW".to_owned(),
+            body: b"password=B0DYPW".to_vec(),
             headers: vec![("Authorization".to_owned(), "Bearer H34D3R".to_owned())],
             method: HttpMethod::Post,
             redirects: RedirectPolicy::NoRedirects,
@@ -1447,8 +1538,15 @@ mod tests {
             body: "{\"token\":\"R3SB0DY\"}".to_owned(),
             headers: HashMap::from([("set-cookie".to_owned(), "sid=S3TC00K".to_owned())]),
         };
-        let shown = format!("{req:?} {res:?}");
-        for planted in ["B0DYPW", "H34D3R", "URLK3Y", "R3SB0DY", "S3TC00K"] {
+        let raw = HttpBytesResponse {
+            status: 200,
+            body: b"R4WB0DY".to_vec(),
+            headers: HashMap::from([("set-cookie".to_owned(), "sid=R4WC00K".to_owned())]),
+        };
+        let shown = format!("{req:?} {res:?} {raw:?}");
+        for planted in [
+            "B0DYPW", "H34D3R", "URLK3Y", "R3SB0DY", "S3TC00K", "R4WB0DY", "R4WC00K",
+        ] {
             assert!(!shown.contains(planted), "{planted} leaked: {shown}");
         }
         assert!(shown.contains("status: 200"), "{shown}");
@@ -1591,13 +1689,13 @@ mod tests {
         let base = http_request_with_target("http://example.com/".to_string());
         // Retarget to another http URL — Ok, url replaced, other fields kept.
         let base_body = HttpRequest {
-            body: "keep-me".to_string(),
+            body: b"keep-me".to_vec(),
             ..base.clone()
         };
         match http_with_url::<String>(seal("https://example.org/next"), base_body.clone()) {
             IpeResult::Ok(req) => {
                 assert_eq!(req.url, "https://example.org/next");
-                assert_eq!(req.body, "keep-me", "non-url fields must be preserved");
+                assert_eq!(req.body, b"keep-me", "non-url fields must be preserved");
             }
             IpeResult::Err(e) => panic!("http(s) retarget must succeed, got: {e}"),
         }
@@ -2140,17 +2238,80 @@ mod tests {
                 ))
                 .await;
                 assert!(
+                    matches!(&sent, crate::IpeResult::Ok(r) if r.body == b"a\xFF"),
+                    "reply {reply:?} must keep its bytes"
+                );
+                let crate::IpeResult::Ok(bytes) = sent else {
+                    return;
+                };
+                let text = super::super::text_response::<crate::IpeError>(bytes);
+                assert!(
                     matches!(
-                        &sent,
-                        crate::IpeResult::Err(crate::IpeError::Error(
-                            crate::IpeErrorKind::Decode,
-                            info,
-                        )) if info.message
-                            == "http: response body is not UTF-8 text (invalid byte at offset 1)"
+                        &text,
+                        Err(crate::IpeError::Error(crate::IpeErrorKind::Decode, info))
+                            if info.message
+                                == "http: response body is not UTF-8 text (invalid byte at offset 1)"
                     ),
-                    "reply {reply:?} must be a Decode refusal"
+                    "reply {reply:?} must be a Decode refusal as text"
                 );
             }
+        }
+
+        /// A request body of arbitrary bytes reaches the peer unchanged, and
+        /// the echoed bytes come back unchanged.
+        #[tokio::test]
+        async fn a_binary_body_round_trips_byte_for_byte() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            const PAYLOAD: &[u8] = b"\x00\xFF\x80binary";
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            assert!(listener.is_ok(), "bind loopback");
+            let Ok(listener) = listener else { return };
+            let addr = listener.local_addr();
+            assert!(addr.is_ok(), "listener address");
+            let Ok(addr) = addr else { return };
+            let echo = crate::threads::raw_for_tests::spawn(async move {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut got: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let body = loop {
+                    let body = got
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .and_then(|end| got.get(end + 4..));
+                    if let Some(body) = body
+                        && body.len() >= PAYLOAD.len()
+                    {
+                        break body.to_vec();
+                    }
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    let Some(read) = chunk.get(..n).filter(|r| !r.is_empty()) else {
+                        return;
+                    };
+                    got.extend_from_slice(read);
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut reply = head.into_bytes();
+                reply.extend_from_slice(&body);
+                let _ = sock.write_all(&reply).await;
+            });
+            let sent = super::send_unrestricted(super::super::HttpRequest {
+                body: PAYLOAD.to_vec(),
+                method: crate::http_method::HttpMethod::Post,
+                ..super::deadline_request(format!("http://{addr}/"), 30_000)
+            })
+            .await;
+            echo.abort();
+            assert!(
+                matches!(&sent, crate::IpeResult::Ok(r) if r.body == PAYLOAD),
+                "the bytes must round-trip, got {sent:?}"
+            );
         }
 
         /// The hop count is judged before the dial policy is consulted, so the

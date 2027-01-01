@@ -15,7 +15,7 @@
 //! ## Architecture
 //!
 //! 1. A minimal Ipe.Terminal counter program is written to a temp dir.
-//! 2. `ipe::build` compiles it (parse → canon → types → lower → emit Rust).
+//! 2. `ipe::build_project` compiles it (parse → canon → types → lower → emit Rust).
 //! 3. `e2e_support::build_rust_binary` runs `cargo build` on the emitted project —
 //!    the shared Cargo target lets crossterm/tokio compile once and be reused.
 //!

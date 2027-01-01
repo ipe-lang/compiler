@@ -252,7 +252,7 @@ fn seal_opaque_field_alias_builds_and_runs() {
 /// ROUND-2 SEAL FAIL-CLOSED. The same opaque-wrapper-field alias, but the
 /// alias name is USED as a value constructor (`D Decode.int`). Because synthesis
 /// declined, no top-level value `D` exists, so this must fail CLOSED at ipe with
-/// IPE-N0001 — NEVER ipe-0-then-cargo-fail. `ipe::build` must return `Err` and
+/// IPE-N0001 — NEVER ipe-0-then-cargo-fail. `ipe::build_project` must return `Err` and
 /// emit nothing. This is the decisive contrast to the seal hole: the same source
 /// shape that round-1 emitted-then-cargo-failed is now rejected at ipe.
 #[test]

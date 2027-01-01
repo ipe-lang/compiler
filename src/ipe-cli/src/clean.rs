@@ -15,8 +15,10 @@ use std::path::{Path, PathBuf};
 
 use crate::CliError;
 use crate::cli_args::{self, OutputFormat};
+use crate::machine_output::MachineOutput;
 use crate::screen::{self, Screen, Stream, Tone};
 use crate::style;
+use crate::target_dir::PROJECT_STAMP_FILE;
 use crate::text;
 
 /// A directory `clean` may remove.
@@ -94,12 +96,12 @@ pub(crate) fn parse_clean_args(rest: &[String]) -> Result<CleanArgs, CliError> {
 /// current directory. Prints one line per removed directory and a closing
 /// summary.
 ///
-/// `--json` emits `{"schema":"ipe.cli.clean/1","removed":[…]}`.
+/// `--json` emits one `ipe.cli.clean/2` envelope with payload `{"removed":[…]}`.
 /// `--plain` prints one removed path per line, flush-left.
 ///
 /// # Errors
 /// [`CliError::Usage`] on any unrecognised argument;
-/// [`CliError::ProjectRefused`] when the current directory is not an Ipê
+/// [`CliError::NoManifest`] when the current directory is not an Ipê
 /// project (no `package.ipe`); [`CliError::Io`] on a
 /// filesystem failure while removing a directory.
 pub fn run_clean(rest: &[String]) -> Result<(), CliError> {
@@ -218,7 +220,9 @@ fn relocatable_crate_dirs(root: &Path) -> Result<Vec<PathBuf>, CliError> {
 /// [`CliError::Io`] when it cannot be held or listed.
 fn release_members_of(base: &Path) -> Result<Vec<PathBuf>, CliError> {
     let release = base.join(crate::output_dir::OutputArea::Release.dir_name());
-    let Some(held) = crate::output_dir::held::HeldDir::open(&release)? else {
+    let Some(held) =
+        crate::output_dir::held::HeldDir::open(&release, crate::PathRole::BuildOutput)?
+    else {
         return Ok(Vec::new());
     };
     let cap = ipe_fs_open::EntryCap::from_nonzero(
@@ -252,6 +256,7 @@ fn relocated_targets_within(
     pins: &[PathBuf],
 ) -> Result<Vec<PathBuf>, CliError> {
     let root = std::fs::canonicalize(root).map_err(|source| CliError::Io {
+        role: crate::PathRole::Project,
         path: root.to_path_buf(),
         source,
     })?;
@@ -291,12 +296,13 @@ const CARGO_CACHEDIR_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\
 /// Remove the relocated build directory `target`, reporting whether it went.
 ///
 /// `false` when it is absent. Its parent is held, the directory is opened
-/// through it without following a link, and it must carry cargo's
-/// [`CACHEDIR_TAG`] as a regular file: a link, a junction, or an untagged
-/// directory is refused and left in place.
+/// through it without following a link, and it must carry, as a regular
+/// file, ipe's [`PROJECT_STAMP_FILE`] or cargo's [`CACHEDIR_TAG`]: cargo tags
+/// only a directory it creates, so one ipe made first has the stamp alone. A
+/// link, a junction, or a directory with neither is refused and left in place.
 ///
 /// # Errors
-/// [`CliError::OutputRefused`] for a link or an untagged directory;
+/// [`CliError::OutputRefused`] for a link or an unproven directory;
 /// [`CliError::Io`] on a filesystem failure.
 fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     use crate::output_dir::OutputRefusal;
@@ -304,7 +310,7 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     let (Some(parent), Some(key)) = (target.parent(), target.file_name()) else {
         return Ok(false);
     };
-    let Some(cache_root) = HeldDir::open(parent)? else {
+    let Some(cache_root) = HeldDir::open(parent, crate::PathRole::BuildOutput)? else {
         return Ok(false);
     };
     match cache_root.kind_of(&cache_root.entry(key)?)? {
@@ -315,7 +321,9 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     let Some(dir) = cache_root.child(key)? else {
         return Ok(false);
     };
-    if !dir.holds_contents(std::ffi::OsStr::new(CACHEDIR_TAG), CARGO_CACHEDIR_TAG) {
+    if !dir.holds_contents(std::ffi::OsStr::new(PROJECT_STAMP_FILE), b"")
+        && !dir.holds_contents(std::ffi::OsStr::new(CACHEDIR_TAG), CARGO_CACHEDIR_TAG)
+    {
         return Err(OutputRefusal::NotIpeOwned(target.to_path_buf()).into());
     }
     cache_root.remove_proven(key, dir)?;
@@ -328,19 +336,21 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
 /// real, symlink-resolved paths.
 ///
 /// # Errors
-/// [`CliError::ProjectRefused`] when there is no `package.ipe` here (fail-closed: no
-/// project, nothing to clean), with the legacy-toml hint when only a legacy
-/// `ipe.toml` is present; [`CliError::Io`] when the directory cannot be
-/// canonicalised.
+/// [`CliError::NoManifest`] when there is no `package.ipe` here (fail-closed: no
+/// project, nothing to clean); [`CliError::ProjectRefused`] with the legacy-toml
+/// hint when only a legacy `ipe.toml` is present; [`CliError::Io`] when the
+/// directory cannot be canonicalised.
 fn project_root() -> Result<PathBuf, CliError> {
     let cwd = PathBuf::from(".");
     if crate::project::manifest_in_dir(&cwd).is_none() {
         if crate::project::has_only_legacy_toml(&cwd) {
             return Err(CliError::ProjectRefused(text::msg::legacy_toml_hint()));
         }
-        return Err(CliError::ProjectRefused(text::msg::clean_no_manifest()));
+        let shown = std::env::current_dir().unwrap_or(cwd);
+        return Err(CliError::no_manifest(shown));
     }
     std::fs::canonicalize(&cwd).map_err(|e| CliError::Io {
+        role: crate::PathRole::WorkingDir,
         path: cwd,
         source: e,
     })
@@ -367,7 +377,7 @@ fn remove_generated_dir(root: &Path, generated: &Generated) -> Result<Vec<String
     use crate::output_dir::held::{EntryKind, HeldDir, OwnedNow, level_held};
     let name = generated.name;
     let candidate = root.join(name);
-    let Some(root_dir) = HeldDir::open_following(root)? else {
+    let Some(root_dir) = HeldDir::open_following(root, crate::PathRole::Project)? else {
         return Ok(Vec::new());
     };
     let os_name = std::ffi::OsStr::new(name);
@@ -415,7 +425,7 @@ fn remove_generated_dir(root: &Path, generated: &Generated) -> Result<Vec<String
 
 /// Print the removal result in the requested format.
 ///
-/// `--json` emits `{"schema":"ipe.cli.clean/1","removed":[…]}`.
+/// `--json` emits one `ipe.cli.clean/2` envelope with payload `{"removed":[…]}`.
 /// `--plain` prints one removed path per line, flush-left, with no summary.
 /// Human (default) prints a decorated frame with a one-line count.
 fn print_summary(removed: &[String], format: OutputFormat) {
@@ -424,11 +434,9 @@ fn print_summary(removed: &[String], format: OutputFormat) {
         Json => {
             use crate::cli_args::json;
             let items: Vec<String> = removed.iter().map(|s| json::string(s)).collect();
-            let payload = json::object(&[
-                ("schema", json::string("ipe.cli.clean/1")),
-                ("removed", json::array(&items)),
-            ]);
-            screen::emit_machine(Stream::Stdout, &format!("{payload}\n"));
+            let payload = json::object(&[("removed", json::array(&items))]);
+            let record = MachineOutput::ok("ipe.cli.clean/2", "clean", payload);
+            screen::emit_machine(Stream::Stdout, &record.render_json());
         }
         Plain => {
             let mut lines = String::new();
@@ -746,6 +754,21 @@ mod tests {
             target.join("keep.txt").is_file(),
             "the forged-tag dir survives"
         );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A relocated build directory a claim stamped is removed, tag or no tag.
+    #[test]
+    fn removes_a_stamped_relocated_target() {
+        let (scratch, root, base) = relocation_fixture("ipe_clean_reloc_stamped");
+        let target = relocated(&root, &base);
+        std::fs::create_dir_all(target.join("debug")).expect("make target");
+        std::fs::write(target.join(PROJECT_STAMP_FILE), b"").expect("stamp");
+        assert!(
+            remove_cache_target(&target).expect("remove"),
+            "the stamped target goes"
+        );
+        assert!(!target.exists(), "the relocated target is gone");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

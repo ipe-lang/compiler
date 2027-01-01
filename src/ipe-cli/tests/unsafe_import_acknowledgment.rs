@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 
+use ipe::consent_source::{Owner, ScannedModule};
 use ipe::unsafe_ack;
 use ipe_ir::Capability;
 
@@ -37,6 +38,14 @@ const UNSAFE_MAIN: &str = "module Main exposing (main)\n\
      main =\n\
      \x20   Io.println (render (section [] [ unsafeScript \"console.log(1)\" ]))\n";
 
+/// The project's own `Main`, as a consent scan names it.
+fn project_main() -> ScannedModule {
+    ScannedModule {
+        module: "Main".to_owned(),
+        owner: Owner::Project,
+    }
+}
+
 const SAFE_MAIN: &str = "module Main exposing (main)\n\
      import Ipe.Html exposing (render, section, text)\n\
      import Ipe.Io as Io\n\n\n\
@@ -55,8 +64,14 @@ fn unsafe_import_discloses_capability_and_is_scannable() -> Result<(), Box<dyn E
         "importing Ipe.Html.Unsafe must disclose the `unsafe` capability, got {inferred:?}"
     );
 
-    let via = unsafe_ack::unsafe_modules_in_sources([UNSAFE_MAIN]);
-    assert_eq!(via, vec!["Ipe.Html.Unsafe"]);
+    let via = unsafe_ack::unsafe_modules_in_sources([(&project_main(), UNSAFE_MAIN)]);
+    assert_eq!(
+        via,
+        vec![unsafe_ack::UnsafeImport {
+            path: "Ipe.Html.Unsafe".to_owned(),
+            owner: Owner::Project,
+        }]
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -69,7 +84,7 @@ fn unsafe_import_discloses_capability_and_is_scannable() -> Result<(), Box<dyn E
 fn non_interactive_unsafe_without_consent_fails_closed() -> Result<(), Box<dyn Error>> {
     let dir = scratch_project("failclosed", UNSAFE_MAIN)?;
     let inferred = ipe::infer_package_capabilities(&dir.join("package.ipe"))?;
-    let via = unsafe_ack::unsafe_modules_in_sources([UNSAFE_MAIN]);
+    let via = unsafe_ack::unsafe_modules_in_sources([(&project_main(), UNSAFE_MAIN)]);
 
     let mut stdin = Cursor::new(Vec::new());
     let mut stderr = Vec::new();
@@ -92,7 +107,7 @@ fn non_interactive_unsafe_without_consent_fails_closed() -> Result<(), Box<dyn E
     );
     assert!(!msg.contains("--accept-risks"), "offers no flag: {msg}");
     assert!(
-        msg.contains("[capabilities]"),
+        msg.contains("`Unsafe` to `accepts = [ … ]`"),
         "offers the manifest token: {msg}"
     );
     assert!(
@@ -132,7 +147,7 @@ fn manifest_accept_token_parses_and_proceeds() -> Result<(), Box<dyn Error>> {
     );
 
     let inferred = ipe::infer_package_capabilities(&dir.join("package.ipe"))?;
-    let via = unsafe_ack::unsafe_modules_in_sources([UNSAFE_MAIN]);
+    let via = unsafe_ack::unsafe_modules_in_sources([(&project_main(), UNSAFE_MAIN)]);
     let mut stdin = Cursor::new(Vec::new());
     let mut stderr = Vec::new();
     unsafe_ack::gate(
@@ -160,7 +175,7 @@ fn safe_program_is_unaffected() -> Result<(), Box<dyn Error>> {
         !inferred.contains(&Capability::Unsafe),
         "a program with no .Unsafe import discloses no `unsafe` capability, got {inferred:?}"
     );
-    assert!(unsafe_ack::unsafe_modules_in_sources([SAFE_MAIN]).is_empty());
+    assert!(unsafe_ack::unsafe_modules_in_sources([(&project_main(), SAFE_MAIN)]).is_empty());
 
     let mut stdin = Cursor::new(Vec::new());
     let mut stderr = Vec::new();

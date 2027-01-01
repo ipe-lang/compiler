@@ -13,7 +13,7 @@
 //!
 //! The seal codec does not invent its own wire format. It reuses the canonical
 //! JSON substrate the two shipped crossings already share: the `Decoder<E, T>`
-//! combinator library and `json_enc_canonical` in [`crate::json`] — the same
+//! combinator library and `json_enc_sorted` in [`crate::json`] — the same
 //! primitives the `EventBody` event path and the hydration island decode against.
 //! What this module adds on top of that substrate is the one thing a boundary
 //! decode needs that a plain decode does not: **explicit, bounded-by-construction
@@ -318,13 +318,13 @@ fn containers_nest_within(input: &str, cap: usize) -> bool {
 /// [`crate::json`] `json_enc_*` constructors) into the canonical, deterministic
 /// wire string every crossing shares.
 ///
-/// This is exactly `json_enc_canonical`: sorted-key, compact, HTML-escaped —
+/// This is exactly `json_enc_sorted`: sorted-key, compact, HTML-escaped —
 /// the one canonical form, never a seal-specific variant. Kept as a named seal
 /// entry so the codec's two directions read as a pair and a future carrier
 /// (attribute vs property vs posted body) threads through one function.
 #[cfg(feature = "json")]
 pub fn seal_encode(value: &JsonVal) -> String {
-    crate::json::json_enc_canonical(value)
+    crate::json::json_enc_sorted(value)
 }
 
 #[cfg(all(test, feature = "json"))]

@@ -1,0 +1,18 @@
+module Main exposing (main)
+import Ipe.Io as Io
+import Ipe.String
+
+render : String -> String
+render text =
+    case String.toInt text of
+        Just n ->
+            String.fromInt n
+
+        Nothing ->
+            "Nothing"
+
+main =
+    do
+        Io.println (render " 42 ")
+        Io.println (render "+7")
+        Io.println (render "-7")

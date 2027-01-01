@@ -184,8 +184,8 @@ fn read_lock(dir: &ProvenDir) -> Result<String, WrapperSourceDefect> {
     let file = dir
         .open_file(&name)
         .map_err(WrapperSourceDefect::Unproven)?;
-    prove_regular(file, &path)
-        .and_then(|file| read_proven(file, &path, LOCK_CAP))
+    prove_regular(crate::PathRole::Project, file, &path)
+        .and_then(|file| read_proven(crate::PathRole::Project, file, &path, LOCK_CAP))
         .map_err(|_| WrapperSourceDefect::Unreadable(path))
 }
 
@@ -196,8 +196,8 @@ fn read_manifest(dir: &ProvenDir) -> Result<toml::Table, WrapperSourceDefect> {
     let file = dir
         .open_file(&name)
         .map_err(WrapperSourceDefect::Unproven)?;
-    let text = prove_regular(file, &path)
-        .and_then(|file| read_proven(file, &path, MANIFEST_CAP))
+    let text = prove_regular(crate::PathRole::Project, file, &path)
+        .and_then(|file| read_proven(crate::PathRole::Project, file, &path, MANIFEST_CAP))
         .map_err(|_| WrapperSourceDefect::Unreadable(path.clone()))?;
     text.parse::<toml::Table>()
         .map_err(|_| WrapperSourceDefect::Unparsable(path))

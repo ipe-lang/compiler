@@ -48,9 +48,9 @@ impl Clone for RecInnerName {
 impl IpeStringify for RecInnerName {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
+            "{{ inner = {}, name = {} }}",
             "<function>",
-            IpeStringify::ipe_show(&self.name)
+            IpeStringify::ipe_field(&self.name)
         )
     }
 }
@@ -77,7 +77,11 @@ impl Clone for RecOpTag {
 
 impl IpeStringify for RecOpTag {
     fn ipe_show(&self) -> String {
-        format!("{{{} {}}}", "<function>", IpeStringify::ipe_show(&self.tag))
+        format!(
+            "{{ op = {}, tag = {} }}",
+            "<function>",
+            IpeStringify::ipe_field(&self.tag)
+        )
     }
 }
 
@@ -336,11 +340,8 @@ pub fn main_run(o: RecInnerName, x: i64) -> i64 {
     ({
         let dup = o.clone();
         ipe_runtime::math::ipe_int_add(
-            ipe_runtime::math::ipe_int_add(
-                ((o).inner.clone()).op.clone()(x),
-                ((dup.clone()).inner.clone()).op.clone()(x),
-            ),
-            ((dup).inner.clone()).tag,
+            ipe_runtime::math::ipe_int_add(((o).inner).op.clone()(x), ((&dup).inner).op.clone()(x)),
+            ((dup).inner).tag,
         )
     })
 }
@@ -360,9 +361,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

@@ -21,8 +21,8 @@ name = "gen-requirements-docs"
 path = "src/bin/gen_requirements_docs.rs"
 
 [[bin]]
-name = "gen_site"
-path = "src/bin/gen_site.rs"
+name = "gen-readme"
+path = "src/bin/gen_readme.rs"
 
 [dependencies]
 ipe_annotate    = { path = "../compiler/annotate" }

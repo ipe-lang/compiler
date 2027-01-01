@@ -27,7 +27,9 @@ pub use ipe_runtime_rust::encoding::MountBase;
 pub use ipe_runtime_rust::encoding::{
     FrameOriginEntries, FrameOriginEntry, ServerOrigin, ServerOrigins,
 };
+pub mod crate_refs;
 pub mod crate_specs;
+mod dependency_req;
 pub mod golden_form;
 #[macro_use]
 mod doc;
@@ -60,7 +62,9 @@ mod layout_sweep;
 mod naming;
 mod preamble;
 mod project;
-pub use project::RUST_VERSION_FLOOR;
+pub use project::{
+    BROWSER_BUNDLE_GLUE_FILE, BROWSER_BUNDLE_MODULE_FILE, BROWSER_BUNDLE_NAME, RUST_VERSION_FLOOR,
+};
 mod record_template;
 mod render;
 mod route_grammar;
@@ -100,6 +104,8 @@ use ipe_ir::{
     TypeDef, UserPin,
 };
 
+use crate::emit_web::RouteTable;
+
 pub use emit_doc::{SweepDivergence, native_vs_legacy_sweep};
 pub use layout_sweep::{BodyLayoutBudget, LAYOUT_FUEL, body_layout_budgets};
 pub use preamble::{epilogue, preamble};
@@ -128,8 +134,7 @@ pub enum BuildIntent {
 /// `ipe_backend_rust` boundary via [`RustBackend::with_db_driver`]) — drives
 /// the `ipe_runtime/config.rs` template and `Cargo.toml` sqlx feature
 /// [`crate::project::emit_program`] selects. `Sqlite` is the default: a
-/// program with no database setting, or one built via the single-file
-/// `ipe dev build` path (no manifest at all), emits byte-identical output to
+/// program with no database setting emits byte-identical output to
 /// pre-driver-selection backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DbDriver {
@@ -153,6 +158,11 @@ pub struct FfiEmit {
     /// effective feature sets — never `"*"`), pre-merged and de-duplicated by
     /// the driver.
     pub dep_lines: Vec<String>,
+    /// Every Rust lib identifier emitted code may name each `dep_lines` key
+    /// by (`"async-stripe"` → `{"stripe"}`). The manifest keeps a key's line
+    /// only while an emitted source names one of them; a key absent here is
+    /// always kept.
+    pub dep_idents: BTreeMap<String, BTreeSet<String>>,
     /// The full `src/ffi.rs` content: every installed crate's wrapper module
     /// (`pub mod <slug> { … }` + `pub use <slug>::*;`).
     pub bindings_source: String,
@@ -276,7 +286,7 @@ pub struct WebViewWindow {
     pub height: i64,
 }
 
-/// Exact names Cargo rejects outright.
+/// Exact names Cargo rejects outright, or a host cannot hold as a file.
 ///
 /// Independent of the character-class steps in [`CargoPackageName::sanitize`]
 /// — verified against Cargo's own `validate_package_name` (pinned toolchain
@@ -293,103 +303,167 @@ pub struct WebViewWindow {
 /// * `test` — collides with Rust's built-in test harness, confirmed to fail
 ///   `cargo build` with "package name `test` conflicts with Rust's built-in
 ///   test library";
-/// * the bare `_` — the Rust underscore token, not a legal identifier, even
-///   though Cargo's grammar check alone happens to accept it as a package
-///   name; guarded here as defense in depth rather than a proven build
-///   failure.
+/// * the Windows device names (`con`, `nul`, `aux`, `prn`, `com1`–`com9`,
+///   `lpt1`–`lpt9`), which no Windows file, the built binary included, may
+///   carry.
 ///
 /// [reserved]: https://doc.rust-lang.org/reference/keywords.html
 fn is_reserved_cargo_name(name: &str) -> bool {
-    const EXTRA_SUFFIXED: &[&str] = &["ipe", "union", "test", "_"];
+    const EXTRA_SUFFIXED: &[&str] = &["ipe", "union", "test"];
     const CARGO_FORBIDDEN_BIN: &[&str] = &["build", "deps", "examples", "incremental"];
+    const WINDOWS_DEVICES: &[&str] = &[
+        "con", "nul", "aux", "prn", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
 
     ipe_intern::is_rust_keyword(name)
         || EXTRA_SUFFIXED.contains(&name)
         || CARGO_FORBIDDEN_BIN.contains(&name)
+        || WINDOWS_DEVICES.contains(&name)
 }
 
-/// A Cargo package name Cargo is guaranteed to accept.
+/// Cargo's package-name length ceiling, in bytes.
+const CARGO_NAME_MAX_LEN: usize = 64;
+
+/// A Cargo package (and binary) name in cargo's kebab-case bin grammar.
 ///
-/// The only way to build one is [`Self::sanitize`], a total function: every
-/// input, however hostile (empty, all-symbols, a reserved name, non-ASCII),
-/// yields a valid name. No other constructor exists, so an unsanitized
-/// string can never reach a manifest through this type.
+/// Every value matches `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`, is at most 64 bytes,
+/// and is no name [`is_reserved_cargo_name`] refuses. So a name cargo lints
+/// as `non_kebab_case_bins`, or refuses outright, has no representation.
+/// The ways in are [`Self::sanitize`] (total, folds any input) and
+/// [`Self::parse`] (strict, refuses any input that is not already a value).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CargoPackageName(String);
+
+/// Why a spelling is not a [`CargoPackageName`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CargoNameError {
+    /// The empty string.
+    Empty,
+    /// Longer than cargo's 64-byte ceiling.
+    TooLong,
+    /// A byte outside `[a-z0-9-]` at byte offset `at`.
+    BadChar {
+        /// The byte offset of the first refused byte.
+        at: usize,
+    },
+    /// Starts with a digit.
+    LeadingDigit,
+    /// A leading, trailing, or doubled `-`.
+    DashRun,
+    /// A name cargo or the host refuses outright.
+    Reserved,
+}
+
+impl std::fmt::Display for CargoNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the package name is empty"),
+            Self::TooLong => write!(
+                f,
+                "the package name is longer than {CARGO_NAME_MAX_LEN} bytes"
+            ),
+            Self::BadChar { at } => write!(
+                f,
+                "the package name holds a character outside `a-z`, `0-9` and `-` at byte {at}"
+            ),
+            Self::LeadingDigit => f.write_str("the package name does not start with a letter"),
+            Self::DashRun => f.write_str("the package name has a leading, trailing or doubled `-`"),
+            Self::Reserved => f.write_str("the package name is reserved"),
+        }
+    }
+}
 
 impl CargoPackageName {
     /// Convert an arbitrary `package.ipe` name value into a valid Cargo
     /// package name and binary name.
     ///
-    /// Cargo package names must be non-empty, start with a letter or `_`,
-    /// contain only ASCII alphanumerics, `-`, and `_`, fit in 64 bytes, and
-    /// not be one of the names `is_reserved_cargo_name` rejects outright.
-    /// This applies a total, deterministic sanitization that never panics
-    /// and never produces an invalid name:
+    /// A total, deterministic fold that never panics and always lands in the
+    /// kebab grammar:
     ///
     /// 1. Lowercase the input.
-    /// 2. Replace every run of characters that are not `[a-z0-9_-]` with `-`.
+    /// 2. Replace every run of characters outside `[a-z0-9]` (`_` included)
+    ///    with one `-`.
     /// 3. Strip leading and trailing `-`.
     /// 4. If the result starts with a digit, prepend `app-`.
-    /// 5. If the result is empty (input was all-invalid chars, or was the
-    ///    empty string), use the fallback `ipe-app`.
-    /// 6. If the result is a name Cargo rejects outright, append `-app`.
-    /// 7. Truncate to 64 characters (Cargo's practical limit).
+    /// 5. If the result is empty, use the fallback `ipe-app`.
+    /// 6. Truncate to 64 bytes and strip a trailing `-`.
+    /// 7. If the result is a name Cargo or the host refuses outright, append
+    ///    `-app`. This is decided on the folded output, so no fold step can
+    ///    carry a name into the reserved set after the decision.
     ///
     /// Examples: `"my-app"` → `"my-app"`, `"My App"` → `"my-app"`,
-    /// `"1game"` → `"app-1game"`, `""` → `"ipe-app"`, `"mod"` → `"mod-app"`,
-    /// `"build"` → `"build-app"`, `"test"` → `"test-app"`, `"_"` → `"_-app"`.
+    /// `"my_app"` → `"my-app"`, `"1game"` → `"app-1game"`, `""` → `"ipe-app"`,
+    /// `"_"` → `"ipe-app"`, `"mod"` → `"mod-app"`, `"con"` → `"con-app"`.
     #[must_use]
     pub fn sanitize(name: &str) -> Self {
-        // Step 1: lowercase.
         let lower = name.to_ascii_lowercase();
 
-        // Step 2: replace runs of invalid chars with `-`.
-        let mut out = String::with_capacity(lower.len());
+        let mut folded = String::with_capacity(lower.len());
         let mut in_run = false;
         for ch in lower.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                out.push(ch);
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                folded.push(ch);
                 in_run = false;
             } else if !in_run {
-                out.push('-');
+                folded.push('-');
                 in_run = true;
             }
         }
+        let trimmed = folded.trim_matches('-');
 
-        // Step 3: strip leading/trailing `-`.
-        let trimmed = out.trim_matches('-');
-
-        // Step 4: if the first char is a digit, prepend `app-`.
         let mut result = if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
             format!("app-{trimmed}")
         } else {
             trimmed.to_owned()
         };
-
-        // Step 5: empty → fallback.
         if result.is_empty() {
             return Self("ipe-app".to_owned());
         }
 
-        // Step 6: any name Cargo rejects outright gets `-app` appended to
-        // keep the emitted crate buildable.
+        // Every byte is ASCII here, so any byte offset is a char boundary.
+        result.truncate(CARGO_NAME_MAX_LEN);
+        let kept = result.trim_end_matches('-').len();
+        result.truncate(kept);
+
         if is_reserved_cargo_name(&result) {
+            // No reserved name is long enough for the suffix to pass 64 bytes.
             result.push_str("-app");
         }
-
-        // Step 7: truncate to 64 chars at an ASCII boundary.
-        if result.len() > 64 {
-            result.truncate(64);
-            // Ensure we don't end on a `-` after truncation.
-            let trimmed_len = result.trim_end_matches('-').len();
-            result.truncate(trimmed_len);
-            if result.is_empty() {
-                return Self("ipe-app".to_owned());
-            }
-        }
-
         Self(result)
+    }
+
+    /// Accept `raw` only when it is already a kebab-case package name.
+    ///
+    /// No fold: used where a name arrives already formed, such as a manifest
+    /// read back from disk.
+    ///
+    /// # Errors
+    ///
+    /// The [`CargoNameError`] naming the first rule `raw` breaks.
+    pub fn parse(raw: &str) -> Result<Self, CargoNameError> {
+        let Some(first) = raw.bytes().next() else {
+            return Err(CargoNameError::Empty);
+        };
+        if raw.len() > CARGO_NAME_MAX_LEN {
+            return Err(CargoNameError::TooLong);
+        }
+        if let Some(at) = raw
+            .bytes()
+            .position(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        {
+            return Err(CargoNameError::BadChar { at });
+        }
+        if first == b'-' || raw.ends_with('-') || raw.contains("--") {
+            return Err(CargoNameError::DashRun);
+        }
+        if first.is_ascii_digit() {
+            return Err(CargoNameError::LeadingDigit);
+        }
+        if is_reserved_cargo_name(raw) {
+            return Err(CargoNameError::Reserved);
+        }
+        Ok(Self(raw.to_owned()))
     }
 
     /// Borrow the validated name.
@@ -455,9 +529,11 @@ pub fn identity_hex(canonical_dir: &std::path::Path) -> String {
 /// * **Distinct** — two projects sharing a friendly name but living at different
 ///   canonical paths get different suffixes, so they never share a cache slot.
 ///
-/// `base` is the already-[`sanitize_cargo_name`]d friendly name; the returned
-/// value is `"<base>_<hex>"`, re-truncated so it never exceeds Cargo's 64-char
-/// name limit. The suffix uses only `[0-9a-f]`, all Cargo-valid.
+/// `base` is the friendly name, re-folded through [`CargoPackageName::sanitize`]
+/// (a fixed point on an already-sanitized name) so no caller can feed a
+/// non-kebab base; the returned value is `"<base>-<hex>"`, re-truncated so it never exceeds Cargo's 64-char
+/// name limit. The suffix uses only `[0-9a-f]`, so the join stays in cargo's
+/// kebab-case bin grammar and never trips `non_kebab_case_bins`.
 ///
 /// The FRIENDLY name is never derived from this — user-facing artifact names and
 /// messages keep the plain project name; only the internal crate identity carries
@@ -467,15 +543,16 @@ pub fn crate_identity(base: &str, canonical_dir: &std::path::Path) -> CrateIdent
     let digest = identity_hex(canonical_dir);
     let hex = digest.get(..CRATE_IDENTITY_HEX_LEN).unwrap_or(&digest);
 
-    // Reserve room for `_<hex>` under the 64-char ceiling so the join never
+    // Reserve room for `-<hex>` under the 64-char ceiling so the join never
     // produces an over-long (Cargo-rejected) name; trim the base, never the hash.
-    let max_base = 64usize.saturating_sub(CRATE_IDENTITY_HEX_LEN + 1);
-    let mut base_trunc = base;
+    let base = CargoPackageName::sanitize(base);
+    let max_base = CARGO_NAME_MAX_LEN.saturating_sub(CRATE_IDENTITY_HEX_LEN + 1);
+    let mut base_trunc = base.as_str();
     if base_trunc.len() > max_base {
         base_trunc = base_trunc.get(..max_base).unwrap_or(base_trunc);
     }
     let base_trunc = base_trunc.trim_end_matches('-');
-    CrateIdentity(format!("{base_trunc}_{hex}"))
+    CrateIdentity(format!("{base_trunc}-{hex}"))
 }
 
 /// A manifest project's crate identity: its sanitized name joined with the
@@ -495,13 +572,11 @@ impl CrateIdentity {
 
 /// The dependency-model emit selector.
 ///
-/// When present, the emitted project declares the runtime as a cargo dependency
-/// with a relative path (`ipe_runtime_dep/`) and a [`runtime_features`]-selected
-/// feature list; it vendors no runtime source into `src/ipe_runtime/`. The driver
-/// bundles the embedded runtime source tree under `ipe_runtime_dep/` alongside the
-/// emitted crate so the relative path dep resolves in any environment (cross-
-/// compiler container, offline, CI) without a host-absolute path. Absent (the
-/// default) emits the byte-identical vendored-source project.
+/// When present, the emitted project declares the runtime as a cargo path
+/// dependency with a [`runtime_features`]-selected feature list; it vendors no
+/// runtime source into `src/ipe_runtime/`. Where that path points is the
+/// [`RuntimeDepPlacement`]. Absent (the default) emits the byte-identical
+/// vendored-source project.
 ///
 /// The `content` field names the bytes of the runtime crate the dependency
 /// resolves to; it keys the emit settings and never reaches an emitted byte.
@@ -509,6 +584,70 @@ impl CrateIdentity {
 pub struct RuntimeDep {
     /// The content identity of the runtime crate the emitted project links.
     pub content: RuntimeContentId,
+    /// Where the runtime crate the manifest names lives.
+    pub placement: RuntimeDepPlacement,
+}
+
+impl RuntimeDep {
+    /// The dependency on the runtime `content`, bundled beside the emitted crate.
+    #[must_use]
+    pub const fn bundled(content: RuntimeContentId) -> Self {
+        Self {
+            content,
+            placement: RuntimeDepPlacement::Bundled,
+        }
+    }
+}
+
+/// The directory, relative to the emitted crate, a bundled runtime is written to.
+pub const BUNDLED_RUNTIME_DIR: &str = "ipe_runtime_dep";
+
+/// Where the runtime crate a dependency-model manifest names lives.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeDepPlacement {
+    /// Bundled beside the emitted crate under [`BUNDLED_RUNTIME_DIR`], so the
+    /// project builds wherever its directory is copied (container, offline, CI).
+    Bundled,
+    /// A runtime directory shared by the projects of one user, named by its
+    /// absolute path, so cargo compiles the runtime once per shared target.
+    Shared(TomlPath),
+}
+
+impl RuntimeDepPlacement {
+    /// The `path` value the manifest's runtime dependency carries, unescaped.
+    #[must_use]
+    pub fn manifest_path(&self) -> &str {
+        match self {
+            Self::Bundled => BUNDLED_RUNTIME_DIR,
+            Self::Shared(path) => path.as_str(),
+        }
+    }
+}
+
+/// An absolute, UTF-8 filesystem path a manifest can name.
+///
+/// Built only by [`TomlPath::absolute`], so a relative path, or one whose
+/// bytes are not text, has no representation. The manifest renderer escapes
+/// it as a TOML basic string; the text itself is kept verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TomlPath(String);
+
+impl TomlPath {
+    /// The manifest path naming `path`, or `None` when it is relative or not
+    /// valid UTF-8.
+    #[must_use]
+    pub fn absolute(path: &std::path::Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        path.to_str().map(|text| Self(text.to_owned()))
+    }
+
+    /// The path text, unescaped.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The content identity of a runtime crate.
@@ -533,8 +672,7 @@ impl RuntimeContentId {
 }
 
 impl<'a> RustBackend<'a> {
-    /// Construct a backend with the settings of a bare single-file release
-    /// emit, for the backend's own tests and sweeps.
+    /// Construct a backend with the settings of a release emit with no project, for the backend's own tests and sweeps.
     #[must_use]
     pub const fn new(interner: &'a Interner) -> Self {
         Self {
@@ -604,7 +742,7 @@ impl<'a> RustBackend<'a> {
     /// any browser-admissible surface it reaches — one emit model, no vendored
     /// subtree on either target.
     #[must_use]
-    pub const fn with_runtime_dep(mut self, runtime_dep: Option<RuntimeDep>) -> Self {
+    pub fn with_runtime_dep(mut self, runtime_dep: Option<RuntimeDep>) -> Self {
         self.settings.runtime_dep = runtime_dep;
         self
     }
@@ -850,11 +988,6 @@ impl Backend for RustBackend<'_> {
         Ok(project)
     }
 }
-
-/// One enum's variants as `(variant name, payload field types)`, in
-/// declaration order — the value shape of [`EmitCtx::enum_variants`] (an
-/// [`ipe_ir::EnumPayloadTable`]).
-type VariantList = Vec<(Symbol, Vec<IrType>)>;
 
 /// A canonical record field list: `(Ipê field name, field type)` pairs sorted by
 /// field name. The order is the struct's declaration / `IpeStringify` read order.
@@ -1336,9 +1469,8 @@ pub(crate) struct EmitCtx<'a> {
     /// Cargo feature and the tui module is wired into `ipe_runtime/mod.rs`.
     pub(crate) uses_tui: bool,
     /// `true` when the program uses the `Ipe.Terminal` line-oriented app-entry
-    /// (`Cli.tea`). When set, the guard in `emit_ui_plan` rejects
-    /// `Ui.cells` with IPE-L0153 (a terminal cell grid has no string
-    /// denotation in a line-oriented Cli view).
+    /// (`Cli.tea`). A `Ui.cells` reaching `emit_ui_plan` with it set is a
+    /// compiler bug: the front gate refuses it with IPE-L0153.
     pub(crate) uses_console: bool,
     /// The app surface the program's entry `main` pins, read from its return type.
     ///
@@ -1346,7 +1478,7 @@ pub(crate) struct EmitCtx<'a> {
     /// entry), this is the one surface whose loop actually runs, so a shape-owned
     /// kernel is checked against it.
     pub(crate) entry_surface: ipe_ir::AppSurface,
-    /// `true` when the program uses at least one `Ipe.WebView` app-entry kernel.
+    /// `true` when the program builds a `web desktop` app (webview app entry).
     /// When set, the emitted project gains the `"webview"` Cargo feature
     /// (which transitively pulls `"live"`) and the main entry is switched to
     /// `block_on_current_thread_entry` (tao/Cocoa requires the process main thread).
@@ -1375,8 +1507,8 @@ pub(crate) struct EmitCtx<'a> {
     /// `pub mod auth; pub use auth::*;` to the emitted `ipe_runtime/mod.rs`.
     pub(crate) uses_auth: bool,
     /// `true` when the program uses `Ipe.Auth.subject` (touches the opaque
-    /// `Principal`). When set, [`crate::project::emit_program`] appends
-    /// `pub mod principal;` to the emitted `ipe_runtime/mod.rs`.
+    /// `Principal`). When set, the emitted `ipe_runtime/mod.rs` declares the
+    /// `revocation` module; `principal` itself is in the base module set.
     pub(crate) uses_principal: bool,
     /// `true` when the program uses at least one outbound `Ipe.WebSocket`
     /// client kernel (`WebSocket.connect` / `send` / `close` / … or an `on*`
@@ -1585,7 +1717,7 @@ pub(crate) struct EmitCtx<'a> {
     /// of `Web.route` calls, so a routed app's `routes = table` reference
     /// recovers the same table an inline list carries. An id absent here is
     /// an opaque table, refused by the routed-app emit.
-    pub(crate) route_tables: BTreeMap<FuncId, Vec<Expr>>,
+    pub(crate) route_tables: BTreeMap<FuncId, RouteTable>,
     /// The program's one `Web.pageLink` table and its renderer, decided once
     /// over every page-link site and routed app before any emission. `None`
     /// when the program holds no page link.
@@ -1814,7 +1946,7 @@ impl<'a> EmitCtx<'a> {
         // route path, a runtime-owned literal attribute name, or a kernel with
         // no denotation on the target is refused whether or not emission
         // reaches the site.
-        kernel_walk::each_kernel_site(program, &mut |site| {
+        kernel_walk::each_kernel_site(program, interner, &mut |site| {
             route_grammar::refuse_route_site(site)?;
             attr_names::refuse_reserved_attr_site(site)?;
             target_kernels::refuse_unavailable_site(site, target)
@@ -1828,13 +1960,19 @@ impl<'a> EmitCtx<'a> {
         // rejected.
         let mut enum_rust_names: BTreeMap<String, String> = BTreeMap::new();
         let mut variant_fields: BTreeMap<(ModPath, Symbol, Symbol), Vec<IrType>> = BTreeMap::new();
-        let mut enum_variants: BTreeMap<(ModPath, Symbol), VariantList> = BTreeMap::new();
         let mut func_names = BTreeMap::new();
         // Generated Rust fn name -> the first Ipê function (dotted) that claimed
         // it, so the fold gate below can name BOTH colliding definitions in an
         // IPE-N0048 diagnostic. `func_names` is keyed by `FuncId`, which does not
         // recover a source spelling on its own.
         let mut func_ipe_names: BTreeMap<String, String> = BTreeMap::new();
+        // The function the IR names as the entry takes [`naming::ENTRY_FN`], the
+        // name the epilogue calls. The name is reserved before any function is
+        // named, so no other value can take it.
+        let entry_func = ipe_ir::ProgramEntry::of(program)
+            .ok()
+            .map(ipe_ir::ProgramEntry::func);
+        func_ipe_names.insert(naming::ENTRY_FN.to_owned(), "main".to_owned());
         let mut impl_fn_params: BTreeMap<FuncId, Vec<usize>> = BTreeMap::new();
         let mut generic_layouts: BTreeMap<FuncId, GenericLayout> = BTreeMap::new();
         for module in &program.modules {
@@ -1880,7 +2018,7 @@ impl<'a> EmitCtx<'a> {
                 // in `home`, so they do not collide — each keys a distinct Rust
                 // enum. A genuine duplicate `(home, name)` (the SAME type
                 // declared twice) is caught upstream by the link-level gate; this
-                // stays as a fail-closed defence-in-depth backstop (IPE-I0202).
+                // stays as a fail-closed defence-in-depth backstop.
                 let key = (def.home.clone(), def.name);
                 if enum_names.contains_key(&key) {
                     return Err(Diagnostic::Name {
@@ -1914,16 +2052,13 @@ impl<'a> EmitCtx<'a> {
                     });
                 };
                 enum_rust_names.insert(rust_name.clone(), this_dotted);
-                enum_names.insert(key.clone(), rust_name.clone());
-                let mut all_fields = Vec::with_capacity(def.variants.len());
+                enum_names.insert(key, rust_name.clone());
                 for variant in &def.variants {
                     variant_fields.insert(
                         (def.home.clone(), def.name, variant.name),
                         variant.fields.clone(),
                     );
-                    all_fields.push((variant.name, variant.fields.clone()));
                 }
-                enum_variants.insert(key, all_fields);
             }
             for func in &module.funcs {
                 // Use the function's own home module path for naming so that two
@@ -1942,30 +2077,38 @@ impl<'a> EmitCtx<'a> {
                     .iter()
                     .map(|s| resolve_sym(interner, *s))
                     .collect::<DResult<Vec<&str>>>()?;
-                let rust_name = naming::module_value(&func_segs, resolve_sym(interner, func.name)?);
-                // Mirror the enum guard above. `naming::module_value`'s snake_case
-                // fold is not injective over the (home, name) split —
-                // `["Std", "Ui"]/borderRounded` and `["Std", "Ui", "Border"]/rounded`
-                // both fold to `std_ui_border_rounded` — so two DISTINCT functions
-                // would otherwise emit the same Rust fn and trip `rustc` E0428.
-                // Disambiguate the loser to a free name so the legal program still
-                // emits; a degenerate name space fails closed with the fold
-                // diagnostic (IPE-N0048) naming both Ipê values.
-                let this_dotted = ipe_dotted_name(&func_segs, resolve_sym(interner, func.name)?);
-                let Some(rust_name) = disambiguated_rust_name(&rust_name, "_", &func_ipe_names)
-                else {
-                    let first_dotted = func_ipe_names.get(&rust_name).cloned().unwrap_or_default();
-                    return Err(Diagnostic::Name {
-                        span: Span::DUMMY,
-                        msg: NameError::RustNameFold {
-                            first: first_dotted.into_boxed_str(),
-                            second: this_dotted.into_boxed_str(),
-                            rust_name: rust_name.into_boxed_str(),
-                            kind: RustNameFoldKind::Value,
-                        },
-                    });
+                let rust_name = if Some(func.id) == entry_func {
+                    naming::ENTRY_FN.to_owned()
+                } else {
+                    let rust_name =
+                        naming::module_value(&func_segs, resolve_sym(interner, func.name)?);
+                    // Mirror the enum guard above. `naming::module_value`'s snake_case
+                    // fold is not injective over the (home, name) split —
+                    // `["Std", "Ui"]/borderRounded` and `["Std", "Ui", "Border"]/rounded`
+                    // both fold to `std_ui_border_rounded` — so two DISTINCT functions
+                    // would otherwise emit the same Rust fn and trip `rustc` E0428.
+                    // Disambiguate the loser to a free name so the legal program still
+                    // emits; a degenerate name space fails closed with the fold
+                    // diagnostic (IPE-N0048) naming both Ipê values.
+                    let this_dotted =
+                        ipe_dotted_name(&func_segs, resolve_sym(interner, func.name)?);
+                    let Some(rust_name) = disambiguated_rust_name(&rust_name, "_", &func_ipe_names)
+                    else {
+                        let first_dotted =
+                            func_ipe_names.get(&rust_name).cloned().unwrap_or_default();
+                        return Err(Diagnostic::Name {
+                            span: Span::DUMMY,
+                            msg: NameError::RustNameFold {
+                                first: first_dotted.into_boxed_str(),
+                                second: this_dotted.into_boxed_str(),
+                                rust_name: rust_name.into_boxed_str(),
+                                kind: RustNameFoldKind::Value,
+                            },
+                        });
+                    };
+                    func_ipe_names.insert(rust_name.clone(), this_dotted);
+                    rust_name
                 };
-                func_ipe_names.insert(rust_name.clone(), this_dotted);
                 func_names.insert(func.id, rust_name);
                 // Record which of this function's `Fn`-typed params were
                 // monomorphized to `impl Fn` so the call-site emitter passes the
@@ -1986,7 +2129,6 @@ impl<'a> EmitCtx<'a> {
                 }
             }
         }
-        refuse_entry_not_ipe_main(program, &func_names)?;
 
         // Prepass: collect every distinct CLOSED record shape the program uses
         // (recursing into nested records / tuples), so each gets one synthesised
@@ -2047,6 +2189,7 @@ impl<'a> EmitCtx<'a> {
                 unregistered_enum_facts(interner, home, name).is_ok_and(|f| trait_of(f.traits()))
             }
         };
+        let enum_variants = ipe_ir::program_enum_payloads(program);
         let enum_derivable = ipe_ir::enum_derivable_fixpoint(interner, &enum_variants);
         let enum_serde = ipe_ir::enum_trait_fixpoint(
             &enum_variants,
@@ -2283,7 +2426,7 @@ impl<'a> EmitCtx<'a> {
         // [`Self::reaches_url`], not here.
         let uses_url = program.modules.iter().any(|m| m.uses_url);
 
-        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.Console / Ipe.WebView usage.
+        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.Console / webview usage.
         // `uses_webview` (`drives_webview`) is the webview-native delivery signal: the resolved
         // `web desktop` host (`EmitHost::WebView`) OR a source module
         // that still carries the leaf. A webview-native delivery renders the
@@ -2363,34 +2506,63 @@ impl<'a> EmitCtx<'a> {
         // never drop one, and unions redundantly with the lowerer's body-position
         // walk (which routes the SAME SSOT), so a missed wiring in either side is
         // covered by the other.
-        let type_reqs = program_type_feature_requirements(program);
-        let has = |f: ipe_ir::RuntimeFeatureId| type_reqs.contains(&f);
-        let uses_json = uses_json || has(ipe_ir::RuntimeFeatureId::Json);
-        let uses_url = uses_url || has(ipe_ir::RuntimeFeatureId::Url);
-        let uses_secret = uses_secret || has(ipe_ir::RuntimeFeatureId::Secret);
-        let uses_decimal = uses_decimal || has(ipe_ir::RuntimeFeatureId::Decimal);
-        let uses_regex = uses_regex || has(ipe_ir::RuntimeFeatureId::Regex);
-        let uses_csv = uses_csv || has(ipe_ir::RuntimeFeatureId::Csv);
-        let uses_cache = uses_cache || has(ipe_ir::RuntimeFeatureId::CacheKernel);
-        let uses_websocket = uses_websocket || has(ipe_ir::RuntimeFeatureId::WebsocketClient);
-        let uses_email = uses_email || has(ipe_ir::RuntimeFeatureId::Email);
-        let uses_crypto_core = uses_crypto_core || has(ipe_ir::RuntimeFeatureId::CryptoCore);
-        let uses_db = uses_db || has(ipe_ir::RuntimeFeatureId::Db);
-        let uses_server = uses_server || has(ipe_ir::RuntimeFeatureId::Server);
-        let uses_http = uses_http || has(ipe_ir::RuntimeFeatureId::HttpClient);
-        let uses_web = uses_web || has(ipe_ir::RuntimeFeatureId::Web);
+        let (mut uses_json, mut uses_url, mut uses_secret, mut uses_decimal) =
+            (uses_json, uses_url, uses_secret, uses_decimal);
+        let (mut uses_regex, mut uses_csv, mut uses_cache, mut uses_websocket) =
+            (uses_regex, uses_csv, uses_cache, uses_websocket);
+        let (mut uses_email, mut uses_crypto_core, mut uses_db, mut uses_server) =
+            (uses_email, uses_crypto_core, uses_db, uses_server);
+        let (mut uses_http, mut uses_web, mut uses_tea, mut uses_tui) =
+            (uses_http, uses_web, uses_tea, uses_tui);
+        let mut uses_ui = uses_ui;
+        let mut type_reqs = BTreeSet::new();
+        visit_program_types(program, &mut |ty| {
+            if let Some(req) = ipe_ir::ir_type_feature_requirement(ty) {
+                type_reqs.insert(req);
+            }
+            // `WebReq` renders to `dom::req`, which the `ui` append declares.
+            uses_ui |= matches!(ty, IrType::WebReq);
+        });
+        // One arm per requirement, no wildcard: a new `RuntimeFeatureId` is a
+        // compile error here until its type-only reach selects its surface.
+        for req in type_reqs {
+            match req {
+                ipe_ir::RuntimeFeatureId::Json => uses_json = true,
+                ipe_ir::RuntimeFeatureId::Url => uses_url = true,
+                ipe_ir::RuntimeFeatureId::Secret => uses_secret = true,
+                ipe_ir::RuntimeFeatureId::Decimal => uses_decimal = true,
+                ipe_ir::RuntimeFeatureId::Regex => uses_regex = true,
+                ipe_ir::RuntimeFeatureId::Csv => uses_csv = true,
+                ipe_ir::RuntimeFeatureId::CacheKernel => uses_cache = true,
+                ipe_ir::RuntimeFeatureId::WebsocketClient => uses_websocket = true,
+                ipe_ir::RuntimeFeatureId::Email => uses_email = true,
+                ipe_ir::RuntimeFeatureId::CryptoCore => uses_crypto_core = true,
+                ipe_ir::RuntimeFeatureId::Db => uses_db = true,
+                ipe_ir::RuntimeFeatureId::Server => uses_server = true,
+                ipe_ir::RuntimeFeatureId::HttpClient => uses_http = true,
+                ipe_ir::RuntimeFeatureId::Web => uses_web = true,
+                ipe_ir::RuntimeFeatureId::Tea => uses_tea = true,
+                // The console shape already selects `tui` and declares the
+                // module; only a program with no terminal shape takes `tui`
+                // from a type alone.
+                ipe_ir::RuntimeFeatureId::Tui => uses_tui |= !uses_console,
+            }
+        }
         // A type-only reach that flips a reactor surface (`web` / `server` /
-        // `db` / `http` / `websocket` / `email`) must also force the reactor
-        // spine — the same surfaces the kernel-side union force above — or the
-        // emitted crate links a runtime module that parks on tokio without the
-        // reactor. Fold the newly-forced surfaces back in, fail-closed.
+        // `db` / `http` / `websocket` / `email` / `tea` / `tui`) must also force
+        // the reactor spine — the same surfaces the kernel-side union force
+        // above — or the emitted crate links a runtime module that parks on
+        // tokio without the reactor. Fold the newly-forced surfaces back in,
+        // fail-closed.
         let uses_async_runtime = uses_async_runtime
             || uses_db
             || uses_server
             || uses_web
             || uses_websocket
             || uses_http
-            || uses_email;
+            || uses_email
+            || uses_tea
+            || uses_tui;
 
         // Collect qualifying `Ipe.Ui` structural wrapper bodies: pure, single-kernel
         // layout builders whose bodies reduce to a `UiNode` / `UiTaggedNode` /
@@ -2419,18 +2591,30 @@ impl<'a> EmitCtx<'a> {
                 })
                 .collect();
 
-        let route_tables: BTreeMap<FuncId, Vec<Expr>> = program
+        let route_tables: BTreeMap<FuncId, RouteTable> = program
             .modules
             .iter()
             .flat_map(|m| m.funcs.iter())
             .filter(|f| f.params.is_empty())
             .filter_map(|f| match &f.body {
-                Expr::List { items, .. } if items.iter().all(is_web_route_call) => {
-                    Some((f.id, items.clone()))
-                }
+                Expr::List { items, .. } if items.iter().all(is_web_route_call) => Some((f, items)),
                 _ => None,
             })
-            .collect();
+            .map(|(f, items)| -> DResult<_> {
+                let site = f
+                    .emit_site(interner)
+                    .ok_or_else(|| Diagnostic::CompilerBug {
+                        where_: "ipe_backend_rust::EmitCtx::build::route_tables",
+                        detail: format!(
+                            "route table {} has an unresolved {}",
+                            f.id.as_raw(),
+                            f.unresolved_symbols()
+                        ),
+                    })?;
+                let items = items.clone();
+                Ok((f.id, RouteTable { items, site }))
+            })
+            .collect::<DResult<_>>()?;
 
         let mut ctx = Self {
             interner,
@@ -3901,12 +4085,12 @@ struct GenericLayout {
     inferred_tail: usize,
 }
 
-/// Fold every runtime-feature requirement a type's leaves declare into `out`, via
-/// the IR-crate SSOT [`ipe_ir::ir_type_feature_requirement`].
+/// Visit every node of `ty`, the node itself first, then each carried type.
 ///
 /// This is the type-side half of the feature closure: the selected feature set is
-/// the union of the per-leaf requirement over every [`IrType`] the emitter can
-/// spell. A carrier's own node requires nothing; its element leaves are reached by
+/// the union of the per-node requirement
+/// ([`ipe_ir::ir_type_feature_requirement`]) over every [`IrType`] the emitter can
+/// spell. Element leaves are reached by
 /// this total recursion (no wildcard arm — a new [`IrType`] variant is a compile
 /// error until it is descended here), so a gated leaf embedded anywhere in a
 /// program's TYPES forces its feature by construction. Composed with the lowerer's
@@ -3915,10 +4099,8 @@ struct GenericLayout {
 /// property that makes "a gated type emitted without its feature" unrepresentable
 /// (the `Url`/`ImageSrc` breach class).
 #[allow(clippy::too_many_lines)] // one arm per IrType variant, deliberately exhaustive
-fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::RuntimeFeatureId>) {
-    if let Some(req) = ipe_ir::ir_type_feature_requirement(ty) {
-        out.insert(req);
-    }
+fn visit_type_nodes(ty: &IrType, visit: &mut impl FnMut(&IrType)) {
+    visit(ty);
     match ty {
         // Non-carrier leaves: no nested `IrType` to descend.
         IrType::Int
@@ -3967,6 +4149,10 @@ fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::Run
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -3995,79 +4181,91 @@ fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::Run
         IrType::Task(inner)
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Maybe(inner)
         | IrType::Set(inner)
         | IrType::WebRoute(inner)
         | IrType::Ui { msg: inner, .. }
-        | IrType::List(inner) => collect_type_feature_requirements(inner, out),
+        | IrType::List(inner) => visit_type_nodes(inner, visit),
         // Two-payload carriers.
         IrType::Result(a, b) | IrType::Dict(a, b) | IrType::CustomElement { down: a, up: b } => {
-            collect_type_feature_requirements(a, out);
-            collect_type_feature_requirements(b, out);
+            visit_type_nodes(a, visit);
+            visit_type_nodes(b, visit);
         }
         // Function carriers, all three boxing families.
         IrType::Fun(params, ret)
         | IrType::SharedFun(params, ret)
         | IrType::FnOnceChain(params, ret) => {
             for p in params {
-                collect_type_feature_requirements(p, out);
+                visit_type_nodes(p, visit);
             }
-            collect_type_feature_requirements(ret, out);
+            visit_type_nodes(ret, visit);
         }
         IrType::Tuple(elems) => {
             for e in elems {
-                collect_type_feature_requirements(e, out);
+                visit_type_nodes(e, visit);
             }
         }
         IrType::Record(fields) => {
             for f in fields.values() {
-                collect_type_feature_requirements(f, out);
+                visit_type_nodes(f, visit);
             }
         }
         IrType::Enum { args, .. } => {
             for a in args {
-                collect_type_feature_requirements(a, out);
+                visit_type_nodes(a, visit);
             }
         }
     }
 }
 
-/// The union of runtime-feature requirements declared by every [`IrType`] the
-/// emitter can spell in `program`'s TYPE declarations and signatures — the
-/// backend-side type-closure that closes the SEAL blind spot by construction (a
+/// Whether the crate emitted for `program` links a browser surface: a module's
+/// `uses_web` / `uses_webview` fact, or a declared type that requires `web`.
+#[must_use]
+pub fn links_web_surface(program: &Program) -> bool {
+    let mut web = program.modules.iter().any(|m| m.uses_web || m.uses_webview);
+    visit_program_types(program, &mut |ty| {
+        web |= matches!(
+            ipe_ir::ir_type_feature_requirement(ty),
+            Some(ipe_ir::RuntimeFeatureId::Web)
+        );
+    });
+    web
+}
+
+/// Visit every node of every [`IrType`] the emitter can spell in `program`'s
+/// TYPE declarations and signatures. Folding the per-node feature requirement
+/// over it is the backend-side type-closure that closes the SEAL blind spot by construction (a
 /// gated type in an enum payload / record field / signature forces its feature
 /// even when no kernel is called and the lowerer's per-module flag was not set).
 /// It walks the same surfaces the record-shape prepass does (function params /
 /// return, `module.records`, enum-variant payloads); body-position type mentions
 /// are folded by the lowerer through the same SSOT.
-fn program_type_feature_requirements(program: &Program) -> BTreeSet<ipe_ir::RuntimeFeatureId> {
-    let mut out = BTreeSet::new();
+fn visit_program_types(program: &Program, visit: &mut impl FnMut(&IrType)) {
     for module in &program.modules {
         for func in &module.funcs {
             for ipe_ir::Param { ty, .. } in &func.params {
-                collect_type_feature_requirements(ty, &mut out);
+                visit_type_nodes(ty, visit);
             }
-            collect_type_feature_requirements(&func.ret, &mut out);
+            visit_type_nodes(&func.ret, visit);
             for row in &func.row_params {
                 for ty in row.fields.values() {
-                    collect_type_feature_requirements(ty, &mut out);
+                    visit_type_nodes(ty, visit);
                 }
             }
         }
         for ty in &module.records {
-            collect_type_feature_requirements(ty, &mut out);
+            visit_type_nodes(ty, visit);
         }
         for ty in &module.types {
             let TypeDef::Enum(def) = ty;
             for variant in &def.variants {
                 for field_ty in &variant.fields {
-                    collect_type_feature_requirements(field_ty, &mut out);
+                    visit_type_nodes(field_ty, visit);
                 }
             }
         }
     }
-    out
 }
 
 /// True when `ty` is a monomorphic leaf that carries no record shape of its own
@@ -4124,6 +4322,10 @@ const fn ir_type_is_record_shape_leaf(ty: &IrType) -> bool {
             | IrType::CryptoKey
             | IrType::CryptoMac
             | IrType::CryptoDigest
+            | IrType::CryptoAad
+            | IrType::CryptoCiphertext
+            | IrType::CryptoPublicKey
+            | IrType::CryptoSignature
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -4196,7 +4398,7 @@ fn collect_record_shapes(
             collect_record_shapes(interner, a, shapes)?;
             collect_record_shapes(interner, b, shapes)?;
         }
-        IrType::Decoder(inner) | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
+        IrType::Decoder { 0: inner, .. } | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
             collect_record_shapes(interner, inner, shapes)?;
         }
         IrType::Int
@@ -4277,6 +4479,10 @@ fn collect_record_shapes(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale`/`Principal`, and the `AuthConfig`/`TokenSource` authed-route
         // descriptors, are opaque handles — no record shape.
@@ -4314,7 +4520,7 @@ fn collect_record_shapes(
 fn type_reaches_enum(
     ty: &IrType,
     target: (&ModPath, Symbol),
-    enums: &BTreeMap<(ModPath, Symbol), VariantList>,
+    enums: &ipe_ir::EnumPayloadTable,
     visited: &mut BTreeSet<(ModPath, Symbol)>,
 ) -> bool {
     match ty {
@@ -4364,7 +4570,7 @@ fn type_reaches_enum(
         IrType::Set(a) => type_reaches_enum(a, target, enums, visited),
         // `Decoder<T>` / `Task<A>` / `IpeCmd<M>` / `IpeSub<M>` are all heap-
         // allocated; descend into their inner types for completeness.
-        IrType::Decoder(inner) | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
+        IrType::Decoder { 0: inner, .. } | IrType::Task(inner) | IrType::Cmd(inner) | IrType::Sub(inner) => {
             type_reaches_enum(inner, target, enums, visited)
         }
         IrType::Int
@@ -4458,6 +4664,10 @@ fn type_reaches_enum(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is a monomorphic opaque handle — no enum edge.
         | IrType::Locale
@@ -4476,38 +4686,6 @@ fn type_reaches_enum(
         // `Ui { ctor, msg }` — descend into `msg`.
         IrType::Ui { msg, .. } => type_reaches_enum(msg, target, enums, visited),
     }
-}
-
-/// Refuse a program whose lowered entry is not the function rendered as
-/// [`naming::ENTRY_FN`].
-///
-/// The epilogue's `fn main` calls `ipe_main`, the name
-/// [`naming::module_value`] gives `Main.main`, while its run form is read from
-/// `Module.entry`. Two witnesses of one fact: when they name different
-/// functions the run site expects one return type and the call yields
-/// another, so the disagreement is a `CompilerBug` here, never a crate
-/// `cargo` refuses.
-fn refuse_entry_not_ipe_main(
-    program: &Program,
-    func_names: &BTreeMap<FuncId, String>,
-) -> DResult<()> {
-    for module in &program.modules {
-        let Some(entry) = module.entry else {
-            continue;
-        };
-        let rendered = func_names.get(&entry).map(String::as_str);
-        if rendered != Some(naming::ENTRY_FN) {
-            return Err(Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::EmitCtx::build::entry_is_ipe_main",
-                detail: format!(
-                    "the lowered entry renders as `{}`, not the `{}` the epilogue calls",
-                    rendered.unwrap_or("<unnamed>"),
-                    naming::ENTRY_FN
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// The app surface the program's entry `main` pins, from its lowered return type.
@@ -4594,7 +4772,7 @@ fn match_template(
         | IrType::Result(..)
         | IrType::Dict(..)
         | IrType::Set(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
@@ -4687,6 +4865,10 @@ fn match_template(
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -4927,6 +5109,7 @@ mod record_struct_namespace_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![rec_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -5029,6 +5212,7 @@ mod record_struct_namespace_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -5109,6 +5293,7 @@ mod record_struct_namespace_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -5322,9 +5507,14 @@ mod sanitize_cargo_name_tests {
         assert!(result.len() <= 64);
     }
 
+    // Cargo lints a `_` in a binary name as `non_kebab_case_bins`; the emitted
+    // crate's bin target is inferred from the package name, so `_` folds to `-`.
     #[test]
-    fn valid_name_with_underscores() {
-        assert_eq!(sanitize_cargo_name("my_app"), "my_app");
+    fn underscores_fold_to_hyphens() {
+        assert_eq!(sanitize_cargo_name("my_app"), "my-app");
+        assert_eq!(sanitize_cargo_name("my__app"), "my-app");
+        assert_eq!(sanitize_cargo_name("my_-_app"), "my-app");
+        assert_eq!(sanitize_cargo_name("_my_app_"), "my-app");
     }
 
     #[test]
@@ -5333,17 +5523,13 @@ mod sanitize_cargo_name_tests {
         assert_eq!(sanitize_cargo_name("a!!b"), "a-b");
     }
 
-    // Issue #2981's exact regression target: a purely-underscore name. `_`
-    // alone is the Rust underscore token, not a legal identifier, so it is
-    // guarded as defense in depth. Multi-underscore names (`__`, `___`) are
-    // legal identifiers and Cargo (1.98.1, verified with `cargo new`/`cargo
-    // build`) accepts them unmodified — pass through untouched, not silently
-    // rewritten into a name Cargo never actually rejected.
+    // A purely-underscore name folds to nothing but separators, so it takes
+    // the fallback name.
     #[test]
     fn all_underscore_name_is_handled() {
-        assert_eq!(sanitize_cargo_name("_"), "_-app");
-        assert_eq!(sanitize_cargo_name("__"), "__");
-        assert_eq!(sanitize_cargo_name("___"), "___");
+        assert_eq!(sanitize_cargo_name("_"), "ipe-app");
+        assert_eq!(sanitize_cargo_name("__"), "ipe-app");
+        assert_eq!(sanitize_cargo_name("___"), "ipe-app");
     }
 
     // `test` is not a Rust keyword and was NOT in any prior guard list, but
@@ -5365,7 +5551,7 @@ mod sanitize_cargo_name_tests {
         assert_eq!(sanitize_cargo_name("std"), "std");
         assert_eq!(sanitize_cargo_name("core"), "core");
         assert_eq!(sanitize_cargo_name("alloc"), "alloc");
-        assert_eq!(sanitize_cargo_name("proc_macro"), "proc_macro");
+        assert_eq!(sanitize_cargo_name("proc_macro"), "proc-macro");
     }
 
     // Class-closing property: `sanitize_cargo_name`'s output is NEVER itself
@@ -5384,6 +5570,12 @@ mod sanitize_cargo_name_tests {
             "deps",
             "examples",
             "incremental",
+            "con",
+            "nul",
+            "aux",
+            "prn",
+            "com1",
+            "lpt9",
         ]);
         let reserved: std::collections::HashSet<&str> = candidates.iter().copied().collect();
         for candidate in candidates {
@@ -5391,6 +5583,118 @@ mod sanitize_cargo_name_tests {
             assert!(
                 !reserved.contains(sanitized.as_str()),
                 "sanitize_cargo_name({candidate:?}) = {sanitized:?} still collides with a reserved name"
+            );
+        }
+    }
+
+    // The reserved decision runs on the folded output: an input that only
+    // becomes a reserved name after case folding, separator folding or
+    // truncation is still suffixed.
+    #[test]
+    fn sanitize_folds_reserved_after_normalising() {
+        assert_eq!(sanitize_cargo_name("_con_"), "con-app");
+        assert_eq!(sanitize_cargo_name("NUL"), "nul-app");
+        assert_eq!(sanitize_cargo_name("--Com1--"), "com1-app");
+        assert_eq!(sanitize_cargo_name("_test"), "test-app");
+        assert_eq!(sanitize_cargo_name("mod!"), "mod-app");
+    }
+
+    // Kebab grammar by construction: every output parses back strictly, and
+    // re-sanitizing an output is a no-op.
+    #[test]
+    fn sanitize_output_is_a_kebab_fixed_point() {
+        let long = format!("{}_x", "a".repeat(63));
+        let inputs = [
+            "my-app",
+            "My App",
+            "my_app",
+            "__",
+            "_",
+            "1game",
+            "café",
+            "mod",
+            "con",
+            "a--b",
+            "-a-",
+            "x_1",
+            "proc_macro",
+            "",
+            "!!!",
+            long.as_str(),
+        ];
+        for input in inputs {
+            let once = sanitize_cargo_name(input);
+            assert_eq!(
+                super::CargoPackageName::parse(&once).map(super::CargoPackageName::into_inner),
+                Ok(once.clone()),
+                "sanitize({input:?}) = {once:?} is not a strict kebab name"
+            );
+            assert_eq!(
+                sanitize_cargo_name(&once),
+                once,
+                "sanitize is not idempotent on {once:?}"
+            );
+        }
+    }
+
+    // The strict constructor turns back every spelling outside the kebab
+    // grammar with the rule it breaks, and accepts nothing it would lint.
+    #[test]
+    fn cargo_package_name_refuses_non_kebab() {
+        use super::{CargoNameError, CargoPackageName};
+        let refused: &[(&str, CargoNameError)] = &[
+            ("", CargoNameError::Empty),
+            ("my_app", CargoNameError::BadChar { at: 2 }),
+            ("MyApp", CargoNameError::BadChar { at: 0 }),
+            ("my app", CargoNameError::BadChar { at: 2 }),
+            ("café", CargoNameError::BadChar { at: 3 }),
+            ("-app", CargoNameError::DashRun),
+            ("app-", CargoNameError::DashRun),
+            ("my--app", CargoNameError::DashRun),
+            ("1game", CargoNameError::LeadingDigit),
+            ("test", CargoNameError::Reserved),
+            ("mod", CargoNameError::Reserved),
+            ("con", CargoNameError::Reserved),
+            ("build", CargoNameError::Reserved),
+        ];
+        for (raw, why) in refused {
+            assert_eq!(CargoPackageName::parse(raw), Err(*why), "{raw:?}");
+        }
+        assert_eq!(
+            CargoPackageName::parse(&"a".repeat(65)),
+            Err(CargoNameError::TooLong)
+        );
+        let longest = "a".repeat(64);
+        for ok in [
+            "my-app",
+            "a",
+            "app-1game",
+            "x1-2y",
+            "con-app",
+            longest.as_str(),
+        ] {
+            assert_eq!(
+                CargoPackageName::parse(ok).map(CargoPackageName::into_inner),
+                Ok(ok.to_owned())
+            );
+        }
+    }
+
+    // Every `CrateName` arm renders a kebab-case name, the fixed ones included.
+    #[test]
+    fn every_crate_name_arm_is_kebab() {
+        use super::{CargoPackageName, CrateName};
+        let arms = [
+            CrateName::SingleFile,
+            CrateName::Test,
+            CrateName::Pinned(CargoPackageName::sanitize("My_Pinned App")),
+            CrateName::Identity(super::crate_identity("my_app", std::path::Path::new("/p"))),
+        ];
+        for arm in arms {
+            assert!(
+                CargoPackageName::parse(arm.as_str()).is_ok(),
+                "{:?} renders a non-kebab name",
+                arm.as_str()
             );
         }
     }
@@ -5438,11 +5742,11 @@ mod crate_identity_tests {
         let identity = crate_identity("my-app", Path::new("/tmp/one"));
         let id = identity.as_str();
         assert!(
-            id.starts_with("my-app_"),
+            id.starts_with("my-app-"),
             "identity must keep the friendly base as its prefix, got {id:?}"
         );
         // Suffix is exactly the fixed-width lowercase-hex digest.
-        let suffix = id.rsplit('_').next().unwrap_or_default();
+        let suffix = id.rsplit('-').next().unwrap_or_default();
         assert_eq!(suffix.len(), CRATE_IDENTITY_HEX_LEN);
         assert!(
             suffix
@@ -5460,6 +5764,24 @@ mod crate_identity_tests {
         let identity = crate_identity(&long_base, Path::new("/tmp/x"));
         let id = identity.as_str();
         assert!(id.len() <= 64, "identity {} chars exceeds 64", id.len());
-        assert!(id.ends_with(&format!("_{}", id.rsplit('_').next().unwrap_or_default())));
+        assert!(id.ends_with(&format!("-{}", id.rsplit('-').next().unwrap_or_default())));
+    }
+
+    // The identity is the emitted `[package] name` and inferred bin name, so it
+    // must sit in cargo's kebab grammar under 64 bytes for any base, a
+    // non-sanitized one included.
+    #[test]
+    fn crate_identity_joins_with_dash_and_stays_64() {
+        let long = "b_".repeat(60);
+        for base in ["my_app", "my-app", "_", "MyApp", long.as_str(), "1game"] {
+            let identity = crate_identity(base, Path::new("/tmp/one"));
+            let id = identity.as_str();
+            assert!(id.len() <= 64, "{id:?} exceeds 64 bytes");
+            assert_eq!(
+                super::CargoPackageName::parse(id).map(super::CargoPackageName::into_inner),
+                Ok(id.to_owned()),
+                "identity {id:?} for base {base:?} is not kebab-case"
+            );
+        }
     }
 }

@@ -7,13 +7,11 @@
 Ipe.Browser.Microphone — capture a bounded audio clip from the device
 microphone as a base-64 `data:` URL, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism: an outbound `JsCmd`
-carries the recording options; the host starts `getUserMedia({ audio: true })`,
-arms a `MediaRecorder`, buffers the chunk stream, stops after `maxDurationMs`
-milliseconds, assembles the chunks into a single Blob, reads it via
-`FileReader.readAsDataURL`, and pushes ONE inbound `JsMsg` carrying the
-assembled clip. Both directions cross the same seal codec and fail-closed port
-discipline as every other port; there is no second transport.
+An outbound `JsCmd` carries the recording options; the host starts
+`getUserMedia({ audio: true })`, arms a `MediaRecorder`, buffers the chunk
+stream, stops after `maxDurationMs` milliseconds, assembles the chunks into
+a single Blob, reads it via `FileReader.readAsDataURL`, and pushes ONE
+inbound `JsMsg` carrying the assembled clip.
 
 This is the ONE-SHOT microphone member of the `Ipe.Browser` device family,
 exactly as `Ipe.Browser.Geolocation.current` is the one-shot member of
@@ -27,19 +25,18 @@ the recording stops, so a 10 s deadline requires a ≤ 8 s recording). A caller
 that supplies a larger value silently records for 8 s. If you need a longer
 clip, batch multiple `captureAudio` calls.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:microphone`
-(import-derived, keyed on the canonical `Ipe.Browser.Microphone` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:microphone`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.Microphone.Internals` publishes the closed outbound/inbound ADTs
     and the raw `Ipe.Ffi.Js` wiring.
   * this module is the high-level layer: `captureAudio` returns a
-    `Task Error AudioClip` via the correlated port→Task bridge; a host permission
+    `Task Error AudioClip`; a host permission
     denial or an absent `MediaRecorder` resolves to a typed `Err`. The inbound
-    `case` is EXHAUSTIVE: every variant becomes either an `Ok` or a typed `Err`,
+    `case` is exhaustive: every variant becomes either an `Ok` or a typed `Err`,
     never a silently dropped frame or a panic.
 
 ## `Options`
@@ -65,7 +62,7 @@ captureAudio : Options -> Task Error AudioClip
 `captureAudio opts` — record an audio clip for at most `opts.maxDurationMs`
 milliseconds, as a `Task Error AudioClip`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 calls `getUserMedia({ audio: true })`, starts a `MediaRecorder`, collects
 `ondataavailable` chunks, stops after `maxDurationMs` milliseconds (capped at
 8 000 ms — see module note), assembles the chunks into one Blob, reads it via
@@ -74,7 +71,8 @@ permission denial (`NotAllowedError`) resolves to `Err permissionDenied`; an
 absent `getUserMedia` or `MediaRecorder` resolves to `Err unavailable`.
 
 Importing this module discloses `js-port:microphone`; the app must grant it
-with `accepts = [ JsPort Microphone ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort Microphone ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `recordings`
 
@@ -86,6 +84,6 @@ recordings : (Result Error AudioClip -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error AudioClip`.
 

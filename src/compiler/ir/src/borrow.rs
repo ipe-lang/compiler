@@ -24,8 +24,8 @@ use ipe_intern::{Interner, Symbol};
 use crate::free_vars::pat_bound_symbols;
 use crate::once_closure::boundary_kind;
 use crate::{
-    Callee, EnumPayloadTable, Expr, Func, FuncId, IrType, MAX_IR_RENDER_DEPTH, Program, TypeDef,
-    enum_payload_table, ir_type_has_effect_carrier,
+    Callee, EnumPayloadTable, Expr, Func, FuncId, IrType, MAX_IR_RENDER_DEPTH, Program,
+    field_read_moves, program_enum_payloads,
 };
 
 /// How a user function receives one parameter.
@@ -321,7 +321,7 @@ pub fn analyze(
         }
     }
     let rounds = table.borrowed_count().saturating_add(1);
-    fixpoint(&funcs, table, &program_payloads(program), rounds).map(|(plan, _)| plan)
+    fixpoint(&funcs, table, &program_enum_payloads(program), rounds).map(|(plan, _)| plan)
 }
 
 /// Iterate demotion rounds until none demotes, refusing past `max_rounds`;
@@ -422,7 +422,7 @@ pub fn verify_program(
     where_: &'static str,
 ) -> Result<(), Diagnostic> {
     let table = PassTable::of_program(program);
-    let payloads = program_payloads(program);
+    let payloads = program_enum_payloads(program);
     for func in program.modules.iter().flat_map(|m| m.funcs.iter()) {
         verify(func, &table, &payloads).map_err(|v| v.into_diagnostic(func, interner, where_))?;
     }
@@ -479,17 +479,6 @@ pub fn verify(
                 param: param.sym,
             })
         })
-}
-
-/// The enum payload table of every enum `program` declares.
-fn program_payloads(program: &Program) -> EnumPayloadTable {
-    enum_payload_table(
-        program
-            .modules
-            .iter()
-            .flat_map(|m| m.types.iter())
-            .map(|TypeDef::Enum(def)| def),
-    )
 }
 
 /// The syntactic position of a direct child, as the occurrence rules read it.
@@ -634,7 +623,7 @@ impl<'a> Walk<'a> {
             Expr::Access {
                 record, field_ty, ..
             } => {
-                let moves = ir_type_has_effect_carrier(field_ty, self.payloads);
+                let moves = field_read_moves(field_ty, self.payloads);
                 self.expr(record, Pos::AccessBase { moves }, deferred, next);
             }
             Expr::Call { callee, args, .. } => match callee {
@@ -923,6 +912,7 @@ mod tests {
             modules: vec![module(funcs)],
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
         }
     }
 
@@ -1068,6 +1058,31 @@ mod tests {
             field_ty: IrType::Task(Box::new(IrType::Unit)),
         })?;
         assert_eq!(v, Some(ParamPass::Owned));
+        Ok(())
+    }
+
+    /// A read of any move-only field, not only an effect carrier, moves out of
+    /// the record, so the record parameter is owned; a function field stored
+    /// on `Arc` clones and leaves the parameter borrowed.
+    #[test]
+    fn a_move_only_field_read_is_owned() -> DResult<()> {
+        let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+        for field_ty in [IrType::WebApp, IrType::Maybe(Box::new(fun()))] {
+            let mut interner = Interner::new();
+            let v = verdict_of(&mut interner, |p, x| Expr::Access {
+                record: Box::new(Expr::Var(p)),
+                field: x,
+                field_ty,
+            })?;
+            assert_eq!(v, Some(ParamPass::Owned));
+        }
+        let mut interner = Interner::new();
+        let v = verdict_of(&mut interner, |p, x| Expr::Access {
+            record: Box::new(Expr::Var(p)),
+            field: x,
+            field_ty: fun(),
+        })?;
+        assert_eq!(v, Some(ParamPass::Borrowed));
         Ok(())
     }
 

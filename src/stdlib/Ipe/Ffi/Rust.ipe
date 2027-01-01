@@ -8,9 +8,9 @@
 -- ```ipe
 -- import Ipe.Ffi.Rust as Rust
 --
--- sha256 : Bytes -> Bytes
--- sha256 =
---     Rust.fn "sha2" "Sha256::digest"
+-- root : Float -> Result Error Float
+-- root =
+--     Rust.fn "libm" "sqrt"
 -- ```
 --
 -- The build driver inspects the linked crate, generates a typed forwarder plus
@@ -28,13 +28,13 @@
 --     (`ipe rust add`) and the whole body is the single asserted call under a
 --     top-level annotation. A missing crate or a malformed body fails to
 --     compile — there is no partial or best-effort binding.
---   * The forwarder's type is the annotation's type; the driver's inspection
---     must agree with it, or the emitted crate does not build (the ipe-accepts
---     ⇒ cargo-builds seal). You cannot give a native item the wrong Ipê type.
+--   * The forwarder's type is the annotation's type, and it must match the
+--     Rust signature the crate's inspection reports, type for type. An item
+--     the inspection does not report is refused, so what `ipe` accepts, cargo
+--     builds. You cannot give a native item the wrong Ipê type.
 --
--- This module documents that surface for discoverability (`ipe doc`). It is a
--- compiler-internal qualifier: importing it does not by itself grant FFI — the
--- crate-installed and vouched-origin gates above still apply.
+-- Importing this module does not by itself grant FFI: the crate must still be
+-- installed and its origin vouched for, as above.
 --
 -- Companion surface — `foreign` declarations. A `foreign` top-level declares an
 -- Ipê-held Rust TYPE (a struct, enum, or closure handle) as inert data the CLI
@@ -46,7 +46,7 @@
 -- ```
 --
 -- The compiler treats a `foreign` declaration as inert — it takes no part in
--- name resolution, type-checking, or lowering — so it is documented in prose
+-- name resolution or type-checking — so it is documented in prose
 -- here rather than as a value member of this module.
 --
 -- A closure handle carries an Ipê function into Rust. Its declared return is the
@@ -65,20 +65,22 @@ import Ipe.Debug as Debug
 
 -- | `fn "<crate>" "<item>"` — assert a call into a linked Rust function.
 --
--- `"<crate>"` is the installed crate (one Rust identifier); `"<item>"` is the
--- item beneath it (`Sha256::digest`, `frobnicate`). Written point-free under a
--- full annotation, which is the binding's whole type contract:
+-- `"<crate>"` is the installed crate (one Rust identifier); `"<item>"` is a
+-- function at the crate's top level (`sqrt`) that its inspection reports.
+-- Written point-free under a full annotation, which is the binding's whole
+-- type contract and always returns `Result Error T`:
 --
 -- ```ipe
--- shift : Int -> Int
--- shift =
---     Rust.fn "tm" "shift"
+-- root : Float -> Result Error Float
+-- root =
+--     Rust.fn "libm" "sqrt"
 -- ```
 --
 -- The driver generates a typed forwarder for the item and the resolver rewrites
 -- this call onto it. Admitted only when the crate is installed via `ipe rust
--- add` and the definition's whole body is this call under a top-level
--- annotation; anything else fails closed.
+-- add`, the item is inspected, and the definition's whole body is this call
+-- under a top-level annotation; anything else fails closed. A method or a
+-- submodule function goes through the inspected import (`import Rust.<Crate>`).
 fn : String -> String -> a
 fn crate item =
     Debug.todo (crate ++ item)
@@ -92,14 +94,16 @@ fn crate item =
 -- applied to nothing:
 --
 -- ```ipe
--- pi : Float
--- pi =
---     Rust.const "std" "f64::consts::PI"
+-- gamma : Float
+-- gamma =
+--     Rust.const "statrs" "consts::EULER_MASCHERONI"
 -- ```
 --
 -- The two-literal `"<crate>" "<item>"` path spelling and the crate-installed /
 -- vouched-origin gates are shared with `fn`; only the accepted shape differs —
--- applying a `const` to a value argument is refused fail-closed.
+-- applying a `const` to a value argument is refused fail-closed. `"<item>"` is
+-- the constant's path in the crate, and its inspection must report it with the
+-- annotated type.
 const : String -> String -> a
 const crate item =
     Debug.todo (crate ++ item)

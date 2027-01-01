@@ -24,15 +24,27 @@
 //!   verify; the wrong message, a flipped digit and an HMAC-SHA-512 tag do not;
 //!   a `0x`-prefixed tag does not parse.
 //!
+//! * `crypto_hmac_sha1_rfc2202` — `hmacSha1` over the seven HMAC-SHA-1 test
+//!   cases of RFC 2202.
+//!
+//! * `crypto_hotp_rfc4226` — HOTP and TOTP written in Ipê over `hmacSha1` and
+//!   `macToBytes`; the RFC 4226 and RFC 6238 (SHA-1) published values.
+//!
+//! * `crypto_rsa_verify_bytes` — `verifyRsaSha256` and `verifyRsaPkcs1Digest`
+//!   over openssl public values, with every refused key and signature.
+//!
 //! * `crypto_constant_time` — `constantTimeEqual "abc" "abc"` → `true`;
 //!   `constantTimeEqual "abc" "abd"` → `false`.
 //!
-//! * `crypto_aes_roundtrip` — `aesGcmEncrypt` then `aesGcmDecrypt` recovers
-//!   the plaintext.  Nonce is random so ciphertext differs per run; only `"ok"`
-//!   is checked.
+//! * `crypto_aes_roundtrip` — `aesGcmEncrypt` then `aesGcmDecrypt` under the
+//!   same `Aad` recovers the plaintext.  Nonce is random so ciphertext differs
+//!   per run; only `"ok"` is checked.
 //!
-//! * `crypto_chacha_roundtrip` — `chacha20Encrypt` then `chacha20Decrypt`
-//!   recovers the plaintext.  Same round-trip shape as AES.
+//! * `crypto_chacha_roundtrip` — `chacha20Encrypt` then `chacha20Decrypt` over
+//!   the value read back from `ciphertextToBytes`.
+//!
+//! * `crypto_aead_kat` — NIST CAVP and RFC 8439 decryption vectors, a wrong
+//!   `Aad` refused, and a 27-byte stored value refused.
 //!
 //! * `crypto_keyfrompassword` — `aesKeyFromPassword` is deterministic:
 //!   derive the key twice; encrypt with the first, decrypt with the second;
@@ -83,6 +95,53 @@ fn assert_runs_and_matches_oracle(name: &str) {
     assert_eq!(outcome.exit_code, Some(0), "exit 0, matching the oracle");
 }
 
+// ── RSA verification ────────────────────────────────────────────────────────
+
+/// The PEM, DER and certificate encodings of one public key accept a genuine
+/// SHA-256 or SHA-512 signature; a SHA-1 digest, a tampered signature, another
+/// message, another key and a weak or unreadable key are refused.
+#[test]
+fn crypto_rsa_verify_bytes() {
+    assert_runs_and_matches_oracle("crypto_rsa_verify_bytes");
+}
+
+/// RSA verification is native only: a browser build naming it is refused by
+/// `ipe` itself, never by `cargo`.
+#[test]
+#[allow(clippy::panic)] // test assertion: a non-pipeline error variant IS the failure
+fn crypto_rsa_verify_is_refused_for_the_browser() {
+    let fixture = ipe::RootFixture::main(
+        "module Main exposing (main)\n\
+         import Ipe.Bytes as Bytes\n\
+         import Ipe.Crypto as Crypto\n\
+         import Ipe.Task as Task\n\
+         \n\
+         main =\n\
+         \x20   case Crypto.publicKeyFromPem \"\" of\n\
+         \x20       Ok key -> Task.succeed (Crypto.verifyRsaSha256 key (Bytes.fromString \"m\") (Crypto.signatureFromBytes (Bytes.fromString \"s\")))\n\
+         \x20       Err e -> Task.fail e\n",
+    );
+    let Ok(fixture) = fixture else {
+        panic!("fixture setup: {:?}", fixture.err());
+    };
+    let out = crate::support::scratch_root().join("ipec_crypto_rsa_verify_wasm");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let options = ipe::BuildOptions {
+        target: ipe_ir::Target::WasmClient,
+        ..ipe::BuildOptions::default()
+    };
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, &options).map(drop);
+    let Err(ipe::CliError::Pipeline { diag, .. }) = built else {
+        panic!("expected a pipeline diagnostic, got: {built:?}");
+    };
+    let rendered = format!("{diag:?}");
+    assert!(
+        rendered.contains("ServerOnlyKernelForWasm"),
+        "expected IPE-N0029, got: {rendered}"
+    );
+}
+
 // ── sha256 / sha512 / sha1 / md5 ────────────────────────────────────────────
 
 /// `Crypto.digestToHex (Crypto.sha256 (Bytes.fromString "abc"))` → the
@@ -112,6 +171,20 @@ fn crypto_hmac() {
     assert_runs_and_matches_oracle("crypto_hmac");
 }
 
+/// `Crypto.hmacSha1` produces the RFC 2202 tags, short and larger-than-block
+/// keys included.
+#[test]
+fn crypto_hmac_sha1_rfc2202() {
+    assert_runs_and_matches_oracle("crypto_hmac_sha1_rfc2202");
+}
+
+/// The `Mac.toBytes` tag truncates to the HOTP and TOTP values the RFCs
+/// publish.
+#[test]
+fn crypto_hotp_rfc4226() {
+    assert_runs_and_matches_oracle("crypto_hotp_rfc4226");
+}
+
 /// A stored tag parsed by `Crypto.macFromHex` is checked by
 /// `Crypto.verifyHmacSha256`, which recomputes it: the emitted program accepts
 /// the right tag and refuses each tampered, wrong-message and wrong-width one.
@@ -132,8 +205,8 @@ fn crypto_constant_time() {
 
 // ── AES-GCM round-trip ───────────────────────────────────────────────────────
 
-/// `Crypto.aesGcmEncrypt key plaintext` followed by `Crypto.aesGcmDecrypt key
-/// ciphertext` recovers the original plaintext.  The nonce is random so the
+/// `Crypto.aesGcmEncrypt key aad plaintext` followed by `Crypto.aesGcmDecrypt
+/// key aad ciphertext` recovers the original plaintext.  The nonce is random so the
 /// ciphertext differs each run; only `"ok"` is asserted.
 #[test]
 fn crypto_aes_roundtrip() {
@@ -142,12 +215,21 @@ fn crypto_aes_roundtrip() {
 
 // ── ChaCha20-Poly1305 round-trip ─────────────────────────────────────────────
 
-/// `Crypto.chacha20Encrypt key plaintext` followed by `Crypto.chacha20Decrypt
-/// key ciphertext` recovers the original plaintext.  Nonce is random; only
+/// `Crypto.chacha20Encrypt key aad plaintext`, stored and read back, followed
+/// by `Crypto.chacha20Decrypt key aad ciphertext` recovers the plaintext.  Nonce is random; only
 /// `"ok"` is asserted.
 #[test]
 fn crypto_chacha_roundtrip() {
     assert_runs_and_matches_oracle("crypto_chacha_roundtrip");
+}
+
+// ── AEAD known answers ───────────────────────────────────────────────────────
+
+/// The emitted program opens the NIST and RFC 8439 stored values, and refuses
+/// a wrong `Aad` and a value shorter than a nonce and a tag.
+#[test]
+fn crypto_aead_kat() {
+    assert_runs_and_matches_oracle("crypto_aead_kat");
 }
 
 // ── Key-from-password determinism ────────────────────────────────────────────

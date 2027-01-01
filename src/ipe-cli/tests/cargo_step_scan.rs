@@ -390,6 +390,7 @@ const TARGET_DIR_RULES: &[(&str, Option<&str>)] = &[
     ("build", Some(".env(\"CARGO_TARGET_DIR\",target_dir)")),
     ("metadata", Some(".env_remove(\"CARGO_TARGET_DIR\")")),
     ("update", None),
+    ("fetch", None),
     ("tree", None),
 ];
 

@@ -20,13 +20,16 @@
 //! `Ui.layoutWith` additionally applies `wrapperAttrs` to the outer wrapper and
 //! `rootAttrs` to the root column.
 
-use super::super::css_safety::{CssValueOrigin, SafeCssPropertyName, SafeCssValue};
-use super::super::html::{Attribute as HtmlAttribute, Html, admit_element};
+use super::super::css_safety::{
+    CssValueOrigin, MotionRule, SafeCssPropertyName, SafeCssValue, join_rule_body,
+};
+use super::super::html::{Attribute as HtmlAttribute, Html, RuntimeMarker, admit_element};
+use super::super::page_style::UI_CSS;
 use super::element::{
     Attribute, BaseLength, Description, Element, HAlign, HeadingLevel, Length, Location,
     SectionHead, VAlign, section_head,
 };
-use crate::length::PxBounds;
+use crate::length::{GRID_MIN_WIDTH_KEY, PxBounds, grid_min_width};
 
 // ── CSS boundary smart constructors ───────────────────────────────────────────
 // `SafeCssPropertyName` / `SafeCssValue` moved to the shared `css_safety` module
@@ -45,6 +48,22 @@ fn is_dangerous_url_scheme(url: &str) -> bool {
 }
 
 // ── Attribute → (style entries, html attrs) ───────────────────────────────────
+
+/// The `grid-template-columns` value explicit column tracks emit; `None` when
+/// the column axis is skipped or its value fails the CSS gate.
+fn column_tracks_value(cols: &str) -> Option<SafeCssValue<'_>> {
+    if cols.is_empty() {
+        return None;
+    }
+    SafeCssValue::parse(cols)
+}
+
+/// True when `attrs` declare column tracks that reach the style string.
+fn has_column_tracks<M>(attrs: &[Attribute<M>]) -> bool {
+    attrs.iter().any(
+        |a| matches!(a, Attribute::AttrGridTracks(cols, _) if column_tracks_value(cols).is_some()),
+    )
+}
 
 /// Collect the parent-independent CSS `key:value` pairs of an attribute list.
 ///
@@ -116,6 +135,18 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
                     }
                     "__grid" => {
                         decl!("display:grid");
+                    }
+                    GRID_MIN_WIDTH_KEY => {
+                        // Explicit column tracks win over the auto-fill floor in
+                        // either attribute order. `min(..,100%)` keeps a floor
+                        // wider than the grid from overflowing it.
+                        if let Some(px) = grid_min_width(v)
+                            && !has_column_tracks(attrs)
+                        {
+                            decl!(
+                                "grid-template-columns:repeat(auto-fill,minmax(min({px}px,100%),1fr))"
+                            );
+                        }
                     }
                     "__inline" => {
                         // Injected by `demote_attrs` onto a flow node rendered
@@ -304,34 +335,15 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
                     decl!("overflow-y:{}", v.as_str());
                 }
             }
-            Attribute::AttrTransition(t, _respect_reduced) => {
-                if let Some(v) = SafeCssValue::parse(t) {
-                    decl!("transition:{}", v.as_str());
-                }
-            }
             Attribute::AttrGridTracks(cols, rows) => {
                 // Fixed property names; user-supplied values go through SafeCssValue.
-                if !cols.is_empty()
-                    && let Some(pv) = SafeCssValue::parse(cols)
-                {
+                if let Some(pv) = column_tracks_value(cols) {
                     decl!("grid-template-columns:{}", pv.as_str());
                 }
                 if !rows.is_empty()
                     && let Some(pv) = SafeCssValue::parse(rows)
                 {
                     decl!("grid-template-rows:{}", pv.as_str());
-                }
-            }
-            Attribute::AttrAnimation(name, spec, keyframes, _respect) => {
-                // Emit animation name + spec; keyframes require a <style> block
-                // which this render doesn't inject (no DOM).  The `name` +
-                // `spec` provide the `animation:` property; keyframes are
-                // dropped here.
-                let _ = keyframes; // suppress unused-variable warning
-                // Gate the composed `name spec` shorthand as ONE value.
-                let shorthand = format!("{name} {spec}");
-                if let Some(v) = SafeCssValue::parse(&shorthand) {
-                    decl!("animation:{}", v.as_str());
                 }
             }
             // A closed keyword: no author text reaches the style sink.
@@ -345,14 +357,43 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
             | Attribute::AttrClass(_)
             | Attribute::AttrEvent(_)
             | Attribute::AttrAttribute(_, _)
+            | Attribute::AttrMarker(..)
             | Attribute::AttrChecked(_)
             | Attribute::AttrPseudoRule(_, _) => {}
+            // Motion is never inline: `motion_rules` lowers it.
+            Attribute::AttrTransition(_, _) | Attribute::AttrAnimation(..) => {}
             #[cfg(feature = "web-core")]
             Attribute::PageHref(_) => {}
         }
     }
 
     parts
+}
+
+/// The motion `attrs` ask for: the last transition, then every animation.
+///
+/// The one collector of motion, read by an element's markers
+/// (`collect_html_attrs`) and by a pseudo-class or media rule
+/// (`block_style_string`).
+fn motion_rules<M>(attrs: &[Attribute<M>]) -> Vec<MotionRule<'_>> {
+    let mut transition = None;
+    let mut animations = Vec::new();
+    for attr in attrs {
+        if let Attribute::AttrTransition(shorthand, respect) = attr {
+            transition = Some(MotionRule::Transition {
+                shorthand,
+                respect: *respect,
+            });
+        } else if let Attribute::AttrAnimation(name, tail, keyframes, respect) = attr {
+            animations.push(MotionRule::Animation {
+                name,
+                tail,
+                keyframes,
+                respect: *respect,
+            });
+        }
+    }
+    transition.into_iter().chain(animations).collect()
 }
 
 /// Collect HTML attributes (class, arbitrary attrs, event handlers, `nearby`
@@ -367,16 +408,13 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
 /// here; trust the render sink.
 fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>> {
     let mut out: Vec<HtmlAttribute<M>> = Vec::new();
-    // `AttrPseudoRule` entries (from `Ui.onPseudo` and the `hoverColor` /
+    // Each `AttrPseudoRule` entry (from `Ui.onPseudo` and the `hoverColor` /
     // `focusColor` / `activeColor` / `disabledColor` sub-module helpers that
-    // build on it) are collected into ONE `data-ipe-pc-rules` marker attr,
-    // wire-format `"<tag>|<css>||<tag2>|<css2>"` — consumed by
+    // build on it) is one `data-ipe-pc-rules` marker, wire format
+    // `"<tag>|<rule body>"` — consumed by
     // `ipe_runtime::web::style_inject::build_pc` (called post-`assign_ipe_ids`
-    // from the Ipe.Web / Ipe.WebView render pipelines), which expands it into
-    // a ipe-id-scoped `<style>` block. Multiple entries with the SAME tag are
-    // NOT merged (each keeps its own `tag|css` segment) — matches the `../ipe`
-    // reference's `injectPseudoClassStyles` wire contract.
-    let mut pseudo_rules: Vec<String> = Vec::new();
+    // from the served and webview render pipelines), which expands the
+    // markers into a ipe-id-scoped `<style>` block.
     for attr in attrs {
         match attr {
             Attribute::AttrClass(c) => {
@@ -385,6 +423,9 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
             Attribute::AttrAttribute(k, v) => {
                 // Pass through — the HTML render sink applies SafeAttrName + URL gates.
                 out.push(HtmlAttribute::Attr(k.clone(), v.clone()));
+            }
+            Attribute::AttrMarker(marker, v) => {
+                out.push(HtmlAttribute::Marker(*marker, v.clone()));
             }
             Attribute::AttrEvent(html_attr) => {
                 out.push(html_attr.clone());
@@ -439,9 +480,12 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
                 }
             }
             Attribute::AttrPseudoRule(pc, css) if !css.is_empty() => {
-                pseudo_rules.push(format!("{}|{css}", pc.wire_tag()));
+                out.push(HtmlAttribute::Marker(
+                    RuntimeMarker::PcRules,
+                    format!("{}|{css}", pc.wire_tag()),
+                ));
             }
-            // Styles and nearby elements are lowered elsewhere.
+            // Styles, motion and nearby elements are lowered elsewhere.
             Attribute::NoAttribute
             | Attribute::AttrWidth(_)
             | Attribute::AttrHeight(_)
@@ -481,11 +525,14 @@ fn collect_html_attrs<M: Clone>(attrs: &[Attribute<M>]) -> Vec<HtmlAttribute<M>>
             | Attribute::AttrFontWhiteSpace(_) => {}
         }
     }
-    if !pseudo_rules.is_empty() {
-        out.push(HtmlAttribute::Attr(
-            "data-ipe-pc-rules".to_owned(),
-            pseudo_rules.join("||"),
-        ));
+    for rule in motion_rules(attrs) {
+        let marker = match rule {
+            MotionRule::Transition { .. } => RuntimeMarker::TrRules,
+            MotionRule::Animation { .. } => RuntimeMarker::AnimRules,
+        };
+        if let Some(wire) = rule.encode() {
+            out.push(HtmlAttribute::Marker(marker, wire));
+        }
     }
     out
 }
@@ -1055,17 +1102,18 @@ fn size_css<M>(attrs: &[Attribute<M>], parent: FlexAxis) -> String {
     out
 }
 
-/// The full inline style of a node with no flex parent: its size CSS, then
-/// every parent-independent declaration.
+/// The body of a rule with no flex parent: its size CSS, every
+/// parent-independent declaration, then its motion (`join_rule_body`).
 ///
 /// `pub(crate)` for the context-free collectors in `ui::helpers`
 /// (`ui_on_pseudo_`, `ui_media_query_`), which have no parent to size against:
 /// a `fill` there emits the dimension only, never a flex portion.
 pub(crate) fn block_style_string<M>(attrs: &[Attribute<M>]) -> String {
-    join_style(
+    let declarations = join_style(
         &size_css(attrs, FlexAxis::Block),
         &build_style_string(attrs),
-    )
+    );
+    join_rule_body(&declarations, &motion_rules(attrs))
 }
 
 fn flex_axis_of<M>(attrs: &[Attribute<M>]) -> FlexAxis {
@@ -1495,7 +1543,7 @@ fn claim_attr<M>(html_attrs: &mut Vec<HtmlAttribute<M>>, attr: HtmlAttribute<M>)
             HtmlAttribute::Attr(k, _) | HtmlAttribute::BoolAttr(k, _) => {
                 !k.trim().eq_ignore_ascii_case(name)
             }
-            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr => true,
+            HtmlAttribute::EventAttr(_) | HtmlAttribute::NoAttr | HtmlAttribute::Marker(..) => true,
             // A page link's href is an `href` the claim replaces too.
             #[cfg(feature = "web-core")]
             HtmlAttribute::PageHref(_) => !name.trim().eq_ignore_ascii_case("href"),
@@ -1822,7 +1870,8 @@ fn column_child_style<M>(attrs: &[Attribute<M>]) -> String {
 /// Build the viewport wrapper and the root div around the author's element.
 ///
 /// Both runtime-inserted divs carry a definite size on both axes, so the
-/// author's root sits inside an unbroken size chain.
+/// author's root sits inside an unbroken size chain. The wrapper's first child
+/// is the `Ipe.Ui` model sheet: a `<style>` is never a flex item.
 fn layout_shell<M: Clone>(
     wrapper_attrs: &mut [Attribute<M>],
     root_attrs: &mut [Attribute<M>],
@@ -1843,11 +1892,16 @@ fn layout_shell<M: Clone>(
     ));
     let root_div = Html::HElement("div".to_owned(), root_html_attrs, root_kids);
 
-    // `#ipe-root` (`web_page_core::BASE_CSS`) is the wrapper's column parent.
+    // `#ipe-root` (`page_style::UI_CSS`) is the wrapper's column parent.
     let wrapper_style = join_style(VIEWPORT_WRAPPER_CSS, &column_child_style(wrapper_attrs));
     let mut wrapper_html_attrs = collect_html_attrs(wrapper_attrs);
     wrapper_html_attrs.insert(0, HtmlAttribute::Attr("style".to_owned(), wrapper_style));
-    let mut wrapper_kids: Vec<Html<M>> = vec![root_div];
+    let ui_sheet = Html::HElement(
+        "style".to_owned(),
+        Vec::new(),
+        vec![Html::HRaw(UI_CSS.to_owned())],
+    );
+    let mut wrapper_kids: Vec<Html<M>> = vec![ui_sheet, root_div];
     wrapper_kids.extend(render_nearby_overlays(
         wrapper_attrs,
         RenderCtx::root(FlexAxis::Block),
@@ -1919,7 +1973,7 @@ mod tests {
         );
         // Must be wrapped in the viewport div.
         assert!(
-            s.contains("height:100vh"),
+            s.contains(VIEWPORT_WRAPPER_CSS),
             "must contain viewport wrapper: {s}"
         );
     }
@@ -1934,6 +1988,53 @@ mod tests {
             s.contains("padding:8px 16px 8px 16px"),
             "padding missing: {s}"
         );
+    }
+
+    /// `Ui.gridColumns` reaches the style string as the grid's column floor.
+    #[test]
+    fn grid_columns_emits_auto_fill_columns() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let attrs: Vec<Attribute<TestMsg>> = vec![
+            Attribute::AttrStyle("__grid".to_owned(), "true".to_owned()),
+            ui_grid_columns_(240),
+        ];
+        assert_eq!(
+            build_style_string(&attrs),
+            "display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr))"
+        );
+    }
+
+    /// A non-positive or non-integer floor emits nothing, and a huge one clamps.
+    #[test]
+    fn grid_columns_value_is_bounded() {
+        use crate::ui::helpers::ui_grid_columns_;
+        for n in [0, -1, i64::MIN] {
+            let attrs: Vec<Attribute<TestMsg>> = vec![ui_grid_columns_(n)];
+            assert_eq!(build_style_string(&attrs), "", "n = {n}");
+        }
+        let spoofed: Vec<Attribute<TestMsg>> = vec![Attribute::AttrStyle(
+            GRID_MIN_WIDTH_KEY.to_owned(),
+            "1px);color:red".to_owned(),
+        )];
+        assert_eq!(build_style_string(&spoofed), "");
+        let huge: Vec<Attribute<TestMsg>> = vec![ui_grid_columns_(i64::MAX)];
+        assert_eq!(
+            build_style_string(&huge),
+            "grid-template-columns:repeat(auto-fill,minmax(min(100000px,100%),1fr))"
+        );
+    }
+
+    /// Explicit column tracks win over `Ui.gridColumns` in either order.
+    #[test]
+    fn grid_tracks_override_grid_columns() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let tracks = || Attribute::AttrGridTracks("1fr 2fr".to_owned(), String::new());
+        for attrs in [
+            vec![tracks(), ui_grid_columns_::<TestMsg>(240)],
+            vec![ui_grid_columns_::<TestMsg>(240), tracks()],
+        ] {
+            assert_eq!(build_style_string(&attrs), "grid-template-columns:1fr 2fr");
+        }
     }
 
     #[test]
@@ -2477,13 +2578,39 @@ mod tests {
         kids.get(index)
     }
 
+    /// The root div of a layout shell: the wrapper's child after the sheet.
+    fn root_of<M>(wrapper: &Html<M>) -> Option<&Html<M>> {
+        child_of(wrapper, 1)
+    }
+
+    /// Both layout entry points write [`UI_CSS`] as the wrapper's first child
+    /// (CI job `runtime-full-features`).
+    #[test]
+    fn layout_writes_the_ui_sheet_first() {
+        let plain = ui_layout::<TestMsg>(vec![], Element::Text("a".to_owned()));
+        let with = ui_layout_with_vecs::<TestMsg>(vec![], vec![], Element::Empty);
+        for wrapper in [&plain, &with] {
+            let sheet = child_of(wrapper, 0);
+            assert!(
+                matches!(sheet, Some(Html::HElement(t, _, _)) if t == "style"),
+                "{sheet:?}"
+            );
+            let body = sheet.and_then(|s| child_of(s, 0));
+            assert!(
+                matches!(body, Some(Html::HRaw(css)) if css == UI_CSS),
+                "{body:?}"
+            );
+            assert!(render_html(wrapper).contains(UI_CSS));
+        }
+    }
+
     /// Both layout entry points put `ROOT_FILL_CSS` on the root div and exactly
     /// `VIEWPORT_WRAPPER_CSS` (plus any wrapper attrs) on the wrapper.
     #[test]
     fn layout_root_div_fills_wrapper() {
         let plain = ui_layout::<TestMsg>(vec![], Element::Text("a".to_owned()));
         assert_eq!(style_of(&plain), Some(VIEWPORT_WRAPPER_CSS));
-        let root = child_of(&plain, 0);
+        let root = root_of(&plain);
         assert_eq!(root.and_then(style_of), Some(ROOT_FILL_CSS));
 
         let with = ui_layout_with_vecs::<TestMsg>(
@@ -2493,7 +2620,7 @@ mod tests {
         );
         let want = format!("{VIEWPORT_WRAPPER_CSS};padding:1px 1px 1px 1px");
         assert_eq!(style_of(&with), Some(want.as_str()));
-        let root = child_of(&with, 0);
+        let root = root_of(&with);
         assert_eq!(root.and_then(style_of), Some(ROOT_FILL_CSS));
     }
 
@@ -2505,7 +2632,7 @@ mod tests {
             vec![Attribute::AttrHeight(Length::px(300))],
             Element::Text("a".to_owned()),
         );
-        let root = child_of(&html, 0).and_then(style_of).unwrap_or_default();
+        let root = root_of(&html).and_then(style_of).unwrap_or_default();
         assert_eq!(
             root.find(ROOT_FILL_CSS),
             Some(0),
@@ -2528,7 +2655,7 @@ mod tests {
             Element::Text("a".to_owned()),
         );
         let html = ui_layout(vec![], elem);
-        let author = child_of(&html, 0)
+        let author = root_of(&html)
             .and_then(|root| child_of(root, 0))
             .and_then(style_of)
             .unwrap_or_default();
@@ -3309,12 +3436,9 @@ mod tests {
         // (the "col" text), NOT a re-wrapped column node.
         match &elem {
             Element::Node(_, attrs, kids) => {
-                let has_marker = attrs.iter().any(|a| {
-                    matches!(
-                        a,
-                        Attribute::AttrAttribute(k, _) if k == "data-ipe-mq-q"
-                    )
-                });
+                let has_marker = attrs
+                    .iter()
+                    .any(|a| matches!(a, Attribute::AttrMarker(RuntimeMarker::MqQuery, _)));
                 assert!(has_marker, "markers must land on the child's own attrs");
                 assert_eq!(kids.len(), 1, "column's own single child, no wrapper");
                 assert!(
@@ -3384,13 +3508,6 @@ mod tests {
             Attribute::AttrFontDecoration("underline } .x{}".to_owned()),
             Attribute::AttrFontAlign("center;position:fixed".to_owned()),
             Attribute::AttrBorderStyle("solid } .x{color:red".to_owned()),
-            Attribute::AttrTransition("all 1s } body{}".to_owned(), true),
-            Attribute::AttrAnimation(
-                "a } body {".to_owned(),
-                "300ms".to_owned(),
-                String::new(),
-                true,
-            ),
             Attribute::AttrBgImage("x) } @import url(evil)".to_owned()),
         ];
         for attr in cases {
@@ -3430,10 +3547,6 @@ mod tests {
                 "font-family:\"Helvetica Neue\", Georgia, serif",
             ),
             (
-                Attribute::AttrTransition("all 200ms ease-in-out".to_owned(), true),
-                "transition:all 200ms ease-in-out",
-            ),
-            (
                 Attribute::AttrFontAlign("center".to_owned()),
                 "text-align:center",
             ),
@@ -3444,15 +3557,6 @@ mod tests {
             (
                 Attribute::AttrFontDecoration("underline".to_owned()),
                 "text-decoration:underline",
-            ),
-            (
-                Attribute::AttrAnimation(
-                    "fadeIn".to_owned(),
-                    "300ms ease".to_owned(),
-                    String::new(),
-                    true,
-                ),
-                "animation:fadeIn 300ms ease",
             ),
             (
                 Attribute::AttrOverflow("auto".to_owned(), "scroll".to_owned()),
@@ -3525,9 +3629,8 @@ mod tests {
     }
 
     #[test]
-    fn multiple_pseudo_rules_merge_into_one_marker() {
-        // #113 spec §1.4: two pseudo-class sugars on ONE element must merge
-        // into a single `data-ipe-pc-rules` marker with `||`-joined entries.
+    fn each_pseudo_rule_is_its_own_marker() {
+        // Two pseudo-class sugars on ONE element carry one marker each.
         // NB: `Border.focusColor` maps to `PseudoClass::FocusVisible` (wire
         // tag "v"), not `Focus` ("f") — see `ui_border_focus_color_`.
         let attrs: Vec<Attribute<TestMsg>> = vec![
@@ -3536,14 +3639,27 @@ mod tests {
         ];
         let elem: Element<TestMsg> = Element::Text("hi".to_owned());
         let html = ui_layout(attrs, elem);
-        let s = render_html(&html);
-        assert!(s.contains("h|background-color:rgba(255,0,0,1)"), "{s}");
-        assert!(s.contains("||"), "entries must be || joined: {s}");
-        assert!(s.contains("v|border-color:rgba(0,0,255,1)"), "{s}");
+        // The style injector reads the markers off the tree; serialization
+        // keeps one attribute per name, so the HTML is not where they are
+        // counted.
+        let mut rules: Vec<&str> = Vec::new();
+        let mut pending: Vec<&Html<TestMsg>> = vec![&html];
+        while let Some(node) = pending.pop() {
+            if let Html::HElement(_, attrs, children) = node {
+                rules.extend(attrs.iter().filter_map(|a| match a {
+                    HtmlAttribute::Marker(RuntimeMarker::PcRules, rule) => Some(rule.as_str()),
+                    _ => None,
+                }));
+                pending.extend(children);
+            }
+        }
         assert_eq!(
-            s.matches("data-ipe-pc-rules").count(),
-            1,
-            "exactly ONE merged marker attr, not one per rule: {s}"
+            rules,
+            [
+                "h|background-color:rgba(255,0,0,1)",
+                "v|border-color:rgba(0,0,255,1)"
+            ],
+            "one marker attr per rule"
         );
     }
 
@@ -3939,15 +4055,21 @@ mod text_role_tests {
         kids.iter().any(|k| flow_below_phrasing(k, below))
     }
 
-    /// True when every element of a rendered tree is admitted as markup.
+    /// True when every element of a rendered tree is admitted as markup, the
+    /// one exception being the layout shell's own [`UI_CSS`] stylesheet.
     fn all_admitted(h: &Html<()>) -> bool {
         let Html::HElement(tag, attrs, kids) = h else {
             return true;
         };
-        matches!(
-            admit_rendered_in(ParseContext::Data, tag, attrs, kids),
-            Ok(RenderedElement::Element(ElementBody::Markup))
-        ) && kids.iter().all(all_admitted)
+        let admitted = match admit_rendered_in(ParseContext::Data, tag, attrs, kids) {
+            Ok(RenderedElement::Element(ElementBody::Markup)) => true,
+            // The one raw-text element a layout may hold is the shell's own sheet.
+            Ok(RenderedElement::Element(ElementBody::Style)) => {
+                matches!(kids.as_slice(), [Html::HRaw(css)] if css == UI_CSS)
+            }
+            _ => false,
+        };
+        admitted && kids.iter().all(all_admitted)
     }
 
     /// Every tag the safe surface renders a node with is admitted as markup by

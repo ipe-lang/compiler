@@ -15,7 +15,9 @@
 //! surviving finding at or above the configured gate severity exits non-zero
 //! for CI.
 //!
-//! `--json` emits findings as `{"schema":"ipe.cli.lint/1","findings":[…]}`.
+//! `--json` emits one `ipe.cli.lint/2` envelope whose payload is
+//! `{"findings":[…],"gate_tripped":…}`; its status is `error` when the gate
+//! trips.
 //! `--plain` prints one line per finding: `<severity>:<file>:<line>:<col>: <message>`.
 //! Both forms are mutually exclusive with each other and fail closed against
 //! `--fix` (a data form must not trigger mutations — the same rule `health` uses).
@@ -26,6 +28,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ipe_db::Db as _;
+use ipe_diagnostics::FrameRole;
 use ipe_lint::{LINT_CONFIG_FILE as LINT_IPE, LintConfig, Resolution, ResolvedNames, SourceModule};
 
 use crate::api_surface::ModulePath;
@@ -33,6 +36,7 @@ use crate::driver::{
     SnapshotRoot, analysis_root, analysis_target, module_missing, snapshot_root, working_dir,
 };
 use crate::io_bounded::SOURCE_CAP;
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, Level, RelativeLeaf};
 use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir, WholeProject};
 use crate::screen::{self, Screen, Stream, Tone};
@@ -174,6 +178,26 @@ fn resolve_own(
     })
 }
 
+/// Refuse the first of `held`'s own modules that does not parse.
+///
+/// # Errors
+/// [`CliError::Pipeline`] carrying that module's parse diagnostic.
+fn refuse_unparsable(held: &BTreeMap<ModulePath, SnapshotModule>) -> Result<(), CliError> {
+    for module in held.values() {
+        if !matches!(module.origin(), SourceOrigin::Own(_)) {
+            continue;
+        }
+        if let Err(diag) = ipe_parse::parse_module(module.text(), &mut crate::Interner::new()) {
+            return Err(CliError::Pipeline {
+                file: module.path().to_path_buf(),
+                src: module.text().to_owned(),
+                diag: Box::new(diag),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The modules of one lint universe whose findings and rewrites are reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reported {
@@ -248,12 +272,18 @@ impl LintScope {
     ///
     /// Each module carries the project resolver's answers over `held`.
     ///
+    /// The rules judge only parsed modules, so a module that does not parse
+    /// refuses the whole lint rather than pass it with no findings.
+    ///
     /// # Errors
-    /// [`CliError::ThreadRefused`] when the OS refused the compile thread.
+    /// [`CliError::Pipeline`] with the parse diagnostic of the first module of
+    /// `held`'s own that does not parse; [`CliError::ThreadRefused`] when the OS
+    /// refused the compile thread.
     fn over(
         held: &BTreeMap<ModulePath, SnapshotModule>,
         reported: Reported,
     ) -> Result<Self, CliError> {
+        refuse_unparsable(held)?;
         let mut resolutions = resolve_own(held)?;
         let mut modules = Vec::new();
         let mut files = BTreeMap::new();
@@ -358,12 +388,15 @@ fn load_config(dir: &Path) -> Result<LintConfig, CliError> {
     let path = dir.join(LINT_IPE);
     ipe_lint::load_lint_config(dir).map_err(|e| match e {
         LintConfigLoadError::Read(WorkspaceReadError::Unreadable(source)) => {
-            access_error(&path, source)
+            access_error(crate::PathRole::Project, &path, source)
         }
-        LintConfigLoadError::Read(WorkspaceReadError::NotAFile) => {
-            source_refused(&path, SourceRefusal::NotRegularFile)
-        }
+        LintConfigLoadError::Read(WorkspaceReadError::NotAFile) => source_refused(
+            crate::PathRole::Project,
+            &path,
+            SourceRefusal::NotRegularFile,
+        ),
         LintConfigLoadError::Read(WorkspaceReadError::NotUtf8) => CliError::Io {
+            role: crate::PathRole::Project,
             path: path.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not valid UTF-8"),
         },
@@ -402,7 +435,7 @@ fn report_findings(
 
     match format {
         Json => {
-            // Emit a stable JSON object with schema tag and a findings array.
+            // Emit one envelope carrying the findings array.
             // Each finding is a JSON object with rule, severity, file, line, col,
             // message, help lines, and whether a fix is available.
             let finding_objs: Vec<String> = shown
@@ -439,7 +472,6 @@ fn report_findings(
                 )
                 .collect();
             let payload = json::object(&[
-                ("schema", json::string("ipe.cli.lint/1")),
                 ("findings", json::array(&finding_objs)),
                 (
                     "gate_tripped",
@@ -450,9 +482,16 @@ fn report_findings(
                     },
                 ),
             ]);
-            screen::emit_machine(Stream::Stdout, &format!("{payload}\n"));
+            let record = MachineOutput::report(
+                MachineStatus::of(!gate_tripped),
+                "ipe.cli.lint/2",
+                "lint",
+                payload,
+            );
+            screen::emit_machine(Stream::Stdout, &record.render_json());
             if gate_tripped {
-                return Err(CliError::LintGateFailed);
+                // The record is the verdict; nothing more is written.
+                return Err(CliError::DiagnosticJsonEmitted);
             }
         }
         Plain => {
@@ -499,7 +538,7 @@ fn report_findings(
                 for (role, line) in ipe_lint::render_finding_lines(finding, file, source, severity)
                 {
                     match role {
-                        ipe_lint::LineRole::Blank => out.blank(),
+                        FrameRole::Blank => out.blank(),
                         other => out.line(finding_tone(other), &line),
                     };
                 }
@@ -529,13 +568,11 @@ fn report_findings(
 ///
 /// The title rule is the finding itself (a user-side issue), the message and
 /// snippet are prose, and the teaching help is auxiliary.
-const fn finding_tone(role: ipe_lint::LineRole) -> Tone {
+const fn finding_tone(role: FrameRole) -> Tone {
     match role {
-        ipe_lint::LineRole::Title => Tone::UserError,
-        ipe_lint::LineRole::Message | ipe_lint::LineRole::Snippet | ipe_lint::LineRole::Blank => {
-            Tone::Text
-        }
-        ipe_lint::LineRole::Help => Tone::Aux,
+        FrameRole::Title => Tone::UserError,
+        FrameRole::Prose | FrameRole::Snippet | FrameRole::Footer | FrameRole::Blank => Tone::Text,
+        FrameRole::Help => Tone::Aux,
     }
 }
 
@@ -901,7 +938,9 @@ mod tests {
         std::fs::create_dir_all(&src).expect("make src");
         let src = std::fs::canonicalize(&src).expect("canonicalize src");
         std::fs::write(src.join("Main.ipe"), text).expect("write Main.ipe");
-        let held = HeldDir::open(&src).expect("open src").expect("src exists");
+        let held = HeldDir::open(&src, crate::PathRole::Project)
+            .expect("open src")
+            .expect("src exists");
         (src, held)
     }
 
@@ -977,6 +1016,25 @@ mod tests {
                 && Path::new(file).ends_with(&tests_report)),
             "{found:?}"
         );
+    }
+
+    /// A module that does not parse refuses the lint instead of yielding no findings.
+    #[allow(clippy::expect_used)] // a fixture that cannot be built is a broken test host
+    #[test]
+    fn a_module_that_does_not_parse_refuses_the_lint() {
+        let tree = SourceTree::main(MAIN).module(
+            "Report",
+            "module Report exposing (report)\n\n\nreport =\n    (1 +\n",
+        );
+        let project = tree.resolve().expect("the fixture project resolves");
+        let target = AnalysisTarget::Project {
+            root: project.root(),
+            whole: WholeProject::Programs,
+        };
+        assert!(matches!(
+            LintScope::of(&target),
+            Err(CliError::Pipeline { .. })
+        ));
     }
 
     /// A `src/` module the test program's universe also reads is reported once, from the build universe.

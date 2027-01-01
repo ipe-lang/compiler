@@ -100,6 +100,10 @@ ipe {command}: --port `{value}` is not a port number (1-65535)
 
 usage: ipe fix <path> [--yes]
 
+## fix-unfixed
+
+ipe fix: {path} does not check yet; `ipe type-check {path}` shows the error
+
 ## fix-backups-full
 
 no free backup name for {file} in `{dir}/` ({slots} taken); file left unchanged; remove old backups there and run `ipe fix` again
@@ -216,41 +220,13 @@ ipe rust add/remove: no `package.ipe` in the current directory; Rust crates are 
 
 the FFI cache {cache} holds crate `{slug}`, which package.ipe declares in neither `rustDependencies` nor `wrapper`; declare it and run `ipe rust install`, or run `ipe rust remove {slug}`
 
-## pkg-no-manifest
-
-ipe add/remove: no `package.ipe` in the current directory (run inside an Ipê project)
-
 ## publish-single-path
 
 ipe package publish: expected a single <path> argument
 
-## watch-dir-no-manifest
-
-directory supplied but no package.ipe found inside it
-
-## webview-needs-manifest
-
-a `web desktop` build needs a project: its desktop window comes from `delivery.desktop` in `package.ipe`, and this entry file has none
-
 ## legacy-toml-hint
 
 no package.ipe in this directory (found a legacy ipe.toml — package.ipe is the project manifest the toolchain reads)
-
-## manifest-untrusted
-
-refusing to use the project manifest `{path}` found above the entry file: it is not owned by the current user, or another user can write or replace it. Fix its ownership/permissions, or pass the project directory explicitly
-
-## manifest-symlink
-
-refusing to use the project manifest `{path}` found above the entry file: it is a symbolic link. Replace it with the file itself, or pass the project directory explicitly
-
-## manifest-unverifiable
-
-refusing to use the project manifest `{path}` found above the entry file: its ownership cannot be verified on this platform. Pass the project directory instead of the file (for example `ipe dev build path/to/project`), whose `package.ipe` is then used as named
-
-## no-entry
-
-nothing to build here — pass a source file or run inside a project (a package.ipe, or a src/Main.ipe)
 
 ## internal-entry-not-in-source-map
 
@@ -423,7 +399,7 @@ the talc allocator is not wired yet: a hosted talc #[global_allocator] needs a s
 
 ## webview-static
 
-an Ipe.WebView app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
+a `web desktop` app cannot be built --static: it links the system webview (WebKit/WebView2), which has no static form
 
 ## target-not-installed
 
@@ -723,9 +699,13 @@ no documentation entry is named `{query}`
 
 no module is named `{query}`
 
-## cli-doc-lint-rule
+## cli-doc-shared-key
 
-no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
+`{query}` names {count} entries
+
+## cli-doc-shared-header
+
+Open one:
 
 ## cli-doc-suggestions-header
 
@@ -959,7 +939,11 @@ ipe add: the FFI inspector's report is not valid UTF-8
 
 ## cli-source-access-denied
 
-{path}: permission denied — grant read access to the file (and read and search access to its directory) to compile it
+{path}: permission denied — grant read access to the file and search access to its directory
+
+## cli-file-not-regular
+
+{path}: not a regular file — ipe reads only regular files, never a FIFO, device, socket or directory; replace it with a regular file
 
 ## cli-source-symlink
 
@@ -1013,6 +997,10 @@ error[IPE-E0010]: {path} is a symbolic link; ipe never follows a link inside a p
 
 error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; cd into {root} and run ipe there
 
+## project-file-names-no-module
+
+error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; move the module under `src/`, or name one that is there
+
 ## project-directory-expected
 
 error[IPE-E0012]: `{arg}` is a file; `ipe {verb}` takes a project directory. Pass the directory instead: `ipe {verb} {parent}`
@@ -1063,11 +1051,47 @@ unknown command `{attempted}`
 
 ## cli-unknown-command-suggestion
 
-= help: maybe `{sugg}`?
+= help: maybe `ipe {sugg}`?
 
-## cli-io-not-found
+## help-command-footer
 
-no such file `{path}` — pass a source file, or run inside an Ipê project (a directory with a package.ipe, or a src/Main.ipe)
+`ipe <command> --help` shows a command's arguments and options.
+
+## cli-io-not-found-entry
+
+no such file `{path}` — pass a source file of an Ipê project (a directory with a package.ipe), or run inside one
+
+## cli-io-not-found-module
+
+module file `{path}` disappeared while ipe was reading the project — run the command again
+
+## cli-io-not-found-project
+
+no such file or directory `{path}` in the project — run ipe inside an Ipê project (a directory with a package.ipe), or create one with `ipe init`
+
+## cli-io-not-found-working-dir
+
+the current directory `{path}` no longer exists — change into an existing directory and run the command again
+
+## cli-io-not-found-build-output
+
+`{path}` disappeared while ipe was writing it — another process removed it; run the command again
+
+## cli-io-not-found-cache
+
+ipe's cache entry `{path}` disappeared — run the command again; ipe rebuilds it
+
+## cli-io-not-found-tool
+
+the program `{path}` could not be started: it is not installed or not on PATH — `ipe health` shows what is missing and how to install it
+
+## cli-io-not-found-named-input
+
+no such file `{path}` — check the path you passed
+
+## cli-io-not-found-stream
+
+standard stream `{path}` is not available
 
 ## cli-io-other
 
@@ -1324,6 +1348,14 @@ Search documentation
 
 Search results
 
+## site-search-offline
+
+Search needs `ipe doc serve`.
+
+## site-project
+
+Project
+
 ## site-theme-toggle-label
 
 Toggle light and dark theme
@@ -1343,6 +1375,10 @@ Filter modules
 ## site-project-modules
 
 Project modules
+
+## site-dependency-modules
+
+Dependency modules from {package}
 
 ## site-standard-library
 
@@ -1441,6 +1477,14 @@ the source root {path} cannot be resolved — ipe cannot prove the output stays 
 ## output-not-fresh
 
 {path} is not empty — eject writes a new project, so point --out at an absent or empty directory
+
+## output-handover-unlocked
+
+{path} has no Cargo.lock, so ipe does not hand it over: its first build would resolve dependencies ipe never tested
+
+## output-handover-cache
+
+{path} holds {cache}, ipe's build cache, which is named by a per-user secret, so ipe does not hand it over
 
 ## output-unsafe-component
 
@@ -1570,6 +1614,10 @@ no sandbox mechanism is available on this host — the gate regenerates a native
 
 ipe package audit-entry: `{name}` lists {count} versions, exceeding the {max} per-entry ceiling — a single submission cannot carry this many versions.
 
+## index-entry-several-new-versions
+
+ipe package audit-entry: `{name}` adds {added} new versions, but one admission certifies exactly one. Keep only the oldest new version in this pull request and submit each later one in its own pull request once the one before it is merged.
+
 ## index-entry-version-rewritten
 
 ipe package audit-entry: `{name}` version {version} is already published and immutable, but the submitted entry rewrites it (source, rev, sha256, or capabilities differ). A published version must never be rewritten — publish a new version.
@@ -1586,11 +1634,15 @@ ipe package audit-entry: `{name}` drops the published version {version}, but the
 
 ipe package audit-entry: `{name}` version {version} declares source `{source}`, but this package's established source is `{expected}`. A package name is bound to one source repository; a version pointing elsewhere is a name-squat and is refused.
 
+## index-entry-publisher-changed
+
+ipe package audit-entry: `{name}` declares publisher `{publisher}`, but its published publisher is `{expected}`. A package's publisher never changes through a publisher pull request; an ownership transfer is a curator edit to the index.
+
+## index-entry-publisher-not-attested
+
+ipe package audit-entry: `{name}` declares publisher `{publisher}`, but the pull request was opened by `{attested}`. Only the declared publisher may submit an entry for its package.
+
 # Tooling commands
-
-## clean-no-manifest
-
-clean: no package.ipe here — run it from an Ipê project root
 
 ## diff-invalid-version
 
@@ -1767,7 +1819,259 @@ package.ipe: `{name}` is already in `rustDependencies` as an entry other than `r
 
 ## dependency-not-compiled
 
-package.ipe declares the {kind} dependency `{name}`, but ipe does not compile dependencies yet, so this package cannot build. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.
+package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile `dep` and `depPath` libraries; publishing and auditing compile none yet. To build, declare the library with `dep` or `depPath`. To publish or audit, copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
+
+## dependency-missing
+
+dependency `{name}`: nothing is at `{path}`. Write the library's directory relative to this package, such as `../{name}`.
+
+## dependency-not-a-directory
+
+dependency `{name}`: `{path}` is not a directory. A `depPath` names the library's directory, the one holding its `package.ipe`.
+
+## dependency-link
+
+dependency `{name}`: `{path}` is a link. ipe reads a library only through real directories and files; write the path to the library itself.
+
+## dependency-above-root
+
+dependency `{name}`: `{path}` climbs above the filesystem root. Remove the extra `..` components.
+
+## dependency-untrusted
+
+dependency `{name}`: `{path}` is not yours alone ({who}), so ipe will not compile code from it. Make it yours and writable only by you, or move the library to a directory you own.
+
+## dependency-unverifiable
+
+dependency `{name}`: ipe cannot check who owns a directory on this system, so it compiles no `depPath` library here. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.
+
+## dependency-self
+
+dependency `{name}` names this package's own directory. A package cannot depend on itself; remove `{name}` from `dependencies`.
+
+## dependency-overlaps
+
+dependency `{name}`: `{path}` overlaps the sources of this package or of another library, so one file would be read as two modules. Keep each library in its own directory, outside this package's `src/` and `tests/`.
+
+## dependency-same-root
+
+dependency `{name}` names the same library directory as `{other}`. Declare each library once.
+
+## dependency-no-manifest
+
+dependency `{name}`: `{path}` holds no `package.ipe`. A `depPath` names a library's directory, the one holding its `package.ipe`.
+
+## dependency-name-mismatch
+
+dependency `{name}`: the library at that path is named `{found}`. Declare it under the name its `package.ipe` gives.
+
+## dependency-not-a-library
+
+dependency `{name}` builds a program, not a library. A library lists the modules it offers in `exposedModules` and declares no `programs`.
+
+## dependency-has-dependencies
+
+dependency `{name}` declares dependencies of its own, and a `depPath` library must declare none. Publish it to the index so its own index dependencies are locked with it, or copy its modules into this package's `src/`.
+
+## dependency-native
+
+dependency `{name}` declares Rust crates, and ipe compiles only pure Ipê libraries as dependencies. Remove its Rust crates, or copy its modules into this package.
+
+## dependency-source-root
+
+dependency `{name}` names a `sourceRoot`. A library keeps its modules in `src/`; remove `sourceRoot` from its `package.ipe`.
+
+## dependency-no-src
+
+dependency `{name}`: `{path}` is not a directory. A library keeps its modules in `src/`.
+
+## dependency-module-collision
+
+dependency `{name}`: module `{module}` at `{second}` has the same name as `{first}`. Each module name may belong to one package only; rename one of them.
+
+## dependency-module-owned
+
+dependency `{name}`: module `{module}` at `{theirs}` has the same name as your module `{own}`. Each module name may belong to one package only; rename your module or remove the dependency.
+
+## dependency-module-reserved
+
+dependency `{name}`: module `{module}` is in the reserved `{prefix}` namespace, which no dependency may use. Use a release of `{name}` that renames the module, or another package.
+
+## dependency-ancestry-too-deep
+
+dependency `{name}`: `{path}` lies more than {max} directories below the filesystem root. Move the library to a shallower directory.
+
+## dependency-not-locked
+
+dependency `{name}` is not in `ipe.lock`, so ipe does not know which published version to compile. Run `ipe add {name}` to lock it.
+
+## dependency-lock-kind-mismatch
+
+dependency `{name}` is declared with `dep`, but `ipe.lock` pins it to a git or path source. Run `ipe remove {name}`, then `ipe add {name}`, to lock it from the index.
+
+## dependency-lock-stale
+
+dependency `{name}`: `ipe.lock` pins {locked}, which does not satisfy the requirement {req} in package.ipe. Run `ipe add {name}` to lock a matching version.
+
+## dependency-not-fetched
+
+dependency `{name}` {version} is locked but not in `.ipe/packages`, and this command does not fetch. Run `{hint}` to fetch it at its locked commit.
+
+## dependency-tampered
+
+dependency `{name}` {version}: the copy in `{dir}` no longer matches the sha256 in `ipe.lock`. Remove that directory; the next build fetches the locked tree again.
+
+## dependency-identity-mismatch
+
+dependency `{name}` {version}: the cached `package.ipe` names another package or another version than `ipe.lock`. The locked tree is not the package it claims to be; remove `{name}` from `dependencies` and report the package.
+
+## dependency-closure-too-large
+
+dependency `{name}` takes this package past {max} index packages, counting every package the dependencies depend on. Remove the dependencies this package does not use.
+
+## dependency-edge-not-locked
+
+dependency `{name}`, which `{by}` depends on, is not in `ipe.lock`. Run `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-edge-lock-kind-mismatch
+
+dependency `{name}`, which `{by}` depends on from the index, is declared or locked here as a git or path source. One name names one package: run `ipe remove {name}`, then `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-edge-lock-stale
+
+dependency `{name}`: `{by}` requires {req}, but `ipe.lock` pins {locked}. Run `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-transitive-unpublishable
+
+dependency `{by}` declares `{name}` as a git or path dependency, and an index package may depend only on index packages. Use a version of `{by}` that depends on `{name}` through `dep`, or copy the modules it needs into this package.
+
+## dependency-cycle
+
+dependency `{name}` depends on itself through {path}. Packages that depend on each other in a cycle cannot be compiled; use versions that break the cycle.
+
+## solve-conflict
+
+no choice of versions satisfies every dependency requirement:
+
+## solve-step
+
+{number}. Because {because}, these cannot hold together: {terms}.
+
+## solve-step-final
+
+{number}. Because {because}, the project cannot be resolved.
+
+## solve-steps-elided
+
+({count} earlier steps omitted)
+
+## solve-relax
+
+To resolve, relax or remove one of these requirements in package.ipe: {reqs}
+
+## solve-project
+
+your project (package.ipe)
+
+## solve-package
+
+`{name}`
+
+## solve-requester
+
+`{name}` {version}
+
+## solve-fact-project
+
+your project is being resolved
+
+## solve-fact-requires
+
+{requester} requires `{package}` {req}
+
+## solve-fact-no-match
+
+{requester} requires `{package}` {req}, which no listed version matches (listed: {listed})
+
+## solve-reason-step
+
+step {number}
+
+## solve-term-selected
+
+{subject} at {versions}
+
+## solve-term-excluded
+
+{subject} at none of {versions}
+
+## solve-versions-none
+
+no version
+
+## solve-work-exceeded
+
+the version solve stopped after {ceiling} {kind} while deciding {subject}; narrow a requirement in package.ipe and try again
+
+## solve-work-steps
+
+steps
+
+## solve-work-terms
+
+stored terms
+
+## solve-internal
+
+the version solver failed one of its own checks; this is a bug in ipe
+
+## solve-candidates-too-many
+
+package `{name}`: the registry entry lists {listed} versions, more than {max}
+
+## solve-candidates-duplicate
+
+package `{name}`: the registry entry lists version {version} more than once
+
+## solve-unlisted-version
+
+package `{name}`: version {version} is not listed in its registry entry
+
+## dependency-index-deps-mismatch
+
+dependency `{name}` {version}: the registry entry lists other dependencies than its published `package.ipe` declares. The entry does not describe the package it pins; report the package to the registry.
+
+## dependency-too-many
+
+package.ipe declares more than {max} dependencies; `{name}` is past the limit. Remove the dependencies this package does not use.
+
+## locked-version-not-published
+
+dependency `{name}` {version} is locked, but the registry no longer publishes that version, so ipe will not fetch it. Run `ipe add {name}` to lock a published version.
+
+## lock-disagrees-with-registry
+
+dependency `{name}` {version}: the `{field}` in `ipe.lock` differs from the registry's, so ipe will not fetch it. Run `ipe add {name}` to lock the published version again.
+
+## dependency-fetch-failed
+
+dependency `{name}` {version} could not be fetched: {cause}. {detail} Building needs the network to fetch locked packages missing from `.ipe/packages`, or a copy of that directory from another checkout.
+
+## package-cache-busy
+
+another ipe command holds the package cache lock `{lock}`. Wait for it to finish, then run this command again.
+
+## package-cache-raced
+
+dependency `{name}`: `{dir}` appeared while ipe was fetching it, and ipe never replaces it. Run this command again; the build checks that copy against `ipe.lock`.
+
+## package-cache-not-a-directory
+
+`{path}` is a link or not a directory, so ipe will not write packages through it. Remove it; the next build creates it.
+
+## packages-fetched
+
+fetched {count} locked packages into .ipe/packages
 
 ## duplicate-dependency
 
@@ -2319,6 +2623,10 @@ ipe init: `{runtime}` is a web runtime, but you asked for a `{shape}` project. O
 
 ipe init: unknown shape `{word}` — expected: script, tui, cli, worker, server, web
 
+## init-swapped-positionals
+
+ipe init: unknown shape `{word}` — the directory comes before the shape: did you mean `{command}`?
+
 ## init-unknown-runtime
 
 ipe init: unknown runtime `{word}` — the web runtime word is `{runtime}`; served is the default and is never written
@@ -2681,11 +2989,35 @@ ipe add: `{requirement}` is not a valid version requirement: {detail}
 
 ## pkg-usage
 
-usage: ipe {command} <package>[@<version>]
+usage: ipe {command} {argument}
 
-## publish-fork-owner-unknown
+## publish-fork-not-login
 
-ipe package publish: could not infer your GitHub fork owner from the source URL — pass `--fork <github-user>` (the owner of your fork of the index).
+ipe package publish: `--fork {raw}` is not a GitHub account ({refusal}) — pass the user or organization name that owns your fork of the index, such as `--fork octocat`.
+
+## publish-index-not-repo
+
+ipe package publish: `--index {raw}` is not a GitHub repository — pass it as `<owner>/<name>`, such as `--index ipe-lang/registry`.
+
+## publish-source-not-github
+
+ipe package publish: the source `{source}` is not a GitHub repository URL — the registry takes packages from GitHub. Push the package to GitHub, then point `origin` at it or pass `--source https://github.com/<owner>/<repo>`.
+
+## publish-source-userinfo
+
+ipe package publish: the source URL carries a user name or token, which would be recorded in the public index — remove it: pass `--source https://github.com/<owner>/<repo>`.
+
+## publish-not-repository-root
+
+{source_root} is below the root of its git repository, but the registry hashes the whole repository at the pinned commit — move the package to a repository of its own, with `package.ipe` at the root.
+
+## publish-head-moved
+
+HEAD moved while publish was running, so the audited commit is not the one that would be pinned — publish again.
+
+## publish-export-failed
+
+git could not check out the commit being published: {detail}
 
 ## publish-no-manifest
 
@@ -3063,6 +3395,10 @@ ipe {current} → {latest} available
 
 Upgrade now? [Y/n]
 
+## upgrade-needs-yes
+
+ipe upgrade: no terminal to ask on, so nothing was installed; pass `--yes` to run the installer without a prompt
+
 ## upgrade-agents-alone
 
 `--agents` upgrades only this project's guide; it does not combine with `{flag}`
@@ -3142,11 +3478,11 @@ compare with `ipe doc {term}`; to take the guide, run `{hint}` here on a termina
 
 ## release-embedded
 
-released → {path} (single self-jailing binary; run `--capabilities` to audit)
+run the binary with `--capabilities` to audit it
 
 ## release-bundled
 
-released (bundle) → {path} (run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
+run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
 
 ## android-build-steps
 
@@ -3209,19 +3545,9 @@ a native crossing the build could not attribute to a crate
     consent. Grant it after review by adding `NativeFfi` to `declares = [ … ]` in
     the `capabilities` record of package.ipe, or drop the dependency.
 
-## control-model-consent-refusal
-
-`{entry_module}` runs the `{model}` control model, which the declared `acceptsControl` set does not cover
-  = the package opted into control-model consent by declaring `acceptsControl`,
-    so that set must cover the program's actual control model; it does not
-    list `{model}`, so the declared acceptance is stale.
-  = cover it after review by adding `{ctor}` to `acceptsControl = [ … ]` in
-    the `capabilities` record of package.ipe, or switch the entry to a listed
-    control model.
-
 ## permission-consent-header
 
-error[IPE-P0001]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
+error[IPE-E0019]: the packaged {platform} manifest declares OS permission(s) the app has not accepted
 
 ## permission-consent-remedy
 
@@ -3292,6 +3618,18 @@ add: package `{name}` is not in the index — check the name, or run `ipe rust a
 
 add: could not read the index entry for `{name}` — {kind}
 
+## add-registry-unreachable
+
+add: could not look up `{name}` — the registry at {registry} gave no readable answer and there is no local index checkout; check your network connection, or set {var} to a local checkout of the registry
+
+## registry-entry-unreachable
+
+package `{name}`: the registry at {registry} gave no readable answer and there is no local index checkout, so its published versions are unknown — check your network connection, or set {var} to a local checkout of the registry
+
+## registry-entry-no-source
+
+package `{name}`: {url_var} is empty and there is no local index checkout, so its published versions are unknown — set {var} to a local checkout of the registry, or unset {url_var}
+
 ## index-no-version-satisfies
 
 package `{name}`: no published version satisfies `{req}` (available: {available})
@@ -3323,6 +3661,18 @@ package `{name}`: {detail}
 ## index-version-missing-field
 
 package `{name}`: a `[[version]]` entry is missing `{field}`
+
+## index-dep-malformed
+
+package `{name}`: the `deps` item `{item}` is not a package name and a version requirement separated by a space
+
+## index-dep-repeated
+
+package `{name}`: the `deps` list names `{dep}` more than once
+
+## index-deps-too-many
+
+package `{name}`: the `deps` list names more than {max} dependencies
 
 ## index-entry-remedy
 
@@ -3359,6 +3709,10 @@ a `["…", …]` list of distinct double-quoted capability names, or `[]`
 ## index-entry-shape-signature
 
 one double-quoted bundle free of control and invisible characters
+
+## index-entry-shape-deps
+
+a `["name requirement", …]` list of double-quoted items, or `[]`
 
 ## index-entry-duplicate-key
 
@@ -3522,3 +3876,563 @@ a program name may contain only ASCII lowercase letters, digits, and `-`
 ## program-name-trailing-dash
 
 a program name must not end with `-`
+
+# Host C toolchain
+
+## host-toolchain-install-debian
+
+sudo apt install build-essential
+
+## host-curl-install-debian
+
+sudo apt install curl
+
+## host-toolchain-install-fedora
+
+sudo dnf install gcc
+
+## host-curl-install-fedora
+
+sudo dnf install curl
+
+## host-toolchain-install-arch
+
+sudo pacman -S --needed base-devel
+
+## host-curl-install-arch
+
+sudo pacman -S --needed curl
+
+## host-toolchain-install-alpine
+
+sudo apk add build-base
+
+## host-curl-install-alpine
+
+sudo apk add curl
+
+## host-toolchain-install-suse
+
+sudo zypper install gcc
+
+## host-curl-install-suse
+
+sudo zypper install curl
+
+## host-toolchain-install-macos
+
+xcode-select --install
+
+## host-curl-install-macos
+
+brew install curl
+
+## host-toolchain-install-freebsd
+
+cc ships in the FreeBSD base system
+
+## host-curl-install-freebsd
+
+sudo pkg install curl
+
+## host-toolchain-linker-missing
+
+The Rust compiler calls the linker `{linker}`, and it is not installed.
+
+## host-toolchain-apple-missing
+
+The Xcode Command Line Tools are not installed, or their active developer path is invalid.
+
+## host-toolchain-msvc-missing
+
+The Microsoft C++ linker `link.exe` was not found.
+
+## host-toolchain-libc-dev-missing
+
+The linker `{linker}` found no `{missing}`: the C library's development files are not installed.
+
+## host-toolchain-cc-missing
+
+A part of this build compiles C code with `{tool}`, and it is not installed.
+
+## host-toolchain-glibc-c-code
+
+C code in this build was compiled against glibc and linked for musl: `{symbol}` exists only in glibc.
+
+## host-toolchain-install-intro
+
+Install a C toolchain, then try again:
+
+## host-toolchain-install-generic
+
+Install a C compiler and its linker, then try again.
+
+## host-toolchain-install-tool
+
+Install `{tool}`, or change the setting that names it, then try again.
+
+## host-toolchain-msvc-remedy
+
+Install the Visual Studio Build Tools with the "Desktop development with C++" workload, then try again.
+
+## host-toolchain-musl-remedy
+
+Install a musl C compiler for the target and set `CC_<triple>` to it, then try again. `ipe doc IPE-E0013` lists the packages.
+
+## init-before-first-build
+
+Before your first build, this machine needs:
+
+## manifest-read-import
+
+a package.ipe may import only `{schema}` (the manifest schema) — the manifest is read before dependencies are resolved, so no other module can be imported
+
+## manifest-read-type-declaration
+
+a package.ipe declares only the `package` value — a `type` declaration is not allowed
+
+## manifest-read-alias-declaration
+
+a package.ipe declares only the `package` value — a `type alias` declaration is not allowed
+
+## manifest-read-package-twice
+
+a package.ipe declares the `package` value exactly once
+
+## manifest-read-extra-binding
+
+a package.ipe declares only the `package` value — an extra top-level binding is not allowed
+
+## manifest-read-package-is-function
+
+`package` must be a value binding, not a function — it takes no parameters
+
+## manifest-read-version-invalid
+
+`version` {raw} is not valid semver: {error}
+
+## manifest-read-unknown-package-field
+
+`{got}` is not a package field — expected {expected}
+
+## manifest-read-push-unaccepted
+
+`delivery.mobile.push` is set, but `capabilities.accepts` lists no `JsPort Push` — push identifiers configure a capability the project accepts. Add `JsPort Push` to `accepts`, or remove `delivery.mobile.push`.
+
+## manifest-read-unknown-capabilities-field
+
+`{got}` is not a capabilities field — expected {expected}
+
+## manifest-read-unknown-build-field
+
+`{got}` is not a build field — expected {expected}
+
+## manifest-read-field-twice
+
+`{field}` is set twice in one record — a field is written once. Remove the repeat.
+
+## manifest-read-expected-record
+
+expected a record literal `{ … }` — a package.ipe section is written as a record of literals, never computed
+
+## manifest-read-expected-string
+
+expected a string literal — a package.ipe field may only be written as a literal, never computed
+
+## manifest-read-expected-bool
+
+expected `True` or `False` — a package.ipe boolean setting is a literal
+
+## manifest-read-expected-list
+
+expected a list literal `[ … ]`
+
+## manifest-read-expected-ctor
+
+expected {what} as a constructor, never a computed value or a local binding
+
+## manifest-read-expected-ctor-app
+
+expected {what} as a constructor applied to its argument, never a computed function
+
+## manifest-read-expected-bare-ctor
+
+expected {what} as a constructor
+
+## manifest-read-missing-argument
+
+`{ctor}` is missing argument #{index}
+
+## manifest-read-unknown-database
+
+`{got}` is not a database driver — use `Sqlite` or `Postgres`
+
+## manifest-read-unknown-target
+
+`{got}` is not a build target — use `HostTarget` or `Cross "<triple>"`
+
+## manifest-read-unknown-allocator
+
+`{got}` is not an allocator — use `System`, `Dlmalloc`, `Talc`, `Mimalloc`, or `AutoAlloc`
+
+## manifest-read-dependency-requirement
+
+dependency `{name}` version requirement {raw} is not valid: {error}
+
+## manifest-read-unknown-dependency-builder
+
+`{got}` is not a dependency builder — use `dep`, `depGit`, `depGitRev`, or `depPath`
+
+## manifest-read-unknown-rust-dependency-builder
+
+`{got}` is not a rust-dependency builder — use `rustDep` or `rustDepWith`
+
+## manifest-read-wrapper-rejected
+
+wrapper rejected: {refusal}
+
+## manifest-read-unknown-wrapper-spec
+
+`{got}` is not a wrapper spec — use `NoWrapper` or `Wrapper { … }`
+
+## manifest-read-unknown-wrapper-field
+
+`{got}` is not a wrapper field — expected {expected}
+
+## manifest-read-wrapper-path-required
+
+a wrapper must set `path = "<local path>"`
+
+## manifest-read-unknown-delivery-field
+
+`{got}` is not a delivery field — expected {expected}
+
+## manifest-read-frame-origins-in-shell
+
+`delivery.frameOrigins` is for served web pages only, but `ships` names a {shell} shell — remove the shell from `ships` or the `frameOrigins` field
+
+## manifest-read-ships-empty
+
+`ships` is empty — a project that ships nothing has no release. Omit the `ships` field entirely for the default single delivery, or list at least one entry.
+
+## manifest-read-ships-repeated
+
+duplicate `ships` entry — a delivery is shipped once. Remove the repeat.
+
+## manifest-read-unsupported-triple
+
+`crossBinary` target {raw} is not a supported triple — use one of {supported}
+
+## manifest-read-unknown-ship-builder
+
+`{got}` is not a ship builder — use one of {known}
+
+## manifest-read-too-many-servers
+
+`delivery.servers` lists {count} origins — a bundle names at most {max}
+
+## manifest-read-server-twice
+
+`delivery.servers` lists {raw} twice — an origin is listed once. Remove the repeat.
+
+## manifest-read-servers-refused
+
+{refusal}
+
+## manifest-read-too-many-frame-origins
+
+`delivery.frameOrigins` lists {count} origins — a page trusts at most {max}
+
+## manifest-read-frame-origin-twice
+
+`delivery.frameOrigins` lists {raw} twice — an origin is listed once. Remove the repeat.
+
+## manifest-read-frame-origins-refused
+
+`delivery.frameOrigins` is refused: {refusal}
+
+## manifest-read-unknown-desktop-field
+
+`{got}` is not a desktop field — expected {expected}
+
+## manifest-read-unknown-mobile-field
+
+`{got}` is not a mobile field — expected {expected}
+
+## manifest-read-unknown-push-field
+
+`{got}` is not a push field — expected {expected}
+
+## manifest-read-push-needs-apns
+
+`delivery.mobile.push` needs `apns = Development` or `apns = Production`
+
+## manifest-read-push-needs-fcm
+
+`delivery.mobile.push` needs `fcm = { projectId, applicationId, apiKey, senderId }`
+
+## manifest-read-unknown-apns
+
+`{got}` is not an APNs environment — use `Development` or `Production`
+
+## manifest-read-unknown-fcm-field
+
+`{got}` is not an fcm field — expected {expected}
+
+## manifest-read-fcm-incomplete
+
+`delivery.mobile.push.fcm` needs all of `projectId`, `applicationId`, `apiKey`, and `senderId`
+
+## manifest-read-fcm-refused
+
+`delivery.mobile.push.fcm.{field}` is refused: {refusal}
+
+## manifest-read-unknown-orientation
+
+`{got}` is not an orientation — use `Portrait`, `Landscape`, or `Any`
+
+## manifest-read-unknown-browser-field
+
+`{got}` is not a browser field — expected {expected}
+
+## manifest-read-int-range
+
+`{field}` must be a non-negative integer in 0..=4294967295, got {got}
+
+## manifest-read-int-literal
+
+`{field}` must be a non-negative integer literal
+
+## manifest-read-unknown-wasm-setting
+
+`{got}` is not a wasm setting — use `Off` or `On { … }`
+
+## manifest-read-unknown-wasm-field
+
+`{got}` is not a wasm field — expected {expected}
+
+## manifest-read-wasm-mode-required
+
+an `On { … }` wasm bundle must set `mode = Render` or `mode = Hydrate`
+
+## manifest-read-wasm-mode-renamed
+
+`{retired}` was renamed `Render`: the client renders everything. Write `mode = Render`. There is no alias.
+
+## manifest-read-unknown-wasm-mode
+
+`{got}` is not a wasm mode — use `Render` or `Hydrate`
+
+## manifest-read-program-name-twice
+
+duplicate program name {name} — each program's `name` must be unique
+
+## manifest-read-unknown-program-field
+
+`{got}` is not a program field — expected {expected}
+
+## manifest-read-program-name-required
+
+a program must set `name = "<name>"`
+
+## manifest-read-unknown-shape
+
+`{got}` is not a shape — use `Web`, `WebView`, `Terminal`, or `Program`
+
+## manifest-read-invalid-module
+
+`exposedModules` entry {name} is not a valid module name (dotted segments each matching [A-Z][A-Za-z0-9_]*)
+
+## manifest-read-unknown-capability-name
+
+unknown capability: {error}
+
+## manifest-read-unknown-control-model
+
+`{got}` is not a control model — use one of Tea or Direct
+
+## manifest-read-nullary-capability
+
+`{ctor}` is a nullary capability and takes no argument
+
+## manifest-read-not-a-capability
+
+`{ctor}` is not a capability — use one of Network, Filesystem, Database, Env, Subprocess, Clock, Random, NativeFfi, FfiRaw, Unsafe, CustomElement, or `JsPort <WebAxis>`
+
+## manifest-read-js-port-axis-required
+
+`JsPort` needs a web-capability axis — write `JsPort Clipboard`, `JsPort Raw`, … (a bare `JsPort` cannot grant the whole browser surface)
+
+## manifest-read-unknown-web-capability
+
+`{got}` is not a web capability — use one of {valid}
+
+## manifest-read-list-either
+
+{first} or {second}
+
+## manifest-read-accepts-control-removed
+
+`acceptsControl` is not a capabilities field — a program's control model is the type of its `main`; remove this field
+
+## manifest-read-program-shape-removed
+
+`shape` is not a program field — a program's shape is the type of its `main`; remove this field
+
+## manifest-read-list-or-last
+
+{rest}, or {last}
+
+## manifest-server-entry-refused-unshown
+
+a `delivery.servers` entry is refused: {refusal}
+
+## manifest-server-entry-refused
+
+`delivery.servers` entry {raw} is refused: {refusal}
+
+## manifest-frame-entry-refused-unshown
+
+a `delivery.frameOrigins` entry is refused: {refusal}
+
+## manifest-frame-entry-refused
+
+`delivery.frameOrigins` entry {raw} is refused: {refusal}
+
+## manifest-public-env-ill-formed
+
+`publicEnv` lists {name}, which is not an environment variable name — a name is ASCII letters, digits and `_`, and does not start with a digit
+
+## manifest-public-env-secret
+
+`publicEnv` lists {name}, which matches the secret-name denylist (a SECRET / TOKEN / KEY / PASSWORD / PASSWD / CREDENTIAL / AUTH / APIKEY word, DATABASE_URL, or the internal IPE_* namespace) — a secret environment variable can never be allowlisted into the public wasm bundle
+
+## manifest-public-env-temp-root
+
+`publicEnv` lists {name}, which names the process temp root ({roots}, any case) — it steers where the runtime creates scratch directories, so it can never be allowlisted into the public wasm bundle; remove it from `publicEnv`
+
+## manifest-public-env-home
+
+`publicEnv` lists {name}, which names the user's home directory ({homes}, any case) — it steers where caches live and would publish a build-machine path, so it can never be allowlisted into the public wasm bundle; remove it from `publicEnv`
+
+## manifest-public-env-duplicate
+
+`publicEnv` lists {name}, which repeats {first} (names are compared ignoring ASCII case) — list each variable once
+
+## foreign-decl-unknown-field
+
+`{got}` is not a `Foreign` field — use `crate`, `kind`, `derives`, or `ctor`
+
+## foreign-decl-crate-required
+
+a `foreign` declaration needs a `crate = "<crate-name>"` field
+
+## foreign-decl-kind-required
+
+a `foreign` declaration needs a `kind = <Struct|Enum|Closure|Opaque>` field
+
+## foreign-decl-unknown-kind
+
+`{got}` is not a `kind` — use `Struct { … }`, `Enum [ … ]`, `Closure { … }`, or `Opaque "<Type>"`.
+
+## foreign-decl-opaque-argument-required
+
+`Opaque` requires a string type argument `Opaque "<Type>"`
+
+## foreign-decl-opaque-one-argument
+
+`Opaque` takes exactly one string type argument `Opaque "<Type>"`
+
+## foreign-decl-opaque-empty
+
+`Opaque` type name must not be empty — name the crate's reported type
+
+## foreign-decl-struct-argument-required
+
+`Struct` requires a record argument `{ field = Carrier }`
+
+## foreign-decl-struct-empty
+
+a `foreign` struct declaration must have at least one field
+
+## foreign-decl-enum-argument-required
+
+`Enum` requires a variant list `[ Variant "Name" [ … ], … ]`
+
+## foreign-decl-enum-empty
+
+a `foreign` enum declaration must have at least one variant
+
+## foreign-decl-closure-argument-required
+
+`Closure` requires a record argument `{ args = [ … ], returns = Carrier }`
+
+## foreign-decl-closure-unknown-field
+
+`{got}` is not a `Closure` field — use `args` or `returns`
+
+## foreign-decl-closure-args-required
+
+`Closure` requires an `args = [ … ]` field
+
+## foreign-decl-closure-returns-required
+
+`Closure` requires a `returns = Carrier` field
+
+## foreign-decl-expected-carrier-list
+
+expected a list of carriers `[ Int, … ]`
+
+## foreign-decl-invalid-carrier
+
+`{got}` is not a valid field carrier — use `Int`, `Float`, `Bool`, `Char`, `String`, `Bytes`, or an upper-case opaque handle name
+
+## foreign-decl-expected-carrier
+
+expected a field carrier (`Int`, `String`, …) as a bare upper-case name
+
+## foreign-decl-unknown-derive
+
+`{got}` is not a recognised derive — accepted: `Default`, `Clone`, `Debug`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`
+
+## foreign-decl-unknown-variant-ctor
+
+`{got}` is not a variant — use `Variant "Name" [ Carrier, … ]`
+
+## foreign-decl-variant-name-required
+
+`Variant` requires a string name argument
+
+## foreign-decl-variant-name-case
+
+a variant name must be a non-empty upper-case identifier
+
+## foreign-decl-expected-record
+
+expected a record literal `{ … }` — a `foreign` declaration is written as a record of literals, never computed
+
+## foreign-decl-expected-ctor
+
+expected {what} as a constructor, never a computed value or binding
+
+## foreign-decl-expected-string
+
+expected a string literal — a `foreign` declaration field may only be a literal
+
+## doc-lint-rule-page
+
+Reports: {summary}.
+
+Default severity: `{severity}`. A `lint.ipe` beside `package.ipe` may change it.
+
+{fix}
+
+Silence one site with `-- ipe-lint: allow {rule}` on its line, or in the comment block directly above its declaration. `ipe doc guide:lint` describes the linter.
+
+## doc-lint-rule-fixable
+
+`ipe lint --fix` rewrites what this rule reports, where it can prove the edit stays inside the flagged code.
+
+## doc-lint-rule-not-fixable
+
+`ipe lint --fix` does not rewrite this: {reason}.

@@ -47,7 +47,7 @@ impl<T1: Clone + 'static> Clone for MainDecBox<T1> {
 impl<T1: IpeStringify + 'static> IpeStringify for MainDecBox<T1> {
     fn ipe_show(&self) -> String {
         match self {
-            MainDecBox::DecBox(p0) => format!("DecBox {}", IpeStringify::ipe_show(p0)),
+            MainDecBox::DecBox(p0) => format!("DecBox {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -74,7 +74,7 @@ impl<T1: Clone + 'static> Clone for RecDec<T1> {
 
 impl<T1: IpeStringify + 'static> IpeStringify for RecDec<T1> {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.dec))
+        format!("{{ dec = {} }}", IpeStringify::ipe_field(&self.dec))
     }
 }
 
@@ -338,7 +338,7 @@ pub fn main_list_decoder_of<T1: 'static + Send + Clone>(
                     + Sync
                     + 'static,
             > = Box::new(move |s: String| -> IpeResult<ipe_runtime::error::IpeError, Vec<T1>> {
-                decode_from_json_string(decode_list((r.clone()).dec.clone()), s)
+                decode_from_json_string(decode_list((&r).dec.clone()), s)
             });
             __ipe_fn
         },
@@ -387,9 +387,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

@@ -93,11 +93,12 @@ An owner does this once, before the first scheduled run:
    the environment can reach it.
 
 A key GitHub adds to the response turns `ruleset-drift` red until this check
-examines it. `ruleset-drift` is a `nightly-gate`: a red nightly makes the
-required `nightly-green` context hold every merge until the ruleset is
-reconciled. On a pull request it is not required; there it flags a
-required-set change the ruleset has not taken yet. `ruleset-admin-read` is a
-`nightly-gate` too; `ci-health` surfaces its red.
+examines it. `ruleset-drift` is `informational`: its red reaches the
+`ci-health` surface and holds no merge, since only the repository owner can
+reconcile the ruleset. On a pull request it flags a required-set change the
+ruleset has not taken yet. `ruleset-admin-read` is a `nightly-gate`: a red
+nightly makes the required `nightly-green` context hold every merge, and
+`ci-health` surfaces its red.
 
 `strict_required_status_checks_policy` ("require branches to be up to date")
 is pinned `false` and `do_not_enforce_on_create` is pinned `false`. The strict

@@ -42,18 +42,18 @@ pub enum HostMode {
 /// The revocation mode — a closed set controlling whether the per-request
 /// revocation gate is consulted.
 ///
-/// `Off` is the zero-overhead default: the gate is never called, preserving
-/// today's token-only validation path for apps that do not need revocation.
-/// `Store` arms the fail-closed `is_revoked` check on every authenticated
-/// `Server` route. Only the `Server` request path enforces it: a `Web` app
-/// that asks for `Store` refuses startup.
+/// `Off` is the zero-overhead default: the gate is never called and a token is
+/// validated on its own. `Store` arms the fail-closed `is_revoked` check on
+/// authenticated `Server` routes, every `Web` session and `Auth.verifyToken`.
+/// A `Web` app that asks for `Store` in a build compiling no token verifier
+/// refuses startup, since nothing could bind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RevocationMode {
-    /// No revocation check — today's token-only validation path. Zero overhead.
+    /// No revocation check: token-only validation. Zero overhead.
     Off,
     /// Arm the runtime revocation store check. Denies on `Revoked`, `Unknown`,
-    /// and any store error (fail-closed). Enabled via `Server.withRevocation`
-    /// or `IPE_AUTH_REVOCATION=store`.
+    /// and any store error (fail-closed). Enabled via `Server.withRevocation`,
+    /// `Web.withRevocation` or `IPE_AUTH_REVOCATION=store`.
     Store,
 }
 
@@ -100,10 +100,10 @@ pub enum Setting {
     /// It must be below the max lifetime, else startup refuses.
     WebAuthSlideWindow(i64),
     /// `Web.withRevocation RevocationMode` — the requested revocation mode.
-    /// `Off` (default) skips the gate; `Store` asks for the per-request
-    /// `is_revoked` check, which the `Web` request path does not enforce, so a
-    /// `Web` app installing `Store` refuses startup. Setting `Off` after `Store`
-    /// is a no-op (stricter-only: a later setting cannot disarm an earlier one).
+    /// `Off` (default) skips the gate; `Store` arms the `is_revoked` check on
+    /// every `Web` session and `Auth.verifyToken` (see [`RevocationMode`]).
+    /// Setting `Off` after `Store` is a no-op (stricter-only: a later setting
+    /// cannot disarm an earlier one).
     WebAuthRevocationMode(RevocationMode),
     /// `Console.adminToken` / `Console.ingestToken` / `Console.metricsToken` —
     /// a console/telemetry auth token, sealed as a [`Secret`](crate::secret::Secret).

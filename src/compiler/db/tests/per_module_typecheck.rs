@@ -29,6 +29,8 @@ use ipe_diagnostics::{Diagnostic, TypeError};
 use ipe_intern::Symbol;
 use ipe_types::{SolverSteps, SolverStepsError};
 
+mod package_scope;
+
 /// A shared, poison-safe log of executed-query debug keys.
 #[derive(Clone, Default)]
 struct EventLog(Arc<Mutex<Vec<String>>>);

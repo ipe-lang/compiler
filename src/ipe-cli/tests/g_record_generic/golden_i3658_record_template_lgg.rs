@@ -129,7 +129,8 @@ fn fn_sibling_moves_show_measure_and_witness_to_the_instantiation() {
     // The generalized function field shows through its parameter's bound, never
     // through a marker fixed by a sibling's function type.
     assert!(
-        main_rs.contains("T1: IpeStringify") && main_rs.contains("IpeStringify::ipe_show(&self.f)"),
+        main_rs.contains("T1: IpeStringify")
+            && main_rs.contains("IpeStringify::ipe_field(&self.f)"),
         "the generalized field shows under the instantiation's `IpeStringify` bound"
     );
     assert!(

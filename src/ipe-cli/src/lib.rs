@@ -29,12 +29,14 @@ pub mod clean;
 pub mod cli_args;
 pub mod cli_docs;
 pub mod cli_transcript;
+mod commit_export;
 mod compile_stack;
+pub mod consent_source;
 pub mod contained_path;
-pub mod control_model_consent;
 pub mod coverage;
 pub mod delivery;
 pub mod delivery_set;
+pub mod dep_library;
 pub mod dep_path;
 pub mod diff;
 pub mod doc;
@@ -49,11 +51,13 @@ pub mod doc_terminal;
 pub mod doc_type_search;
 pub mod env_dir;
 pub mod ffi;
+mod file_lock;
 pub mod fmt;
 pub mod frame_reach;
 pub mod health;
 pub mod help;
 pub mod help_page;
+pub mod host_toolchain;
 pub mod hot_classify;
 pub mod index;
 pub mod init;
@@ -63,9 +67,9 @@ pub mod lint;
 pub mod lockfile;
 pub mod login;
 mod loopback_http;
-pub mod loose_file;
 mod lsp;
 pub mod machine_output;
+pub mod materialize;
 pub mod native_ffi_consent;
 pub mod net;
 pub mod output_dir;
@@ -73,6 +77,7 @@ pub mod owner_trust;
 pub mod pack;
 pub mod package_manifest;
 pub mod package_name;
+mod path_role;
 pub mod pinned_deps;
 pub mod pkg;
 pub mod program_name;
@@ -94,6 +99,7 @@ pub mod scratch;
 pub mod screen;
 pub mod secret_file;
 pub mod signing;
+pub mod solve;
 mod source_snapshot;
 pub mod ssh_signing_key;
 pub mod style;
@@ -108,11 +114,13 @@ pub mod verb;
 pub mod version_check;
 pub mod wasi_run;
 pub mod web_consent;
+mod wrapper_manifest;
 pub mod wrapper_source;
 /// The embedded Ipê standard-library source now lives in the dependency-free
 /// [`ipe_stdlib`] leaf crate so the WebAssembly frontend can share one copy.
 /// Re-exported here so `crate::stdlib::…` call sites resolve unchanged.
 pub use ipe_stdlib as stdlib;
+pub use path_role::PathRole;
 pub mod watch;
 
 pub(crate) use std::collections::{BTreeMap, BTreeSet};
@@ -143,7 +151,8 @@ const _: () = assert!(
 // same leaves with the same policies in the same order, and agree on the
 // widest rendered tuple: a leaf the compiler shows is a leaf the runtime
 // renders, and a drift on either side breaks this crate's build instead of
-// reaching an emitted `cargo` E0277.
+// reaching an emitted `cargo` E0277. A rendered text literal escapes with the
+// lexer's own table, so what a failure message prints reads back as written.
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the show-leaf table drifts from the runtime's show rows, the stringify SEAL [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
@@ -151,9 +160,44 @@ const _: () = assert!(
         &ipe_ir::SHOWN_LEAVES,
         &ipe_runtime_rust::stringify::SHOWN_RUNTIME_TYPES,
     ) && ipe_ir::MAX_SHOWN_TUPLE_ARITY == ipe_runtime_rust::stringify::MAX_SHOWN_TUPLE_ARITY
-        && ipe_types::MAX_SHOWN_TUPLE_ARITY == ipe_ir::MAX_SHOWN_TUPLE_ARITY,
-    "the compiler's show leaves must match the runtime's show rows"
+        && ipe_types::MAX_SHOWN_TUPLE_ARITY == ipe_ir::MAX_SHOWN_TUPLE_ARITY
+        && escapes_eq(
+            &ipe_syntax::ESCAPES,
+            &ipe_runtime_rust::stringify::LITERAL_ESCAPES,
+        ),
+    "the compiler's show leaves and escapes must match the runtime's"
 );
+
+// The compiler admits a leaf into a serialised Model exactly when the runtime
+// lists its type as serde, and the runtime pins each listed type to both traits:
+// a drift breaks this crate's build instead of reaching an emitted `cargo` E0277.
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the serde leaf list drifts from the runtime's, the serde SEAL [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    names_eq(
+        &ipe_ir::SERDE_LEAF_NAMES,
+        &ipe_runtime_rust::stringify::SERDE_RUNTIME_TYPES,
+    ),
+    "the compiler's serde leaves must match the runtime's serde types"
+);
+
+/// Ordered element-wise equality of the two literal escape tables.
+const fn escapes_eq(syntax: &[(char, char)], runtime: &[(char, char)]) -> bool {
+    let (mut left, mut right) = (syntax, runtime);
+    loop {
+        match (left, right) {
+            ([], []) => return true,
+            ([(lletter, lvalue), left_rest @ ..], [(rletter, rvalue), right_rest @ ..]) => {
+                if *lletter != *rletter || *lvalue != *rvalue {
+                    return false;
+                }
+                left = left_rest;
+                right = right_rest;
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// Ordered element-wise equality of the two show tables, name and policy tag, in one pass.
 const fn shown_eq(
@@ -340,17 +384,18 @@ mod driver;
 pub use driver::{
     AdvisoryVulnerablePayload, BuildOptions, CliError, INSTALL_SH_URL, ManifestHint,
     PackageFrontEnd, PackageSourceSet, RuntimeContext, RuntimeEmit, UPGRADE_TAG_FILE_ENV,
-    UPGRADE_WRAPPED_ENV, apply_fixes, bluegreen_enabled, build, build_loose_file,
-    build_loose_file_with_options, build_project, build_project_with_options, build_with_options,
+    UPGRADE_WRAPPED_ENV, apply_fixes, bluegreen_enabled, build_project, build_project_with_options,
     code_index, compile_prepared, create_source_root, emit_ir_text, explain_lookup, front_check,
-    hot_appearance_enabled, infer_package_capabilities, infer_package_capabilities_in, run_cli,
-    run_upgrade, select_non_overlapping, verify_capabilities, watch_banner_enabled,
+    hot_appearance_enabled, infer_package_capabilities, infer_package_capabilities_in,
+    report_failure, run_cli, run_upgrade, select_non_overlapping, verify_capabilities,
+    watch_banner_enabled,
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use driver::{emitted_bin_filename, emitted_bin_name};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use project_root::fixture::{
     BuiltFixture, RootFixture, build_fixture, build_fixture_for, build_fixture_with_options,
+    build_held_fixture,
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use project_root::golden::build_golden_dir;
@@ -358,7 +403,7 @@ pub use project_root::golden::build_golden_dir;
 // (`watch`, `pkg`, …). Kept `pub(crate)` so no originally-private helper widens
 // to public API; the block above re-exports the genuine public surface as `pub`.
 pub(crate) use driver::{
-    DevMarkedCrate, find_manifest_for_ipe_file, io_err, read_progress_chunk, read_yes_no,
-    read_yes_no_default, run_capabilities, run_fix, run_installer, run_package, run_test,
-    run_type_check, run_verify, run_version, write_emitted_project,
+    DevMarkedCrate, read_progress_chunk, read_yes_no, read_yes_no_default, run_capabilities,
+    run_fix, run_installer, run_package, run_test, run_type_check, run_verify, run_version,
+    write_emitted_project,
 };

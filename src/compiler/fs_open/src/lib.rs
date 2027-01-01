@@ -527,6 +527,16 @@ impl RegularFile {
         sys::link_count(&self.file)
     }
 
+    /// The metadata of the object this handle holds, for an owner check on the very file read.
+    ///
+    /// # Errors
+    /// [`OpenRefusal::Io`] when the handle cannot be stat'd.
+    pub fn metadata(&self) -> Result<std::fs::Metadata, OpenRefusal> {
+        self.file
+            .metadata()
+            .map_err(|error| OpenRefusal::Io(error.kind()))
+    }
+
     /// The length the proof saw; the file may have changed since.
     #[must_use]
     pub const fn len(&self) -> u64 {

@@ -831,6 +831,32 @@ mod tests {
     /// A well-formed module header so a per-construct test isolates the body.
     const HDR: &str = "module Main exposing (main)\n";
 
+    /// `=` where `|` belongs between constructors is refused at the second
+    /// `=`, with the help that names `|`.
+    #[test]
+    fn equals_between_constructors_is_refused_and_suggests_pipe() {
+        for decl in [
+            "type Color = Red = Green\n",
+            "type Color\n    = Red\n    = Green\n",
+            "type Shape\n    = Circle Float\n    = Square Float\n",
+        ] {
+            let mut i = Interner::new();
+            let diag = parse_module(&format!("{HDR}{decl}"), &mut i).err();
+            assert!(
+                matches!(
+                    diag,
+                    Some(ipe_diagnostics::Diagnostic::Parse {
+                        msg: ipe_diagnostics::ParseError::MalformedTypeDeclaration(
+                            ipe_diagnostics::TypeDeclDefect::EqualsBetweenCtors
+                        ),
+                        ..
+                    })
+                ),
+                "{decl:?}: {diag:?}"
+            );
+        }
+    }
+
     /// Whether `e` is a `do` bind: a call of the [`Expr_::TaskAndThen`]
     /// identity node, never a `Task.andThen` spelling.
     fn is_do_bind(e: &Expr_) -> bool {
@@ -1622,6 +1648,28 @@ mod tests {
         // `->` missing in a branch.
         let missing_arrow = format!("{HDR}main =\n    case main of\n        Foo 5\n");
         assert_eq!(err_code(&missing_arrow), "IPE-P0060");
+    }
+
+    #[test]
+    fn a_case_guard_is_refused_as_a_guard() {
+        let defect = |branch: &str| {
+            let src = format!("{HDR}main =\n    case main of\n        {branch}\n");
+            match parse_module(&src, &mut Interner::new()) {
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    msg: ipe_diagnostics::ParseError::MalformedCase(defect),
+                    ..
+                }) => Some(defect),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            defect("Foo n if n -> 1"),
+            Some(ipe_diagnostics::CaseDefect::Guard)
+        );
+        assert_eq!(
+            defect("Foo 5 = 1"),
+            Some(ipe_diagnostics::CaseDefect::MissingArrow)
+        );
     }
 
     #[test]
@@ -2634,6 +2682,31 @@ mod tests {
         assert_eq!(err_code(&format!("{HDR}main = )")), "IPE-P0001");
     }
 
+    /// A qualified or capitalised name refused where a lowercase one belongs
+    /// never renders as "found an identifier, expected an identifier".
+    #[test]
+    fn a_misshapen_name_is_not_reported_as_expecting_an_identifier() {
+        use ipe_diagnostics::{Diagnostic, Expected, ParseError};
+        for body in [
+            "main () {\n    Io.println 1\n}\n",
+            "main =\n    case 1 of\n        a.b -> 1\n",
+            "main =\n    { X = 1 }\n",
+        ] {
+            let mut i = Interner::new();
+            let msg = parse_module(&format!("{HDR}{body}"), &mut i);
+            assert!(
+                matches!(
+                    &msg,
+                    Err(Diagnostic::Parse {
+                        msg: ParseError::UnexpectedToken { expected, .. },
+                        ..
+                    }) if expected.0.as_ref() == [Expected::PlainName]
+                ),
+                "{body:?}: {msg:?}"
+            );
+        }
+    }
+
     #[test]
     fn qualified_ctor_in_pattern_is_p0074() {
         // A qualified constructor (`Module.Ctor`) in pattern position gets its
@@ -2903,6 +2976,51 @@ mod tests {
             "body must be Call(Basics.negate, [VarLocal(cents)]), got {:?}",
             v.map(|val| &val.body.value)
         );
+    }
+
+    #[test]
+    fn a_single_equals_in_a_condition_is_named() {
+        let mut i = Interner::new();
+        let src = format!("{HDR}v n =\n    if n = 3 then 1 else 0\n");
+        let result = parse_module(&src, &mut i);
+        assert!(
+            matches!(
+                result,
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    msg: ipe_diagnostics::ParseError::MalformedIf(
+                        ipe_diagnostics::IfDefect::AssignInCondition
+                    ),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_else_points_at_its_if() {
+        for (body, arm) in [
+            // The token after the branch opens the next definition.
+            ("    if v then 1\n\nw = 2\n", "if v"),
+            // The branch ends the input.
+            ("    if v then 1\n", "if v"),
+            // The `else if` arm is the one without an `else`.
+            ("    if v then 1 else if w then 2\n\nx = 3\n", "if w"),
+        ] {
+            let src = format!("{HDR}v =\n{body}");
+            let framed = match parse_module(&src, &mut Interner::new()) {
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    span,
+                    msg:
+                        ipe_diagnostics::ParseError::MalformedIf(ipe_diagnostics::IfDefect::MissingElse),
+                }) => usize::try_from(span.lo)
+                    .ok()
+                    .and_then(|lo| src.get(lo..))
+                    .and_then(|rest| rest.get(..arm.len())),
+                _ => None,
+            };
+            assert_eq!(framed, Some(arm), "{body}");
+        }
     }
 
     #[test]
@@ -4804,5 +4922,43 @@ main = 1\n";
         assert!(lexer::lex(src).is_err(), "test fixture assumption drifted");
         let byte = u32::try_from(src.len()).unwrap();
         assert!(scan_qualifier_prefix(src, byte).is_some());
+    }
+
+    #[test]
+    fn a_where_block_is_refused_by_name() {
+        let header = "module Main exposing (main)\n\n";
+        for body in [
+            "main =\n    f greeting\n  where\n    greeting = \"x\"\n",
+            "main =\n    f greeting where\n    greeting = \"x\"\n",
+            "main =\n    f greeting\n  where\n    greeting : String\n    greeting = \"x\"\n",
+        ] {
+            let error = parse_module(&format!("{header}{body}"), &mut Interner::new());
+            assert!(
+                matches!(
+                    error,
+                    Err(ipe_diagnostics::Diagnostic::Parse {
+                        msg: ipe_diagnostics::ParseError::WhereClause,
+                        ..
+                    })
+                ),
+                "{body:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_as_an_ordinary_name_keeps_the_stray_token_error() {
+        let header = "module Main exposing (main)\n\n";
+        for body in [
+            "main =\n    f where x\n\n= 1\n",
+            "where cond q =\n    q\n    r = 1\n",
+        ] {
+            let error = parse_module(&format!("{header}{body}"), &mut Interner::new());
+            assert!(
+                matches!(&error, Err(ipe_diagnostics::Diagnostic::Parse { msg, .. })
+                    if *msg != ipe_diagnostics::ParseError::WhereClause),
+                "{body:?}: {error:?}"
+            );
+        }
     }
 }

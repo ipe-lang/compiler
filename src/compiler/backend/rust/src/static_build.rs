@@ -21,11 +21,13 @@
 //! the system webview and can never be a static artifact), not a re-parse of
 //! the emitted manifest's default-feature list.
 //!
-//! Anchored-`replacen` surgery with fail-loud [`Diagnostic::CompilerBug`] on
-//! anchor drift, exactly like the sibling `*_cargo_toml` functions in
-//! [`crate::project`].
+//! Anchored manifest surgery with fail-loud [`Diagnostic::CompilerBug`] on
+//! anchor drift, through the same promotion the `*_cargo_toml` augmenters in
+//! [`crate::project`] use.
 
 use ipe_diagnostics::{DResult, Diagnostic};
+
+use crate::project::{default_list_span, promote_default_feature};
 
 /// The supported static triples and the host toolchain each needs live in the
 /// one table every reader shares.
@@ -162,10 +164,9 @@ pub fn cargo_config(plan: &StaticPlan) -> String {
 
 /// Activate the chosen allocator feature in the emitted manifest.
 ///
-/// Splices it as the LAST element of the `default = [...]` feature list —
-/// the same generic closing-`]` anchor `server_cargo_toml` uses, so the
-/// splice composes with every db/server/live/tui/webview surgery already
-/// applied.
+/// Splices it as the LAST element of the `default = [...]` feature list through
+/// the one promotion every augmenter uses, so the splice composes with every
+/// db/server/live/tui/webview surgery already applied.
 ///
 /// `System` is the identity: no feature ⇒ the emitted source's cfg-gated
 /// allocator arms stay inert and the binary uses the target libc's malloc.
@@ -173,43 +174,23 @@ pub fn cargo_config(plan: &StaticPlan) -> String {
 /// # Errors
 ///
 /// [`Diagnostic::CompilerBug`] when the `default = [` anchor (or its closing
-/// `]`) is absent, or when an `alloc_*` feature is already active — either
-/// means the manifest drifted from the golden or the splice ran twice; both
-/// are invariant breaches, never silently absorbed.
+/// `]`) is absent, the allocator feature is not declared, or an `alloc_*`
+/// feature is already active — each means the manifest drifted from the golden
+/// or the splice ran twice; both are invariant breaches, never silently
+/// absorbed.
 pub fn staticize_manifest(base: &str, allocator: StaticAllocator) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::static_build::staticize_manifest";
 
     let Some(feature) = allocator.feature() else {
         return Ok(base.to_owned());
     };
 
-    // Anchor on the `default = [` that BEGINS a line — never a `# … default = [`
-    // comment that merely mentions the array (a manifest may document the anchor
-    // in prose above it). A comment line starts with `#`, so the line-initial
-    // constraint skips it.
-    let pfx = base
-        .match_indices(DEFAULT_PREFIX)
-        .map(|(i, _)| i)
-        .find(|&i| i == 0 || base.as_bytes().get(i - 1) == Some(&b'\n'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::static_build::staticize_manifest",
-            detail: format!(
-                "Cargo.toml line-initial anchor {DEFAULT_PREFIX:?} not found — golden drifted"
-            ),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::static_build::staticize_manifest",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let default_list = base.get(search_from..close).unwrap_or("");
+    let default_list = base
+        .get(default_list_span(base, WHERE)?)
+        .unwrap_or_default();
     if default_list.contains("alloc_") {
         return Err(Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::static_build::staticize_manifest",
+            where_: WHERE,
             detail: format!(
                 "default feature list already activates an allocator ({default_list:?}) — \
                  the static splice must run exactly once"
@@ -217,23 +198,9 @@ pub fn staticize_manifest(base: &str, allocator: StaticAllocator) -> DResult<Str
         });
     }
 
-    // Splice the allocator as the last element. An EMPTY list (`default = []` —
-    // the dependency-model shape, where every runtime feature lives on the
-    // `ipe_runtime` path dependency and the program crate's own default carries
-    // only the allocator) takes the feature with no leading comma; a non-empty
-    // list gets `, "feature"`.
-    let sep = if default_list.trim().is_empty() {
-        "\""
-    } else {
-        ", \""
-    };
-    let mut out = String::with_capacity(base.len() + feature.len() + 4);
-    out.push_str(base.get(..close).unwrap_or(""));
-    out.push_str(sep);
-    out.push_str(feature);
-    out.push('"');
-    out.push_str(base.get(close..).unwrap_or(""));
-    Ok(out)
+    // Splice the allocator as the last element, refusing a manifest that does
+    // not declare it.
+    promote_default_feature(base, feature, WHERE)
 }
 
 #[cfg(test)]
@@ -306,7 +273,18 @@ mod tests {
     #[test]
     fn anchor_miss_is_a_compiler_bug() {
         assert!(
-            staticize_manifest("[package]\nname = \"x\"\n", StaticAllocator::Dlmalloc).is_err()
+            staticize_manifest(
+                "[features]\nalloc_dlmalloc = []\n",
+                StaticAllocator::Dlmalloc
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_undeclared_allocator_is_a_compiler_bug() {
+        assert!(
+            staticize_manifest("[features]\ndefault = []\n", StaticAllocator::Dlmalloc).is_err()
         );
     }
 
@@ -350,7 +328,8 @@ mod tests {
         // comment is left untouched.
         let base = "[features]\n\
                     # example: default = [\"json\"] is the anchor\n\
-                    default = [\"json\"]\n";
+                    default = [\"json\"]\n\
+                    alloc_mimalloc = []\n";
         let out = staticize_manifest(base, StaticAllocator::Mimalloc)?;
         assert!(
             default_line(&out).contains(r#""alloc_mimalloc""#),

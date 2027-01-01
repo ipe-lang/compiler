@@ -10,9 +10,7 @@ over `Ipe.Ffi.Js` ports.
 
 Two one-shot ceremonies span BOTH port directions: an outbound `JsCmd`
 (`register` / `authenticate`) requests the ceremony, and a correlated inbound
-`JsMsg` carries its opaque result or a typed denial. Both cross the same seal
-codec and fail-closed port discipline as every other port — there is no second
-transport.
+`JsMsg` carries its opaque result or a typed denial.
 
 Security by construction:
 
@@ -29,11 +27,9 @@ Security by construction:
     thrown error or a silently dropped frame — the inbound decoder is total
     and fail-closed.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:web-authn` (import-derived, keyed on the canonical
-`Ipe.Browser.WebAuthn` path prefix via `WebCapability::for_browser_module`,
-alias-immune); only the top-level app's `[capabilities] accepts` set can grant
-it.
+Importing this module makes the program need the `js-port:web-authn`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -43,7 +39,7 @@ The two layers:
     `Task Error PublicKeyCredential` for the attestation ceremony, and
     `authenticate` returns one for the assertion ceremony. `results` is the
     inbound subscription for a subscription-shaped wiring; the ceremony `case`
-    is EXHAUSTIVE, so a denial or an unavailability becomes a typed value,
+    is exhaustive, so a denial or an unavailability becomes a typed value,
     never a dropped frame.
 
 ## `CreationOptions`
@@ -127,13 +123,14 @@ register : CreationOptions -> Task Error PublicKeyCredential
 `navigator.credentials.create`, resolving to a `PublicKeyCredential` carrying
 the attestation response.
 
-Uses the correlated port→Task bridge (`Js.request`). The served first-party JS
+The served first-party JS
 sink (SRI-pinned, the stdlib's) reaches `navigator.credentials.create`; a host
 refusal resolves the `Task` to `Error.permissionDenied`, and an absent API to
 an `Error.unavailable` — never a panic, never a throw.
 
 Importing this module discloses `js-port:web-authn`; the app must grant it
-with `accepts = [ JsPort WebAuthn ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort WebAuthn ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `authenticate`
 
@@ -145,12 +142,13 @@ authenticate : RequestOptions -> Task Error PublicKeyCredential
 `navigator.credentials.get`, resolving to a `PublicKeyCredential` carrying the
 assertion response.
 
-Uses the correlated port→Task bridge (`Js.request`). The served first-party JS
+The served first-party JS
 sink reaches `navigator.credentials.get`; a host refusal resolves the `Task`
 to `Error.permissionDenied`, and an absent API to an `Error.unavailable`.
 
 Importing this module discloses `js-port:web-authn`; the app must grant it
-with `accepts = [ JsPort WebAuthn ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort WebAuthn ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `results`
 
@@ -163,7 +161,7 @@ subscription-shaped ceremony flow.
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into an `Outcome` —
+dropped whole. A decoded `JsMsg` is folded into an `Outcome` —
 every variant is covered, so no ceremony frame can ever be silently dropped.
 
 ## `credentialId`

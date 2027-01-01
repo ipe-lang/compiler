@@ -1,8 +1,8 @@
 //! Every build path emits with the settings its project declares.
 //!
-//! A split (multi-home) project, a dependency-model desktop build and a shared
-//! build cache each once dropped a setting the single-file emit applied: the
-//! debugger codec, the desktop window title, or the per-project crate identity.
+//! A split (multi-home) project and a dependency-model desktop build carry
+//! every setting a single-file emit applies: the debugger codec, the desktop
+//! window title and the per-project crate identity.
 //! Each test here builds the way production does and reads the emitted text.
 
 use std::error::Error;
@@ -275,11 +275,14 @@ fn split_name_is_identity() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Two copies of one project, ejected through one shared build cache, each
+/// Two copies of one project, built through one shared build cache, each
 /// emit their own crate identity: the second is a cache miss, never the first
 /// copy's entry under the wrong name.
 #[test]
 fn shared_cache_keeps_identity() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return Ok(());
+    }
     let first = ipe::RootFixture::from_tree(&split_tree())?;
     let second = ipe::RootFixture::from_tree(&split_tree())?;
     let base = scratch("shared_cache_keeps_identity");
@@ -291,18 +294,21 @@ fn shared_cache_keeps_identity() -> Result<(), BoxError> {
     ];
     let mut names = Vec::new();
     for (index, fixture) in [&first, &second].into_iter().enumerate() {
-        let out = base.join(format!("eject{index}"));
+        let out = base.join(format!("build{index}"));
         run_ipe(
             &[
-                OsStr::new("release"),
-                OsStr::new("eject"),
+                OsStr::new("dev"),
+                OsStr::new("build"),
                 fixture.path().as_os_str(),
                 OsStr::new("--out"),
                 out.as_os_str(),
             ],
             &envs,
         )?;
-        names.push((package_name_line(&out)?, identity_of(fixture.path())?));
+        names.push((
+            package_name_line(&out.join("rust"))?,
+            identity_of(fixture.path())?,
+        ));
     }
     let entries = cache_entries(&cache);
     let _ = std::fs::remove_dir_all(&base);
@@ -311,6 +317,56 @@ fn shared_cache_keeps_identity() -> Result<(), BoxError> {
     }
     assert_ne!(names.first(), names.get(1), "two copies share one identity");
     assert_eq!(entries, 2, "the second copy reused the first copy's entry");
+    Ok(())
+}
+
+/// The lock the crate at `dir` ships resolves its manifest with no change.
+fn assert_lock_replays(dir: &Path) -> Result<(), BoxError> {
+    let target = e2e_support::target::BuildTarget::Isolated(e2e_support::target::isolated(
+        e2e_support::target::IsolationReason::DefaultResolutionUnderTest,
+    )?);
+    let mut cmd = e2e_support::target::cargo_command(&target);
+    cmd.args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null());
+    let ran = e2e_support::run_bounded(cmd, BOUNDS)?;
+    assert!(
+        ran.status.success(),
+        "`cargo metadata --locked` refuses the shipped lock:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    Ok(())
+}
+
+/// Without `cargo` the lock cannot be written, so eject refuses and leaves no tree.
+#[cfg(unix)] // the child's tool lookup is replaced through `PATH`
+#[test]
+fn eject_without_cargo_hands_over_nothing() -> Result<(), BoxError> {
+    let fixture = ipe::RootFixture::from_tree(&split_tree())?;
+    let base = scratch("eject_without_cargo");
+    let no_tools = base.join("no-tools");
+    std::fs::create_dir_all(&no_tools)?;
+    let out = base.join("ejected");
+    let ran = run_ipe(
+        &[
+            OsStr::new("release"),
+            OsStr::new("eject"),
+            fixture.path().as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ],
+        &[("PATH", no_tools.as_os_str())],
+    );
+    let left = out.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    let refusal = ran.err().map(|error| error.to_string());
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|text| text.contains("lock the tested dependency set")),
+        "eject without cargo refuses naming the step that needs it: {refusal:?}"
+    );
+    assert!(!left, "a refused eject leaves no tree");
     Ok(())
 }
 
@@ -343,7 +399,10 @@ fn ejected_served_web_builds() -> Result<(), BoxError> {
         runtime.join("native_bridge.rs").is_file(),
         "the `#[path]` sibling of `js_port_glue` is vendored"
     );
+    assert!(out.join("Cargo.lock").is_file(), "an eject ships its lock");
     if e2e_support::e2e_tier() != e2e_support::Tier::Unit {
+        // Before `build_rust_binary`, which resolves its own lock.
+        assert_lock_replays(&out)?;
         let built = e2e_support::build_rust_binary("ejected_served_web", &out);
         assert!(
             built.is_ok(),

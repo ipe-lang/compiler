@@ -14,7 +14,9 @@ Checks performed
      top-level `permissions:`. No `permissions:` value, at any level of any
      workflow, is `write-all` or grants `statuses`/`checks` write (a token
      that could forge a required context); every other write grant is a
-     `WRITE_GRANTS` row, and a row nothing grants is refused as stale.
+     `WRITE_GRANTS` row, and a row nothing grants is refused as stale. A job
+     `outputs:` value reads only step outputs, needed jobs' outputs and
+     `github.event_name`, so no token or secret reaches another job through it.
   1. Every status context produced by .github/workflows/*.yml or *.yaml
      (matrix legs expanded) is present in the manifest.  An unclassified
      check is the exact "silent advisory red" this SSOT exists to forbid.
@@ -23,6 +25,9 @@ Checks performed
        - `informational` entries name an `owner`;
        - an entry that `guards` a Security/Soundness/SEAL invariant is NOT
          `informational` (§0/§1/§3: a guarantee may not sit in an un-gated bucket);
+       - a `nightly-gate` entry `guards` a Security/Soundness/SEAL/Correctness
+         invariant (it holds every merge while red; a cost or drift report is
+         `informational`);
        - a `gate`/`nightly-gate` entry has a producer workflow that exists;
        - a `delete` entry has no producer (an orphan), else it is a live check;
        - typed references (`ManifestEntry`): an entry's producer is the
@@ -328,7 +333,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `!=`, `&&`, `||` and `!`; any other context, function, number literal
       or mixed-type comparison is refused.  `LATEST_WINS_PUSH_GROUPS` names the workflows whose run acts on the
       branch head it reads at run time, each with its reason, and every entry
-      must be a push-triggered workflow.
+      must be a push-triggered workflow. Every workflow- and job-level
+      `concurrency:` also equals its `CONCURRENCY_SITES` row.
   14. One lock per dependency graph: a tracked `Cargo.lock` other than the
       root one may resolve no path package (a workspace member or a path
       dependency) the root `Cargo.lock` also resolves, since two locks over
@@ -447,7 +453,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `continue-on-error`) in a step with no `if:` and no
       `continue-on-error`, at every local-action depth: check 11 governs job
       conditions only, and a step `if:` can skip the step while the job
-      succeeds —
+      succeeds (save check 9's release-only skip on a step of the job
+      itself, which skips only on a release-only PR run) —
       through `--features`/`-F` (plain or `pkg/feat`), `--all-features`, a
       default feature, a feature another feature lists, or a
       `features = [..]` edge from a compiled member (a dev-dependency edge
@@ -685,10 +692,11 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       it), its job carries no `if:` at all (a skipped required check reads
       as passing), and `.cargo/audit.toml` holds nothing but
       `[advisories].ignore`.
-  33. deny.toml judges every dependency an emitted program can link, under
-      consented licenses.  Every dependency edge a feature of
-      `RUNTIME_MANIFEST` turns on (`dep:x`, an optional dependency, `x/f`,
-      `x?/f`) is turned on by `[graph].features`.  `[advisories]` holds
+  33. deny.toml judges every dependency a workspace feature adds (the runtime's
+      among them: an emitted program links those), under consented licenses.
+      Every dependency edge a feature of a `[workspace].members` manifest turns
+      on (`dep:x`, an implicit optional-dependency feature, `x/f`, `x?/f`) is
+      turned on by `[graph].features`; a weak `x?/f` turns `x` on nowhere.  `[advisories]` holds
       only `ignore`, `unsound` and `unmaintained`, the two scopes `"all"`
       (cargo-deny's default reports them for workspace members' direct
       dependencies only).  `[licenses].allow` equals `DENY_LICENSE_ALLOW`
@@ -706,6 +714,11 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       miss).  It is `generate_wiring.plan`'s own verdict, so `--check` and
       this check cannot disagree.  A manifest entry's
       aggregator job is its `job:`, else its context.
+  35. The `panic-scan` scan step, its local mirror and the `panic_scan` path
+      scope cover `src/` and the `src/` of every root `Cargo.toml` member
+      outside it.  A member outside `src/` keeps every production target
+      under its own `src/` (no build script, no `lib`/`bin` path elsewhere),
+      and no path dependency outside `src/` goes unlisted.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not

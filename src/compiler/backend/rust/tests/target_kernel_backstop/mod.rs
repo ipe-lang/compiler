@@ -87,6 +87,7 @@ fn sha1_program(interner: &mut Interner) -> DResult<(Program, ModPath)> {
     let program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module(
             home.clone(),
             vec![main_fn],

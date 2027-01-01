@@ -4,8 +4,8 @@
 -- intervals, retry backoff, and cache TTLs used to take.  The ONLY ways to
 -- build one name their unit at the call site — `millis`, `seconds`,
 -- `minutes` — so a number can never be silently misread as the wrong unit,
--- and the raw milliseconds a runtime kernel needs is recovered explicitly
--- with `toMillis`.
+-- and you read the milliseconds back explicitly with
+-- `toMillis`.
 --
 -- Every constructor clamps a negative input to zero: a duration is a
 -- non-negative span, and a "minus-five-seconds timeout" is not a

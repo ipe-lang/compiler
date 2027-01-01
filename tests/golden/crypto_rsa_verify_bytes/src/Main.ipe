@@ -1,0 +1,134 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto exposing (PublicKey, Signature)
+import Ipe.Error exposing (Error)
+import Ipe.Io as Io
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+
+-- RSA PKCS#1 v1.5 verification over `Bytes` with a typed `PublicKey` and
+-- `Signature`. The keys, certificate and signatures are public values made with
+-- openssl over the text "ipe rsa fixture". One verdict per line: each key
+-- encoding accepts the genuine signature; a SHA-1 digest, a tampered
+-- signature, a changed message, another key and an empty signature do not
+-- verify; a 1024-bit key, unreadable input and a bare key where a certificate
+-- is expected are refused.
+
+
+publicKeyPem : String
+publicKeyPem =
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo4IQ+IJ3ro98iiloj3vc\nEOgDFLMRlahCJQ22Zmw1juOUZh5gv09LrpQE2yPVcLHC1t9daZucqLQZXbahlyg6\n/zss52PfETaH/DiZd4znv1V2lqdX0/RR2SgdUF37bSuzPRo1nQrhzi2G+iJ6SjVe\nFWeGRhdAfVk6bo9jNDTFspBobZ7JfbF0HBjf99tKlejPpUcHbNqygPqsGZSFQ/g+\n1P/1xF6U9yC9z7p0FM+X1CxF0RBvzNNsy158OT/5nC+jn3F1b69i2J3+hXpyA7J1\n94aMxoOqHPj9B10DjE34YkN/W+9P5OavcEWWFi/28zBXr55TzQjWG8eCvQPPzNaL\nnwIDAQAB\n-----END PUBLIC KEY-----\n"
+
+
+otherKeyPem : String
+otherKeyPem =
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0KToqU7y00A+RqKIVHIm\nKw1prcFV52XE3o8YgudTVoyf9st0KjXMat3nP1rYpUbkXv+iORTV2isnM+iYMYRj\nEou/JMoiUpF6CZGDL3bIvihBqcUK/bboAtIpSTJSU541LYv0WJELDC+uqC3pAc+O\n+hFOmMjm0MhUxX4QmqMeqOklaXxns4gyw62EKD0AcJFgO9/AdViIkiZYP+0+hn0t\nDSeMOPzHqaY+RYXsmNg8y3AIiqlzWgW4ENQSLHA8FI+y2M9EWlWSzs5stJDsnPSw\n9JvilJWIlTVW+1NiU/6PtviZRcaarTLas3zIaTeyOUOvFLwk6YNNBw9CZCm6v600\nMwIDAQAB\n-----END PUBLIC KEY-----\n"
+
+
+weakKeyPem : String
+weakKeyPem =
+    "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCmIjdkT5dmTNNvZRU1+8ngawhP\ne5W9Jb7+aBWzYh74b2O4wBFa0gLrcaax/SmXwT0G9sR6JZqJMRuvVHtpgx4AbbCr\nngcacDYtiu8z+/Sys9K1s/2tMtUtbMM0OPErEnYGYgvAfxEsdU+mlR5qeDl2xuTf\n4BBhMG1yj5mbsjnVgQIDAQAB\n-----END PUBLIC KEY-----\n"
+
+
+publicKeyDer : String
+publicKeyDer =
+    "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a38210f88277ae8f7c8a29688f7bdc10e80314b31195a842250db6666c358ee394661e60bf4f4bae9404db23d570b1c2d6df5d699b9ca8b4195db6a197283aff3b2ce763df113687fc3899778ce7bf557696a757d3f451d9281d505dfb6d2bb33d1a359d0ae1ce2d86fa227a4a355e1567864617407d593a6e8f633434c5b290686d9ec97db1741c18dff7db4a95e8cfa547076cdab280faac19948543f83ed4fff5c45e94f720bdcfba7414cf97d42c45d1106fccd36ccb5e7c393ff99c2fa39f71756faf62d89dfe857a7203b275f7868cc683aa1cf8fd075d038c4df862437f5bef4fe4e6af704596162ff6f33057af9e53cd08d61bc782bd03cfccd68b9f0203010001"
+
+
+certificateDer : String
+certificateDer =
+    "3082030f308201f7a00302010202147ee80117ff14565274201d66aedcc4c25f073b38300d06092a864886f70d01010b050030163114301206035504030c0b6970652d666978747572653020170d3236313233313232323632355a180f32313236313230373232323632355a30163114301206035504030c0b6970652d6669787475726530820122300d06092a864886f70d01010105000382010f003082010a0282010100a38210f88277ae8f7c8a29688f7bdc10e80314b31195a842250db6666c358ee394661e60bf4f4bae9404db23d570b1c2d6df5d699b9ca8b4195db6a197283aff3b2ce763df113687fc3899778ce7bf557696a757d3f451d9281d505dfb6d2bb33d1a359d0ae1ce2d86fa227a4a355e1567864617407d593a6e8f633434c5b290686d9ec97db1741c18dff7db4a95e8cfa547076cdab280faac19948543f83ed4fff5c45e94f720bdcfba7414cf97d42c45d1106fccd36ccb5e7c393ff99c2fa39f71756faf62d89dfe857a7203b275f7868cc683aa1cf8fd075d038c4df862437f5bef4fe4e6af704596162ff6f33057af9e53cd08d61bc782bd03cfccd68b9f0203010001a3533051301d0603551d0e041604143c40adb8ad41bd5054045124f21669a877b59a69301f0603551d230418301680143c40adb8ad41bd5054045124f21669a877b59a69300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101006f5c18334a0c5b7244a43cfc7fdbfe24eb0f5092d9c569c2d6b79243cc2ea0f5008140661d9789f58b3e16ecbfdc599808e3e45c36d904048480f1f7f052e9d02a6b9345a40da925e00d1d08316bbe77ecdb0af82c48c0d824b55a16b2869849a60739091dac546118861384e528182b71606b0507fa40ef0cb4cbbc3132c777b1aa5e08ac9c820226b568a4f1ea9ff5f38c2b68ae342e714ea8f633b5af2dbd38847adb5c16e87d415117c0d54b905682c7e66432c028a7db4975ce00bfb0bf88b248b4c1f9fc5d9c5edc9d2248f7c25e851702d6d761aa4b6859bbc897fb00f0f47a624faf042b524d94b4f7fb42b05643103bd85112ec021a610d25293838"
+
+
+sha256Signature : String
+sha256Signature =
+    "122d3626365fdf206f25d6b6f952676360ab7890db8c9e6bdf2272e59c2d206607c4d25413482e9de121316f1be8980936364fc6de3a034102274d0964bd03f0b3e7624647267579275488492039a32ad5995bea5f746934496a985c8f7a0d9fed418c95641171d235c47c61aa291254b33e03cf2a30c78345c815d69059d4e55358aa27c5a557c2156e3a21520fc52abdfa870b60fd4bc782ad1530b0c34d068d8ef1593d7512515fa740e2cc828d6661796e60ebd63b480e7214ca827e2b61f5e7de89a41543f4d70cfd8401bc08b51f2354e4df1ab8286b96f2f871f22cc7211999caa70639932b87130779676a85344a81edc17c41cc52dd211582d8c7b2"
+
+
+sha512Signature : String
+sha512Signature =
+    "638106fbe5fade64d74edc1e44d4b61926512568b9f554f52e1f13ff784e40182f789d96c21fddf203a2ae948251fc88a3f63612b834da7a0707ffed11a12834426a3134d701f7cff15bb7cb0263b592af3a649618a092695a91b82876fcdda8529d14621c70da1174978f00d702e8ea65d2d83811ff3cbf2b77dc0f9cfab54e04cfd006eac02a64e72ed503a81b534134ef12be163525551c19ad3922dab652071fdafc186d60f7ecf845c0e9e5195727da863076d7ad5bc46de76c1fd28f2e6caedacd398ef1105f6ede9401f2d52334bbc0c657369eaaf17b0f58bb9b68a47476f2d53b4964834c1ae5e2a807e23ced34146874aaf074408c2a821ddeb5f0"
+
+
+sha1Signature : String
+sha1Signature =
+    "9b917e314381832c832f10ddfc2b21aadfe76f2f85131bcbf0ab5792060a00ca996395147519a5f30edec5a5a176b0b9ec838fc823260e95bc49b0181745f2884ca25bf79505946fc2993e0ce8454287b312aea0a4940f14306323c9d3572f8c247ef205fc1e42250a26e4c8ce56af7205de9b79575077e2b6462b28840f040c863fa0d9d4444c51d5eebb1afcfecd2768e57ec0116d2ce0c1490391badbe76e6f5608d8c70829761b11762298b79e575756c7b76b0afd6f03b9e9a2342492740bf0c005e646feccd8b8fa058ea0f42a811254dda40ee5e8d80245329d95676f972f931cd54405ba3961d030519359e70e33dfee82f82ca8d33bd871c71bab11"
+
+
+message : Bytes
+message =
+    Bytes.fromString "ipe rsa fixture"
+
+
+bytesFromHex : String -> Bytes
+bytesFromHex hex =
+    Maybe.withDefault Bytes.empty (Bytes.fromHex hex)
+
+
+signature : String -> Signature
+signature hex =
+    Crypto.signatureFromBytes (bytesFromHex hex)
+
+
+verdict : String -> Bool -> String
+verdict label verified =
+    if verified then
+        label ++ ": true"
+
+    else
+        label ++ ": false"
+
+
+parsed : String -> Result Error PublicKey -> String
+parsed label result =
+    case result of
+        Ok _ ->
+            label ++ ": accepted"
+
+        Err _ ->
+            label ++ ": refused"
+
+
+report : PublicKey -> PublicKey -> PublicKey -> PublicKey -> List String
+report fromPem fromDer fromCertificate other =
+    [ verdict "pem" (Crypto.verifyRsaSha256 fromPem message (signature sha256Signature))
+    , verdict "der" (Crypto.verifyRsaSha256 fromDer message (signature sha256Signature))
+    , verdict "certificate" (Crypto.verifyRsaSha256 fromCertificate message (signature sha256Signature))
+    , verdict "sha256 digest" (Crypto.verifyRsaPkcs1Digest fromPem (Crypto.sha256 message) (signature sha256Signature))
+    , verdict "sha512 digest" (Crypto.verifyRsaPkcs1Digest fromPem (Crypto.sha512 message) (signature sha512Signature))
+    , verdict "sha1 digest" (Crypto.verifyRsaPkcs1Digest fromPem (Crypto.sha1 message) (signature sha1Signature))
+    , verdict "tampered signature" (Crypto.verifyRsaSha256 fromPem message (signature (String.dropRight 2 sha256Signature ++ "00")))
+    , verdict "changed message" (Crypto.verifyRsaSha256 fromPem (Bytes.fromString "ipe rsa fixturf") (signature sha256Signature))
+    , verdict "other key" (Crypto.verifyRsaSha256 other message (signature sha256Signature))
+    , verdict "empty signature" (Crypto.verifyRsaSha256 fromPem message (Crypto.signatureFromBytes Bytes.empty))
+    , verdict "same signature bytes" (signature sha256Signature == signature sha256Signature)
+    , parsed "weak key" (Crypto.publicKeyFromPem weakKeyPem)
+    , parsed "unreadable key" (Crypto.publicKeyFromPem "not a key")
+    , parsed "bare key as certificate" (Crypto.publicKeyFromCertificate (bytesFromHex publicKeyDer))
+    ]
+
+
+main : Task ()
+main =
+    case Crypto.publicKeyFromPem publicKeyPem of
+        Ok fromPem ->
+            case Crypto.publicKeyFromDer (bytesFromHex publicKeyDer) of
+                Ok fromDer ->
+                    case Crypto.publicKeyFromCertificate (bytesFromHex certificateDer) of
+                        Ok fromCertificate ->
+                            case Crypto.publicKeyFromPem otherKeyPem of
+                                Ok other ->
+                                    Io.println (String.join "\n" (report fromPem fromDer fromCertificate other))
+
+                                Err _ ->
+                                    Io.println "error: other key"
+
+                        Err _ ->
+                            Io.println "error: certificate key"
+
+                Err _ ->
+                    Io.println "error: DER key"
+
+        Err _ ->
+            Io.println "error: PEM key"

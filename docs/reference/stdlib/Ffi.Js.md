@@ -13,8 +13,8 @@ streaming and programmatic effects. There is no new language construct: a port
 is an ordinary `Cmd msg` (outbound) or `Sub msg` (inbound) plus a `sync` cfg
 projection, so ports reuse the `Cmd`/`Sub` machinery already present.
 
-One discipline governs every value crossing the seam: a concrete-ADT SEAL — a
-closed, declared, monomorphic value type (primitives, records, tuples,
+One rule governs every value crossing the seam, the seal: each value has a
+closed, declared, monomorphic type (primitives, records, tuples,
 `List`/`Set`/`Maybe`/`Dict`/`Result`, and user ADTs transitively over those).
 A function, an effect carrier, a view value, an open row, a type variable, and
 — the security tightening — a `Secret` or reserved-sink type may NEVER cross.
@@ -46,15 +46,12 @@ Trust vs ordering are two orthogonal flags, never conflated:
     typed field on the inbound intent (compare-and-swap), not a framework
     version token.
 
-Per-target lowering, one surface: server-driven (the TEA loop runs on the
-server, transport is a network stream) and client-WASM (the loop runs in the
-browser, transport is in-process) lower differently under the hood but keep an
-IDENTICAL developer surface AND an identical JS runtime API (`ipe.send`,
-`ipe.onReceive`, `ipe.onSync`). The seal codec is reused byte-identically both
-places; there is no second decoder.
+One surface on every target: whether the app loop runs on the server (ports
+travel over a network stream) or in the browser as WebAssembly (in-process),
+your code and the JavaScript API (`ipe.send`, `ipe.onReceive`, `ipe.onSync`)
+are the same.
 
-A module whose reachable code uses a port discloses the `js-port` capability,
-inferred through the same SSOT the other capability axes use.
+A program whose reachable code uses a port needs the `js-port` capability.
 
 ## `send`
 
@@ -117,7 +114,7 @@ Semantics:
      opts in to correlation) echoes the token on the reply. Page JS sees the
      token, so it routes a reply but does not authenticate the page.
   3. The runtime routes the reply to the one-shot waiter, runs `decoder` through
-     the SEALED fail-closed gate, and resolves the `Task`. The same seal codec
+     the same fail-closed gate, and resolves the `Task`. The same seal codec
      the raw port uses; no trust change.
   4. A host trap / decode-miss / timeout / unknown-or-late id → typed `Err`,
      never a panic or a partial value. Bounded: a ceiling caps outstanding
@@ -187,7 +184,7 @@ closeSession : SessionHandle -> closeCmd -> Decoder terminal -> Task terminal
 `closeCmd`, await the terminal reply, and evict the session token.
 
 `closeCmd` MUST be seal-legal (IPE-N0039). The terminal reply runs through the
-SEALED fail-closed gate fixed by `terminalDecoder` (`Decoder Value` REJECTED);
+same fail-closed gate, fixed by `terminalDecoder` (`Decoder Value` REJECTED);
 a host trap / decode-miss / deadline / budget-overflow resolves the `Task` with
 a typed `Err`, never a panic or a partial value. After close the handle is dead:
 a later `sendToSession` reaches no live host operation, and a later inbound frame

@@ -80,6 +80,10 @@ pub(super) fn ir_type_mentions(ty: &IrType, leaf: &impl Fn(&IrType) -> bool) -> 
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -108,7 +112,7 @@ pub(super) fn ir_type_mentions(ty: &IrType, leaf: &impl Fn(&IrType) -> bool) -> 
         IrType::Task(inner)
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Maybe(inner)
         | IrType::Set(inner)
         | IrType::WebRoute(inner)
@@ -187,6 +191,17 @@ pub(super) fn ir_type_mentions_http(ty: &IrType) -> bool {
 pub(super) fn ir_type_mentions_csv(ty: &IrType) -> bool {
     ir_type_mentions(ty, &|t| {
         ipe_ir::ir_type_feature_requirement(t) == Some(ipe_ir::RuntimeFeatureId::Csv)
+    })
+}
+
+/// `true` when `ty` mentions a type the `tea` runtime module defines — the
+/// `Cmd` / `Sub` effect carriers or a shape app handle. A function that only
+/// names one (no TEA kernel call) still spells `IpeCmd` / `IpeSub` / `WebApp`
+/// in emitted code, so the module and its aliases must be declared. Mirrors
+/// [`ir_type_mentions_csv`].
+pub(super) fn ir_type_mentions_tea(ty: &IrType) -> bool {
+    ir_type_mentions(ty, &|t| {
+        ipe_ir::ir_type_feature_requirement(t) == Some(ipe_ir::RuntimeFeatureId::Tea)
     })
 }
 

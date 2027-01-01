@@ -195,6 +195,22 @@ mod tests {
                 "CryptoDigest",
                 &crate::crypto_core::crypto_sha256(b"m".to_vec()),
             ),
+            case(
+                "CryptoAad",
+                &crate::crypto_core::crypto_aad_from_bytes(b"row-1".to_vec()),
+            ),
+            case(
+                "CryptoCiphertext",
+                &just(crate::crypto_core::crypto_ciphertext_from_bytes(vec![
+                    7;
+                    28
+                ]))
+                .expect("a 28-byte sealed value"),
+            ),
+            case(
+                "CryptoSignature",
+                &crate::crypto_core::crypto_signature_from_bytes(vec![7; 4]),
+            ),
             case("Bytes", &b"hello".to_vec()),
             case(
                 "Url",
@@ -232,7 +248,7 @@ mod tests {
                 &crate::server::ServerRequest {
                     method: "GET".to_owned(),
                     path: "/a".to_owned(),
-                    body: String::new(),
+                    body: Vec::new(),
                     headers: headers.clone(),
                     params: HashMap::new(),
                     query: HashMap::new(),
@@ -263,7 +279,7 @@ mod tests {
             case(
                 "HttpRequest",
                 &crate::http_client::HttpRequest {
-                    body: String::new(),
+                    body: Vec::new(),
                     headers: vec![("Accept".to_owned(), "text/html".to_owned())],
                     method: crate::http_method::HttpMethod::Get,
                     redirects: crate::http_client::RedirectPolicy::NoRedirects,
@@ -404,7 +420,7 @@ mod tests {
         let request = crate::server::ServerRequest {
             method: "GET".to_owned(),
             path: "/".to_owned(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [
                 header("Authorization"),
                 header("cookie"),
@@ -446,7 +462,7 @@ mod tests {
             )),
             dev(&request),
             dev(&crate::http_client::HttpRequest {
-                body: String::new(),
+                body: Vec::new(),
                 headers: vec![header("AUTHORIZATION"), header("X-Api-Key")],
                 method: crate::http_method::HttpMethod::Get,
                 redirects: crate::http_client::RedirectPolicy::NoRedirects,
@@ -510,8 +526,8 @@ mod tests {
         let secret = || crate::secret::secret_from_string("S3CR3TPW".to_owned());
         let u = "https://example.com/a";
         let r = crate::stringify::REDACTED_SHOW;
-        assert_eq!(dev(&vec![url.clone()]), format!("[{u}]"));
-        assert_eq!(dev(&[url.clone()][..]), format!("[{u}]"));
+        assert_eq!(dev(&vec![url.clone()]), format!("[ {u} ]"));
+        assert_eq!(dev(&[url.clone()][..]), format!("[ {u} ]"));
         assert_eq!(dev(&Box::new(url.clone())), u);
         assert_eq!(dev(&&url), u);
         assert_eq!(dev(&IpeMaybe::Just(url.clone())), format!("Just {u}"));
@@ -521,11 +537,11 @@ mod tests {
         assert_eq!(dev(&err), format!("Err {r}"));
         let map: HashMap<String, crate::url::Url> =
             [("k".to_owned(), url.clone())].into_iter().collect();
-        assert_eq!(dev(&map), format!("map[k:{u}]"));
+        assert_eq!(dev(&map), format!(r#"Dict.fromList [ ( "k", {u} ) ]"#));
         let set: BTreeSet<String> = ["s".to_owned()].into_iter().collect();
-        assert_eq!(dev(&set), "[s]");
-        assert_eq!(dev(&(url, secret())), format!("{{{u} {r}}}"));
-        assert_eq!(dev(&vec![secret()]), format!("[{r}]"));
+        assert_eq!(dev(&set), r#"Set.fromList [ "s" ]"#);
+        assert_eq!(dev(&(url, secret())), format!("( {u}, {r} )"));
+        assert_eq!(dev(&vec![secret()]), format!("[ {r} ]"));
     }
 
     /// The dev view of a request renders the same text whatever order its
@@ -541,7 +557,7 @@ mod tests {
             crate::server::ServerRequest {
                 method: "GET".to_owned(),
                 path: "/".to_owned(),
-                body: String::new(),
+                body: Vec::new(),
                 headers: headers.clone(),
                 params: headers.clone(),
                 query: headers.clone(),
@@ -573,7 +589,7 @@ mod tests {
         let request = crate::server::ServerRequest {
             method: "GET".to_owned(),
             path: "/whoami".to_owned(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [
                 ("Authorization".to_owned(), "Bearer S3CR3T".to_owned()),
                 ("Cookie".to_owned(), "sid=T0K3N".to_owned()),

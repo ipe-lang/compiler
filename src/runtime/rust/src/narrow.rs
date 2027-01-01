@@ -126,6 +126,25 @@ pub fn unix_millis() -> i64 {
     i64::try_from(since_epoch().as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Reads the wall clock as signed Unix milliseconds, negative before the
+/// epoch; `None` when the reading has no `i64` form. Nothing clamps.
+#[cfg(not(all(target_arch = "wasm32", feature = "wasm-client")))]
+#[must_use]
+pub fn wall_clock_millis() -> Option<i64> {
+    signed_epoch_millis(std::time::SystemTime::now())
+}
+
+/// The signed milliseconds from the Unix epoch to `time`.
+#[cfg(not(all(target_arch = "wasm32", feature = "wasm-client")))]
+fn signed_epoch_millis(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).ok(),
+        Err(before) => i64::try_from(before.duration().as_millis())
+            .ok()
+            .and_then(i64::checked_neg),
+    }
+}
+
 /// Reads the wall clock as Unix seconds, saturating at `i64::MAX`.
 ///
 /// A clock before the epoch reads as `0`.
@@ -145,6 +164,14 @@ pub fn unix_millis() -> i64 {
     f64_trunc_to_i64(js_sys::Date::now()).unwrap_or(0)
 }
 
+/// Reads the browser clock as signed Unix milliseconds; `None` for a reading
+/// with no `i64` form. Nothing clamps.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
+#[must_use]
+pub fn wall_clock_millis() -> Option<i64> {
+    f64_trunc_to_i64(js_sys::Date::now())
+}
+
 /// Reads the browser clock as Unix seconds.
 ///
 /// The seconds floor the milliseconds, so the two reads agree.
@@ -160,7 +187,8 @@ pub fn unix_secs() -> i64 {
 mod tests {
     use super::{
         I64_CEIL, I64_FLOOR, byte_saturating, count_from_int, count_to_int, count_to_int_u64,
-        f64_trunc_to_i64, int_to_f64, saturating_count, u128_saturating_u64,
+        f64_trunc_to_i64, int_to_f64, saturating_count, signed_epoch_millis, u128_saturating_u64,
+        wall_clock_millis,
     };
 
     /// `2^32`: the first value a 32-bit narrowing wraps back to zero.
@@ -247,6 +275,13 @@ mod tests {
         ] {
             assert_eq!(byte_saturating(n), scalar_ffi_u8(n), "byte {n}");
         }
+    }
+
+    #[test]
+    fn wall_clock_millis_is_signed() {
+        let before = std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_millis(1_500));
+        assert_eq!(before.and_then(signed_epoch_millis), Some(-1_500));
+        assert!(wall_clock_millis().is_some_and(|now| now > 0));
     }
 
     #[test]

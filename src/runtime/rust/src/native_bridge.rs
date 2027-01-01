@@ -56,9 +56,12 @@ pub const HANDSHAKE_CAP_GLUE_NAME: &str = "CAP_BRIDGE";
 /// The request id reserved for the handshake.
 pub const HELLO_ID: &str = "0";
 
-/// The largest reply a shell sends and the runtime decodes.
-#[cfg(feature = "json")]
-pub use crate::seal_codec::DEFAULT_SEAL_MAX_INPUT_BYTES as BRIDGE_MAX_REPLY_BYTES;
+/// The largest reply a shell sends and the runtime and the glue decode.
+///
+/// Equal to the runtime's seal-codec input ceiling; the build fails when the
+/// two differ wherever both are compiled. A literal, so the glue binds it
+/// without the JSON codec.
+pub const BRIDGE_MAX_REPLY_BYTES: usize = 5 * 1024 * 1024;
 
 #[cfg(all(
     feature = "json",
@@ -71,6 +74,7 @@ pub use crate::seal_codec::DEFAULT_SEAL_MAX_INPUT_BYTES as BRIDGE_MAX_REPLY_BYTE
 const _: () = assert!(
     BRIDGE_MAX_OUTSTANDING == crate::js_port::MAX_OUTSTANDING
         && BRIDGE_REPLY_DEADLINE_MS == crate::js_port::REQUEST_TIMEOUT_MS
+        && BRIDGE_MAX_REPLY_BYTES == crate::seal_codec::DEFAULT_SEAL_MAX_INPUT_BYTES
 );
 
 /// A capability a shell can serve natively.

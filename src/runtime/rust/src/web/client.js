@@ -671,36 +671,107 @@ var __ipeHelloEverOk = false;
 var __ipeClientSeq = 0;
 var __ipeLastAppliedSeq = 0;
 var __ipeLastGlobalSeq = 0;
-// ipe-id → the entry of a field the user has typed into.
+// The largest local seq the server has accepted. An accept precedes the render
+// that answers the event, so it ends what an event carries, never who owns a
+// field: the render does that.
+var __ipeAckedSeq = 0;
+// ipe-id → the entry of a field the user has edited.
 var __ipeInputs = {};
 
 // The entry of the field `sid`, made on its first input event.
-//   * liveValue is the value the field shows. The input handler writes it,
+//   * liveValue is the value the field shows. The input listener writes it,
 //     and every server write to the field re-reads it, so it mirrors the DOM.
-//   * edited is true from an input event until the next event stamps it.
+//   * edited is true from an input event until an event that carries the
+//     value stamps it.
 //   * pendingSeq is the seq of the event that carries the user's latest
-//     value, or 0. It ends once the server has answered an event at or after
-//     it: an accept, a stale answer, or a render frame of this tab's own
-//     event. While it holds, the field is the user's, not the view's.
+//     value, or 0. It ends on the answer to an event at or after it: a render
+//     frame of this tab's own event, a stale answer, or a full render after
+//     the accept.
 //   * refusedValue is the value a refused event carried, or null. While the
 //     field still shows it, no later event carries it.
+//   * posts is true for a field with an `input` handler: every event carries
+//     its pending value. Any other field's value travels only in its own
+//     `change` or its form's `submit`.
+//   * node is the element last edited.
 function __ipeInputEntry(sid) {
   var e = __ipeInputs[sid];
   if (!e) {
     e = __ipeInputs[sid] = {
-      liveValue: "", edited: false, pendingSeq: 0, refusedValue: null
+      liveValue: "", edited: false, pendingSeq: 0, refusedValue: null,
+      posts: false, node: null
     };
   }
   return e;
 }
 
-// Stamp every field edited since its last stamp with the event `seq` that
-// carries its value.
-function __ipeStampEdited(seq) {
+// Record the user's edit of the field `t`, bound handler or not: ownership
+// follows the edit.
+function __ipeRecordEdit(t) {
+  if (!__ipeIsField(t)) return;
+  var sid = __ipeNode.attr(t, "ipe-id");
+  if (!sid) return;
+  var e = __ipeInputEntry(sid);
+  e.liveValue = String(__ipeFieldValue(t));
+  e.edited = true;
+  e.posts = __ipeNode.attr(t, "ipe-input") !== null;
+  e.node = t;
+}
+// Capture phase, so the edit is recorded before the field's own handler sends.
+__ipeDoc.on("input", function(ev) { __ipeRecordEdit(ev.target); }, true);
+
+// ── Password rating (`Ipe.Ui.Form.secretInput`) ──────────────
+// Every threshold and phrase is read from the page; this holds none. It is
+// never more lenient than a count of the submitted or of the NFC code points:
+// the minimum takes the smaller count, the ceiling the larger.
+function __ipeRatePassword(input) {
+  if (!input || __ipeNode.tag(input) !== "INPUT") return;
+  var strong = __ipeNode.attr(input, "data-password-strong");
+  if (strong === null) return;
+  var label = __ipeNode.closest(input, "label");
+  var root = label && __ipeNode.parent(label);
+  var meter = root && __ipeNode.queryAll(root, "[data-password-meter]")[0];
+  if (!meter) return;
+  var value = String(__ipeFieldValue(input));
+  var raw = Array.from(value).length;
+  var nfc = Array.from(value.normalize("NFC")).length;
+  var limit = function(name) { return Number(__ipeNode.attr(input, name)); };
+  var key = null;
+  if (value === "") key = null;
+  else if (Math.min(raw, nfc) < limit("data-password-min")) key = "short";
+  else if (Math.max(raw, nfc) > limit("data-password-max")) key = "long";
+  else if (__ipeNode.attr(input, "data-password-digit") !== null && !/[0-9]/.test(value)) key = "digit";
+  else if (__ipeNode.attr(input, "data-password-symbol") !== null && !/[^\p{L}0-9 ]/u.test(value)) key = "symbol";
+  else key = Math.min(raw, nfc) < Number(strong) ? "good" : "strong";
+  var text = key === null ? "" : __ipeNode.attr(meter, "data-text-" + key) || "";
+  // Written only on a change, so the status line is announced once per rating.
+  var shown = __ipeNode.firstChild(meter);
+  if ((shown ? shown.nodeValue : "") !== text) __ipeNode.setText(meter, text);
+}
+__ipeDoc.on("input", function(ev) { __ipeRatePassword(ev.target); }, true);
+
+// The `ipe-id`s of the fields whose values the event `ev` carries beside the
+// posting ones: the changed field, or every field of a submitted form.
+function __ipeCarriedFields(ev) {
+  var nodes = ev.type === "change" ? [ev.target]
+      : ev.type === "submit" ? __ipeNode.controls(ev.target) : null;
+  if (!nodes) return null;
+  var ids = [];
+  for (var i = 0; i < nodes.length; i++) {
+    if (!__ipeIsField(nodes[i])) continue;
+    var sid = __ipeNode.attr(nodes[i], "ipe-id");
+    if (sid !== null) ids.push(sid);
+  }
+  return ids;
+}
+
+// Stamp every edited field whose value the event `seq` carries: each posting
+// field, and the fields `carried` names.
+function __ipeStampEdited(seq, carried) {
   var ids = Object.keys(__ipeInputs);
   for (var i = 0; i < ids.length; i++) {
     var e = __ipeInputs[ids[i]];
     if (!e.edited) continue;
+    if (!e.posts && !(carried && carried.indexOf(ids[i]) !== -1)) continue;
     e.pendingSeq = seq;
     e.edited = false;
   }
@@ -725,12 +796,15 @@ function __ipeRetireOwnFrame(frame) {
   __ipeRetirePending(frame.tabSeq);
 }
 
-// Re-read the field `el` into its entry after the server wrote it.
+// Re-read the field `el` into its entry after the server wrote it: the value
+// it shows is the view's, so no edit of the user's is left in it.
 function __ipeResyncField(el) {
   var sid = __ipeNode.attr(el, "ipe-id");
   if (sid === null) return;
   var e = __ipeInputs[sid];
-  if (e) e.liveValue = String(__ipeFieldValue(el));
+  if (!e) return;
+  e.liveValue = String(__ipeFieldValue(el));
+  e.edited = false;
 }
 
 // Re-read every entry's field after a swap, and drop the entry of a field
@@ -748,17 +822,17 @@ function __ipeResyncInputs() {
   }
 }
 
-// The values of pending fields, bundled into every outgoing event. A field
-// the server has answered for is left out, so an accepted value rides no
-// later event. A value the server refused is left out until the user edits
-// it: the refusal would otherwise ride on every event.
+// The values of pending posting fields, bundled into every outgoing event. A
+// value the server has accepted is left out, so it rides no later event. A
+// value the server refused is left out until the user edits it: the refusal
+// would otherwise ride on every event.
 function __ipeInputsSnapshot() {
   var out = null;
   var ids = Object.keys(__ipeInputs);
   for (var i = 0; i < ids.length; i++) {
     var e = __ipeInputs[ids[i]];
     if (e.refusedValue !== null && e.refusedValue !== e.liveValue) e.refusedValue = null;
-    if (e.pendingSeq === 0) continue;
+    if (!e.posts || e.pendingSeq <= __ipeAckedSeq) continue;
     if (e.refusedValue !== null) continue;
     if (!out) out = {};
     out[ids[i]] = {value: e.liveValue, seq: e.pendingSeq};
@@ -766,22 +840,27 @@ function __ipeInputsSnapshot() {
   return out;
 }
 
-// __ipeIsDirty — a field whose DOM state is authoritative over the server's
-// view: it holds focus, its debounced input event has not been sent, or its
-// sent value is pending. Only fields count: a focused button or link has no
-// keystrokes to keep, and treating it as dirty would block the patch that
-// replaces its subtree.
+// __ipeIsDirty — the one rule for who owns a field's value. The browser owns
+// it while the server has not answered the user's edit: the debounced input is
+// unsent, or the event carrying it is unaccepted. Otherwise the view owns it,
+// and focus alone holds nothing. Only fields count: a focused button or link
+// has no keystrokes to keep, and treating it as dirty would block the patch
+// that replaces its subtree.
 function __ipeIsDirty(el) {
   if (!__ipeIsField(el)) return false;
-  if (el === __ipeDoc.active()) return true;
   var hid = __ipeNode.attr(el, "data-ipe-hid");
   if (hid && __ipeInputPending[hid]) return true;
   var sid = __ipeNode.attr(el, "ipe-id");
-  if (sid !== null) {
-    var e = __ipeInputs[sid];
-    if (e && e.pendingSeq > 0) return true;
-  }
-  return false;
+  if (sid === null) return false;
+  var e = __ipeInputs[sid];
+  if (!e) return false;
+  if (e.pendingSeq > __ipeAckedSeq) return true;
+  // Accepted with its render still to come, or edited and carried by no event:
+  // held while the user is in the field, released on leaving it, so an event
+  // that renders nothing holds no field for good.
+  var inside = el === __ipeDoc.active();
+  if (e.pendingSeq > 0) return inside;
+  return e.edited && (e.posts || (inside && e.node === el));
 }
 
 // Fold a response or frame's `seq` and `globalSeq` into the applied counters,
@@ -894,8 +973,9 @@ function __ipeFindPlaceholder(tmp, live) {
 
 // __ipeReplaceHTMLPreservingFocus — the authoritative swap.
 // Drop-in for plain innerHTML assignment that keeps:
-//   1. The currently-focused input (.value, IME state, composition
-//      buffer, selection range, scroll position).
+//   1. The currently-focused input (IME state, composition buffer,
+//      selection range, scroll position, and its value while the browser
+//      owns it).
 //   2. EVERY uncontrolled input/textarea/select in the subtree
 //      (anything the server didn't render an authority attribute for).
 //      Without this, an unfocused password field gets recreated by the
@@ -1018,14 +1098,35 @@ function __ipeFramePlan(el, attrs) {
   return writes;
 }
 
+// Write the value the view's markup `placeholder` names onto the kept field
+// `live`: the view owns it, while the node, its focus and its caret stay.
+function __ipeWriteViewValue(placeholder, live) {
+  for (var i = 0; i < __IPE_AUTHORITY_ATTRS.length; i++) {
+    var name = __IPE_AUTHORITY_ATTRS[i];
+    var v = __ipeNode.attr(placeholder, name);
+    if (v === null) __ipeNode.removeAttr(live, name);
+    else __ipeNode.setAttr(live, name, v);
+  }
+  if (__ipeAsciiLower(__ipeNode.tag(live)) === "select") {
+    var child;
+    while ((child = __ipeNode.firstChild(live))) __ipeNode.removeChild(live, child);
+    while ((child = __ipeNode.firstChild(placeholder))) __ipeNode.append(live, child);
+  } else if (live.type === "checkbox" || live.type === "radio") {
+    live.checked = __ipeNode.attr(placeholder, "checked") !== null;
+  } else if (live.type !== "file" && live.value !== placeholder.value) {
+    live.value = placeholder.value;
+  }
+  __ipeResyncField(live);
+}
+
 // Replace `container`'s children with the parsed holder `tmp`'s, splicing the
 // live inputs described above into their placeholders.
 //
-// A focused live field keeps its own node, value and selection (below). Focus
-// the swap drops anywhere else is put back by the frame's focus keep
-// (`__ipeKeepFocus`), never here. Focus outside `container` is not read or
-// written. Every member read on `container` goes through `__ipeNode`: it may
-// be a `<form>`.
+// A focused live field keeps its own node and selection (below), and its value
+// only while the browser owns it (`__ipeIsDirty`). Focus the swap drops
+// anywhere else is put back by the frame's focus keep (`__ipeKeepFocus`),
+// never here. Focus outside `container` is not read or written. Every member
+// read on `container` goes through `__ipeNode`: it may be a `<form>`.
 function __ipeSwapPreservingFocus(container, tmp) {
   var focused = __ipeDoc.active();
   var inside = focused && focused !== __ipeDoc.body() &&
@@ -1045,10 +1146,9 @@ function __ipeSwapPreservingFocus(container, tmp) {
   }
 
   // Walk the LIVE container's inputs/textareas/selects and decide
-  // which ones to splice. The focused element is ALWAYS spliced
-  // (active typing wins). Other elements are spliced only when the
-  // server-side placeholder is uncontrolled (no value/checked/
-  // selected) — i.e. user state is canonical.
+  // which ones to splice. A field keeps the user's value while the browser
+  // owns it, or when the server-side placeholder is uncontrolled. The focused
+  // element is always spliced; one the view owns takes the view's value.
   var preservedFocus = null;
   var liveNodes = __ipeNode.queryAll(container, __IPE_FIELD_TAGS.join(", "));
   for (var i = 0; i < liveNodes.length; i++) {
@@ -1056,7 +1156,8 @@ function __ipeSwapPreservingFocus(container, tmp) {
     var placeholder = __ipeFindPlaceholder(tmp, live);
     if (!placeholder) continue; // server unmounted: honour the server
     var isFocused = (live === focused);
-    if (!isFocused && !__ipePlaceholderUncontrolled(placeholder)) {
+    var usersValue = __ipeIsDirty(live) || __ipePlaceholderUncontrolled(placeholder);
+    if (!isFocused && !usersValue) {
       // Controlled field with a server-supplied value — let the
       // server win. Default innerHTML swap will recreate it from
       // placeholder.
@@ -1064,9 +1165,9 @@ function __ipeSwapPreservingFocus(container, tmp) {
     }
     // Mirror placeholder attrs (class, type, placeholder, disabled,
     // aria-*, …) onto the live node — except the three authority
-    // attrs the user drives. The user's .value / .checked /
-    // .selected DOM property survives untouched.
+    // attrs. A value the user owns survives untouched.
     __ipeCopyAttrsExceptAuthority(placeholder, live);
+    if (!usersValue) __ipeWriteViewValue(placeholder, live);
     // Splice: replace the placeholder in tmp with the live node.
     // After this, the live node lives in tmp at the placeholder's
     // slot; the container still references it too (until the swap
@@ -1700,7 +1801,9 @@ window.addEventListener("pagehide", __ipeFlushOnLeave);
 //   * epoch names the render handlerId was read from.
 //   * opts.focus (client-only, never posted) is the focus epoch read at the
 //     user act that raised the event; without it the event records no focus.
-//   * inputState carries the user's value of every pending field.
+//   * opts.carries (client-only, never posted) names the fields whose values
+//     the event's own args carry.
+//   * inputState carries the user's value of every pending posting field.
 function __ipeSend(msgName, args, handlerId, opts) {
   if (__ipeEnded) return;
   __ipeSendAllPendingInput();
@@ -1715,9 +1818,9 @@ function __ipeSendEvent(msgName, args, handlerId, opts) {
   if (!opts.noLoader) __ipeLoaderStart();
   __ipeClientSeq++;
   var mySeq = __ipeClientSeq;
-  // This event carries every value edited since the last event; the
-  // server's answer to it ends them.
-  __ipeStampEdited(mySeq);
+  // This event carries every posting value edited since the last event, and
+  // the fields `opts.carries` names; the server's answer to it ends them.
+  __ipeStampEdited(mySeq, opts.carries);
   var snapshot = __ipeInputsSnapshot();
   var body = {
     sessionId: __ipeSid,
@@ -1942,8 +2045,12 @@ function __ipeOnEventAnswer(attempt, r) {
     // the session's commit count, not this tab's event seq, so it neither
     // retires a value nor moves the frame gate: folded there, it would drop
     // a `patch` frame (a reconnect's resync) of an equal or lower count.
-    // The marked accept of this event ends every value it carries.
-    if (ipeMark === "1" && typeof data.seq === "number") __ipeRetirePending(body.seq);
+    // The marked accept of this event: the values it carries ride no later
+    // event. Its render has yet to say what they become, except to a page no
+    // frame can name.
+    if (ipeMark !== "1" || typeof data.seq !== "number") return;
+    if (!__ipeTabId) __ipeRetirePending(body.seq);
+    else if (body.seq > __ipeAckedSeq) __ipeAckedSeq = body.seq;
   });
 }
 // A refused event is never sent again. The values it carried are left out of
@@ -2290,19 +2397,11 @@ function __ipeBindOne(eventName) {
       if (!msgName && !hid) return;
       var args = __ipeExtractArgs(ev);
       if (ev.type === "input") {
-        // Track live value against ipe-id so the snapshot bundled in
-        // the next __ipeSend reflects the user's actual DOM state,
-        // and so Step 3's patch filter can recognise dirty inputs.
-        var sid = __ipeNode.attr(target, "ipe-id");
-        if (sid) {
-          var e = __ipeInputEntry(sid);
-          e.liveValue = args && args.length > 0 ? String(args[0]) : "";
-          e.edited = true;
-        }
         __ipeDebouncedSend(msgName, args, hid, 150, epoch, focus);
         return;
       }
-      __ipeSend(msgName, args, hid, { epoch: epoch, focus: focus });
+      var carries = __ipeCarriedFields(ev);
+      __ipeSend(msgName, args, hid, { epoch: epoch, focus: focus, carries: carries });
     });
   }
 }
@@ -2716,19 +2815,25 @@ __ipeSyncRoute(__ipeBoot["route"], false, __ipeOwnEpoch(__ipeEpoch));
 //   "recompiling"    → amber bar, "Recompiling app", until the next result
 //   "build-ok"       → green transient toast, "Updated!", auto-hides
 //   "build-failed"   → red sticky bar, persists until next green build
-// The two build-* states are dev-only; they are only ever entered via
-// an `ipe-build-status` SSE event or the sessionStorage reload flag —
-// neither fires in production, so prod emit is byte-identical.
+// The "recompiling" and build-* states are dev-only; they are only ever
+// entered via an `ipe-build-status` SSE event or the sessionStorage reload
+// flag — neither fires in production. "recompiling" and "build-failed" stand
+// until a build result resolves them: a connection state may replace one, and
+// a recovered connection draws it again.
 var __ipeStatus = "connected";          // current state
+var __ipeBuildStanding = null;          // {state, msg} of an unresolved build
 var __ipeStatusEl = null;               // banner root, set on DOMContentLoaded
 var __ipeStatusMsgEl = null;            // text node child
 var __ipeStatusGraceTimer = null;       // 500ms anti-flicker timer
 var __ipeBuildOkTimer = null;           // auto-hide timer for build-ok toast
-// The connection state the banner stands for. A refusal notice is drawn over a
-// connection that is up, so it reads as "connected": a dropped connection
-// replaces it, and another tab mirrors the connection, never this tab's notice.
+// The connection state the banner stands for. A refusal or build notice is
+// drawn over a connection that is up, so it reads as "connected": a dropped
+// connection replaces it, and another tab mirrors the connection, never this
+// tab's notice.
 function __ipeConnectionStatus() {
-  return __ipeStatus === "refused" ? "connected" : __ipeStatus;
+  var notice = __ipeStatus === "refused" || __ipeStatus === "recompiling" ||
+    __ipeStatus === "build-failed" || __ipeStatus === "build-ok";
+  return notice ? "connected" : __ipeStatus;
 }
 function __ipeSetStatus(state, msg) {
   // A stale document keeps its banner: no later state replaces it.
@@ -2737,6 +2842,13 @@ function __ipeSetStatus(state, msg) {
   if (state === "connected" && __ipeRefusalStands()) {
     __ipeShowRefused(__ipeRefusedKind);
     return;
+  }
+  // An unresolved build keeps its notice over a recovered connection, and a
+  // replay of that state keeps its message.
+  var build = __ipeBuildStanding;
+  if (build !== null && (state === "connected" || state === build.state)) {
+    state = build.state;
+    msg = build.msg;
   }
   // Cancel any pending build-ok auto-hide when switching to a different state.
   if (__ipeBuildOkTimer !== null && state !== "build-ok") {
@@ -2755,6 +2867,12 @@ function __ipeSetStatus(state, msg) {
   if (__ipeStatusMsgEl && msg !== undefined) {
     __ipeStatusMsgEl.textContent = msg;
   }
+}
+
+// Draw a build notice that stands until a build result resolves it.
+function __ipeSetBuildNotice(state, msg) {
+  __ipeBuildStanding = { state: state, msg: msg };
+  __ipeSetStatus(state, msg);
 }
 
 // Show a transient green "Updated!" toast, then revert to connected.
@@ -3178,7 +3296,8 @@ var __ipeLiveFrames = {
     try { frame = JSON.parse(text); } catch (_) { return; }
     if (frame && typeof frame === "object") {
       __ipeHandleResponse(frame.seq, function() {
-        __ipeRetireOwnFrame(frame);
+        // A full render names no tab: it answers every accepted event.
+        __ipeRetirePending(__ipeAckedSeq);
         if (!frame.body) return;
         var body = frame.body.replace(/\\n/g, "\n");
         var apply = function() {
@@ -3259,6 +3378,9 @@ var __ipeLiveFrames = {
       __ipeStaleDocument();
       return;
     }
+    // The frame follows the dispatch of the event it names, whether or not
+    // this DOM takes its patches.
+    __ipeRetireOwnFrame(frame);
     if (step === "behind") {
       if (__ipeSelectOpen()) __ipeMarkHeldStale();
       else {
@@ -3268,7 +3390,6 @@ var __ipeLiveFrames = {
       return;
     }
     __ipeHandleResponse(frame.seq, function() {
-      __ipeRetireOwnFrame(frame);
       __ipeAdoptPatches(frame);
     }, frame.globalSeq);
   },
@@ -3288,18 +3409,17 @@ var __ipeLiveFrames = {
   "ipe-build-status": function(text, relayed) {
     var data;
     try { data = JSON.parse(text); } catch(_) { return; }
-    if (!data) return;
+    if (!data || !__ipeBannerEnabled) return;
     if (data.phase === "recompiling") {
       // A rebuild is in flight — a multi-second silent window otherwise. Show a
       // soft-yellow "Recompiling app" banner until the ok/error result lands.
-      if (__ipeBannerEnabled) __ipeSetStatus("recompiling", "Recompiling app");
+      __ipeSetBuildNotice("recompiling", "Recompiling app");
     } else if (data.ok === false && typeof data.error === "string") {
-      __ipeSetStatus("build-failed", "Recompilation failed \xB7 " + data.error);
-    } else if (data.ok === true) {
-      // A successful rebuild or an appearance hot-swap that recovers from a prior
-      // failure: show the green "Updated!" toast to confirm the change landed. A
-      // full-rebuild reload may also use the sessionStorage path when the page
-      // reloads before this event lands.
+      __ipeSetBuildNotice("build-failed", "Recompilation failed \xB7 " + data.error);
+    } else if (data.ok === true && __ipeBuildStanding !== null) {
+      // The server replays its last result to every new stream, so only a
+      // result that resolves a standing notice is confirmed by the toast.
+      __ipeBuildStanding = null;
       __ipeShowBuildOk();
     }
   },

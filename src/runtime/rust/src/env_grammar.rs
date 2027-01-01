@@ -511,8 +511,8 @@ fn class_note(out: &mut Render, class: Class) -> std::fmt::Result {
     use std::fmt::Write as _;
     match class {
         Class::Internal => out.write_str(
-            "; it is set by the dev supervisor (`ipe dev watch` or the dev console), \
-             so restart the supervisor",
+            "; it is set by the dev supervisor (`ipe dev watch` or the dev console) or by \
+             `ipe release run`, so restart the command that set it",
         ),
         Class::Tunable | Class::Secret | Class::SecurityTunable => Ok(()),
     }

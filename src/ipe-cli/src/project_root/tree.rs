@@ -348,6 +348,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 
 fn io_error(path: &Path, source: io::Error) -> CliError {
     CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: path.to_path_buf(),
         source,
     }

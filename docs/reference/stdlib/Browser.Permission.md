@@ -8,16 +8,13 @@ Ipe.Browser.Permission — query and watch browser permission state via
 `navigator.permissions.query({ name })` from Ipê browser apps, over
 `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` requests a state snapshot (`query`) or begins
-a continuous change stream (`watch`), and an inbound `JsMsg` carries the typed
-`PermissionState` reply or a typed denial. Both cross the same seal codec and
-fail-closed port discipline as every other port; there is no second transport.
+An outbound `JsCmd` requests a state snapshot (`query`) or begins a
+continuous change stream (`watch`), and an inbound `JsMsg` carries the typed
+`PermissionState` reply or a typed denial.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:permission`
-(import-derived, keyed on the canonical `Ipe.Browser.Permission` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:permission`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -25,9 +22,9 @@ The two layers:
     and the raw `Ipe.Ffi.Js` wiring. The `PermissionName` type there enumerates
     all Baseline-supported permission names.
   * this module is the high-level layer: `query` returns a `Task Error PermissionState`
-    via the correlated port→Task bridge; `watch` is `Cmd`-shaped, and `changes` is
+   ; `watch` is `Cmd`-shaped, and `changes` is
     the inbound subscription folding the narrow `JsMsg` into a typed
-    `Result Error PermissionState`. The inbound `case` is EXHAUSTIVE: an
+    `Result Error PermissionState`. The inbound `case` is exhaustive: an
     unavailability becomes a typed `Err`, never a silently dropped variant.
 
 ## `PermissionState`
@@ -58,14 +55,15 @@ query : Internals.PermissionName -> Task Error PermissionState
 `query name` — read the current state of a single browser permission ONCE,
 as a `Task Error PermissionState`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 (SRI-pinned, the stdlib's, never a dependency's) reaches
 `navigator.permissions.query({ name })`; the typed state or a typed
 unavailability resolves the `Task` directly, with no companion subscription
 needed.
 
 Importing this module discloses `js-port:permission`; the app must grant it
-with `accepts = [ JsPort Permission ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort Permission ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `watch`
 
@@ -90,7 +88,7 @@ The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder, which here also requires the frame's permission name to
 match `name` — a frame for any other watched permission fails the decode
 closed and is dropped whole, so this subscription never reports another
-permission's state as `name`'s. A decoded `JsMsg` is folded EXHAUSTIVELY into
+permission's state as `name`'s. A decoded `JsMsg` is folded into
 a `Result Error PermissionState` — a typed state becomes `Ok`, an
 unavailability a typed `Err`.
 

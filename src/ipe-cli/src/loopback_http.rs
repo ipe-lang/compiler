@@ -629,7 +629,7 @@ pub fn bind_bundle(port: BundlePort) -> Result<TcpListener, CliError> {
         }
         BundlePort::Pinned(_) | BundlePort::Ephemeral => {
             let addr = SocketAddrV4::new(LOOPBACK, number).to_string();
-            crate::io_err(Path::new(&addr), e)
+            crate::CliError::io(crate::PathRole::NamedInput, Path::new(&addr), e)
         }
     })
 }
@@ -653,7 +653,7 @@ pub fn announce<O: FnOnce(&BrowserUrl) -> OpenOutcome>(
 ) -> Result<Option<Message>, CliError> {
     let bound = listener
         .local_addr()
-        .map_err(|e| crate::io_err(Path::new("127.0.0.1"), e))?;
+        .map_err(|e| crate::CliError::io(crate::PathRole::NamedInput, Path::new("127.0.0.1"), e))?;
     let raw = format!("http://{bound}{dir_url}");
     let url =
         BrowserUrl::parse(&raw, BrowserOrigin::Loopback).map_err(|reason| CliError::Pipeline {

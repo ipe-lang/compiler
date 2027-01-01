@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import re
 
 from .model import Check, Model
 
 
 VALID_DISPOSITIONS = {"gate", "gate-external", "nightly-gate", "informational", "delete"}
+# The guarantee classes a red nightly may hold every merge for: a
+# `nightly-gate` entry's `guards` opens with one of them. A cost or drift
+# report (Efficiency, the live ruleset's shape) is `informational`.
+BLOCKING_GUARD_CLASSES = ("Security", "Soundness", "SEAL", "Correctness")
+_BLOCKING_GUARD_RE = re.compile(rf"(?:{'|'.join(BLOCKING_GUARD_CLASSES)})(?![A-Za-z0-9_])")
 
 
 def _run(model: Model) -> list[str]:
@@ -31,6 +37,12 @@ def _run(model: Model) -> list[str]:
             errors.append(
                 f"{ctx!r}: guards {e['guards']!r} but is informational — a "
                 "Security/Soundness/SEAL guarantee may not be un-gated"
+            )
+        guards = e.get("guards")
+        if disp == "nightly-gate" and not (isinstance(guards, str) and _BLOCKING_GUARD_RE.match(guards)):
+            errors.append(
+                f"{ctx!r}: nightly-gate holds every merge while red, so its `guards` must open with one of "
+                f"{', '.join(BLOCKING_GUARD_CLASSES)} (got {guards!r}); a cost or drift report is informational"
             )
         if disp in ("gate", "nightly-gate") and not e.get("producer"):
             errors.append(f"{ctx!r}: {disp} entry has no producer workflow")

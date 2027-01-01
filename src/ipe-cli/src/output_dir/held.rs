@@ -39,7 +39,7 @@ use super::{
     OWNERSHIP_MARKER, OutputRefusal, Tolerated, temp_suffix, tolerated_entry,
 };
 use crate::io_bounded::{SourceRefusal, read_proven, refusal_error};
-use crate::{CliError, io_err};
+use crate::{CliError, PathRole};
 
 #[cfg(unix)]
 mod unix;
@@ -159,11 +159,13 @@ impl Listed {
 
 /// An open directory handle and the path it was reached by.
 ///
-/// The path serves diagnostics only; every act goes through the handle.
+/// The path and the role serve diagnostics only; every act goes through the
+/// handle. Every directory reached through this one keeps its role.
 #[derive(Debug)]
 pub struct HeldDir {
     dir: ipe_fs_open::HeldDir,
     path: PathBuf,
+    role: PathRole,
 }
 
 /// The [`Released`] proof, with fields no code outside this submodule can set.
@@ -241,12 +243,12 @@ fn is_replacement(error: &io::Error) -> bool {
 /// An entry another program holds open (Windows) is refused with
 /// [`OutputRefusal::InUse`], whose message names the fix; anything else is a
 /// [`CliError::Io`].
-fn act_err(path: &Path, error: io::Error) -> CliError {
+fn act_err(role: PathRole, path: &Path, error: io::Error) -> CliError {
     #[cfg(windows)]
     if sys::is_in_use(&error) {
         return OutputRefusal::InUse(path.to_path_buf()).into();
     }
-    io_err(path, error)
+    CliError::io(role, path, error)
 }
 
 /// The error for a rename that replaces the judged file at `path`, failed with `error`.
@@ -255,19 +257,19 @@ fn act_err(path: &Path, error: io::Error) -> CliError {
 /// refuses this user, with access denied: [`OutputRefusal::ReplaceDenied`],
 /// whose message names the fix. A name pending deletion answers the same and
 /// is told apart before this mapping. Anything else is as [`act_err`].
-fn replace_err(path: &Path, error: io::Error) -> CliError {
+fn replace_err(role: PathRole, path: &Path, error: io::Error) -> CliError {
     #[cfg(windows)]
     if sys::is_access_denied(&error) {
         return OutputRefusal::ReplaceDenied(path.to_path_buf()).into();
     }
-    act_err(path, error)
+    act_err(role, path, error)
 }
 
 /// The error for an open or read of `path` that `refusal` turned back.
 ///
 /// An entry another program holds open is refused with
 /// [`OutputRefusal::InUse`], as [`act_err`] refuses a write act on one.
-fn refused(path: &Path, refusal: OpenRefusal) -> CliError {
+fn refused(role: PathRole, path: &Path, refusal: OpenRefusal) -> CliError {
     match refusal {
         OpenRefusal::InUse => OutputRefusal::InUse(path.to_path_buf()).into(),
         OpenRefusal::Absent
@@ -278,7 +280,7 @@ fn refused(path: &Path, refusal: OpenRefusal) -> CliError {
         | OpenRefusal::TooManyEntries(_)
         | OpenRefusal::BadName
         | OpenRefusal::NotUtf8
-        | OpenRefusal::Io(_) => act_err(path, refusal.into_io()),
+        | OpenRefusal::Io(_) => act_err(role, path, refusal.into_io()),
     }
 }
 
@@ -301,11 +303,12 @@ impl HeldDir {
     /// [`OutputRefusal::NotADirectory`] when `path` is not a directory;
     /// [`OutputRefusal::ReparsePoint`] when a level of it is a reparse point
     /// (Windows); [`CliError::Io`] on another failure.
-    pub fn open_following(path: &Path) -> Result<Option<Self>, CliError> {
+    pub fn open_following(path: &Path, role: PathRole) -> Result<Option<Self>, CliError> {
         match ipe_fs_open::HeldDir::open_root(path) {
             Ok(dir) => Ok(Some(Self {
                 dir,
                 path: path.to_path_buf(),
+                role,
             })),
             Err(OpenRefusal::Absent) => Ok(None),
             Err(OpenRefusal::NotRegular(_) | OpenRefusal::Io(io::ErrorKind::NotADirectory)) => {
@@ -313,7 +316,7 @@ impl HeldDir {
             }
             #[cfg(windows)]
             Err(OpenRefusal::Link) => Err(OutputRefusal::ReparsePoint(path.to_path_buf()).into()),
-            Err(refusal) => Err(refused(path, refusal)),
+            Err(refusal) => Err(refused(role, path, refusal)),
         }
     }
 
@@ -326,18 +329,24 @@ impl HeldDir {
     /// # Errors
     /// [`OutputRefusal::Symlink`] or [`OutputRefusal::NotADirectory`] for a
     /// link or a non-directory; [`CliError::Io`] on another failure.
-    pub fn open(path: &Path) -> Result<Option<Self>, CliError> {
+    pub fn open(path: &Path, role: PathRole) -> Result<Option<Self>, CliError> {
         let Some(name) = path.file_name() else {
-            return Self::open_following(path);
+            return Self::open_following(path, role);
         };
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        Self::open_following(parent)?.map_or(Ok(None), |parent| parent.child(name))
+        Self::open_following(parent, role)?.map_or(Ok(None), |parent| parent.child(name))
     }
 
     /// The path this handle was reached by.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The handle itself, for a walk that reads every byte through it.
+    #[must_use]
+    pub const fn handle(&self) -> &ipe_fs_open::HeldDir {
+        &self.dir
     }
 
     /// The identity of the directory this handle holds.
@@ -347,7 +356,7 @@ impl HeldDir {
     pub fn id(&self) -> Result<DirId, CliError> {
         self.dir
             .id()
-            .map_err(|refusal| refused(&self.path, refusal))
+            .map_err(|refusal| refused(self.role, &self.path, refusal))
     }
 
     /// The entry `name` of this directory as one plain entry name.
@@ -380,7 +389,11 @@ impl HeldDir {
                 | FileKind::Device
                 | FileKind::Other,
             )) => Ok(EntryKind::Other),
-            Err(refusal) => Err(refused(&self.path.join(name.as_os_str()), refusal)),
+            Err(refusal) => Err(refused(
+                self.role,
+                &self.path.join(name.as_os_str()),
+                refusal,
+            )),
         }
     }
 
@@ -403,7 +416,7 @@ impl HeldDir {
                     cap.get()
                 ),
             },
-            other => refusal_error(&self.path, other),
+            other => refusal_error(self.role, &self.path, other),
         })
     }
 
@@ -425,6 +438,25 @@ impl HeldDir {
             .map(|(text, _)| text)
     }
 
+    /// The entry `name` opened through the held handle, proven a regular file.
+    ///
+    /// The open follows no link and never blocks on a FIFO. `Ok(None)` when
+    /// absent.
+    ///
+    /// # Errors
+    /// [`OutputRefusal::Symlink`] for a link; [`CliError::Io`] for a
+    /// non-regular entry or another failure.
+    pub fn open_regular_entry(&self, name: &OsStr) -> Result<Option<RegularFile>, CliError> {
+        let entry = self.entry(name)?;
+        let path = self.path.join(name);
+        match self.dir.open_regular(&entry) {
+            Ok(file) => Ok(Some(file)),
+            Err(OpenRefusal::Absent) => Ok(None),
+            Err(OpenRefusal::Link) => Err(OutputRefusal::Symlink(path).into()),
+            Err(refusal) => Err(refused(self.role, &path, refusal)),
+        }
+    }
+
     /// Open the subdirectory `name`, refusing a link or a non-directory.
     ///
     /// `Ok(None)` when absent.
@@ -436,11 +468,15 @@ impl HeldDir {
         let entry = self.entry(name)?;
         let path = self.path.join(name);
         match self.dir.child_dir(&entry) {
-            Ok(dir) => Ok(Some(Self { dir, path })),
+            Ok(dir) => Ok(Some(Self {
+                dir,
+                path,
+                role: self.role,
+            })),
             Err(OpenRefusal::Absent) => Ok(None),
             Err(OpenRefusal::Link) => Err(OutputRefusal::Symlink(path).into()),
             Err(OpenRefusal::NotRegular(_)) => Err(OutputRefusal::NotADirectory(path).into()),
-            Err(refusal) => Err(refused(&path, refusal)),
+            Err(refusal) => Err(refused(self.role, &path, refusal)),
         }
     }
 
@@ -456,10 +492,10 @@ impl HeldDir {
         let created = match sys::mkdir(&self.dir, &entry) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(act_err(&path, e)),
+            Err(e) => return Err(act_err(self.role, &path, e)),
         };
         self.child(name)?.map_or_else(
-            || Err(act_err(&path, io::ErrorKind::NotFound.into())),
+            || Err(act_err(self.role, &path, io::ErrorKind::NotFound.into())),
             |child| Ok((child, created)),
         )
     }
@@ -482,18 +518,18 @@ impl HeldDir {
             Err(OpenRefusal::Link | OpenRefusal::NotRegular(_)) => {
                 return Ok(MarkerState::NotGenuine);
             }
-            Err(refusal) => return Err(refused(&path, refusal)),
+            Err(refusal) => return Err(refused(self.role, &path, refusal)),
         };
         if marker
             .link_count()
-            .map_err(|refusal| refused(&path, refusal))?
+            .map_err(|refusal| refused(self.role, &path, refusal))?
             != 1
         {
             return Ok(MarkerState::NotGenuine);
         }
         let head = marker
             .read_head(MARKER_READ_CAP)
-            .map_err(|refusal| refused(&path, refusal))?;
+            .map_err(|refusal| refused(self.role, &path, refusal))?;
         Ok(if is_marker_head(&head) {
             MarkerState::Genuine(marker)
         } else {
@@ -534,7 +570,7 @@ impl HeldDir {
     fn marker_id(&self, marker: &RegularFile) -> Result<FileId, CliError> {
         marker
             .id()
-            .map_err(|refusal| refused(&self.path.join(OWNERSHIP_MARKER), refusal))
+            .map_err(|refusal| refused(self.role, &self.path.join(OWNERSHIP_MARKER), refusal))
     }
 
     /// The identity of the held claim file, read from its own handle.
@@ -542,7 +578,8 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the handle cannot be stat'd.
     fn claim_id(&self, claim: &ClaimFile) -> Result<FileId, CliError> {
-        FileId::of_file(&claim.0).map_err(|refusal| refused(&self.path.join(CLAIM_FILE), refusal))
+        FileId::of_file(&claim.0)
+            .map_err(|refusal| refused(self.role, &self.path.join(CLAIM_FILE), refusal))
     }
 
     /// Whether anything is at the claim name.
@@ -556,7 +593,7 @@ impl HeldDir {
         match self.dir.kind_of(&name) {
             Ok(found) => Ok(found.is_some()),
             Err(OpenRefusal::Denied) => Ok(true),
-            Err(refusal) => Err(refused(&self.path.join(CLAIM_FILE), refusal)),
+            Err(refusal) => Err(refused(self.role, &self.path.join(CLAIM_FILE), refusal)),
         }
     }
 
@@ -572,7 +609,7 @@ impl HeldDir {
         match self.dir.entry_id(name) {
             Ok(found) => Ok(found == Some(held)),
             Err(OpenRefusal::Denied) => Ok(false),
-            Err(refusal) => Err(refused(&path, refusal)),
+            Err(refusal) => Err(refused(self.role, &path, refusal)),
         }
     }
 
@@ -589,7 +626,7 @@ impl HeldDir {
         match sys::unlink(&self.dir, name) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(act_err(&self.path.join(name.as_os_str()), e)),
+            Err(e) => Err(act_err(self.role, &self.path.join(name.as_os_str()), e)),
         }
     }
 
@@ -601,19 +638,25 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the directory cannot be listed.
     fn has_foreign_entry(&self) -> Result<bool, CliError> {
-        let names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         for name in names {
             let entry = match name {
                 Ok(Listed::Entry(entry)) => entry,
                 Ok(Listed::Unnameable(_)) => return Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(act_err(&self.path, e)),
+                Err(e) => return Err(act_err(self.role, &self.path, e)),
             };
             let foreign = match self.dir.kind_of(&entry) {
                 Ok(None) => false,
                 Ok(Some(kind)) => tolerated_entry(entry.as_os_str(), kind) == Tolerated::Foreign,
                 Err(OpenRefusal::Denied) => true,
-                Err(refusal) => return Err(refused(&self.path.join(entry.as_os_str()), refusal)),
+                Err(refusal) => {
+                    return Err(refused(
+                        self.role,
+                        &self.path.join(entry.as_os_str()),
+                        refusal,
+                    ));
+                }
             };
             if foreign {
                 return Ok(true);
@@ -745,7 +788,7 @@ impl HeldDir {
                         {
                             return Ok(None);
                         }
-                        return Err(act_err(&path, e));
+                        return Err(act_err(self.role, &path, e));
                     }
                 }
             }
@@ -754,7 +797,7 @@ impl HeldDir {
                 if sys::is_claim_pending(&self.dir, name, &e) {
                     return Ok(None);
                 }
-                return Err(act_err(&path, e));
+                return Err(act_err(self.role, &path, e));
             }
         };
         let claim = match ipe_fs_open::kind_of_file(&file) {
@@ -767,7 +810,7 @@ impl HeldDir {
                 | FileKind::Device
                 | FileKind::Other,
             ) => return Err(OutputRefusal::NotIpeOwned(self.path.clone()).into()),
-            Err(refusal) => return Err(refused(&path, refusal)),
+            Err(refusal) => return Err(refused(self.role, &path, refusal)),
         };
         match claim.0.try_lock() {
             Ok(()) => Ok(Some(claim)),
@@ -840,10 +883,15 @@ impl HeldDir {
     fn claim_phase(&self, claim: &ClaimFile) -> Result<Option<ClaimPhase>, CliError> {
         let path = self.path.join(CLAIM_FILE);
         let mut handle: &File = &claim.0;
-        if ipe_fs_open::link_count(handle).map_err(|refusal| refused(&path, refusal))? != 1 {
+        if ipe_fs_open::link_count(handle).map_err(|refusal| refused(self.role, &path, refusal))?
+            != 1
+        {
             return Ok(None);
         }
-        let len = handle.metadata().map_err(|e| act_err(&path, e))?.len();
+        let len = handle
+            .metadata()
+            .map_err(|e| act_err(self.role, &path, e))?
+            .len();
         if len == 0 {
             return Ok(Some(ClaimPhase::Pending));
         }
@@ -854,7 +902,7 @@ impl HeldDir {
         handle
             .seek(SeekFrom::Start(0))
             .and_then(|_| handle.read_exact(&mut byte))
-            .map_err(|e| act_err(&path, e))?;
+            .map_err(|e| act_err(self.role, &path, e))?;
         Ok((byte == [FINALIZING]).then_some(ClaimPhase::Finalizing))
     }
 
@@ -881,8 +929,9 @@ impl HeldDir {
         claim_reached(ClaimPoint::AfterPublish, &self.path);
         if self.has_foreign_entry()? {
             let marker_name = self.entry(OsStr::new(OWNERSHIP_MARKER))?;
-            let marker_id = FileId::of_file(&marker)
-                .map_err(|refusal| refused(&self.path.join(OWNERSHIP_MARKER), refusal))?;
+            let marker_id = FileId::of_file(&marker).map_err(|refusal| {
+                refused(self.role, &self.path.join(OWNERSHIP_MARKER), refusal)
+            })?;
             self.unlink_ours(&marker_name, marker_id)?;
             self.unlink_ours(name, held)?;
             return Err(OutputRefusal::NotIpeOwned(self.path.clone()).into());
@@ -906,7 +955,7 @@ impl HeldDir {
             .seek(SeekFrom::Start(0))
             .and_then(|_| handle.write_all(&[FINALIZING]))
             .and_then(|()| handle.sync_data())
-            .map_err(|e| act_err(&self.path.join(CLAIM_FILE), e))
+            .map_err(|e| act_err(self.role, &self.path.join(CLAIM_FILE), e))
     }
 
     /// Publish the marker by a no-replace create, returning its handle; `None` when the name is taken.
@@ -921,7 +970,7 @@ impl HeldDir {
         let mut marker = match sys::create_new(&self.dir, &name) {
             Ok(marker) => marker,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(e) => return Err(act_err(&path, e)),
+            Err(e) => return Err(act_err(self.role, &path, e)),
         };
         match marker
             .write_all(MARKER_TEXT.as_bytes())
@@ -932,7 +981,7 @@ impl HeldDir {
                 if let Ok(held) = FileId::of_file(&marker) {
                     let _ = self.unlink_ours(&name, held);
                 }
-                Err(act_err(&path, e))
+                Err(act_err(self.role, &path, e))
             }
         }
     }
@@ -1003,14 +1052,18 @@ impl HeldDir {
     ) -> Result<(), CliError> {
         let (target, staging) = (self.entry(name)?, self.entry(tmp)?);
         let tmp_path = self.path.join(tmp);
-        let mut staged = sys::create_new(&self.dir, &staging).map_err(|e| act_err(&tmp_path, e))?;
+        let mut staged =
+            sys::create_new(&self.dir, &staging).map_err(|e| act_err(self.role, &tmp_path, e))?;
         let filled = fill(&mut staged).and_then(|()| {
             permissions.map_or(Ok(()), |permissions| staged.set_permissions(permissions))
         });
         drop(staged);
-        let result = filled.map_err(|e| act_err(&tmp_path, e)).and_then(|()| {
-            sys::rename(&self.dir, &staging, &target).map_err(|e| act_err(&self.path.join(name), e))
-        });
+        let result = filled
+            .map_err(|e| act_err(self.role, &tmp_path, e))
+            .and_then(|()| {
+                sys::rename(&self.dir, &staging, &target)
+                    .map_err(|e| act_err(self.role, &self.path.join(name), e))
+            });
         if result.is_err() {
             let _ = sys::unlink(&self.dir, &staging);
         }
@@ -1045,7 +1098,7 @@ impl HeldDir {
         match sys::unlink(&self.dir, &entry) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(act_err(&self.path.join(name), e)),
+            Err(e) => Err(act_err(self.role, &self.path.join(name), e)),
         }
     }
 
@@ -1076,19 +1129,23 @@ impl HeldDir {
         let released = self.release_proven(name, child)?;
         match self.rmdir_released(released)? {
             Rmdir::Removed | Rmdir::Vanished => Ok(()),
-            Rmdir::Refilled(path) => Err(act_err(&path, io::ErrorKind::DirectoryNotEmpty.into())),
+            Rmdir::Refilled(path) => Err(act_err(
+                self.role,
+                &path,
+                io::ErrorKind::DirectoryNotEmpty.into(),
+            )),
         }
     }
 
     /// Remove every entry of this directory, which sits at nesting `depth`.
     fn remove_contents(&self, depth: usize) -> Result<(), CliError> {
-        let names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         for name in names {
             let entry = match name {
                 Ok(Listed::Entry(entry)) => entry,
                 Ok(Listed::Unnameable(name)) => return Err(self.unnameable(&name)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(act_err(&self.path, e)),
+                Err(e) => return Err(act_err(self.role, &self.path, e)),
             };
             let name = entry.as_os_str();
             match self.kind_of(&entry)? {
@@ -1107,10 +1164,14 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the parent cannot be opened or stat'd.
     pub fn parent(&self) -> Result<Option<Self>, CliError> {
-        let path = self.path.parent().unwrap_or(&self.path).to_path_buf();
+        let path = parent_path(&self.path);
         match self.dir.parent() {
-            Ok(dir) => Ok(dir.map(|dir| Self { dir, path })),
-            Err(refusal) => Err(refused(&path, refusal)),
+            Ok(dir) => Ok(dir.map(|dir| Self {
+                dir,
+                path,
+                role: self.role,
+            })),
+            Err(refusal) => Err(refused(self.role, &path, refusal)),
         }
     }
 
@@ -1125,7 +1186,7 @@ impl HeldDir {
     /// be stat'd; [`OutputRefusal::UnnameableEntry`] for a final component
     /// no held handle can open.
     pub fn is_at(&self, path: &Path) -> Result<bool, CliError> {
-        let found = match Self::open(path) {
+        let found = match Self::open(path, self.role) {
             Ok(Some(found)) => found,
             Ok(None)
             | Err(CliError::OutputRefused(
@@ -1227,7 +1288,7 @@ impl HeldDir {
                 Ok(Rmdir::Refilled(path))
             }
             Err(e) if is_replacement(&e) => Err(OutputRefusal::Replaced(path).into()),
-            Err(e) => Err(act_err(&path, e)),
+            Err(e) => Err(act_err(self.role, &path, e)),
         }
     }
 
@@ -1236,9 +1297,10 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the directory cannot be listed.
     fn holds_no_entries(&self) -> Result<bool, CliError> {
-        let mut names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let mut names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         names.next().map_or(Ok(true), |name| {
-            name.map(|_| false).map_err(|e| act_err(&self.path, e))
+            name.map(|_| false)
+                .map_err(|e| act_err(self.role, &self.path, e))
         })
     }
 
@@ -1266,13 +1328,13 @@ impl HeldDir {
             }
             .into());
         }
-        let names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         for name in names {
             let entry = match name {
                 Ok(Listed::Entry(entry)) => entry,
                 Ok(Listed::Unnameable(name)) => return Err(self.unnameable(&name)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(act_err(&self.path, e)),
+                Err(e) => return Err(act_err(self.role, &self.path, e)),
             };
             let name = entry.as_os_str();
             rel.push(name);
@@ -1370,16 +1432,18 @@ impl HeldDir {
             EntryKind::Other => Err(OutputRefusal::NotADirectory(target_path).into()),
             EntryKind::Absent => {
                 sys::rename_noreplace(&self.dir, &from, &to)
-                    .map_err(|e| act_err(&target_path, e))?;
+                    .map_err(|e| act_err(self.role, &target_path, e))?;
                 Ok(None)
             }
             EntryKind::Directory => {
-                if sys::exchange(&self.dir, &from, &to).map_err(|e| act_err(&target_path, e))? {
+                if sys::exchange(&self.dir, &from, &to)
+                    .map_err(|e| act_err(self.role, &target_path, e))?
+                {
                     return Ok(Some(from));
                 }
                 let aside_path = self.path.join(aside);
                 sys::rename_noreplace(&self.dir, &to, &aside_entry)
-                    .map_err(|e| act_err(&aside_path, e))?;
+                    .map_err(|e| act_err(self.role, &aside_path, e))?;
                 match sys::rename_noreplace(&self.dir, &from, &to) {
                     Ok(()) => Ok(Some(
                         match sys::rename_noreplace(&self.dir, &aside_entry, &from) {
@@ -1389,8 +1453,8 @@ impl HeldDir {
                     )),
                     Err(e) => Err(
                         sys::rename_noreplace(&self.dir, &aside_entry, &to).map_or_else(
-                            |back| act_err(&aside_path, back),
-                            |()| act_err(&target_path, e),
+                            |back| act_err(self.role, &aside_path, back),
+                            |()| act_err(self.role, &target_path, e),
                         ),
                     ),
                 }
@@ -1415,6 +1479,31 @@ impl HeldDir {
         }
     }
 
+    /// Rename the entry `from` to the absent name `to`, never replacing an entry there.
+    ///
+    /// Returns `false`, renaming nothing, when an entry already has the name
+    /// `to` (seen before the rename, or refused by it), so a racing writer's
+    /// entry is never replaced. Where the filesystem cannot refuse an existing
+    /// `to` atomically, the absence proof stands alone, as for
+    /// [`HeldDir::promote_dir`]; a caller holding a lock over the directory
+    /// closes that window.
+    ///
+    /// # Errors
+    /// [`CliError::Io`] when an entry cannot be read or the rename fails for
+    /// any other reason.
+    pub fn move_new(&self, from: &OsStr, to: &OsStr) -> Result<bool, CliError> {
+        let target_path = self.path.join(to);
+        let (from, to) = (self.entry(from)?, self.entry(to)?);
+        if self.kind_of(&to)? != EntryKind::Absent {
+            return Ok(false);
+        }
+        match sys::rename_noreplace(&self.dir, &from, &to) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(act_err(self.role, &target_path, e)),
+        }
+    }
+
     /// Remove every entry whose name `ours` accepts, skipping any it cannot remove.
     ///
     /// The listing streams through the held handle and retains nothing. An
@@ -1424,7 +1513,7 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the directory cannot be listed.
     pub fn remove_matching(&self, ours: impl Fn(&str) -> bool) -> Result<(), CliError> {
-        let names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         for name in names {
             let Ok(Listed::Entry(entry)) = name else {
                 continue;
@@ -1447,7 +1536,7 @@ impl HeldDir {
         &self,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<Option<EntryName>, CliError> {
-        let names = sys::names(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        let names = sys::names(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         for name in names {
             match name {
                 Ok(Listed::Entry(entry)) if entry.as_os_str().to_str().is_some_and(&wanted) => {
@@ -1455,7 +1544,7 @@ impl HeldDir {
                 }
                 Ok(Listed::Entry(_) | Listed::Unnameable(_)) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(act_err(&self.path, e)),
+                Err(e) => return Err(act_err(self.role, &self.path, e)),
             }
         }
         Ok(None)
@@ -1564,7 +1653,7 @@ impl HeldDir {
             let path = level.path.join(name.as_os_str());
             let below = level
                 .child(name.as_os_str())?
-                .ok_or_else(|| act_err(&path, io::ErrorKind::NotFound.into()))?;
+                .ok_or_else(|| act_err(self.role, &path, io::ErrorKind::NotFound.into()))?;
             level = Level::Below(below);
         }
         Ok(level)
@@ -1714,13 +1803,14 @@ fn backup_slot(name: &EntryName, slot: u8) -> String {
 
 /// Run the caller's `fill` on the staged file at `path`, then sync it: the writer owns durability.
 fn fill_synced(
+    role: PathRole,
     staged: &mut File,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     path: &Path,
 ) -> Result<(), CliError> {
     fill(staged)
         .and_then(|()| staged.sync_all())
-        .map_err(|e| act_err(path, e))?;
+        .map_err(|e| act_err(role, path, e))?;
     durable(Synced::Staged, path);
     Ok(())
 }
@@ -1739,9 +1829,48 @@ impl HeldDir {
         let file = self
             .dir
             .open_regular(name)
-            .map_err(|refusal| refusal_error(&path, refusal))?;
-        let id = file.id().map_err(|refusal| refusal_error(&path, refusal))?;
-        Ok((read_proven(file, &path, cap)?, id))
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
+        let id = file
+            .id()
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
+        Ok((read_proven(self.role, file, &path, cap)?, id))
+    }
+
+    /// Read the regular file `name` under `cap`, once `judge` admits the metadata of the very handle read.
+    ///
+    /// `judge` sees the opened handle's metadata and the file's path, so an
+    /// owner check judges the file read, never one reopened by path.
+    ///
+    /// # Errors
+    /// As [`HeldDir::read_file_capped`]; every refusal of `judge`.
+    pub fn read_file_capped_judged(
+        &self,
+        name: &EntryName,
+        cap: ByteCap,
+        judge: impl FnOnce(&std::fs::Metadata, &Path) -> Result<(), CliError>,
+    ) -> Result<String, CliError> {
+        let path = self.path.join(name.as_os_str());
+        let file = self
+            .dir
+            .open_regular(name)
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
+        let meta = file
+            .metadata()
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
+        judge(&meta, &path)?;
+        read_proven(self.role, file, &path, cap)
+    }
+
+    /// The metadata of the directory this handle holds, for an owner check on the held directory.
+    ///
+    /// # Errors
+    /// [`CliError::Io`] when the handle cannot be stat'd.
+    pub fn metadata(&self) -> Result<std::fs::Metadata, CliError> {
+        self.dir.handle().metadata().map_err(|source| CliError::Io {
+            role: self.role,
+            path: self.path.clone(),
+            source,
+        })
     }
 
     /// Whether `name` still is the regular file `id` holding exactly `judged`, read again without following a link.
@@ -1832,15 +1961,16 @@ impl HeldDir {
             let mut file = match sys::create_private(&backups.dir, &entry) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(act_err(&path, e)),
+                Err(e) => return Err(act_err(self.role, &path, e)),
             };
-            let id = FileId::of_file(&file).map_err(|refusal| refused(&path, refusal))?;
+            let id =
+                FileId::of_file(&file).map_err(|refusal| refused(self.role, &path, refusal))?;
             let written = file
                 .write_all(judged.as_bytes())
                 .and_then(|()| file.sync_all());
             drop(file);
             let written = written
-                .map_err(|e| act_err(&path, e))
+                .map_err(|e| act_err(self.role, &path, e))
                 .and_then(|()| backups.sync())
                 .and_then(|()| if created { self.sync() } else { Ok(()) });
             let undo = Undo::Slot {
@@ -1881,9 +2011,9 @@ impl HeldDir {
         let tmp = stage_name(name);
         let staging = self.entry(OsStr::new(&tmp))?;
         let tmp_path = self.path.join(&tmp);
-        let mut staged =
-            sys::create_private(&self.dir, &staging).map_err(|e| act_err(&tmp_path, e))?;
-        let filled = fill_synced(&mut staged, fill, &tmp_path);
+        let mut staged = sys::create_private(&self.dir, &staging)
+            .map_err(|e| act_err(self.role, &tmp_path, e))?;
+        let filled = fill_synced(self.role, &mut staged, fill, &tmp_path);
         let mut undo = Undo::Nothing;
         let result = match filled.and_then(|()| keep(self, &target)) {
             Ok(Ok((made, made_undo))) => {
@@ -1933,7 +2063,9 @@ impl HeldDir {
         if !self.still_judged(target, judged_id, judged, cap) {
             return Ok(false);
         }
-        if !sys::carry_mode(&self.dir, target, judged_id, &staged).map_err(|e| act_err(&path, e))? {
+        if !sys::carry_mode(&self.dir, target, judged_id, &staged)
+            .map_err(|e| act_err(self.role, &path, e))?
+        {
             return Ok(false);
         }
         drop(staged);
@@ -1941,7 +2073,7 @@ impl HeldDir {
             Ok(()) => Ok(true),
             // A judged file another program is deleting no longer is the judged file.
             Err(e) if sys::is_claim_pending(&self.dir, target, &e) => Ok(false),
-            Err(e) => Err(replace_err(&path, e)),
+            Err(e) => Err(replace_err(self.role, &path, e)),
         }
     }
 
@@ -1950,7 +2082,7 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] naming the directory when the sync fails.
     fn sync(&self) -> Result<(), CliError> {
-        sys::sync_dir(&self.dir).map_err(|e| act_err(&self.path, e))?;
+        sys::sync_dir(&self.dir).map_err(|e| act_err(self.role, &self.path, e))?;
         durable(Synced::Directory, &self.path);
         Ok(())
     }
@@ -1988,8 +2120,9 @@ impl HeldDir {
         let tmp = stage_name(name);
         let staging = self.entry(OsStr::new(&tmp))?;
         let tmp_path = self.path.join(&tmp);
-        let mut staged = sys::create_new(&self.dir, &staging).map_err(|e| act_err(&tmp_path, e))?;
-        let filled = fill_synced(&mut staged, fill, &tmp_path);
+        let mut staged =
+            sys::create_new(&self.dir, &staging).map_err(|e| act_err(self.role, &tmp_path, e))?;
+        let filled = fill_synced(self.role, &mut staged, fill, &tmp_path);
         drop(staged);
         match filled.and_then(|()| self.rename_new(&staging, &target, name)) {
             Ok(Created::Done(durability)) => Ok(Created::Done(durability)),
@@ -2011,12 +2144,12 @@ impl HeldDir {
         match self.dir.entry_id(target) {
             Ok(None) => {}
             Ok(Some(_)) => return Ok(Created::Exists),
-            Err(refusal) => return Err(refused(&path, refusal)),
+            Err(refusal) => return Err(refused(self.role, &path, refusal)),
         }
         match sys::rename_file_noreplace(&self.dir, staging, target) {
             Ok(()) => Ok(Created::Done(self.settle())),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Created::Exists),
-            Err(e) => Err(act_err(&path, e)),
+            Err(e) => Err(act_err(self.role, &path, e)),
         }
     }
 }
@@ -2063,6 +2196,8 @@ pub fn read_miss(err: &CliError) -> ReadMiss {
         CliError::Usage(..)
         | CliError::ProjectRefused(..)
         | CliError::DependencyNotCompiled { .. }
+        | CliError::DependencyRefused(..)
+        | CliError::DependencyFetchRefused(..)
         | CliError::CheckFailed(..)
         | CliError::UnknownCommand { .. }
         | CliError::ScratchUnavailable { .. }
@@ -2369,12 +2504,52 @@ fn subdir_released(path: &Path) {
 #[cfg(not(test))]
 const fn subdir_released(_path: &Path) {}
 
+/// The path naming the parent of the directory `path` names.
+///
+/// [`Path::parent`] is textual: it turns `.` into the empty path and `..` into
+/// `.`, neither of which names the parent. A trailing name is never a link in a
+/// held path, so dropping it is exact; any other ending climbs with `..`.
+fn parent_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    match path.components().next_back() {
+        Some(Component::Normal(_)) => match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+        Some(Component::CurDir) | None => PathBuf::from(".."),
+        Some(Component::ParentDir) => path.join(".."),
+        Some(Component::RootDir | Component::Prefix(_)) => path.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// A held directory's parent is named by a path that reaches it, however the
+    /// child was spelled.
+    #[test]
+    fn a_parent_path_names_the_parent() {
+        for (child, parent) in [
+            ("a/b", "a"),
+            ("a", "."),
+            ("./a", "."),
+            (".", ".."),
+            ("..", "../.."),
+            ("../a", ".."),
+            ("/a", "/"),
+            ("/", "/"),
+        ] {
+            assert_eq!(
+                parent_path(Path::new(child)),
+                PathBuf::from(parent),
+                "{child}"
+            );
+        }
+    }
 
     /// A listed name `EntryName::new` refuses is unnameable; one it admits is the entry it spells.
     #[test]
@@ -2473,7 +2648,7 @@ mod tests {
 
     /// Open `base` and its subdirectory `name` as held handles.
     fn hold(base: &Path, name: &OsStr) -> (HeldDir, HeldDir) {
-        let parent = HeldDir::open(base)
+        let parent = HeldDir::open(base, PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -2629,7 +2804,7 @@ mod tests {
         let inner = base.join("tree").join("inner");
         std::fs::create_dir_all(inner.join("leaf")).expect("make tree");
         std::fs::write(inner.join("leaf").join("f.txt"), "gone").expect("tree file");
-        let parent = HeldDir::open(&base.join("tree"))
+        let parent = HeldDir::open(&base.join("tree"), PathRole::BuildOutput)
             .expect("open tree")
             .expect("tree exists");
         let swapped = Rc::new(Cell::new(None));
@@ -2691,7 +2866,7 @@ mod tests {
             .open(&busy)
             .expect("hold busy open elsewhere");
 
-        let parent = HeldDir::open(&base)
+        let parent = HeldDir::open(&base, PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let removed = parent.remove_entry(name);
@@ -2726,7 +2901,7 @@ mod tests {
         std::fs::create_dir(&link).expect("make link dir");
         junction_in_place(&link, &victim);
 
-        let held = HeldDir::open(&base)
+        let held = HeldDir::open(&base, PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let name = EntryName::new(OsStr::new("link")).expect("plain name");
@@ -2756,7 +2931,7 @@ mod tests {
         std::fs::write(victim.join("keep.txt"), "keep").expect("victim file");
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
-        let held = HeldDir::open(&level)
+        let held = HeldDir::open(&level, PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         junction_in_place(&level, &victim);
@@ -2776,7 +2951,7 @@ mod tests {
         let marker = base.join(OWNERSHIP_MARKER);
         std::fs::create_dir(&marker).expect("make marker-named dir");
         std::fs::write(marker.join("keep.txt"), "keep").expect("user file");
-        let held = HeldDir::open(&base)
+        let held = HeldDir::open(&base, PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let ownership = held.ownership();
@@ -2809,7 +2984,7 @@ mod tests {
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
         std::os::unix::fs::symlink(&elsewhere, level.join(OWNERSHIP_MARKER)).expect("link marker");
-        let held = HeldDir::open(&level)
+        let held = HeldDir::open(&level, PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         let owned = held.owned_now();
@@ -2822,7 +2997,9 @@ mod tests {
 
     /// Open `path` as a held directory.
     fn held_at(path: &Path) -> HeldDir {
-        HeldDir::open(path).expect("open dir").expect("dir exists")
+        HeldDir::open(path, PathRole::BuildOutput)
+            .expect("open dir")
+            .expect("dir exists")
     }
 
     /// The identity of the file at `path`, read from a handle opened on it.
@@ -2848,7 +3025,7 @@ mod tests {
         );
         assert!(
             matches!(
-                HeldDir::open(&link),
+                HeldDir::open(&link, PathRole::BuildOutput),
                 Err(CliError::OutputRefused(OutputRefusal::Symlink(_)))
             ),
             "the link is refused as a link"
@@ -3416,7 +3593,7 @@ mod tests {
             .custom_flags(BACKUP_SEMANTICS)
             .open(&busy)
             .expect("hold busy open elsewhere");
-        let parent = HeldDir::open(&base)
+        let parent = HeldDir::open(&base, PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent.child(OsStr::new("busy"));
@@ -3432,7 +3609,7 @@ mod tests {
     #[test]
     fn every_open_refusal_maps_to_its_cli_error() {
         let path = Path::new("held/entry");
-        let in_use = refused(path, OpenRefusal::InUse);
+        let in_use = refused(PathRole::BuildOutput, path, OpenRefusal::InUse);
         assert!(
             matches!(&in_use, CliError::OutputRefused(OutputRefusal::InUse(p)) if p == path),
             "an in-use entry is refused as in use, got {in_use:?}"
@@ -3450,12 +3627,45 @@ mod tests {
             OpenRefusal::NotUtf8,
             OpenRefusal::Io(io::ErrorKind::Interrupted),
         ] {
-            let error = refused(path, refusal);
+            let error = refused(PathRole::BuildOutput, path, refusal);
             assert!(
                 matches!(&error, CliError::Io { source, .. } if source.kind() == refusal.kind()),
                 "{refusal:?} is an I/O error of its kind, got {error:?}"
             );
         }
+    }
+
+    /// A held handle's role names every error it reports, and each directory
+    /// reached through it keeps that role.
+    #[cfg(unix)]
+    #[test]
+    fn a_vanished_output_entry_is_build_output() {
+        let base = scratch("role_vanished");
+        for (role, held_name) in [(PathRole::BuildOutput, "out"), (PathRole::Project, "ffi")] {
+            let top = HeldDir::open(&base, role)
+                .expect("open base")
+                .expect("base exists");
+            let (held, _) = top
+                .create_child(OsStr::new(held_name))
+                .expect("create the held directory");
+            std::fs::remove_dir(base.join(held_name)).expect("remove it under the handle");
+            let failed = held.create_child(OsStr::new("src"));
+            assert!(
+                matches!(
+                    &failed,
+                    Err(CliError::Io { role: named, source, .. })
+                        if *named == role && source.kind() == io::ErrorKind::NotFound
+                ),
+                "{role:?}: got {failed:?}"
+            );
+            let (again, _) = top
+                .create_child(OsStr::new(held_name))
+                .expect("recreate the held directory");
+            again
+                .create_child(OsStr::new("src"))
+                .expect("a re-run after recreating succeeds");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An entry name the tests know is plain.
@@ -3672,7 +3882,7 @@ mod tests {
         std::fs::write(base.join("Main.ipe"), b"module \xff").expect("plant source");
         let read = held_at(&base).read_file_capped(&name("Main.ipe"), byte_cap(64));
         assert!(
-            matches!(&read, Err(CliError::Io { source, path }) if source.kind() == io::ErrorKind::InvalidData && path.ends_with("Main.ipe")),
+            matches!(&read, Err(CliError::Io { source, path, .. }) if source.kind() == io::ErrorKind::InvalidData && path.ends_with("Main.ipe")),
             "non-UTF-8 content is refused, got {read:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -3684,7 +3894,7 @@ mod tests {
         let base = scratch("read_absent");
         let read = held_at(&base).read_file_capped(&name("Main.ipe"), byte_cap(64));
         assert!(
-            matches!(&read, Err(CliError::Io { source, path }) if source.kind() == io::ErrorKind::NotFound && path.ends_with("Main.ipe")),
+            matches!(&read, Err(CliError::Io { source, path, .. }) if source.kind() == io::ErrorKind::NotFound && path.ends_with("Main.ipe")),
             "an absent entry is not found, got {read:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -3713,10 +3923,12 @@ mod tests {
         use crate::io_bounded::SourceRefusal;
         let path = PathBuf::from("AGENTS.md");
         let io_of = |kind| CliError::Io {
+            role: PathRole::Module,
             path: path.clone(),
             source: io::Error::from(kind),
         };
         let refused = |reason| CliError::SourceRefused {
+            role: PathRole::Module,
             path: path.clone(),
             reason,
         };
@@ -4061,6 +4273,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A move onto an existing entry renames nothing and keeps both; onto an absent one it moves.
+    #[test]
+    fn move_new_never_replaces_an_entry() {
+        let base = scratch("move_new");
+        std::fs::create_dir_all(base.join("staged").join("src")).expect("staged tree");
+        std::fs::create_dir_all(base.join("taken").join("kept")).expect("racing entry");
+        let held = held_at(&base);
+        let refused = held.move_new(OsStr::new("staged"), OsStr::new("taken"));
+        let staged_kept = base.join("staged").join("src").is_dir();
+        let taken_kept = base.join("taken").join("kept").is_dir();
+        let moved = held.move_new(OsStr::new("staged"), OsStr::new("fresh"));
+        let landed = base.join("fresh").join("src").is_dir();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            refused.ok(),
+            Some(false),
+            "an entry at the target is never replaced"
+        );
+        assert!(staged_kept, "the refused source stays where it was");
+        assert!(taken_kept, "the racing entry is untouched");
+        assert_eq!(moved.ok(), Some(true));
+        assert!(landed, "the move lands at the absent name");
+    }
+
     /// Write `new` into the staged file without syncing it: the writer must sync it.
     fn fill_unsynced(file: &mut File) -> io::Result<()> {
         file.write_all(b"new")
@@ -4314,12 +4550,16 @@ mod tests {
     #[test]
     fn replace_err_maps_access_denied() {
         let path = Path::new("N");
-        let denied = replace_err(path, io::Error::from_raw_os_error(5));
+        let denied = replace_err(PathRole::BuildOutput, path, io::Error::from_raw_os_error(5));
         assert!(
             matches!(&denied, CliError::OutputRefused(OutputRefusal::ReplaceDenied(p)) if p == path),
             "{denied:?}"
         );
-        let other = replace_err(path, io::Error::from(io::ErrorKind::StorageFull));
+        let other = replace_err(
+            PathRole::BuildOutput,
+            path,
+            io::Error::from(io::ErrorKind::StorageFull),
+        );
         assert!(matches!(other, CliError::Io { .. }), "{other:?}");
     }
 

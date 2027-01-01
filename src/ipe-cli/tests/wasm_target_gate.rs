@@ -40,6 +40,22 @@ fn write_fixture(source: &str) -> ipe::RootFixture {
     ipe::RootFixture::main(source).expect("write the project fixture")
 }
 
+/// The manifest field serving the browser bundle at the base `/app`.
+const APP_BASE_FIELD: &str = r#"delivery = { browser = { basePath = "/app" } }"#;
+
+/// A project of `source` whose manifest serves the browser bundle at `/app`.
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
+fn write_fixture_at_app_base(source: &str) -> ipe::RootFixture {
+    let tree = ipe::project_root::SourceTree::main(source).field(APP_BASE_FIELD);
+    ipe::RootFixture::from_tree(&tree).expect("write the project fixture")
+}
+
+/// The emitted text after the first `call` in `main_rs`, leading whitespace
+/// dropped: the call's first argument opens it.
+fn first_arg_of<'a>(main_rs: &'a str, call: &str) -> Option<&'a str> {
+    main_rs.split_once(call).map(|(_, rest)| rest.trim_start())
+}
+
 fn wasm_options(intent: ipe_backend_rust::BuildIntent) -> BuildOptions {
     BuildOptions {
         target: ipe_ir::Target::WasmClient,
@@ -157,7 +173,8 @@ const PURE_UI_APP: &str = "module Main exposing (main)\n\
 
 /// Under a `/app` mount base the shell loads `boot.js`, the glue and the
 /// module from absolute URLs under the base, so a deep-link reload still boots;
-/// no page-relative `./` URL remains.
+/// no page-relative `./` URL remains. The client entry is handed the same base
+/// first (R-6), so its links and `req.path` sit under it too.
 #[test]
 fn wasm_shell_urls_derive_from_base() -> Result<(), Box<dyn std::error::Error>> {
     let out = build_shell("wasm_shell_app_base", "/app")?;
@@ -174,6 +191,12 @@ fn wasm_shell_urls_derive_from_base() -> Result<(), Box<dyn std::error::Error>> 
     );
     assert!(!index.contains("./"), "{index}");
     assert!(!boot.contains("./"), "{boot}");
+    let main_rs = std::fs::read_to_string(out.join("src/main.rs"))?;
+    assert!(
+        first_arg_of(&main_rs, "ipe_runtime::wasm::wasm_app(")
+            .is_some_and(|rest| rest.starts_with("\"/app\",")),
+        "the client entry must mount under the manifest's `/app`:\n{main_rs}"
+    );
     Ok(())
 }
 
@@ -411,6 +434,11 @@ fn wasm_web_app_ipe_main_return_type_is_ipe_task() {
         main_rs.contains("ipe_runtime::wasm::wasm_app"),
         "`ipe_main` body must call `ipe_runtime::wasm::wasm_app` on the wasm target:\n{main_rs}"
     );
+    assert!(
+        first_arg_of(&main_rs, "ipe_runtime::wasm::wasm_app(")
+            .is_some_and(|rest| rest.starts_with("\"\",")),
+        "a client served at the root mounts under the empty base:\n{main_rs}"
+    );
 }
 
 /// A routed `Web.tea`: the Model has a `page` field and `routes` is non-empty.
@@ -508,6 +536,10 @@ fn routed_web_app_emits_wasm_app_routed() {
         "a routed wasm app must call `wasm_app_routed`, got:\n{main_rs}"
     );
     assert!(
+        first_arg_of(&main_rs, "wasm_app_routed(").is_some_and(|rest| rest.starts_with("\"\",")),
+        "a client served at the root mounts under the empty base:\n{main_rs}"
+    );
+    assert!(
         !main_rs.contains("WasmRoutedApp"),
         "routed wasm app must not emit a WasmRoutedApp error:\n{main_rs}"
     );
@@ -517,6 +549,24 @@ fn routed_web_app_emits_wasm_app_routed() {
     assert!(
         mod_rs.contains("pub mod route"),
         "wasm runtime mod.rs must expose `route` for `Route::new`:\n{mod_rs}"
+    );
+}
+
+/// R-6: a routed client whose manifest serves it at `/app` is handed that base
+/// as its entry's first argument, so it locates the address bar below `/app`
+/// and commits every page's URL under it.
+#[test]
+fn routed_web_app_mounts_under_the_manifest_base() {
+    let dir = scratch("wasm_gate_routed_app_base");
+    let fixture = write_fixture_at_app_base(ROUTED_APP);
+    let out = dir.join("out");
+    build_wasm(&fixture, &out).expect("routed Web.tea at `/app` must build under --target wasm");
+
+    let main_rs = std::fs::read_to_string(out.join("src/main.rs")).expect("emitted main.rs");
+    assert!(
+        first_arg_of(&main_rs, "wasm_app_routed(")
+            .is_some_and(|rest| rest.starts_with("\"/app\",")),
+        "the routed entry must mount under the manifest's `/app`:\n{main_rs}"
     );
 }
 
@@ -577,12 +627,21 @@ fn routed_web_app_compiles_for_wasm() {
         ipe_backend_rust::BuildIntent::Release,
         ipe_backend_rust::BuildIntent::Development,
     ] {
-        for (name, source) in [
-            ("wasm_routed_seal", ROUTED_APP),
-            ("wasm_routed_on_navigate_seal", ROUTED_ON_NAVIGATE_APP),
+        for (name, source, at_app_base) in [
+            ("wasm_routed_seal", ROUTED_APP, false),
+            (
+                "wasm_routed_on_navigate_seal",
+                ROUTED_ON_NAVIGATE_APP,
+                false,
+            ),
+            ("wasm_routed_app_base_seal", ROUTED_APP, true),
         ] {
             let label = format!("{name}_{intent:?}");
-            let fixture = write_fixture(source);
+            let fixture = if at_app_base {
+                write_fixture_at_app_base(source)
+            } else {
+                write_fixture(source)
+            };
             let out = scratch_isolated(&label).join("out");
             build_wasm_for(&fixture, &out, intent)
                 .expect("a routed Web.tea must emit under --target wasm");
@@ -848,8 +907,13 @@ fn tea_app(extra_imports: &str, extra_defs: &str, increment_cmd: &str) -> String
 }
 
 /// The rendered diagnostic of a wasm build that must fail.
-#[allow(clippy::panic)] // test helper: a build that passes, or a non-pipeline error, IS the failure
 fn wasm_refusal(name: &str, source: &str) -> String {
+    format!("{:?}", wasm_diagnostic(name, source))
+}
+
+/// The diagnostic a wasm build of `source` is refused with.
+#[allow(clippy::panic)] // test helper: a build that passes, or a non-pipeline error, IS the failure
+fn wasm_diagnostic(name: &str, source: &str) -> ipe_diagnostics::Diagnostic {
     let dir = scratch(name);
     let fixture = write_fixture(source);
     let Err(err) = build_wasm(&fixture, &dir.join("out")) else {
@@ -858,7 +922,7 @@ fn wasm_refusal(name: &str, source: &str) -> String {
     let CliError::Pipeline { diag, .. } = err else {
         panic!("{name}: expected a pipeline diagnostic, got: {err:?}");
     };
-    format!("{diag:?}")
+    *diag
 }
 
 /// The gate judges what the client entry reaches, not what an import links:
@@ -1085,4 +1149,106 @@ fn compile_prepared_admits_through_the_db_query() {
         ordered("ipe_db::admitted_program(", "ipe_db::emit_manifest("),
         "compile_prepared must demand admitted_program before emit_manifest"
     );
+}
+
+/// Programs that hand a `Cmd` to something that must send it between threads,
+/// each defining `held : Task Error Int`.
+const EFFECT_SEND_SHAPES: &[(&str, &str)] = &[
+    (
+        "kernel",
+        "park : Cmd Msg -> Task Error (Cmd Msg)\n\
+         park c = Task.succeed c\n\
+         \n\
+         held : Task Error Int\n\
+         held = Task.map (\\_ -> 0) (park Cmd.none)\n",
+    ),
+    (
+        "closure_capture",
+        "ignore : Cmd Msg -> Int -> Task Error Int\n\
+         ignore _ n = Task.succeed n\n\
+         \n\
+         later : Cmd Msg -> Task Error Int\n\
+         later c = Task.andThen (\\n -> ignore c n) (Task.succeed 0)\n\
+         \n\
+         held : Task Error Int\n\
+         held = later Cmd.none\n",
+    ),
+];
+
+fn effect_send_app(defs: &str) -> String {
+    tea_app("import Ipe.Task as Task\n", defs, "Task.attempt Got held")
+}
+
+/// On wasm32 a `Cmd` is not `Send`: a program whose emitted crate would need
+/// it to be is refused with IPE-L0168, never left to `cargo build`.
+#[test]
+fn a_cmd_that_must_cross_threads_is_refused_under_wasm() {
+    for (name, defs) in EFFECT_SEND_SHAPES {
+        let refused = wasm_diagnostic(&format!("wasm_gate_send_{name}"), &effect_send_app(defs));
+        assert_eq!(refused.code().as_str(), "IPE-L0168", "{name}: {refused:?}");
+    }
+}
+
+/// Natively a `Cmd` is `Send`, so the same programs build.
+#[test]
+fn a_cmd_that_must_cross_threads_builds_natively() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    for (name, defs) in EFFECT_SEND_SHAPES {
+        let dir = scratch(&format!("native_send_{name}"));
+        let fixture = write_fixture(&effect_send_app(defs));
+        ipe::build_fixture_with_options(
+            &fixture,
+            &dir.join("out"),
+            &runtime,
+            &BuildOptions::default(),
+        )
+        .map_err(|e| format!("{name}: the native build must accept it: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// A web app applying a lambda, where it is written, that reads a `Cmd`.
+fn applied_lambda_reading_a_cmd() -> String {
+    tea_app(
+        "",
+        "pick : Cmd Msg -> Int -> Cmd Msg\n\
+         pick c n = n |> (\\_ -> c)\n",
+        "pick Cmd.none model.count",
+    )
+}
+
+/// A lambda applied where it is written is emitted without a closure, so what
+/// it reads need not be `Send`.
+#[test]
+fn an_applied_lambda_reading_a_cmd_passes_ipe() {
+    let fixture = write_fixture(&applied_lambda_reading_a_cmd());
+    let out = scratch("wasm_gate_applied_lambda_ipe").join("out");
+    let built = build_wasm(&fixture, &out);
+    assert!(built.is_ok(), "an applied lambda must build: {built:?}");
+}
+
+/// The emitted crate of an applied lambda builds for the client (THE SEAL).
+#[test]
+#[allow(clippy::panic)] // a test-environment setup failure fails the test with its cause
+fn an_applied_lambda_reading_a_cmd_builds_for_the_client() -> Result<(), Box<dyn std::error::Error>>
+{
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return Ok(());
+    }
+    let fixture = write_fixture(&applied_lambda_reading_a_cmd());
+    let out = scratch_isolated("wasm_gate_applied_lambda").join("out");
+    build_wasm(&fixture, &out).map_err(|e| format!("an applied lambda must build: {e:?}"))?;
+    assert!(wasm32_installed(), "IPE_E2E needs the wasm32 target");
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let Ok(isolated) = target::isolated(IsolationReason::ForeignTriple) else {
+        panic!("isolated build target")
+    };
+    let checked = cargo_check_wasm(
+        "wasm_gate_applied_lambda",
+        &out,
+        &runtime,
+        &BuildTarget::Isolated(isolated),
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    Ok(())
 }

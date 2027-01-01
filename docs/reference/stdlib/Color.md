@@ -18,8 +18,7 @@ a scalar off it (`luminance`, the WCAG relative luminance), and manipulation
 (`withAlpha`, `mix`, `blend`, `lighten`, `darken`, `saturate`, `desaturate`,
 `rotateHue`, `complementary`, `grayscale`).
 
-Every member is a thin binding onto the colour kernels; the colour maths lives
-in one place in the runtime, never re-implemented at this surface.
+All colour maths is done once, so every operation agrees on the same colour.
 
 ## `rgb`
 

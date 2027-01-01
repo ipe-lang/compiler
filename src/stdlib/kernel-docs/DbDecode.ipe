@@ -1,0 +1,145 @@
+-- | Decoders turn a database row into a typed Ipê value.
+--
+-- Each column decoder names the column it reads. Combine them with `map2` or with
+-- the pipeline steps, then give the result to `Db.queryDecode`.
+--
+-- ```ipe
+-- import Ipe.Db.Decode
+--
+--
+-- type alias Note =
+--     { id : Int
+--     , body : String
+--     , pinned : Bool
+--     }
+--
+--
+-- noteDecoder : Db.Decode.Decoder Note
+-- noteDecoder =
+--     Db.Decode.succeed (\id body pinned -> { id = id, body = body, pinned = pinned })
+--         |> Db.Decode.required "id" (Db.Decode.int "id")
+--         |> Db.Decode.required "body" (Db.Decode.string "body")
+--         |> Db.Decode.optional "pinned" (Db.Decode.bool "pinned") False
+-- ```
+--
+-- A missing column, a `NULL` where a value is required, or text that does not
+-- parse is an error, and it fails the whole query. Use `nullable` or `optional`
+-- where `NULL` is expected.
+module DbDec exposing
+    ( string
+    , int
+    , float
+    , bool
+    , decimal
+    , money
+    , bytes
+    , nullable
+    , succeed
+    , fail
+    , map
+    , andThen
+    , map2
+    , map3
+    , map4
+    , required
+    , optional
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Read a column as text.
+string =
+    Kernel.kernel "DbDec_string"
+
+
+-- | Read a column as an `Int`.
+--
+-- Text holding a number is accepted. A fraction is cut toward zero, so `3.7`
+-- reads as `3`; a number outside the `Int` range is an error.
+int =
+    Kernel.kernel "DbDec_int"
+
+
+-- | Read a column as a `Float`, from a number or from text holding one.
+float =
+    Kernel.kernel "DbDec_float"
+
+
+-- | Read a column as a `Bool`: `1`, `0`, `true`, `false`, `t` or `f`.
+bool =
+    Kernel.kernel "DbDec_bool"
+
+
+-- | Read an exact decimal stored as text, such as `SqlDecimal` writes.
+decimal =
+    Kernel.kernel "DbDec_decimal"
+
+
+-- | Read an amount and its currency code, stored as text such as `"USD 12.50"`,
+-- the form `SqlMoney` writes.
+money =
+    Kernel.kernel "DbDec_money"
+
+
+-- | Read bytes stored as hexadecimal text, the form `SqlBytes` writes.
+bytes =
+    Kernel.kernel "DbDec_bytes"
+
+
+-- | Give `Nothing` when a column the decoder reads is `NULL` or missing, and
+-- `Just` its value otherwise.
+nullable =
+    Kernel.kernel "DbDec_nullable"
+
+
+-- | A decoder that reads nothing and always produces the given value.
+succeed =
+    Kernel.kernel "DbDec_succeed"
+
+
+-- | A decoder that always fails with the given message.
+fail =
+    Kernel.kernel "DbDec_fail"
+
+
+-- | Apply a function to the result of a decoder.
+map =
+    Kernel.kernel "DbDec_map"
+
+
+-- | Choose the next decoder from the value the first one produced.
+andThen =
+    Kernel.kernel "DbDec_andThen"
+
+
+-- | Combine two decoders that read the same row.
+map2 =
+    Kernel.kernel "DbDec_map2"
+
+
+-- | Like `map2`, with three decoders.
+map3 =
+    Kernel.kernel "DbDec_map3"
+
+
+-- | Like `map2`, with four decoders. For wider rows use `required` and
+-- `optional`.
+map4 =
+    Kernel.kernel "DbDec_map4"
+
+
+-- | A pipeline step for a column that must have a value.
+--
+-- Name the same column in the step and in its decoder.
+required =
+    Kernel.kernel "DbDec_required"
+
+
+-- | A pipeline step that uses a default when the column is `NULL` or missing.
+--
+-- Name the same column in the step and in its decoder. A value that does not
+-- parse is still an error.
+optional =
+    Kernel.kernel "DbDec_optional"

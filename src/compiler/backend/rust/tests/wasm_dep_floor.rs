@@ -45,6 +45,7 @@ fn minimal_wasm_program() -> (Program, Interner) {
     let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -102,9 +103,9 @@ fn emit_wasm_dep_cargo_toml() -> String {
     #[allow(clippy::expect_used)] // emit-must-succeed is the test's precondition
     RustBackend::new(&interner)
         .with_target(Target::WasmClient)
-        .with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        .with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
         .emit(&program)
         .expect("emit must succeed for a body-free wasm dep-model program")
         .cargo_toml

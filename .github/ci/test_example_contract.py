@@ -485,6 +485,8 @@ class CiWiring(unittest.TestCase):
     JOB = "shapes-examples"
     CONTEXT = "first-party shapes (build gate)"
     STEP_RUN = "python3 tools/scripts/example-contract.py --run"
+    # The one condition the step may carry: the release-only skip of a trivial-pass job.
+    RELEASE_SKIP = "needs.changes.outputs.release_only != 'true'"
     LEDGER_APPEND = 'echo "$dir" >> "$SHAPES_BUILT_LEDGER"'
 
     def test_judge_step_is_exact_and_unmasked_after_the_ledger_writer(self) -> None:
@@ -499,8 +501,9 @@ class CiWiring(unittest.TestCase):
         self.assertEqual(len(named), 1, "exactly one step runs the judge")
         judge = steps[named[0]]
         self.assertEqual(judge.get("run", "").strip(), self.STEP_RUN)
-        for key in ("if", "continue-on-error", "working-directory", "shell"):
+        for key in ("continue-on-error", "working-directory", "shell"):
             self.assertNotIn(key, judge)
+        self.assertEqual(judge.get("if"), self.RELEASE_SKIP)
         self.assertEqual(judge.get("env", {}).get("IPE_BIN"), "${{ runner.temp }}/ipe-release/ipe")
         writers = [i for i, s in enumerate(steps) if self.LEDGER_APPEND in str(s.get("run", ""))]
         self.assertEqual(len(writers), 1, "exactly one step writes the build ledger")

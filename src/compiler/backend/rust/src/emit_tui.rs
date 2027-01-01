@@ -158,24 +158,12 @@ fn emit_tui_inner(
     let view_e = lookup_field(ctx, fields, "view")?;
     let subs_e = lookup_field(ctx, fields, "subscriptions")?;
 
-    // seal: gate the Model against `tui_app`'s `Clone` bound. A non-clonable
-    // (non-derivable) Model — a field of type `Cmd`/`Sub`/`Task`/`Decoder`/`Db`/
-    // function — would otherwise `ipe`-succeed then `cargo`-fail; the gate makes
-    // it a fail-closed `IPE-L0120` error. (Tui needs only `Clone`, not serde, so
-    // an `Html`/`Color` field is admissible here.)
-    if let Some(model_ty) = crate::emit_model_gate::model_ty_of_view(view_e) {
-        crate::emit_model_gate::check_admissible_model(
-            ctx,
-            model_ty,
-            ipe_diagnostics::AppShape::Tui,
-        )?;
-    }
-
-    // seal: gate the Msg type against `tui_app`'s Clone+Send bound.
-    // Same derivable predicate as Web — Msg is never persisted.
-    if let Some(msg_ty) = crate::emit_model_gate::msg_ty_of_update(update_e) {
-        crate::emit_model_gate::check_admissible_msg(ctx, msg_ty, ipe_diagnostics::AppShape::Tui)?;
-    }
+    // seal: gate the Model against `tui_app`'s `Clone` bound and the Msg against
+    // its Clone+Send bound. A non-derivable type — a `Cmd`/`Sub`/`Task`/
+    // `Decoder`/`Db`/function field — would otherwise `ipe`-succeed then
+    // `cargo`-fail (IPE-L0120, IPE-L0125). Tui needs only `Clone`, not serde,
+    // so an `Html`/`Color` field is admissible here.
+    crate::emit_model_gate::check_app_roles(ctx, view_e, update_e, ipe_diagnostics::AppShape::Tui)?;
 
     let init_s = emit_tui_fn(ctx, init_e, indent, child, generics)?;
     let update_s = emit_tui_fn(ctx, update_e, indent, child, generics)?;

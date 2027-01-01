@@ -15,8 +15,8 @@
 #      as a dev extension. The extension provides highlighting and starts
 #      `ipe lsp` itself — settings.json is never edited.
 #
-# Environment: IPE_EDITORS_REF (git ref a curl run fetches, default main),
-# XDG_DATA_HOME, XDG_CONFIG_HOME.
+# Environment: IPE_EDITORS_REF (git ref of a curl run, default main; every file
+# comes from the one commit it names), XDG_DATA_HOME, XDG_CONFIG_HOME.
 
 set -eu
 
@@ -33,13 +33,16 @@ if [ -n "$IPE_SRC_ROOT" ]; then
     . "$IPE_SRC_ROOT/editors/lib/ipe-editors.sh"
 else
     _lib="$(mktemp)" || exit 1
-    curl -fsSL "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
+    IPE_CURL_FLAGS="-fsSL --proto =https --tlsv1.2 --connect-timeout 30 --max-time 300 --max-filesize 16777216"
+    # shellcheck disable=SC2086
+    curl $IPE_CURL_FLAGS "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
         || { rm -f "$_lib"; printf 'error: cannot download editors/lib/ipe-editors.sh\n' >&2; exit 1; }
     # shellcheck source=/dev/null
     . "$_lib"
     rm -f "$_lib"
 fi
 IPE_TAG="Zed"
+ipe_pin_run "editors/zed/configure.sh"
 
 # --- preflight ---------------------------------------------------------------
 need ipe "install the Ipê toolchain first: https://github.com/ipe-lang/compiler"
@@ -62,7 +65,7 @@ EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ipe/zed-ipe"
 # Zed clones the grammar from extension.toml's `repository` at `rev`; the
 # highlight query is assembled below. Both come from one commit, fixed here: a
 # checkout's HEAD (served to Zed from the checkout itself, so an unpushed or
-# squash-merged commit works) or the commit IPE_EDITORS_REF names on GitHub.
+# squash-merged commit works) or the commit ipe_pin_run pinned on GitHub.
 GRAMMAR_PATHS="$IPE_GRAMMAR_DIR/src $IPE_GRAMMAR_DIR/queries/highlights.scm"
 if [ -n "$IPE_SRC_ROOT" ]; then
     SRC_REAL="$(cd "$IPE_SRC_ROOT" && pwd -P)" || die "cannot resolve $IPE_SRC_ROOT"
@@ -97,9 +100,8 @@ if [ -n "$IPE_SRC_ROOT" ]; then
     done
     GRAMMAR_REPOSITORY="file://$SRC_REAL"
 else
-    GRAMMAR_REV="$(ipe_resolve_ref "$IPE_EDITORS_REF")"
+    GRAMMAR_REV="$IPE_EDITORS_COMMIT"
     GRAMMAR_REPOSITORY="https://github.com/$IPE_REPO_SLUG"
-    IPE_RAW_BASE="https://raw.githubusercontent.com/$IPE_REPO_SLUG/$GRAMMAR_REV"
 fi
 
 # --- assemble the extension -------------------------------------------------------

@@ -1,0 +1,12 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: `Crypto.hmacSha1` takes a typed `Key`, never a bare `String`. A
+-- base32 TOTP secret passed as text must be a compile error: it is decoded to
+-- bytes and built into a `Key` first.
+main : Task ()
+main =
+    Io.println (Crypto.macToHex (Crypto.hmacSha1 "JBSWY3DPEHPK3PXP" (Bytes.fromString "message")))

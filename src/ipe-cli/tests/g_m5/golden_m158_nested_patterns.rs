@@ -138,22 +138,27 @@ fn nested_cons_no_fallback_stays_gated() {
     assert_gated("nested_cons_no_fallback_gated", ipe_diagnostics::IPE_L0116);
 }
 
-/// Adversarial-review sibling gap (Finding A): a `PStr` sub-pattern nested TWO
-/// levels deep in a ctor payload (`Just (Just "x")`) — one hop past the
-/// direct-arg string-literal desugaring's scope (`Just "x"` at depth 1, which
-/// `nested_strlit_ctor_payload_accepted` below confirms still works). Must
-/// stay fail-closed with IPE-L0116, never accept-then-cargo-fail (silent
-/// acceptance would emit `IpeMaybe::Just(IpeMaybe::Just("x"))`
-/// — E0308 at `cargo build`, expected `String` found `&str`).
+/// A string literal two constructor levels deep (`Just (Just "x")`) binds to a
+/// guard slot, so a different string falls through to `Just _`. A bare
+/// `IpeMaybe::Just(IpeMaybe::Just("x"))` would be E0308 at `cargo build`.
 #[test]
-fn nested_strlit_two_levels_stays_gated() {
-    assert_gated("nested_strlit_two_levels_gated", ipe_diagnostics::IPE_L0116);
+fn nested_strlit_two_levels_accepted() {
+    assert_accepted_runs("nested_strlit_two_levels", "matched other other");
 }
 
-/// Companion positive control: the depth-1 direct-arg string-literal ctor
-/// payload (`Just "live"`) that the C2 desugaring DOES support must still
-/// be accepted and run correctly — guards the sibling-gap fix above from
-/// over-tightening the gate.
+/// String literals in a list (`[ "bound", v ]`), a constructor argument tested
+/// by a string with no trailing catch-all (`Just "another"`, `Just other`,
+/// `Nothing`), and an aliased cons tail (`a :: ((b :: _) as rest)`) all run.
+#[test]
+fn string_literal_and_aliased_tail_patterns_accepted() {
+    assert_accepted_runs(
+        "string_literal_patterns",
+        "bound x a none another just z nothing 5 0",
+    );
+}
+
+/// A string payload matched by a literal in an inner `case` (`Just s -> case s
+/// of "live" -> …`) still runs alongside the nested-literal form above.
 #[test]
 fn nested_strlit_ctor_payload_accepted() {
     assert_accepted_runs("nested_strlit_ctor_payload", "live");

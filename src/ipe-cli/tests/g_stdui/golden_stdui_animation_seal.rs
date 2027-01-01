@@ -13,7 +13,7 @@
 //!   * the emit lowers to `ui_animate_raw_(<name>, <shorthand>, <keyframes>,
 //!     <respect>)` — the four-arg native helper;
 //!   * (`IPE_E2E`) the emitted Cargo project builds — the seal: ipe exit-0 ⟹
-//!     cargo exit-0 — and renders the CSS `animation:` shorthand.
+//!     cargo exit-0 — and renders the animation's style marker.
 
 use std::path::PathBuf;
 
@@ -118,7 +118,7 @@ fn animation_module_resolves_and_emits_kernel() {
 }
 
 /// The GREEN GATE: under `IPE_E2E=1` the emitted Cargo project builds and runs,
-/// rendering the CSS `animation:` shorthand — the seal, end to end.
+/// rendering the animation's style marker — the seal, end to end.
 ///
 /// Now supported (see `animation_module_resolves_and_emits_kernel`).
 #[test]
@@ -139,9 +139,13 @@ fn animation_e2e_builds_and_renders_shorthand() {
         Some(0),
         "emitted animation binary must exit 0 (the seal)"
     );
+    // `Html.toString` runs no style-injection pass: the animation is its
+    // marker, never an inline declaration.
     assert!(
-        outcome.stdout.contains("animation:fadeInUp"),
-        "rendered HTML must carry the built CSS animation shorthand:\n{}",
+        outcome.stdout.contains("data-ipe-anim-rules=")
+            && outcome.stdout.contains("fadeInUp")
+            && !outcome.stdout.contains("animation:fadeInUp"),
+        "rendered HTML must carry the built animation as its style marker:\n{}",
         outcome.stdout
     );
 }

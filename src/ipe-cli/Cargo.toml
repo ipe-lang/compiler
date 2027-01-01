@@ -149,16 +149,20 @@ include_dir = "0.7"
 # and the hook can never diverge on what counts as an authored abrupt-failure
 # construct.
 panic-scan = { path = "../../tools/panic-scan" }
+# The syntax trees the `produced` diagnostic coverage column reads. The same
+# version and features `panic-scan` already builds into this crate's graph.
+syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
 # Keyless publisher-identity provenance (`crate::signing`), behind the optional
 # `signing` feature. Offline bundle verification with an (issuer, SAN) identity
 # allowlist: `bundle::verify::blocking::Verifier` + `ManualTrustRoot` +
 # `policy::Identity`. The `sigstore-trust-root` feature (the TUF client that
 # fetches the public-good root at runtime) is DELIBERATELY OFF — the offline
 # path builds the trust root from vendored root material via `ManualTrustRoot`,
-# so verification makes no network call and the heavy `tough`/`aws-lc-rs`/TUF
-# graph is never linked. `rustls-tls` matches the CLI's existing TLS backend.
+# so verification makes no network call and the heavy `tough`/TUF graph is never
+# linked. No sigstore TLS feature is on: nothing here opens a connection, and
+# reqwest's `rustls` backend would link the OS root store `deny.toml` bans.
 # Optional so the default build never links the async graph this crate carries.
-sigstore = { version = "0.14", default-features = false, features = ["verify", "rustls-tls"], optional = true }
+sigstore = { version = "0.14", default-features = false, features = ["verify"], optional = true }
 
 # The Sigstore trusted-root schema (`TrustedRoot` protobuf-JSON: Fulcio CA cert
 # chains + Rekor / CT-log public keys). Parsed offline from the vendored
@@ -232,10 +236,9 @@ ipe_ffi = { path = "../compiler/ffi", features = ["testing"] }
 # `ToolPath::assumed` for the jail-argv tests that render without spawning.
 ipe_sandbox = { path = "../compiler/sandbox", features = ["assumed-tool-path"] }
 # Source scans that read this crate's own syntax tree (comments and literals
-# never match). The same versions and features `panic-scan` already builds into
-# this crate's graph, so no new package compiles.
+# never match). The same version `panic-scan` already builds into this crate's
+# graph, so no new package compiles.
 proc-macro2 = "1"
-syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
 # Assembles the WAT guests the WASI preopen confinement tests run.
 wat = "1"
 

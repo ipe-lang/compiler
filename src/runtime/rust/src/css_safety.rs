@@ -14,6 +14,102 @@
 //! structure, so downstream emit sinks consume the typed value and cannot forget
 //! the check.
 
+/// Separates a rule's declaration list from each motion rule after it.
+const MOTION_RULE_SEP: char = '\u{1e}';
+/// Separates the fields of one motion rule.
+const MOTION_FIELD_SEP: char = '\u{1f}';
+
+const fn is_motion_separator(c: char) -> bool {
+    matches!(c, MOTION_RULE_SEP | MOTION_FIELD_SEP)
+}
+
+/// One motion an `Ipe.Ui` attribute asks for.
+///
+/// Motion is never an inline `style` declaration: only a stylesheet rule can be
+/// gated on `prefers-reduced-motion` or carry its `@keyframes`. Its wire form,
+/// [`MotionRule::encode`], is the value of a transition or animation marker,
+/// and follows the declarations of a pseudo-class or media rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MotionRule<'a> {
+    /// A `transition` shorthand.
+    Transition { shorthand: &'a str, respect: bool },
+    /// A keyframe animation: `tail` is the shorthand without the name, and an
+    /// empty `keyframes` names a `@keyframes` the page defines itself.
+    Animation {
+        name: &'a str,
+        tail: &'a str,
+        keyframes: &'a str,
+        respect: bool,
+    },
+}
+
+impl<'a> MotionRule<'a> {
+    /// The wire form, or `None` when a field holds a separator: the rule is
+    /// dropped rather than read as another one.
+    pub(crate) fn encode(&self) -> Option<String> {
+        let flag = |respect: bool| if respect { "1" } else { "0" };
+        let fields = match *self {
+            Self::Transition { shorthand, respect } => vec!["t", flag(respect), shorthand],
+            Self::Animation {
+                name,
+                tail,
+                keyframes,
+                respect,
+            } => vec!["a", flag(respect), name, tail, keyframes],
+        };
+        if fields.iter().any(|f| f.contains(is_motion_separator)) {
+            return None;
+        }
+        let mut buf = [0; 4];
+        let sep: &str = MOTION_FIELD_SEP.encode_utf8(&mut buf);
+        Some(fields.join(sep))
+    }
+
+    /// Read a wire form back. Only the exact flag `0` lifts the reduced-motion
+    /// gate. The fields are unvalidated: each sink validates them.
+    #[cfg(feature = "web-core")]
+    pub(crate) fn decode(wire: &'a str) -> Option<Self> {
+        let mut fields = wire.split(MOTION_FIELD_SEP);
+        let kind = fields.next()?;
+        let respect = fields.next()? != "0";
+        let rule = match kind {
+            "t" => Self::Transition {
+                shorthand: fields.next()?,
+                respect,
+            },
+            "a" => Self::Animation {
+                name: fields.next()?,
+                tail: fields.next()?,
+                keyframes: fields.next()?,
+                respect,
+            },
+            _ => return None,
+        };
+        fields.next().is_none().then_some(rule)
+    }
+}
+
+/// The body of a pseudo-class or media rule: its declarations, then its motion.
+///
+/// A separator inside `declarations` is blanked, so no declaration value can
+/// open a motion rule.
+pub(crate) fn join_rule_body(declarations: &str, motion: &[MotionRule<'_>]) -> String {
+    let mut out = declarations.replace(is_motion_separator, " ");
+    for wire in motion.iter().filter_map(MotionRule::encode) {
+        out.push(MOTION_RULE_SEP);
+        out.push_str(&wire);
+    }
+    out
+}
+
+/// The declarations and motion rules of a [`join_rule_body`] string.
+#[cfg(feature = "web-core")]
+pub(crate) fn split_rule_body(body: &str) -> (&str, Vec<MotionRule<'_>>) {
+    let mut parts = body.split(MOTION_RULE_SEP);
+    let declarations = parts.next().unwrap_or_default();
+    (declarations, parts.filter_map(MotionRule::decode).collect())
+}
+
 /// A validated CSS property name.  The SOLE construction path runs the full
 /// charset policy exactly once at the call-site boundary; no downstream
 /// re-check is needed (PARSE, DON'T VALIDATE).
@@ -599,10 +695,10 @@ pub(crate) fn should_report_stripped(origin: CssValueOrigin) -> bool {
 /// carried by the `data-ipe-mq-rules` / `data-ipe-pc-rules` style markers.
 ///
 /// The PRODUCER (`ui_media_query_` / `ui_on_pseudo_`) builds this string from
-/// [`SafeCssValue`]-gated declarations. The program-facing attribute
-/// constructors drop a `data-ipe-*` name, but the marker is a raw String whose
-/// type carries no proof it came from the producer, so the SINK re-validates
-/// rather than trust one upstream gate (defend in depth).
+/// [`SafeCssValue`]-gated declarations. A marker is its own attribute variant,
+/// but its value is a raw String whose type carries no proof it passed those
+/// gates, so the SINK re-validates rather than trust one upstream gate (defend
+/// in depth).
 ///
 /// Splits on `;` into declarations and each declaration on its FIRST `:` into a
 /// `property:value` pair (parse, don't validate — a declaration IS that pair),
@@ -636,8 +732,8 @@ pub(crate) fn sink_safe_declaration_list(rules: &str) -> Option<&str> {
     if any { Some(rules) } else { None }
 }
 
-/// Sink-side re-validation of a `@keyframes` BODY — the `<kfBody>` slot of the
-/// `data-ipe-anim-rules` marker (`name||tail||kfBody||respect`). A keyframes
+/// Sink-side re-validation of a `@keyframes` BODY — the `keyframes` field of a
+/// [`MotionRule::Animation`]. A keyframes
 /// body legitimately contains `{` `}` `;` (`0% { opacity: 0; … } 100% { … }`),
 /// so the flat declaration-value policy cannot be reused — this validator
 /// parses the keyframe GRAMMAR instead:
@@ -659,7 +755,7 @@ pub(crate) fn sink_safe_declaration_list(rules: &str) -> Option<&str> {
 ///
 /// `cfg(feature = "web-core")`-gated for the same reason as
 /// [`sink_safe_declaration_list`]: its only caller is the render-core style
-/// sink's `build_anim` (`web/style_inject.rs`).
+/// sink's `motion_css` (`web/style_inject.rs`).
 #[cfg(feature = "web-core")]
 pub(crate) fn sink_safe_keyframes_body(body: &str) -> Option<&str> {
     let mut rest = body.trim_start();

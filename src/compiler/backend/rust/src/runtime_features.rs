@@ -153,7 +153,8 @@ pub enum RuntimeFeature {
     /// (`uses_crypto`). Implies `crypto-core`.
     Crypto,
     /// `jwt` — the JWT encode/decode surface, `jsonwebtoken` (`reaches_jwt()`:
-    /// a JWT kernel or the `Ipe.Auth` surface). Implies `json` + `crypto`.
+    /// a JWT kernel or the `Ipe.Auth` surface). Implies `json` + `crypto`, and pulls
+    /// the password crates `argon2` and `icu_normalizer`.
     Jwt,
     /// `wasm-client` — the browser-WASM TEA sink (`src/wasm/`): the closed wasm
     /// module floor. Selected ONLY on [`ipe_ir::Target::WasmClient`]. It is the
@@ -464,13 +465,29 @@ impl RuntimeFeature {
             | Self::Uuid
             | Self::Random
             | Self::TimeCore
-            | Self::Decimal
             | Self::CharCategory => &[],
+            Self::Decimal => &["decimal"],
             Self::Compression => &["compression"],
             Self::Regex => &["regex"],
             Self::Json => &["json", "serde"],
-            Self::DbSqlite => &["db", "db-sqlite", "encoding", "json", "secret", "serde"],
-            Self::DbPostgres => &["db", "db-postgres", "encoding", "json", "secret", "serde"],
+            Self::DbSqlite => &[
+                "db",
+                "db-sqlite",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
+            Self::DbPostgres => &[
+                "db",
+                "db-postgres",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
             Self::Server => &["encoding", "server"],
             Self::Web => &[
                 "encoding",
@@ -510,6 +527,7 @@ impl RuntimeFeature {
             Self::Crypto => &["crypto", "encoding"],
             Self::Jwt => &["crypto", "encoding", "json", "jwt", "secret", "serde"],
             Self::WasmClient => &[
+                "decimal",
                 "encoding",
                 "json",
                 "log",
@@ -525,6 +543,7 @@ impl RuntimeFeature {
             Self::DbOperator => &[
                 "db",
                 "db-operator",
+                "decimal",
                 "encoding",
                 "json",
                 "secret",
@@ -769,6 +788,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner);
@@ -789,6 +809,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner)
@@ -845,6 +866,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, |_| {})],
         };
         let refused_by = |result: &ipe_diagnostics::DResult<ipe_backend::EmittedProject>| {
@@ -867,9 +889,9 @@ mod tests {
         }
         let dep = RustBackend::new(&interner)
             .with_debugger(true)
-            .with_runtime_dep(Some(crate::RuntimeDep {
-                content: crate::RuntimeContentId::from_digest_bytes([0; 16]),
-            }));
+            .with_runtime_dep(Some(crate::RuntimeDep::bundled(
+                crate::RuntimeContentId::from_digest_bytes([0; 16]),
+            )));
         let ctx = dep.emit_ctx_for_tests(&prog).expect("build EmitCtx");
         let emitted = crate::project::assemble_project_files(&ctx, Vec::new());
         assert!(
@@ -940,6 +962,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner);
@@ -948,7 +971,7 @@ mod tests {
             .tokio_features()
             .filter(|_| ctx.uses_async_runtime)
             .map(|set| tokio_dependency_line(&set));
-        let toml = crate::project::assemble_project_files(&ctx, Vec::new())
+        let toml = crate::project::assemble_project_files(&ctx, crate::project::bare_crate_root())
             .expect("a vendored native emit assembles")
             .cargo_toml;
         (toml, projected)
@@ -1023,6 +1046,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, |_| {})],
         };
         let backend = RustBackend::new(&interner)
@@ -1073,6 +1097,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner).with_hot_appearance(true);
@@ -1279,6 +1304,7 @@ mod tests {
             let prog = Program {
                 imports_unsafe_submodule: false,
                 imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
                 modules: vec![db_module(&mut interner, main)],
             };
             let backend = RustBackend::new(&interner).with_db_driver(driver);
@@ -1325,6 +1351,7 @@ mod tests {
             let prog = Program {
                 imports_unsafe_submodule: false,
                 imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
                 modules,
             };
             let backend = RustBackend::new(&interner).with_db_driver(DbDriver::Sqlite);
@@ -1556,12 +1583,14 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let backend = RustBackend::new(&interner).with_build_intent(intent);
         let ctx = backend.emit_ctx_for_tests(&prog).expect("build EmitCtx");
-        let project = crate::project::assemble_project_files(&ctx, Vec::new())
-            .expect("a vendored native emit assembles");
+        let project =
+            crate::project::assemble_project_files(&ctx, crate::project::bare_crate_root())
+                .expect("a vendored native emit assembles");
         (project, runtime_features(&ctx).as_feature_names())
     }
 

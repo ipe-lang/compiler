@@ -62,6 +62,10 @@ pub const BACKSTOP_REFUSAL: &str = "JSON value nests deeper than the serde backs
 /// key: keys are input text.
 pub const DUPLICATE_KEY_REFUSAL: &str = "duplicate object key";
 
+/// The fixed text a format's error carries when it yields a NaN or infinite
+/// number, which a JSON value has no reading for.
+pub const NON_FINITE_REFUSAL: &str = "non-finite number";
+
 /// The widest pretty-print indent; a wider request saturates to it.
 pub const MAX_JSON_INDENT: usize = 16;
 
@@ -986,6 +990,209 @@ pub fn go_format_f64(f: f64) -> String {
     }
 }
 
+// ─── canonical JSON (RFC 8785) ───────────────────────────────────────────────
+
+/// `2^53`: up to this magnitude every integer is exactly one double.
+const JCS_INTEGER_BOUND: u64 = 1 << 53;
+
+/// Why a value has no RFC 8785 text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JcsRefusal {
+    /// An integer beyond `2^53` in magnitude, which a double cannot hold.
+    IntegerBeyondDouble,
+}
+
+/// A value whose every number RFC 8785 writes without rounding.
+pub struct Jcs<'a>(&'a JsonVal);
+
+impl<'a> Jcs<'a> {
+    /// Admit `val` when every integer in it is exact as a double.
+    pub fn parse(val: &'a JsonVal) -> Result<Self, JcsRefusal> {
+        let mut pending = vec![val];
+        while let Some(node) = pending.pop() {
+            match node {
+                JsonVal::Number(n) if !is_double_exact(n) => {
+                    return Err(JcsRefusal::IntegerBeyondDouble);
+                }
+                JsonVal::Array(items) => pending.extend(items),
+                JsonVal::Object(map) => pending.extend(map.values()),
+                JsonVal::Null | JsonVal::Bool(_) | JsonVal::Number(_) | JsonVal::String(_) => {}
+            }
+        }
+        Ok(Self(val))
+    }
+}
+
+fn is_double_exact(n: &serde_json::Number) -> bool {
+    n.is_f64()
+        || n.as_i64()
+            .map(i64::unsigned_abs)
+            .or_else(|| n.as_u64())
+            .is_some_and(|magnitude| magnitude <= JCS_INTEGER_BOUND)
+}
+
+/// An open container in [`write_jcs`].
+enum JcsFrame<'a> {
+    Array {
+        rest: std::slice::Iter<'a, JsonVal>,
+        first: bool,
+    },
+    Object {
+        rest: std::vec::IntoIter<(&'a String, &'a JsonVal)>,
+        first: bool,
+    },
+}
+
+/// The RFC 8785 text of `value`: no whitespace, object keys in UTF-16 code-unit
+/// order at every depth, minimal string escapes, ECMAScript numbers.
+pub fn write_jcs(value: &Jcs<'_>) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<JcsFrame<'_>> = Vec::new();
+    let mut next = Some(value.0);
+    loop {
+        if let Some(node) = next.take() {
+            match node {
+                JsonVal::Null => out.push_str("null"),
+                JsonVal::Bool(true) => out.push_str("true"),
+                JsonVal::Bool(false) => out.push_str("false"),
+                JsonVal::Number(n) => write_jcs_number(&mut out, n),
+                JsonVal::String(text) => write_string(&mut out, text, Policy::Display),
+                JsonVal::Array(items) => {
+                    out.push('[');
+                    stack.push(JcsFrame::Array {
+                        rest: items.iter(),
+                        first: true,
+                    });
+                }
+                JsonVal::Object(map) => {
+                    let mut entries: Vec<(&String, &JsonVal)> = map.iter().collect();
+                    entries.sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+                    out.push('{');
+                    stack.push(JcsFrame::Object {
+                        rest: entries.into_iter(),
+                        first: true,
+                    });
+                }
+            }
+        }
+        let Some(top) = stack.last_mut() else {
+            return out;
+        };
+        match top {
+            JcsFrame::Array { rest, first } => match rest.next() {
+                Some(item) => {
+                    if !mem::replace(first, false) {
+                        out.push(',');
+                    }
+                    next = Some(item);
+                }
+                None => {
+                    stack.pop();
+                    out.push(']');
+                }
+            },
+            JcsFrame::Object { rest, first } => match rest.next() {
+                Some((key, item)) => {
+                    if !mem::replace(first, false) {
+                        out.push(',');
+                    }
+                    write_string(&mut out, key, Policy::Display);
+                    out.push(':');
+                    next = Some(item);
+                }
+                None => {
+                    stack.pop();
+                    out.push('}');
+                }
+            },
+        }
+    }
+}
+
+fn write_jcs_number(out: &mut String, n: &serde_json::Number) {
+    match n.is_f64().then(|| n.as_f64()).flatten() {
+        Some(f) => out.push_str(&ecmascript_number(f)),
+        None => {
+            // Writing into a `String` never fails.
+            let _ = write!(out, "{n}");
+        }
+    }
+}
+
+/// ECMAScript `Number::toString` (RFC 8785 section 3.2.2.3): the shortest
+/// round-tripping digits, exponent form only below `1e-6` or from `1e21`, and
+/// `0` for either zero.
+fn ecmascript_number(f: f64) -> String {
+    if f == 0.0 {
+        return "0".to_owned();
+    }
+    if !f.is_finite() {
+        // A `serde_json::Number` never holds a non-finite float.
+        return "null".to_owned();
+    }
+    let sign = if f < 0.0 { "-" } else { "" };
+    let (digits, exponent) = shortest_even_digits(f.abs());
+    let count = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    // The decimal point sits after `point` digits.
+    let point = exponent.saturating_add(1);
+    let zeros = |n: i32| "0".repeat(usize::try_from(n).unwrap_or_default());
+    if (count..=21).contains(&point) {
+        return format!("{sign}{digits}{}", zeros(point.saturating_sub(count)));
+    }
+    if (1..=21).contains(&point) {
+        let at = usize::try_from(point).unwrap_or_default();
+        let (whole, fraction) = (
+            digits.get(..at).unwrap_or_default(),
+            digits.get(at..).unwrap_or_default(),
+        );
+        return format!("{sign}{whole}.{fraction}");
+    }
+    if (-5..=0).contains(&point) {
+        return format!("{sign}0.{}{digits}", zeros(point.saturating_neg()));
+    }
+    let head = digits.get(..1).unwrap_or_default();
+    let tail = digits.get(1..).unwrap_or_default();
+    let dot = if tail.is_empty() { "" } else { "." };
+    format!("{sign}{head}{dot}{tail}e{exponent:+}")
+}
+
+/// The shortest round-tripping digits of the positive finite `x` and the
+/// decimal exponent of the first digit; of two equally near candidates, the
+/// even one.
+fn shortest_even_digits(x: f64) -> (String, i32) {
+    let (digits, exponent) = scientific_parts(&format!("{x:e}"));
+    // 800 places hold the exact decimal expansion of every `f64`.
+    let (exact, exact_exponent) = scientific_parts(&format!("{x:.800e}"));
+    let count = digits.len();
+    let below = exact.get(..count).and_then(|head| head.parse::<u64>().ok());
+    let tie = exact
+        .get(count..)
+        .and_then(|tail| tail.strip_prefix('5'))
+        .is_some_and(|rest| rest.bytes().all(|b| b == b'0'));
+    let Some(below) = below.filter(|_| tie && exponent == exact_exponent) else {
+        return (digits, exponent);
+    };
+    let even = below.saturating_add(below % 2).to_string();
+    let shift = exponent.saturating_sub(i32::try_from(count).unwrap_or(i32::MAX).saturating_sub(1));
+    let reads_back = format!("{even}e{shift}")
+        .parse::<f64>()
+        .is_ok_and(|back| back.to_bits() == x.to_bits());
+    if even.len() == count && reads_back {
+        (even, exponent)
+    } else {
+        (digits, exponent)
+    }
+}
+
+/// The digits and exponent of a `{:e}` rendering.
+fn scientific_parts(text: &str) -> (String, i32) {
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    (
+        mantissa.chars().filter(char::is_ascii_digit).collect(),
+        exponent.parse().unwrap_or_default(),
+    )
+}
+
 // ─── serde crossings ─────────────────────────────────────────────────────────
 
 impl serde::Serialize for JsonVal {
@@ -1042,6 +1249,8 @@ pub enum TreeRefusal {
     DuplicateKey,
     /// The value nests past [`JSON_SERDE_NESTING_BACKSTOP`].
     NestingBackstop,
+    /// The format yields a NaN or infinite number (a TOML `inf` or `nan`).
+    NonFiniteNumber,
 }
 
 impl TreeRefusal {
@@ -1051,12 +1260,15 @@ impl TreeRefusal {
         match self {
             Self::DuplicateKey => DUPLICATE_KEY_REFUSAL,
             Self::NestingBackstop => BACKSTOP_REFUSAL,
+            Self::NonFiniteNumber => NON_FINITE_REFUSAL,
         }
     }
 }
 
 /// A parse into a [`JsonVal`] failed.
-#[derive(Debug)]
+///
+/// Its `Debug` names the category only: a format's error quotes the input it
+/// refused, so it is never formatted.
 pub enum TreeParseError<E> {
     /// The tree reader refused.
     Tree {
@@ -1068,6 +1280,19 @@ pub enum TreeParseError<E> {
     },
     /// The format refused the input itself.
     Format(E),
+}
+
+// No `E: Debug` bound, so the format error cannot reach this output.
+impl<E> std::fmt::Debug for TreeParseError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tree { refusal, cause: _ } => f
+                .debug_struct("Tree")
+                .field("refusal", refusal)
+                .finish_non_exhaustive(),
+            Self::Format(_) => f.debug_tuple("Format").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// One parse into a [`JsonVal`] that keeps, typed, what the tree reader refused.
@@ -1214,8 +1439,12 @@ impl<'de> Visitor<'de> for NestedVisitor<'_> {
         <serde_json::Number as serde::Deserialize>::deserialize(de).map(JsonVal::Number)
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<JsonVal, E> {
-        Ok(serde_json::Number::from_f64(value).map_or(JsonVal::Null, JsonVal::Number))
+    // A NaN or infinity is refused, never read as `null`: a decoder must not
+    // see a number the document did not hold.
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<JsonVal, E> {
+        serde_json::Number::from_f64(value)
+            .map(JsonVal::Number)
+            .ok_or_else(|| self.level.refuse(TreeRefusal::NonFiniteNumber))
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<JsonVal, E> {
@@ -1307,6 +1536,24 @@ pub(crate) use json_val;
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
+
+    /// `Debug` of a failed tree parse never formats the format's error, which
+    /// quotes the input it refused.
+    #[test]
+    fn a_tree_parse_error_debug_never_formats_the_format_error() {
+        let secret = "s3cr3t-input";
+        let failures = [
+            TreeParseError::Format(secret),
+            TreeParseError::Tree {
+                refusal: TreeRefusal::DuplicateKey,
+                cause: Some(secret),
+            },
+        ];
+        let shown = format!("{failures:?}");
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(shown.contains("Format"), "{shown}");
+        assert!(shown.contains("DuplicateKey"), "{shown}");
+    }
 
     fn hash_of(v: &JsonVal) -> u64 {
         let mut h = DefaultHasher::new();

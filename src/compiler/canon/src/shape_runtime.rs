@@ -395,9 +395,10 @@ const _: () = assert!(
 /// one module never disagree. Any other path classifies by its first segment
 /// after `Ipe.`: native effects (`Ipe.Db` / `Ipe.File` / `Ipe.Auth`), the
 /// server under `Ipe.Http.Server`, the client `Ipe.Http`, and browser-host
-/// capabilities (`Ipe.Browser.*`); everything else (pure stdlib, and the
-/// shape-render surfaces owned by the dedicated shape gates) is
-/// [`ModuleClass::Pure`].
+/// capabilities (`Ipe.Browser.*`); the families named in [`PURE_FAMILIES`]
+/// (pure stdlib, and the shape-render surfaces owned by the dedicated shape
+/// gates) are [`ModuleClass::Pure`]; a family with no row is a
+/// [`ModuleClass::NativeEffect`].
 ///
 /// A user/dep module path (not `Ipe.`-prefixed) is likewise [`ModuleClass::Pure`]
 /// — a user module carries no stdlib placement constraint of its own, and its
@@ -436,28 +437,98 @@ pub fn classify(path: &str) -> ModuleClass {
     // as [`ModuleClass::Pure`] here to avoid double-gating them with a second,
     // fold-unaware rule. What this table uniquely owns is the placement families
     // with no other gate: native effects and browser-host capabilities.
+    // An `Ipe.*` family with no row fails closed: it is classified as a native
+    // effect, never as pure, so a new effectful family left out of the table is
+    // refused in the sandboxed client rather than admitted.
+    family_class(rest).unwrap_or(ModuleClass::NativeEffect)
+}
+
+/// The families classified [`ModuleClass::Pure`] by name: pure stdlib, or a
+/// shape-render surface owned by the dedicated shape gates. A family absent
+/// here and from the effect rows of [`family_class`] has no row.
+const PURE_FAMILIES: &[&str] = &[
+    "Analytics",
+    "Basics",
+    "Bitwise",
+    "Bytes",
+    "ByteSize",
+    "Cache",
+    "Char",
+    "Codec",
+    "Color",
+    "Compression",
+    "Config",
+    "Crypto",
+    "Css",
+    "Csv",
+    "Debug",
+    "Decimal",
+    "Dict",
+    "Duration",
+    "Email",
+    "Encoding",
+    "Env",
+    "Error",
+    "Ffi",
+    "Html",
+    "Io",
+    "Json",
+    "Length",
+    "Level",
+    "List",
+    "Locale",
+    "Log",
+    "Markdown",
+    "Math",
+    "Maybe",
+    "Money",
+    "Net",
+    "Package",
+    "Palette",
+    "Parser",
+    "Path",
+    "Process",
+    "PubSub",
+    "Random",
+    "Regex",
+    "Remote",
+    "Result",
+    "Secret",
+    "Set",
+    "String",
+    "System",
+    "Task",
+    "Tea",
+    "Test",
+    "Time",
+    "Trace",
+    "Tuple",
+    "Ui",
+    "Url",
+    "Uuid",
+    "Web",
+    "WebSocket",
+];
+
+/// The class of the compiled-source `Ipe.*` family `rest` (the path without
+/// its `Ipe.` prefix) belongs to, decided by its first segment; `None` for a
+/// family with no row.
+fn family_class(rest: &str) -> Option<ModuleClass> {
     let head = rest.split('.').next().unwrap_or(rest);
     match head {
         // Native effects — direct DB, file, server-http, and the secret surface.
-        "Db" | "File" | "Auth" | "Server" => ModuleClass::NativeEffect,
+        "Db" | "File" | "Auth" | "Server" => Some(ModuleClass::NativeEffect),
         // `Ipe.Http.Server` is a native effect (it binds a socket and serves);
         // the plain client `Ipe.Http` fetch surface is portable.
-        "Http" => {
-            if rest.starts_with("Http.Server") {
-                ModuleClass::NativeEffect
-            } else {
-                ModuleClass::ClientHttp
-            }
-        }
+        "Http" => Some(if rest.starts_with("Http.Server") {
+            ModuleClass::NativeEffect
+        } else {
+            ModuleClass::ClientHttp
+        }),
         // Web-platform host capabilities — need a JS host.
-        "Browser" => ModuleClass::BrowserHost,
-        // Every other `Ipe.*` module — pure stdlib, or a shape-render surface
-        // owned by the dedicated shape gates above. A NEW restricted-EFFECT
-        // module MUST be added as its own head here rather than left to fall
-        // through as pure; the runtime-aware wasm link gate (IPE-N0029, a
-        // default-deny kernel allowlist) is the defence-in-depth backstop that
-        // still refuses an unclassified native kernel in a sandboxed bundle.
-        _ => ModuleClass::Pure,
+        "Browser" => Some(ModuleClass::BrowserHost),
+        named if PURE_FAMILIES.contains(&named) => Some(ModuleClass::Pure),
+        _ => None,
     }
 }
 
@@ -560,7 +631,6 @@ mod tests {
             "Ipe.Tea.Cli",
             "Ipe.Ui.Cli",
             "Ipe.Tea.Terminal.Cmd",
-            "Ipe.Tea.WebView",
             "Ipe.Ui",
             "Ipe.Ui.Cells",
             "Ipe.Html",
@@ -599,6 +669,43 @@ mod tests {
                 Admissibility::Allow
             );
         }
+    }
+
+    /// Every `src/stdlib/Ipe` family has its own row, so none reaches the
+    /// fail-closed fallback by omission.
+    #[test]
+    fn every_stdlib_family_has_a_row() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/Ipe");
+        let entries =
+            std::fs::read_dir(&root).map_or_else(|_| Vec::new(), |dir| dir.flatten().collect());
+        assert!(
+            !entries.is_empty(),
+            "the stdlib tree at {} is readable",
+            root.display()
+        );
+        for entry in entries {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            assert!(
+                family_class(stem).is_some(),
+                "`Ipe.{stem}` has no row in the placement table"
+            );
+        }
+    }
+
+    /// An `Ipe.*` family with no row is a native effect: refused in the
+    /// sandboxed client, never admitted as pure.
+    #[test]
+    fn an_unlisted_family_fails_closed() {
+        assert_eq!(family_class("NewEffect"), None);
+        assert_eq!(classify("Ipe.NewEffect"), ModuleClass::NativeEffect);
+        assert_eq!(classify("Ipe.NewEffect.Sub"), ModuleClass::NativeEffect);
+        assert_eq!(
+            allowed_in(classify("Ipe.NewEffect"), web(Runtime::Client)),
+            Admissibility::Deny(DenyReason::NativeEffectInSandbox)
+        );
     }
 
     /// Every import path of one kernel module classifies alike, so a sibling

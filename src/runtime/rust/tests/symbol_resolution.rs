@@ -59,6 +59,7 @@ const KNOWN_DEAD_OR_EPILOGUE: &[&str] = &[
     "http_default_request",
     "http_with_method",
     "http_with_body",
+    "http_with_body_bytes",
     "http_with_header",
     "http_with_timeout",
     // parity builders — same inline clone-and-reassign emission.

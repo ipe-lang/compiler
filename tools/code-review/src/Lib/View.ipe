@@ -1,4 +1,4 @@
-module Lib.View exposing (codeCss, codeHtml, displayOrderCss, drawnHtml, escapeCss, gutterHtml, lineHtml, view)
+module Lib.View exposing (codeCss, codeHtml, displayOrderCss, drawnHtml, escapeCss, gutterHtml, lineHtml, routes, view)
 
 import Ipe.Html as Html
 import Ipe.Html.Attributes as Attr
@@ -6,6 +6,7 @@ import Ipe.List as List
 import Ipe.Maybe as Maybe
 import Ipe.Result as Result exposing (Result(..))
 import Ipe.String as String
+import Ipe.Tea.Web as Web
 import Ipe.Time.Timestamp as Timestamp exposing (Timestamp)
 import Ipe.Ui as Ui
 import Ipe.Ui.Background as Background
@@ -32,6 +33,16 @@ import Lib.Uid exposing (Uid)
 import Lib.UnitName exposing (RecordedName)
 
 
+-- | The one route table: the app's `routes` and every header page link name
+-- it.
+routes : List (WebRoute Page)
+routes =
+    [ Web.route "/" QueuePage
+    , Web.route "/history" HistoryPage
+    , Web.route "/unit/:uid" UnitPage
+    ]
+
+
 header : Model -> Ui.Element Msg
 header model =
     Ui.row
@@ -46,27 +57,35 @@ header model =
         ]
         [ Ui.el [ Ui.describe (Ui.descHeading 1), Font.size 16, Font.bold, Font.color (Ui.rgb 235 235 240) ] (Ui.text "Code review")
         , Ui.el [ Ui.width Ui.fill ] Ui.none
-        , navButton (model.page == QueuePage) (SafeText.literal "Queue") ShowQueue
-        , navButton (model.page == HistoryPage) (SafeText.literal "History") ShowHistory
+        , navLink model.page QueuePage (SafeText.literal "Queue")
+        , navLink model.page HistoryPage (SafeText.literal "History")
         , progressEl model
         ]
 
 
 navButton : Bool -> SafeText -> Msg -> Ui.Element Msg
 navButton active label msg =
-    Ui.button
-        [ Ui.paddingXY 10 5
-        , Border.rounded 4
-        , Font.size 12
-        , Font.bold
-        , if active then
-            Background.color (Ui.rgb 55 55 70)
+    Ui.button (navStyle active) { onPress = Just msg, label = safeText label }
 
-          else
-            Background.color (Ui.rgb 24 24 32)
-        , Font.color (Ui.rgb 200 200 210)
-        ]
-        { onPress = Just msg, label = safeText label }
+
+navLink : Page -> Page -> SafeText -> Ui.Element Msg
+navLink current target label =
+    Web.pageLink routes (navStyle (current == target)) { to = target, current = current, label = safeText label }
+
+
+navStyle : Bool -> List (Ui.Attribute Msg)
+navStyle active =
+    [ Ui.paddingXY 10 5
+    , Border.rounded 4
+    , Font.size 12
+    , Font.bold
+    , if active then
+        Background.color (Ui.rgb 55 55 70)
+
+      else
+        Background.color (Ui.rgb 24 24 32)
+    , Font.color (Ui.rgb 200 200 210)
+    ]
 
 
 -- Progress comes from the loaded page, which reads it from the databases; a
