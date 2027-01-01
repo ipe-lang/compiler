@@ -953,6 +953,9 @@ fn assert_wasm_admissible(ctx: &EmitCtx) -> DResult<()> {
         ("db", ctx.uses_db),
         ("server", ctx.uses_server),
         ("tui", ctx.uses_tui),
+        // A line app links the terminal module too; a terminal view type with
+        // no kernel behind it leaves `tui` unset when the program is a line app.
+        ("console", ctx.uses_console),
         ("webview", ctx.uses_webview),
         ("email", ctx.uses_email),
         ("auth", ctx.uses_auth),
@@ -6314,6 +6317,79 @@ mod tests {
                 "a browser entry ends no process: {entry}"
             );
         }
+        Ok(())
+    }
+
+    /// A line app under the browser target is refused before emit: the
+    /// terminal module it links has no browser build.
+    #[test]
+    fn a_line_app_is_refused_under_the_browser_target() -> ipe_diagnostics::DResult<()> {
+        let mut interner = ipe_intern::Interner::new();
+        let main = interner.intern("Main")?;
+        let line_app = |uses_console: bool| ipe_ir::Module {
+            name: ipe_ir::ModPath(vec![main]),
+            types: vec![],
+            funcs: vec![],
+            entry: None,
+            records: vec![],
+            uses_tea: false,
+            uses_server: false,
+            uses_http: false,
+            uses_config: false,
+            uses_compression: false,
+            uses_csv: false,
+            uses_cache: false,
+            uses_encoding: false,
+            uses_regex: false,
+            uses_uuid: false,
+            uses_random: false,
+            uses_log: false,
+            uses_decimal: false,
+            uses_char_category: false,
+            uses_crypto_core: false,
+            uses_secret: false,
+            uses_json: false,
+            uses_crypto: false,
+            uses_jwt: false,
+            uses_url: false,
+            uses_ui: uses_console,
+            uses_web: false,
+            uses_tui: false,
+            uses_console,
+            uses_webview: false,
+            uses_css: false,
+            uses_auth: false,
+            uses_principal: false,
+            uses_websocket: false,
+            uses_email: false,
+            uses_locale: false,
+            uses_time: false,
+            uses_env_public: false,
+            uses_db_operator: false,
+            uses_debug: false,
+            uses_ffi: false,
+            uses_async_runtime: uses_console,
+        };
+        let judged = |uses_console: bool| -> DResult<DResult<()>> {
+            let program = ipe_ir::Program {
+                modules: vec![line_app(uses_console)],
+                imports_unsafe_submodule: false,
+                imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
+            };
+            let settings = crate::EmitSettings {
+                target: ipe_ir::Target::WasmClient,
+                ..crate::EmitSettings::unconfigured()
+            };
+            let ctx = crate::EmitCtx::build(&interner, &program, settings)?;
+            Ok(super::assert_wasm_admissible(&ctx))
+        };
+        assert!(judged(false)?.is_ok(), "a pure program is admissible");
+        let refused = judged(true)?;
+        assert!(
+            matches!(&refused, Err(Diagnostic::CompilerBug { detail, .. }) if detail.contains("`console`")),
+            "a line app must be refused under the browser target: {refused:?}"
+        );
         Ok(())
     }
 
