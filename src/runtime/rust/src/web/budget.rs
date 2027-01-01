@@ -21,6 +21,9 @@ pub const SESSION_BUDGET: Bytes = Bytes::mib(512);
 /// The bytes one session may hold resident.
 pub const SESSION_CEILING: Bytes = Bytes::mib(16);
 
+/// The most handler-index bytes a session's pinned render tier holds.
+pub const PINNED_HISTORY_BYTES: Bytes = Bytes::mib(2);
+
 /// The fixed charge for a session's state no measure walks.
 ///
 /// It stands for the driver task, its channels' first blocks, the
@@ -47,6 +50,8 @@ pub const EVICT_WAIT: Duration = Duration::from_millis(250);
 const _: () = assert!(ENTRY_OVERHEAD.get() < SESSION_CEILING.get());
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if one session's ceiling could pass the process budget [ledger #boundary]
 const _: () = assert!(SESSION_CEILING.get() < SESSION_BUDGET.get());
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the pinned render tier could take more than an eighth of a session's ceiling [ledger #boundary]
+const _: () = assert!(PINNED_HISTORY_BYTES.get() <= SESSION_CEILING.get() / 8);
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if 4096 drawn elements at their bound could pass half a session's ceiling [ledger #boundary]
 const _: () = assert!(DRAWN_ELEMENT_BYTES.get() * 4096 <= SESSION_CEILING.get() / 2);
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the declared drawn depth passes the depth the stamper and renderer descend to [ledger #boundary]
