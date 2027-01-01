@@ -1,22 +1,36 @@
--- Regression: errorToString must be polymorphic `Stringify a => a -> String`,
--- not monomorphic `Error -> String`. Before the fix, calling errorToString
--- on an annotation var `a` (rigid) produced IPE-T0001. After the fix the
--- solver accumulates Stringify as a trait bound on `a`, and eqShow
--- (which also needs Eq via `==`) exercises the Eq+Stringify union.
+-- A rigid annotation variable `a` accumulates the text-rendering bound from
+-- `render`, and `eqOrShow` (which also compares with `==`) holds both the
+-- equality and the rendering bound on the same variable.
 module Main exposing (main, showAny, eqOrShow)
 
 import Ipe.Io as Io
+import Ipe.String as String
+import Ipe.Test as Test
+
+wrap : a -> Result () a
+wrap value =
+    Ok value
+
+
+render : a -> String
+render value =
+    case Test.err (wrap value) of
+        Test.Failed reason ->
+            String.replace "expected Err but got Ok " "" reason
+
+        Test.Passed ->
+            ""
 
 showAny : a -> String
 showAny x =
-    errorToString x
+    render x
 
 eqOrShow : a -> a -> String
 eqOrShow x y =
     if x == y then
         "equal"
     else
-        errorToString x ++ " /= " ++ errorToString y
+        render x ++ " /= " ++ render y
 
 main =
     Io.println (showAny 42 ++ " " ++ eqOrShow "hi" "hi" ++ " " ++ eqOrShow 1 2)

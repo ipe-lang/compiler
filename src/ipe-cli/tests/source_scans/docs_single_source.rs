@@ -15,6 +15,8 @@ const GETTING_STARTED: &str = include_str!("../../../../docs/guide/getting-start
 const PACKAGE_PAGE: &str = include_str!("../../../../docs/guide/package.md");
 const PACKAGE_SCHEMA: &str = include_str!("../../../stdlib/Ipe/Package.ipe");
 const INIT_HELP: &str = include_str!("../../help/init.md");
+const CAPABILITIES_HELP: &str = include_str!("../../help/capabilities.md");
+const CAPABILITIES_RENDERER: &str = include_str!("../../src/driver/commands_pkg.rs");
 
 /// One place a page lists the shapes `ipe init` takes: the list sits between
 /// `open` and `close`, its names separated by `separator`.
@@ -222,6 +224,85 @@ fn every_browser_port_axis_the_manifest_page_names_exists() {
             "docs/guide/package.md names no browser port `{axis}`"
         );
     }
+}
+
+/// The `<tag>:` prefix of every tagged line `capabilities --plain` writes.
+fn plain_line_prefixes(renderer: &str) -> Vec<&str> {
+    between(renderer, "fn render_capabilities_plain(", "\n}")
+        .unwrap_or_default()
+        .split("writeln!(out, \"")
+        .skip(1)
+        .filter_map(|line| line.split_once(":{").map(|(tag, _)| tag))
+        .collect()
+}
+
+#[test]
+fn the_capabilities_help_names_every_tagged_plain_line() {
+    let prefixes = plain_line_prefixes(CAPABILITIES_RENDERER);
+    assert_eq!(
+        prefixes,
+        ["frame", "frame-program", "frame-not-applicable", "serves"]
+    );
+    let unnamed: Vec<&str> = prefixes
+        .into_iter()
+        .filter(|tag| !CAPABILITIES_HELP.contains(&format!("`{tag}:")))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "help/capabilities.md misses {unnamed:?}"
+    );
+}
+
+/// Words naming the compiler's own guarantees and test layout, which a user page
+/// never needs.
+const COMPILER_PROCESS_WORDS: [&str; 3] = ["SEAL", "IPE_E2E", "tests/golden"];
+
+/// The pages a user reads, as directories under the repository root.
+const USER_DOC_DIRS: [&str; 6] = [
+    "docs/guide",
+    "docs/topics",
+    "docs/idioms",
+    "docs/constructs",
+    "src/compiler/diagnostics/explain",
+    "src/ipe-cli/help",
+];
+
+/// The compiler-process words `text` uses.
+fn process_words(text: &str) -> Vec<&'static str> {
+    COMPILER_PROCESS_WORDS
+        .into_iter()
+        .filter(|word| text.contains(word))
+        .collect()
+}
+
+#[test]
+fn user_docs_name_no_compiler_process_words() -> io::Result<()> {
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    for dir in USER_DOC_DIRS {
+        let mut pages = 0_usize;
+        for entry in std::fs::read_dir(root.join(dir))? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "md") {
+                continue;
+            }
+            pages += 1;
+            for word in process_words(&std::fs::read_to_string(&path)?) {
+                offenders.push(format!("{}: {word}", path.display()));
+            }
+        }
+        assert!(pages > 0, "{dir} holds no page");
+    }
+    assert!(offenders.is_empty(), "{offenders:#?}");
+    Ok(())
+}
+
+#[test]
+fn a_compiler_process_word_is_seen() {
+    assert_eq!(
+        process_words("see `tests/golden/x`, the SEAL"),
+        ["SEAL", "tests/golden"]
+    );
 }
 
 #[test]

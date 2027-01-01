@@ -37,8 +37,7 @@ classifies a store, neither needing a live database or a `Principal` — so the 
 demonstration runs deterministically. The multi-module package under
 [`examples/shapes/script/rls-composition-builders`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/script/rls-composition-builders/src/Main.ipe)
 puts each pattern in its own `Rls.*` sub-module of composition helpers, and its
-`Main` exercises all four. The sealed, self-contained twin is
-[`tests/golden/db_store_rls_composition_builders_seal`](https://github.com/ipe-lang/compiler/blob/main/tests/golden/db_store_rls_composition_builders_seal/src/Main.ipe).
+`Main` exercises all four.
 
 **Owner** — the simplest pattern: every row is private to the user who created it,
 and no one else can see or change it (think a personal notes or drafts table). A row
@@ -169,9 +168,6 @@ meaning, so a wrong composition is legible before it ships an insecure idiom.
 - **Worked example:**
   [`examples/shapes/script/rls-composition-builders`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/script/rls-composition-builders/src/Main.ipe)
   — the four patterns as `Rls.*` composition helpers.
-- **The SEAL:**
-  [`tests/golden/db_store_rls_composition_builders_seal`](https://github.com/ipe-lang/compiler/blob/main/tests/golden/db_store_rls_composition_builders_seal/src/Main.ipe)
-  — ipe-accepts ⇒ cargo-builds ⇒ runs ⇒ output matches `expected.txt`.
 - **Sibling guides:** [Store](db-store.md) — the typed table the policy secures.
   [Codec](codec.md) — the single source of truth a store and its columns derive
   from. [Database codecs](db-codec.md) — a row as raw columns and back.

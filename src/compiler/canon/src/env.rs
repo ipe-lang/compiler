@@ -1796,8 +1796,7 @@ const _: () = {
 
 /// The unqualified prelude values (the Tier-A `Ipe.Basics` surface), keyed by
 /// spelling and the kernel each one names. A row's module and member are its
-/// kernel's own [`StdlibKernel::decl`], never re-spelled here: `errorToString`
-/// is the unqualified form of `Error.toString`.
+/// kernel's own [`StdlibKernel::decl`], never re-spelled here.
 const PRELUDE_VALUES: &[(&str, StdlibKernel)] = &[
     ("identity", StdlibKernel::BasicsIdentity),
     ("always", StdlibKernel::BasicsAlways),
@@ -1806,7 +1805,6 @@ const PRELUDE_VALUES: &[(&str, StdlibKernel)] = &[
     ("clamp", StdlibKernel::BasicsClamp),
     ("fst", StdlibKernel::BasicsFst),
     ("snd", StdlibKernel::BasicsSnd),
-    ("errorToString", StdlibKernel::ErrorToString),
     ("compare", StdlibKernel::BasicsCompare),
     ("negate", StdlibKernel::BasicsNegate),
     ("abs", StdlibKernel::BasicsAbs),

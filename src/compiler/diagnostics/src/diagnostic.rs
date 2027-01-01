@@ -1687,7 +1687,7 @@ impl TypeClass {
 pub enum Owed {
     /// One of the user-nameable classes.
     Class(TypeClass),
-    /// `Debug.log` and `errorToString`: a value with a rendering at every leaf
+    /// `Debug.log` and `Error.toString`: a value with a rendering at every leaf
     /// (no function).
     Stringify,
     /// A higher-order kernel's callback result: a plain value, never a

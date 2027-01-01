@@ -326,6 +326,38 @@ fn init_lib_scaffold_is_lint_clean() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The test program the packages guide gives for a fresh `--lib` scaffold
+/// type-checks against that scaffold.
+#[test]
+#[allow(clippy::expect_used)] // a missing block or a failed write fails the test
+fn the_packages_guide_test_example_type_checks() {
+    let guide = include_str!("../../../docs/guide/getting-started-packages.md");
+    let example = guide
+        .split("```ipe")
+        .skip(1)
+        .filter_map(|fenced| fenced.split_once('\n'))
+        .filter_map(|(_, body)| body.split_once("```"))
+        .map(|(block, _)| block)
+        .find(|block| block.contains("import Mypackage"))
+        .expect("the guide holds a test program importing the library");
+
+    let dir = fresh_dir("guide_lib_test");
+    let target = dir.join("mypackage");
+    let target_str = target.to_string_lossy().into_owned();
+    let init = ipe::run_cli(&["init".to_owned(), target_str.clone(), "--lib".to_owned()]);
+    assert!(init.is_ok(), "init --lib must succeed: {init:?}");
+    fs::create_dir_all(target.join("tests")).expect("make tests/");
+    fs::write(target.join("tests").join("Main.ipe"), example).expect("write tests/Main.ipe");
+
+    let checked = ipe::run_cli(&["type-check".to_owned(), target_str]);
+    assert!(
+        checked.is_ok(),
+        "the guide's test program must type-check, got: {checked:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// E2E (gated on `IPE_E2E=1`): scaffold, `ipe dev build`, and `cargo build` a fresh
 /// project of a single shape (or the `--lib` library), asserting THE SEAL —
 /// `ipe`-accepts must imply `cargo`-builds. `init_args` are the `ipe init` args

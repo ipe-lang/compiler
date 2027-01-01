@@ -2790,7 +2790,7 @@ pub enum StdlibKernel {
     ErrorTimeout,
     ErrorNotFound,
     ErrorPermissionDenied,
-    // Render: `Error -> String` (reuses the `errorToString` runtime).
+    // Render: `Error -> String`.
     ErrorToString,
     // Modifier: `String -> Error -> Error` (replace the message).
     ErrorWithMessage,

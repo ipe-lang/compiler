@@ -17,11 +17,11 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 
 ## Options
 
-- `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
+- `[--index <dir|repo>]` — audit and audit-entry: a local index checkout to read published versions from; publish: the `<owner>/<name>` GitHub repository the PR targets (default: `ipe-lang/registry`)
 - `[--advisory-db <dir>]` — audit: check locked dependencies against this advisory database (default: the registry's)
 - `[--no-advisory-db]` — audit: skip the advisory check, with a warning
 - `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
-- `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
+- `[--dry-run]` — publish: print the computed entry and intended PR without pushing or opening anything; needs no login or signing key, but still runs the audit and reads the index over the network; a reserved package name is refused
 - `[--source <url>]` — publish: the GitHub source URL to pin (overrides the git remote)
 - `[--rev <sha>]` — publish: the revision to pin (overrides the committed HEAD)
-- `[--fork <owner>]` — publish: the owner of your index fork to push to (defaults to the source owner)
+- `[--fork <owner>]` — publish: the GitHub login owning your index fork (default: the source repository's owner)

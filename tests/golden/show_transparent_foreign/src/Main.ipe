@@ -1,6 +1,8 @@
 module Main exposing (main)
 
 import Ipe.Io as Io
+import Ipe.String as String
+import Ipe.Test as Test
 import Rust.Tm as Tm exposing (Shade(..))
 
 
@@ -12,10 +14,25 @@ type Holder
     = Holder Tm.Shade
 
 
+wrap : a -> Result () a
+wrap value =
+    Ok value
+
+
+render : a -> String
+render value =
+    case Test.err (wrap value) of
+        Test.Failed reason ->
+            String.replace "expected Err but got Ok " "" reason
+
+        Test.Passed ->
+            ""
+
+
 main =
     case Tm.brightness (Level 3) of
         Ok n ->
-            Io.println ("shade: " ++ errorToString (Level n) ++ "\nholder: " ++ errorToString (Holder (Mix 2 "mix")))
+            Io.println ("shade: " ++ render (Level n) ++ "\nholder: " ++ render (Holder (Mix 2 "mix")))
 
         Err _ ->
             Io.println "err brightness"

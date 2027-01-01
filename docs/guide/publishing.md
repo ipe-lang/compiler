@@ -1,8 +1,8 @@
 # Publishing a package
 
 This page takes you from a working library to a published package another
-developer can `ipe add`. It assumes you have finished [Getting
-started](getting-started.md) and can build and run an Ipê project.
+developer can `ipe add`. Create and test the library first:
+[Getting started with packages](getting-started-packages.md).
 
 ## How the registry works
 
@@ -34,8 +34,7 @@ Publishing signs a commit as *you*, so the index can attribute every version to
 a real, verified GitHub identity. Three one-time steps, none repeated per release:
 
 1. **A GitHub account.** The index is hosted on GitHub; your account is your
-   publisher identity. Nothing to configure — you already have one if you cloned
-   this repo.
+   publisher identity.
 
 2. **`cargo-deny` 0.19.0 or newer.** `audit` and `publish` run it over your
    package's dependency graph and refuse to pass without it:
@@ -102,49 +101,22 @@ repository (`https://github.com/<owner>/<repo>`) with your package at its root.
 `publish` refuses any other source host, and a package in a subdirectory of its
 repository.
 
-## Author a library
+## Prepare a version
 
-An application has a `main`; a **library** exposes modules for other projects to
-import. Scaffold one with `--lib`:
-
-```sh
-ipe init --lib mypackage
-cd mypackage
-```
-
-This writes a `package.ipe` manifest whose shape differs from an app's — instead
-of a delivery block it carries `exposedModules`, the list of modules other
-projects may import:
-
-```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
-module Package exposing (package)
-
-import Ipe.Package exposing (..)
-
-
-package : Package
-package =
-    { name = "mypackage"
-    , version = "0.1.0"
-    , exposedModules = [ "Mypackage" ]
-    }
-```
+`publish` reads two fields of `package.ipe`:
 
 - **`name`** is the package's name in the index — it must be unique there.
 - **`version`** is a [semantic version](https://semver.org), required to
   publish: `X.Y.Z`, with an optional `-prerelease` suffix and no `+build`
-  metadata. The index enforces semver: from `1.0.0` on, a release whose public API changed incompatibly must
-  bump the major version and an addition must bump the minor. On the initial
-  `0.y.z` line the major is reserved, so an incompatible change bumps the minor
-  and an addition the patch. The audit **rejects an under-bump** (see below);
-  `ipe diff <old> <new>` shows the change and the bump it needs. A prerelease
-  promises no compatibility and is never checked.
-- **`exposedModules`** lists every module a consumer may import. Add a public
-  module under `src/` and list it here; a module not listed stays internal to the
-  package.
+  metadata. From `1.0.0` on, a release whose public API changed incompatibly
+  must bump the major version and an addition must bump the minor. On the
+  initial `0.y.z` line the major is reserved, so an incompatible change bumps
+  the minor and an addition the patch. The audit **rejects an under-bump** (see
+  below); `ipe diff <old> <new>` shows the change between two project
+  directories and the bump it needs. A prerelease promises no compatibility and
+  is never checked.
 
-Write your code under `src/`, keep each public module in `exposedModules`, and
-verify it before you publish:
+Then verify the library:
 
 ```sh
 ipe verify
@@ -206,6 +178,9 @@ Its checks, in order:
    check.
 5. **Supply chain** — `cargo-deny` over the emitted project's dependency graph.
    A yanked crate is refused.
+6. **Advisories** — no version pinned in `ipe.lock` is listed in the registry's
+   advisory database. `--advisory-db <dir>` reads another database and
+   `--no-advisory-db` skips the check with a warning.
 
 A published library is pure Ipê. One that declares `rustDependencies`,
 `NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
@@ -221,39 +196,54 @@ index will too, so fix it here first.
 
 ## Publish
 
-Preview exactly what will be submitted, touching no network, with `--dry-run`:
+Commit and push your source, then preview what will be submitted:
 
 ```sh
 ipe package publish --dry-run
 ```
 
 This prints the computed index entry (name, version, source URL, pinned
-revision, content hash, index dependencies) and the pull request it would open. When it looks right,
-publish for real:
+revision, content hash, index dependencies) and the pull request it would open.
+It needs no login or signing key and pushes nothing, but it still runs the audit
+and reads the index over the network. A package with a reserved name cannot be
+previewed. When the entry looks right, publish for real:
 
 ```sh
 ipe package publish
 ```
 
 `publish` checks your committed `HEAD` out into a private directory and works
-from that checkout alone: it re-runs the audit and refuses on a failure, pins
-your GitHub source URL and that revision — refusing a dirty tree or an unpushed
-`HEAD`, so the index can never point at a revision nobody can fetch — computes
-the content hash, so ignored build output in your working tree never matters, signs the commit with your key, pushes to your fork of
-the index, and opens the PR (through the GitHub API when a login token or
-`GITHUB_TOKEN` is present, otherwise printing a browser link). From there the
-index's admission CI takes over; when it merges, GitHub Pages serves your new
-version within minutes.
+from that checkout alone, so untracked and ignored files in your working tree
+never matter. It re-runs the audit, pins your GitHub source URL and that
+revision, computes the content hash, signs the commit with your key, pushes to
+your fork of the index and opens the PR (through the GitHub API when a login
+token or `GITHUB_TOKEN` is present, otherwise printing a browser link). From
+there the index's admission CI takes over; when it merges, GitHub Pages serves
+your new version within minutes.
 
-Useful flags:
+It refuses, among other things:
 
-- `--fork <owner>` — the owner of *your* fork of the index to push to (defaults
-  to the owner inferred from your source URL).
-- `--source <url>` / `--rev <sha>` — pin a GitHub source URL or revision
+- a failing audit;
+- a dirty tree or an unpushed `HEAD`, so the index never points at a revision
+  nobody can fetch;
+- a source that is not a GitHub repository, a remote URL carrying a user name or
+  token, or a package that is not at its repository's root;
+- a version the index already lists;
+- a package that declares dependencies.
+
+There is no command to withdraw or replace a published version: publish a higher
+one.
+
+Flags:
+
+- `--dry-run` — preview, as above.
+- `--fork <github-login>` — the owner of *your* fork of the index to push to
+  (default: the owner of your source repository).
+- `--source <url>` / `--rev <sha>` — name the GitHub source URL or revision
   explicitly, overriding the git remote. `--rev` must name the checked-out
   `HEAD`.
-- `--index <dir|repo>` — target a different index (for a private or staging
-  registry).
+- `--index <owner>/<name>` — open the PR against another index repository
+  (default: `ipe-lang/registry`).
 
 ## Consume a package
 
@@ -288,9 +278,23 @@ needs it lives:
 A dependency's own `accepts` never counts. `ipe dev` checks no capability, so run
 code from a package you do not trust only through `ipe release`.
 
-To move to a newer version, run `ipe add mypackage@<requirement>` again. To drop
-the package, run `ipe remove mypackage`; `ipe.lock` keeps only what your
-remaining dependencies need.
+## Update or remove a dependency
+
+`ipe.lock` keeps a locked version as long as the requirement allows it, so
+running `ipe add mypackage` again does not move it. To move to a newer version:
+
+- give a requirement the locked version does not satisfy
+  (`ipe add mypackage@^0.2`); or
+- remove the package and add it again. A version another dependency still needs
+  stays pinned.
+
+`ipe add` without a requirement records `*`, any version. To drop the package,
+run `ipe remove mypackage`; `ipe.lock` keeps only what your remaining
+dependencies need.
+
+There is no command that searches the index or updates every dependency. The
+`packages/` directory of `ipe-lang/registry` lists each package and its
+versions. `ipe upgrade` upgrades the `ipe` toolchain, not dependencies.
 
 ## Troubleshooting
 
@@ -324,6 +328,6 @@ remaining dependencies need.
 
 - [Delivering an app](delivery.md) — for an application (not a library), how a
   shape becomes a desktop or mobile distributable.
-- [Testing](test.md) — the in-process test framework the audit expects to pass.
+- [Testing](test.md) — the in-process test framework `ipe test` runs.
 - [The `ipe` command reference](https://github.com/ipe-lang/compiler/blob/main/docs/reference/cli.md) — every command and flag,
   including `init`, `add`, `login`, and `package`.

@@ -4539,7 +4539,7 @@ mod tests {
     }
 
     /// The stringify duty names the type it cannot show and no kernel: the
-    /// duty is owed at `Debug.log` and `errorToString` alike.
+    /// duty is owed at `Debug.log` and `Error.toString` alike.
     #[test]
     fn stringify_duty_names_the_type_and_no_kernel() {
         let out = unmet_duty(crate::diagnostic::Owed::Stringify, int_to_int());

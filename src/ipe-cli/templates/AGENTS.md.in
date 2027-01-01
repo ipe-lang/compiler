@@ -252,7 +252,7 @@ ipe health                     # toolchain diagnosis
 ### Packages: create, publish, use
 
 - A library is a package without a program: `ipe init --lib <dir>`, pure Ipê, public modules listed in `package.ipe`'s `exposedModules`.
-- Use one: `ipe add <pkg>[@<req>]` (public index `ipe-lang/registry`, pinned in `ipe.lock`), then `import` an exposed module; read its API with `ipe doc <Module> .ipe/packages/<pkg>-<version>`. `ipe remove <pkg>` drops it. A library in a local directory is a `depPath` line in `dependencies`.
+- Use one: `ipe add <pkg>[@<req>]` (public index `ipe-lang/registry`, pinned in `ipe.lock`), then `import` an exposed module; read its API from the package directory with `ipe doc list` and `ipe doc <Module>`. A locked version stays while the requirement allows it; `ipe remove <pkg>` drops the package. A library in a local directory is a `depPath` line in `dependencies`.
 - Publish: `ipe login`, `ipe package audit`, `ipe package publish`. A package that declares dependencies cannot be published yet.
 - `ipe release` refuses until your `package.ipe` grants what your code or a library uses: `Unsafe` and `JsPort …` in `capabilities.accepts`, native code as `NativeFfi` in `capabilities.declares`.
 - Full journey: `ipe doc guide:getting-started-packages`, `ipe doc guide:publishing`, `ipe doc guide:package`.

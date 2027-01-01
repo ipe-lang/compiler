@@ -763,7 +763,7 @@ fn infer_core(
     let dep_unions: Vec<&canon::Union> = dep_union_closure.iter().map(Arc::as_ref).collect();
     // The user enums whose definition embeds a function payload or an opaque
     // `Rust.*` handle — consulted by every concrete equality / stringify
-    // obligation so a `==` / `{{…}}` / `errorToString` on such an enum fails
+    // obligation so a `==` / `{{…}}` / `Error.toString` on such an enum fails
     // closed (the payload is invisible in a `Ty::Con's applied type
     // arguments; see [`EnumEmbeds`]).
     let enum_embeds = EnumEmbeds::of(interner, &m.unions, &dep_unions);
@@ -9994,7 +9994,7 @@ mod tests {
         Ty::Fun(Box::new(int_ty.clone()), Box::new(int_ty))
     }
 
-    /// `errorToString` (a `Stringify` obligation) on a value holding a leaf with
+    /// `Error.toString` (a `Stringify` obligation) on a value holding a leaf with
     /// no rendering — an FFI `Rust.*` handle, or a function inside a `List` — is
     /// refused with IPE-T0014 naming the `Stringify` class.
     /// Driven directly against the gate: the single-module harness has no
@@ -11161,9 +11161,8 @@ h x =
     }
 
     /// A callback returning a function to a higher-order kernel, or a function
-    /// handed to `Debug.log` or `errorToString`, is refused as the unmet duty
-    /// (IPE-T0014), never
-    /// as a mismatch against a scheme variable the user never wrote.
+    /// handed to `Debug.log` or `Error.toString`, is refused as the unmet duty
+    /// (IPE-T0014), never as a mismatch against a scheme variable the user never wrote.
     #[test]
     #[allow(clippy::panic)] // a case that is not refused at all fails with its result
     fn a_kernel_duty_refusal_states_the_duty_not_a_variable() {
@@ -11182,9 +11181,10 @@ h x =
                 Owed::Stringify,
             ),
             (
-                "errorToString of a function",
+                "Error.toString of a function",
                 "module Main exposing (main)\n\n\
-                 main =\n    errorToString (\\n -> n + 1)\n",
+                 import Ipe.Error as Error\n\n\
+                 main =\n    Error.toString (\\n -> n + 1)\n",
                 Owed::Stringify,
             ),
             (

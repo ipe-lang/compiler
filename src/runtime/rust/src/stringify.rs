@@ -6,8 +6,8 @@
 //! runtime type can reach an interpolation or a log attribute, so neither path
 //! has a `Debug` fallback.
 //!
-//! `IpeStringify` backs `Basics.errorToString` (and `Ipe.Test.debugShow`, which
-//! is just `errorToString v`). A value becomes text through this trait only:
+//! `IpeStringify` backs `Error.toString` and the `Ipe.Test` assertions. A value
+//! becomes text through this trait only:
 //! there is no fallback to `Debug`, so a type with no impl cannot be shown and
 //! the compiler refuses the program before the Rust build.
 //!
@@ -67,7 +67,7 @@ use std::collections::{BTreeSet, HashMap};
 /// let _ = IpeStringify::ipe_show(&OnlyDebug);
 /// ```
 pub trait IpeStringify {
-    /// Render `self` byte-identically to `Basics_errorToString` / `%v`.
+    /// Render `self` as `Error.toString` writes it.
     fn ipe_show(&self) -> String;
 
     /// Render `self` in `view`.

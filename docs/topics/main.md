@@ -27,8 +27,8 @@ produces `()` (unit — "nothing useful") on success.
 
 ## App entries are also Tasks
 
-All four app shapes produce a `Task Error ()`. So `main` always has the same
-type, regardless of which shape you use:
+Every shape's entry is a `Task Error ()`. So `main` always has the same
+type, whichever shape you use:
 
 ```ipe ipe:skip illustrative; init/update/view/subscriptions are defined elsewhere — see shapes.md
 main : Task Error ()

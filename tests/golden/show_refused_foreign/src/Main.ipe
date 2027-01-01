@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Debug as Debug
 import Ipe.Io as Io
 import Ipe.Result as Result exposing (Result(..))
 import Rust.Handle_demo as H
@@ -11,7 +12,11 @@ import Rust.Handle_demo as H
 main =
     case H.new_from_widget () of
         Ok w ->
-            Io.println (errorToString w)
+            let
+                shown =
+                    Debug.log "handle" w
+            in
+            Io.println "shown"
 
         Err _ ->
             Io.println "err"

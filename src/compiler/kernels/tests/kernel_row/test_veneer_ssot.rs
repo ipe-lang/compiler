@@ -1,7 +1,7 @@
 //! Class gate: `Test.equal` and `Test.notEqual` declare the class their bodies owe.
 //!
 //! Both bodies compare their two arguments (`==`, `/=`) and render them
-//! (`errorToString`), so each argument owes equality and display: the
+//! (`stringify`), so each argument owes equality and display: the
 //! `equatable` class. The annotation must spell one `equatable` variable at
 //! both argument positions, so a caller passing a function or two different
 //! types is refused at the call, never inside the library body.
