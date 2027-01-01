@@ -465,13 +465,29 @@ impl RuntimeFeature {
             | Self::Uuid
             | Self::Random
             | Self::TimeCore
-            | Self::Decimal
             | Self::CharCategory => &[],
+            Self::Decimal => &["decimal"],
             Self::Compression => &["compression"],
             Self::Regex => &["regex"],
             Self::Json => &["json", "serde"],
-            Self::DbSqlite => &["db", "db-sqlite", "encoding", "json", "secret", "serde"],
-            Self::DbPostgres => &["db", "db-postgres", "encoding", "json", "secret", "serde"],
+            Self::DbSqlite => &[
+                "db",
+                "db-sqlite",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
+            Self::DbPostgres => &[
+                "db",
+                "db-postgres",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
             Self::Server => &["encoding", "server"],
             Self::Web => &[
                 "encoding",
@@ -511,6 +527,7 @@ impl RuntimeFeature {
             Self::Crypto => &["crypto", "encoding"],
             Self::Jwt => &["crypto", "encoding", "json", "jwt", "secret", "serde"],
             Self::WasmClient => &[
+                "decimal",
                 "encoding",
                 "json",
                 "log",
@@ -526,6 +543,7 @@ impl RuntimeFeature {
             Self::DbOperator => &[
                 "db",
                 "db-operator",
+                "decimal",
                 "encoding",
                 "json",
                 "secret",
@@ -770,6 +788,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner);
@@ -790,6 +809,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner)
@@ -846,6 +866,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, |_| {})],
         };
         let refused_by = |result: &ipe_diagnostics::DResult<ipe_backend::EmittedProject>| {
@@ -941,6 +962,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner);
@@ -1024,6 +1046,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, |_| {})],
         };
         let backend = RustBackend::new(&interner)
@@ -1074,6 +1097,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ctx_module(main, configure)],
         };
         let backend = RustBackend::new(&interner).with_hot_appearance(true);
@@ -1280,6 +1304,7 @@ mod tests {
             let prog = Program {
                 imports_unsafe_submodule: false,
                 imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
                 modules: vec![db_module(&mut interner, main)],
             };
             let backend = RustBackend::new(&interner).with_db_driver(driver);
@@ -1326,6 +1351,7 @@ mod tests {
             let prog = Program {
                 imports_unsafe_submodule: false,
                 imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
                 modules,
             };
             let backend = RustBackend::new(&interner).with_db_driver(DbDriver::Sqlite);
@@ -1557,6 +1583,7 @@ mod tests {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         };
         let backend = RustBackend::new(&interner).with_build_intent(intent);
