@@ -1,4 +1,5 @@
-//! The custom-element placement gate (IPE-L0147).
+//! The custom-element placement gate (IPE-L0147) and the `Ui.cells` placement
+//! gate (IPE-L0132 / IPE-L0153).
 //!
 //! A `CustomElement.fromFile` handle names browser JS the build ships whether or
 //! not a view mounts it, and only a program that serves a web page serves it.
@@ -13,6 +14,9 @@
 //! `IPE_E2E`. The constructor requires its JS source file to be present at build
 //! time, so each fixture is written as a multi-file project (the `.ipe` modules
 //! plus their `js/*.js`) through [`compile_with_files`].
+//!
+//! `Ui.cells` emits only when reached, so its gate judges the entry closure and
+//! refuses at the reference.
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -840,4 +844,265 @@ fn widget_mounted_by_a_generic_helper_is_rejected() -> Result<(), BoxError> {
         "    mount codeEditor model.state\n\nmount element state =\n    CustomElement.node element state Edited\n",
     );
     assert_seal_refused("generic_widget_helper", &source)
+}
+
+/// Assert the build refuses with `code`, framed against the file ending in
+/// `file_suffix`, with the primary span starting at that file's `Ui.cells`
+/// reference.
+fn assert_cells_refused(
+    test_name: &str,
+    source: &str,
+    extra: &[(&str, &str)],
+    code: &str,
+    file_suffix: &str,
+) -> Result<(), BoxError> {
+    match compile_with_files(test_name, source, extra)? {
+        Ok(()) => Err(format!("{test_name}: expected {code}, but ipe accepted").into()),
+        Err(ipe::CliError::Pipeline { file, src, diag }) => {
+            if diag.code().as_str() != code {
+                return Err(format!(
+                    "{test_name}: expected {code}, got {:?}: {diag:?}",
+                    diag.code()
+                )
+                .into());
+            }
+            if !file.to_string_lossy().ends_with(file_suffix) {
+                return Err(format!(
+                    "{test_name}: expected the refusal framed against `{file_suffix}`, got {}",
+                    file.display()
+                )
+                .into());
+            }
+            let lo = usize::try_from(diag.primary_span().lo)?;
+            match src.get(lo..) {
+                Some(rest) if rest.starts_with("Ui.cells") => Ok(()),
+                rest => Err(format!(
+                    "{test_name}: expected the span at `Ui.cells`, got {:?}",
+                    rest.map(|r| r.chars().take(40).collect::<String>())
+                )
+                .into()),
+            }
+        }
+        Err(other) => Err(format!("{test_name}: expected {code}, got {other:?}").into()),
+    }
+}
+
+/// A helper module painting a character grid.
+const GRID_MODULE: &str = r"module Grid exposing (board)
+
+import Ipe.Ui as Ui exposing (Element)
+
+board : Element msg
+board =
+    Ui.cells [ [ 'h', 'i' ] ]
+";
+
+/// A `Web.tea` entry whose view reaches [`GRID_MODULE`]'s `Ui.cells`.
+const WEB_REACHES_CELLS: &str = r"module Main exposing (main)
+
+import Grid
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Ui exposing (Element)
+
+type Msg = Tick
+
+type alias Model = { count : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Grid.board
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Tick
+        }
+";
+
+/// A `Cli.tea` entry whose `update` reaches a helper that uses `Ui.cells` and
+/// type-checks on its own.
+const CLI_REACHES_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Cli as Cli
+import Ipe.Tea.Cli.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+import Ipe.Ui as Ui exposing (Element)
+import Ipe.Ui.Cli as CliUi
+import Ipe.Ui.Cli exposing (Lines)
+
+type Msg = NoOp
+
+type alias Model = { count : Int }
+
+preview : Model -> Element Msg
+preview _model =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+init : () -> ( Model, Cmd Msg )
+init _unit =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    let
+        _preview = preview model
+    in
+    ( model, Cmd.none )
+
+view : Model -> Lines Msg
+view _model =
+    CliUi.text "ok"
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Cli.tea
+        { init = init, update = update, view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A `Web.tea` entry holding a `Ui.cells` definition it never reaches.
+const WEB_UNREACHED_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Ui as Ui exposing (Element)
+
+type Msg = Tick
+
+type alias Model = { count : Int }
+
+unused : Element msg
+unused =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Ui.text "ok"
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Tick
+        }
+"#;
+
+/// A script that mounts a `Web.embed` app whose view paints `Ui.cells`.
+const SCRIPT_EMBEDDED_APP_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Server.Http as Server
+import Ipe.Task as Task exposing (Task)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui exposing (Element)
+
+type Msg = NoOp
+
+type alias Model = { count : Int }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+gridApp : Web.WebApp
+gridApp =
+    Web.embed
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = NoOp
+        }
+
+main : Task Error ()
+main =
+    Server.listen 8000 [ Server.mountApp "/" gridApp ]
+"#;
+
+/// A Web entry that reaches `Ui.cells` through a helper module is refused
+/// IPE-L0132 at the reference, framed against the helper.
+#[test]
+fn web_entry_reaching_ui_cells_is_refused_at_the_reference() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "web_reaches_cells",
+        WEB_REACHES_CELLS,
+        &[("Grid.ipe", GRID_MODULE)],
+        "IPE-L0132",
+        "Grid.ipe",
+    )
+}
+
+/// A Cli entry that reaches `Ui.cells` is refused IPE-L0153 at the reference.
+#[test]
+fn cli_entry_reaching_ui_cells_is_refused_at_the_reference() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "cli_reaches_cells",
+        CLI_REACHES_CELLS,
+        &[],
+        "IPE-L0153",
+        "Main.ipe",
+    )
+}
+
+/// The gate judges the surfaces the program links, not the entry's shape: a
+/// script that mounts an embedded web app is refused IPE-L0132.
+#[test]
+fn script_mounting_an_embedded_web_app_refuses_ui_cells() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "script_embedded_app_cells",
+        SCRIPT_EMBEDDED_APP_CELLS,
+        &[],
+        "IPE-L0132",
+        "Main.ipe",
+    )
+}
+
+/// Accepted control: a `Ui.cells` definition the entry never reaches emits
+/// nothing, so a Web entry holding one builds.
+#[test]
+fn web_entry_with_unreached_ui_cells_is_accepted() -> Result<(), BoxError> {
+    match compile_with_files("web_unreached_cells", WEB_UNREACHED_CELLS, &[])? {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("web_unreached_cells: expected ipe success, got {e:?}").into()),
+    }
 }

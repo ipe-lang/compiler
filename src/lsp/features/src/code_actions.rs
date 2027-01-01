@@ -7,8 +7,9 @@
 //!
 //! - `IPE-T0001` (type mismatch) / no match arms on a `case`: no automatic fix
 //!   (the shape is too varied).
-//! - `IPE-L0106` (top-level function needs a type signature): "Add type
-//!   annotation" — insert the inferred type annotation above the binding.
+//! - `lint/no-missing-type-annotation` (a top-level binding with no signature):
+//!   "Add type annotation" — insert the inferred type annotation above the
+//!   binding.
 //! - `IPE-N0023` (module declaration name does not match its path on disk):
 //!   "Rename module declaration to `Expected.Name`" — rewrites the `module X`
 //!   token on line 0 to the path-expected name carried by the diagnostic message.
@@ -119,24 +120,19 @@ pub fn code_actions(
             continue;
         };
         if code.starts_with("lint/") {
-            // Every fixable lint rule reaches its LSP quick-fix through this one
+            // Every fixable lint rule reaches its LSP quick-fix through one
             // generic path — decoding the `Fix` a rule attached to its finding's
-            // `data`, never a per-rule arm below.
-            if let Some(action) = lint_fix_action(diag, uri, text, encoding, version) {
-                actions.push(CodeActionOrCommand::CodeAction(action));
-            }
+            // `data`. A missing annotation is the exception: its text is the
+            // solver's inferred type, which no lint rule can attach.
+            let action = if code == "lint/no-missing-type-annotation" {
+                add_type_annotation_action(view, module, uri, diag, text, encoding, version)
+            } else {
+                lint_fix_action(diag, uri, text, encoding, version)
+            };
+            actions.extend(action.map(CodeActionOrCommand::CodeAction));
             continue;
         }
         match code.as_str() {
-            "IPE-L0106" => {
-                // A top-level function with no type signature — insert its
-                // inferred type annotation above the binding.
-                if let Some(action) =
-                    add_type_annotation_action(view, module, uri, diag, text, encoding, version)
-                {
-                    actions.push(CodeActionOrCommand::CodeAction(action));
-                }
-            }
             "IPE-N0034" => {
                 // A known module used without importing it — one action per
                 // module the diagnostic's typed `importCandidates` names, each
@@ -1274,7 +1270,7 @@ mod tests {
     #[test]
     fn add_signature_in_crlf_buffer_writes_crlf() {
         let src = "module Main exposing (main)\r\n\r\nmain : String\r\nmain =\r\n    answer\r\n\r\nanswer =\r\n    \"hi\"\r\n";
-        let (new_text, applied) = applied_edit(src, diag_at(6, "IPE-L0106"));
+        let (new_text, applied) = applied_edit(src, diag_at(6, "lint/no-missing-type-annotation"));
         assert_eq!(new_text, "answer : String\r\n");
         assert!(uniform_crlf(&applied), "{applied:?}");
     }

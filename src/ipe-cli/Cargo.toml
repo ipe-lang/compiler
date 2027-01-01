@@ -149,6 +149,9 @@ include_dir = "0.7"
 # and the hook can never diverge on what counts as an authored abrupt-failure
 # construct.
 panic-scan = { path = "../../tools/panic-scan" }
+# The syntax trees the `produced` diagnostic coverage column reads. The same
+# version and features `panic-scan` already builds into this crate's graph.
+syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
 # Keyless publisher-identity provenance (`crate::signing`), behind the optional
 # `signing` feature. Offline bundle verification with an (issuer, SAN) identity
 # allowlist: `bundle::verify::blocking::Verifier` + `ManualTrustRoot` +
@@ -233,10 +236,9 @@ ipe_ffi = { path = "../compiler/ffi", features = ["testing"] }
 # `ToolPath::assumed` for the jail-argv tests that render without spawning.
 ipe_sandbox = { path = "../compiler/sandbox", features = ["assumed-tool-path"] }
 # Source scans that read this crate's own syntax tree (comments and literals
-# never match). The same versions and features `panic-scan` already builds into
-# this crate's graph, so no new package compiles.
+# never match). The same version `panic-scan` already builds into this crate's
+# graph, so no new package compiles.
 proc-macro2 = "1"
-syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
 # Assembles the WAT guests the WASI preopen confinement tests run.
 wat = "1"
 

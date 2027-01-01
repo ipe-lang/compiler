@@ -33,14 +33,14 @@ use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
     Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite, CaseDefect,
     ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
-    CustomElementShape, Diagnostic, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
-    FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint,
-    IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,
-    MountPrefixFault, NameError, OpenerText, ParseError, Refutation, RoutePatternDefect,
-    SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect,
-    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin,
-    UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
-    intercept_context_phrase,
+    CustomElementShape, Diagnostic, ElementRefusal, Expected, ExpectedSet, ExposedFault,
+    ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
+    HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError,
+    ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError, Refutation,
+    RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
+    TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
+    WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
@@ -533,15 +533,6 @@ fn parse_prose(msg: &ParseError) -> String {
              pure code dressed as a `do`. Use `let … in` for pure bindings instead."
                 .to_string()
         }
-        ParseError::DocOnUnexported { name } => {
-            format!(
-                "This doc-string is on `{name}`, which is not exported — \
-                 it can never appear in generated documentation."
-            )
-        }
-        ParseError::MissingDocString { name } => {
-            format!("`{name}` is exported but has no doc-string.")
-        }
         ParseError::AnnotationWithoutBinding { name } => {
             format!(
                 "This `{name} : …` type annotation has no matching `{name} = …` \
@@ -556,7 +547,6 @@ fn parse_prose(msg: &ParseError) -> String {
         }
         ParseError::UnknownChar(_)
         | ParseError::StrayDot
-        | ParseError::SpaceBeforeDot
         | ParseError::NumberJoinedToName(_)
         | ParseError::IntLiteralOutOfRange
         | ParseError::FloatLiteralOutOfRange
@@ -812,7 +802,7 @@ fn lexical_prose(msg: &ParseError) -> String {
         ParseError::UnknownChar(c) => {
             format!("I don't recognise the character {} here.", char_repr(*c))
         }
-        ParseError::StrayDot | ParseError::SpaceBeforeDot => {
+        ParseError::StrayDot => {
             "This `.` isn't attached to anything I can read as a field access.".to_string()
         }
         ParseError::NumberJoinedToName(_) => {
@@ -866,8 +856,6 @@ fn lexical_prose(msg: &ParseError) -> String {
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
         | ParseError::WhereClause
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::MissingDocString { .. }
         | ParseError::AnnotationWithoutBinding { .. }
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::QualifiedCtorInPattern { .. }
@@ -1399,6 +1387,9 @@ fn lower_prose(msg: &LowerError) -> String {
     match msg {
         LowerError::InDefinition { refusal, .. } => lower_prose(refusal),
         LowerError::Unsupported(_) => "This uses something I can't compile yet.".to_string(),
+        LowerError::FunctionElementRefused { kernel, .. } => {
+            format!("`{kernel}` can't work on elements that hold functions.")
+        }
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
         }
@@ -2203,9 +2194,6 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         }
         ParseError::UnknownChar(c) => Some(format!("unknown character {}", char_repr(*c))),
         ParseError::StrayDot => Some("stray `.`".to_string()),
-        ParseError::SpaceBeforeDot => {
-            Some("a space before `.` reads as the accessor function `.field`".to_string())
-        }
         ParseError::NumberJoinedToName(c) => {
             Some(format!("a number cannot be followed by {}", char_repr(*c)))
         }
@@ -2283,9 +2271,7 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         ParseError::Unexpected
         | ParseError::TooDeep
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::SourceTooLarge { .. }
-        | ParseError::MissingDocString { .. } => None,
+        | ParseError::SourceTooLarge { .. } => None,
     }
 }
 
@@ -3090,6 +3076,17 @@ fn lower_label(msg: &LowerError) -> String {
     match msg {
         LowerError::InDefinition { refusal, .. } => lower_label(refusal),
         LowerError::Unsupported(f) => feature_label(*f).to_string(),
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            let why = match reason {
+                ElementRefusal::Equality => "compares elements, and these hold functions",
+                ElementRefusal::Ordering => "orders elements, and these hold functions",
+                ElementRefusal::OpenMapper => "can't pass a stored function to its callback",
+                ElementRefusal::UncarriedCallback => {
+                    "can't pass a stored function to this callback"
+                }
+            };
+            format!("`{kernel}` {why}")
+        }
         LowerError::InadmissibleAppModel { app, field, leaf } => {
             crate::diagnostic::inadmissible_model_message(*app, field, *leaf)
         }
@@ -3236,7 +3233,7 @@ fn lower_label(msg: &LowerError) -> String {
         }
         LowerError::UiCellsInCliShape(_) => {
             "`Ui.cells` is terminal-screen-only; not available in the Cli shape — a \
-             Cli view returns `String` (line output) and has no character-grid surface. \
+             Cli view returns `Lines msg` (line output) and has no character-grid surface. \
              Use `Tui.tea` for a full-screen cell-grid app, or format the \
              content as a `String` for line output"
                 .to_string()
@@ -3664,11 +3661,6 @@ fn hint_text(hint: Hint) -> String {
         Hint::UseDotDotOrQualified => {
             "use `..` for a range, or `Module.name` for a qualified name".to_string()
         }
-        Hint::RemoveSpaceBeforeDot => {
-            "`f .field` is the accessor function `.field` applied to `f`, which \
-             isn't supported yet; for field access remove the space (`f.field`)"
-                .to_string()
-        }
         Hint::SeparateWithSpace => "separate the number and the name with a space".to_string(),
         Hint::IntegerLiteralRange => {
             format!(
@@ -3720,24 +3712,12 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         Feature::Polymorphism => {
             Some("annotate the value with a concrete type, e.g. `empty : List Int`")
         }
-        Feature::ParamPatterns => {
-            Some("bind the parameter to a name and destructure it with `case` in the body")
-        }
-        Feature::UntypedFunctions => Some("add a top-level type signature, e.g. `f : Int -> Int`"),
-        Feature::PartialOverApplication => Some(
-            "apply the function to exactly its declared arguments; for a partial \
-             application write a lambda, e.g. `\\x -> add 2 x`",
-        ),
         Feature::BoundedRecordUpdate => {
             Some("annotate the record with a concrete record type so the update is not generic")
         }
         Feature::NestedPayloadPatterns => {
             Some("bind the payload to a name and destructure the record in its own `case` or `let`")
         }
-        Feature::CtorAsFunction => Some(
-            "wrap the constructor in a lambda that applies every field, e.g. \
-             `List.map (\\x -> Just x) xs`",
-        ),
         Feature::TuplePatternMatch => {
             Some("destructure the tuple once into names, then `case` on each element")
         }
@@ -3745,15 +3725,11 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
             "bind the inner part to a name and match that name in its own `case`, \
              e.g. `Just xs -> case xs of h :: _ -> …`",
         ),
-        Feature::CasePatternKinds
-        | Feature::BinOps
-        | Feature::HigherOrderValues
-        | Feature::TaskResults
+        Feature::BinOps
         | Feature::FirstClassFunctions
         | Feature::FnCarrierConflict
         | Feature::Kernels
         | Feature::AliasOverRefutablePayload
-        | Feature::WasmRoutedApp
         | Feature::CtorPayloadFunction
         | Feature::FloatKeyedCollection
         | Feature::LetBoundAppCfg
@@ -3762,7 +3738,6 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::ForeignHandleReuse
         | Feature::RowPolyRecordAnnotation
         | Feature::JsPortBoundarySeal
-        | Feature::FunctionElementEquality
         | Feature::HofCallbackFunctionResult
         | Feature::EtaSiteLimit
         | Feature::NonCloneValueReuse
@@ -3780,27 +3755,12 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
 #[allow(clippy::too_many_lines)]
 const fn feature_label(f: Feature) -> &'static str {
     match f {
-        Feature::CasePatternKinds => {
-            "case patterns other than nullary constructors are not supported yet \
-             [feature: case-pattern-kinds]"
-        }
         Feature::BinOps => {
             "operators other than `+` and `-` are not supported yet [feature: binops]"
         }
         Feature::Polymorphism => {
             "this value stays fully polymorphic — its concrete type is never \
              determined, so it cannot be compiled yet [feature: polymorphism]"
-        }
-        Feature::HigherOrderValues => {
-            "function-valued parameters and returns are not supported yet \
-             [feature: higher-order-values]"
-        }
-        Feature::TaskResults => "only `Task ()` is supported yet [feature: task-results]",
-        Feature::ParamPatterns => {
-            "parameter destructuring is not supported yet [feature: param-patterns]"
-        }
-        Feature::UntypedFunctions => {
-            "top-level functions need a type signature [feature: untyped-functions]"
         }
         Feature::FirstClassFunctions => {
             "storing a function value in a record field is not supported yet \
@@ -3814,10 +3774,6 @@ const fn feature_label(f: Feature) -> &'static str {
              [feature: fn-carrier-conflict]"
         }
         Feature::Kernels => "this kernel function is not available yet [feature: kernels]",
-        Feature::PartialOverApplication => {
-            "partial application and over-application are not supported yet \
-             [feature: partial-over-application]"
-        }
         Feature::BoundedRecordUpdate => {
             "updating a generic record is not supported yet — it needs a \
              `Clone`-bounded type parameter (bounded generics are not \
@@ -3829,23 +3785,12 @@ const fn feature_label(f: Feature) -> &'static str {
              tuple element — that needs the carrier's record type threaded to the \
              lowerer [feature: nested-payload-patterns]"
         }
-        Feature::WasmRoutedApp => {
-            "a routed Web.tea (Model with a `page` field + `routes`) has no \
-             browser client router yet — under `--target wasm` use a \
-             single-page Model (no `page` field) for now \
-             [feature: wasm-routed-app]"
-        }
         Feature::AliasOverRefutablePayload => {
             "an `as`-alias over a nested constructor / literal / list pattern \
              in a match arm is not supported yet — the alias binder and the \
              inner bindings would double-move a non-Copy payload; bind the \
              whole value with a plain name and match the inner shape in a \
              nested `case` instead [feature: alias-over-refutable-payload]"
-        }
-        Feature::CtorAsFunction => {
-            "a data constructor used as a function value (referenced bare or \
-             partially applied) is not supported yet — apply it to all its \
-             fields at once [feature: ctor-as-function]"
         }
         Feature::CtorPayloadFunction => {
             "storing a function value in a `Set` element or a `Dict` KEY is not \
@@ -3921,19 +3866,6 @@ const fn feature_label(f: Feature) -> &'static str {
              must be a plain, closed, concrete value type, exactly the seal the \
              `CustomElement down up` boundary enforces [feature: \
              js-port-boundary-seal]"
-        }
-        Feature::FunctionElementEquality => {
-            "a function value stored in a `List`/`Dict` is `Clone` (so it can be \
-             stored and forwarded, and mapped/folded/filtered by the `List.map` \
-             family), but some collection operations cannot represent it: an \
-             equality- or ordering-requiring operation (`List.member`, \
-             `List.sort`, `List.unique`, `List.maximum`, `List.minimum`) has no \
-             comparison for a function, and a higher-order operation whose mapper \
-             carrier is not yet function-aware (`List.partition`, `List.map2`…`5`, \
-             `Dict.map`, `Dict.foldl`/`foldr`, `Dict.filter`) cannot pass a stored \
-             function to its closure. Compare on a non-function key, or move the \
-             function out of the collection, instead [feature: \
-             function-element-equality]"
         }
         Feature::HofCallbackFunctionResult => {
             "a higher-order kernel (`List.map`, `List.foldl`, `Maybe.map2`, \
@@ -5767,7 +5699,6 @@ mod tests {
         let lexical = [
             ParseError::UnknownChar('\u{7}'),
             ParseError::StrayDot,
-            ParseError::SpaceBeforeDot,
             ParseError::IntLiteralOutOfRange,
             ParseError::FloatLiteralOutOfRange,
             ParseError::UnterminatedString,

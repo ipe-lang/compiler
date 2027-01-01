@@ -4247,6 +4247,37 @@ fn lower_dict_update_over_function_value_gated() {
     assert_rejected("lower_dict_update_fn_value", &src, "IPE-L0134");
 }
 
+/// The IPE-L0134 refusal carries the kernel that refused the element, so its
+/// message names that operation and no other.
+#[test]
+fn lower_dict_update_refusal_names_the_kernel() {
+    let src = format!(
+        "{HEAD}import Ipe.Dict as Dict\n\
+         import Ipe.Io as Io\n\
+         import Ipe.String as String\n\
+         table : Dict String (Int -> Int)\n\
+         table =\n    Dict.fromList [ ( \"inc\", \\n -> n + 1 ) ]\n\
+         main : Task Error ()\n\
+         main =\n    Io.println (String.fromInt (Dict.size (Dict.update \"inc\" (\\m -> m) table)))\n"
+    );
+    let refusal = match build_with_files("lower_dict_update_names_kernel", &src, &[]) {
+        Err(CliError::Pipeline { diag, .. }) => match *diag {
+            ipe_diagnostics::Diagnostic::Lower {
+                msg: ipe_diagnostics::LowerError::FunctionElementRefused { kernel, reason },
+                ..
+            } => Some((kernel, reason)),
+            _ => None,
+        },
+        _ => None,
+    };
+    assert_eq!(
+        refusal
+            .as_ref()
+            .map(|(kernel, reason)| (&**kernel, *reason)),
+        Some(("Dict.update", ipe_diagnostics::ElementRefusal::OpenMapper))
+    );
+}
+
 /// A PARTIAL `Dict.update` over a function-valued dict, bound point-free:
 /// the collection arrives only through the residual closure, so the gate reads
 /// the callee's solved arrow, and the open frontier still fails closed with

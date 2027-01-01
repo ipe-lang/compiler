@@ -205,7 +205,8 @@ pub fn gate<R: std::io::BufRead, W: Write>(
     // fail-closed refusal — the build does not proceed.
     let _ = write!(
         stderr,
-        "warning[IPE-S0001]: {body}{remedy}\n  Proceed and accept these risks? [y/N] "
+        "warning[{code}]: {body}{remedy}\n  Proceed and accept these risks? [y/N] ",
+        code = ipe_diagnostics::IPE_S0001.as_str()
     );
     let _ = stderr.flush();
     // A closed stdin (EOF), an empty or refused answer, or anything but `y` is

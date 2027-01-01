@@ -12603,7 +12603,7 @@ h x =
 #[cfg(test)]
 mod canonicalize_tests {
     use super::*;
-    use ipe_diagnostics::{NameError, ParseError};
+    use ipe_diagnostics::NameError;
     use std::num::NonZeroU32;
 
     fn syms<const N: usize>(names: [&str; N]) -> Result<[Symbol; N], String> {
@@ -12902,19 +12902,23 @@ mod canonicalize_tests {
         let [a, b] = syms(["A", "B"])?;
         assert!(a < b, "the ordering below relies on interning order");
         let mut types = empty();
-        let doc_warning = Diagnostic::Parse {
+        let view_warning = Diagnostic::Name {
             span: Span { lo: 0, hi: 2 },
-            msg: ParseError::DocOnUnexported { name: "f".into() },
+            msg: NameError::ScriptImportsShapeView {
+                shape_ui_module: "M".into(),
+                shape: "S".into(),
+                entry: "e".into(),
+            },
         };
-        let doc_code = doc_warning.code();
+        let view_code = view_warning.code();
         let redundant_code = redundant(0, 1).code();
-        assert_ne!(doc_code, redundant_code, "the tie-break needs two codes");
+        assert_ne!(view_code, redundant_code, "the tie-break needs two codes");
         types.warnings = vec![
             warning(redundant(0, 1), b)?,
             warning(redundant(5, 6), a)?,
             warning(redundant(0, 9), a)?,
             warning(redundant(0, 2), a)?,
-            warning(doc_warning, a)?,
+            warning(view_warning, a)?,
         ];
         let canonical = run(types, VarScope::Program, VarCeiling::SOLVER)?;
         let order: Vec<_> = canonical
@@ -12929,7 +12933,7 @@ mod canonicalize_tests {
         assert_eq!(
             order,
             vec![
-                (a, 0, 2, doc_code),
+                (a, 0, 2, view_code),
                 (a, 0, 2, redundant_code),
                 (a, 0, 9, redundant_code),
                 (a, 5, 6, redundant_code),
@@ -12950,13 +12954,6 @@ mod canonicalize_tests {
     /// classified by [`Diagnostic::severity`], not here.
     fn warning_payload_is_ty_free(diagnostic: &Diagnostic) -> bool {
         match diagnostic {
-            Diagnostic::Parse {
-                span: _,
-                msg: ParseError::DocOnUnexported { name } | ParseError::MissingDocString { name },
-            } => {
-                let _: &str = name;
-                true
-            }
             Diagnostic::Name {
                 span: _,
                 msg:
@@ -12999,20 +12996,12 @@ mod canonicalize_tests {
         }
     }
 
-    /// Each of the five warning-severity variants is accepted as a warning and has a `Ty`-free payload.
+    /// Each of the three warning-severity variants is accepted as a warning and has a `Ty`-free payload.
     #[test]
     fn no_warning_variant_embeds_a_ty() -> Result<(), String> {
         let [home] = syms(["A"])?;
         let span = Span { lo: 0, hi: 1 };
         let warnings = [
-            Diagnostic::Parse {
-                span,
-                msg: ParseError::DocOnUnexported { name: "f".into() },
-            },
-            Diagnostic::Parse {
-                span,
-                msg: ParseError::MissingDocString { name: "f".into() },
-            },
             Diagnostic::Name {
                 span,
                 msg: NameError::ScriptImportsShapeView {

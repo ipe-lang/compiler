@@ -12,30 +12,26 @@
 use crate::code::{
     Code, Family, IPE_E0001, IPE_E0002, IPE_E0003, IPE_E0013, IPE_E0014, IPE_F4400, IPE_F4401,
     IPE_F4402, IPE_F4410, IPE_F4411, IPE_F4412, IPE_F4413, IPE_F4414, IPE_F4415, IPE_F4416,
-    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0101, IPE_I0102, IPE_I0103, IPE_I0200,
-    IPE_I0201, IPE_I0202, IPE_I0203, IPE_L0100, IPE_L0101, IPE_L0102, IPE_L0103, IPE_L0104,
-    IPE_L0105, IPE_L0106, IPE_L0107, IPE_L0108, IPE_L0110, IPE_L0111, IPE_L0112, IPE_L0113,
-    IPE_L0114, IPE_L0115, IPE_L0116, IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122,
-    IPE_L0123, IPE_L0124, IPE_L0125, IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0129, IPE_L0130,
+    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0102, IPE_I0201, IPE_I0203, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0111, IPE_L0112, IPE_L0114, IPE_L0115, IPE_L0116, IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122,
+    IPE_L0123, IPE_L0124, IPE_L0125, IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0130,
     IPE_L0131, IPE_L0132, IPE_L0134, IPE_L0135, IPE_L0136, IPE_L0140, IPE_L0141, IPE_L0142,
     IPE_L0143, IPE_L0144, IPE_L0145, IPE_L0146, IPE_L0147, IPE_L0148, IPE_L0149, IPE_L0150,
     IPE_L0151, IPE_L0152, IPE_L0153, IPE_L0154, IPE_L0155, IPE_L0156, IPE_L0157, IPE_L0158,
     IPE_L0159, IPE_L0160, IPE_L0161, IPE_L0162, IPE_L0163, IPE_L0164, IPE_L0165, IPE_L0166,
-    IPE_L0167, IPE_L0168, IPE_L0200, IPE_L0201, IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004,
-    IPE_N0005, IPE_N0010, IPE_N0011, IPE_N0012, IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022,
-    IPE_N0023, IPE_N0024, IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030,
-    IPE_N0031, IPE_N0032, IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039,
-    IPE_N0040, IPE_N0041, IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047,
-    IPE_N0048, IPE_N0049, IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055,
-    IPE_N0056, IPE_N0060, IPE_N0061, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010,
-    IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018,
-    IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060,
-    IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068,
-    IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076,
-    IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_T0001, IPE_T0002, IPE_T0003,
-    IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016,
-    IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024,
-    Severity,
+    IPE_L0167, IPE_L0168, IPE_L0200, IPE_L0201, IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004, IPE_N0005,
+    IPE_N0010, IPE_N0011, IPE_N0012, IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022, IPE_N0023,
+    IPE_N0024, IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031,
+    IPE_N0032, IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040,
+    IPE_N0041, IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048,
+    IPE_N0049, IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_N0056,
+    IPE_N0060, IPE_N0061, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010, IPE_P0011,
+    IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0020,
+    IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061,
+    IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071,
+    IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001,
+    IPE_S0002, IPE_S0003, IPE_T0001, IPE_T0002, IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011,
+    IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019,
+    IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -487,11 +483,6 @@ pub enum ParseError {
     UnknownChar(char),
     /// A lone `.` not part of `..` or a qualified name. [IPE-P0011]
     StrayDot,
-    /// A `.` with whitespace before it in expression position, e.g. `f .x`.
-    /// No longer produced: `f .x` now parses as the first-class accessor `.x`
-    /// (the getter `\r -> r.x`) applied to `f`. The code is retained in the
-    /// catalog so historical diagnostics/explanations resolve. [IPE-P0018]
-    SpaceBeforeDot,
     /// A digit immediately followed by an identifier character. [IPE-P0012]
     NumberJoinedToName(char),
     /// An integer literal that does not fit in `i64`. [IPE-P0013]
@@ -546,16 +537,6 @@ pub enum ParseError {
     /// A `where` block under an expression; Ipê binds local names with
     /// `let … in`. [IPE-P0001]
     WhereClause,
-    /// A doc-string (`{-| … -}`) is attached to a non-exported binding.
-    ///
-    /// Only exported symbols are reachable by doc-tooling; a doc-string on an
-    /// unexported binding is unreachable and is likely misplaced. **Warning** —
-    /// the program still compiles. [IPE-P0066]
-    DocOnUnexported { name: Box<str> },
-    /// An exported symbol has no doc-string. Emitted only when the opt-in lint
-    /// (`--lint missing-docs`) is enabled; off by default. **Warning** — the
-    /// program still compiles. [IPE-P0067]
-    MissingDocString { name: Box<str> },
     /// A standalone `name : T` type annotation whose `name` has no matching
     /// value binding in the module — an orphan the compiler would otherwise
     /// silently drop, discarding the author's stated type. [IPE-P0068]
@@ -2112,8 +2093,6 @@ features! {
 /// maps to an `IPE-L01##` code; the `[feature: …]` tag matches the spec.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Feature {
-    /// Wildcard/variable/literal patterns. [IPE-L0100]
-    CasePatternKinds,
     /// Binary operators other than `+`/`-`. [IPE-L0101]
     BinOps,
     /// A value whose type stays fully polymorphic — the solver never pinned it
@@ -2121,14 +2100,6 @@ pub enum Feature {
     /// backend emits generic *functions*, but cannot yet represent an
     /// under-determined polymorphic *value*). [IPE-L0102]
     Polymorphism,
-    /// Function types in argument/return position of a value annotation. [IPE-L0103]
-    HigherOrderValues,
-    /// Task types other than `Task ()`. [IPE-L0104]
-    TaskResults,
-    /// Non-variable function parameters. [IPE-L0105]
-    ParamPatterns,
-    /// Unannotated top-level functions with parameters. [IPE-L0106]
-    UntypedFunctions,
     /// Bare function references / non-name callees. [IPE-L0107]
     FirstClassFunctions,
     /// A function value that reaches a position on another function carrier inside a container.
@@ -2142,10 +2113,6 @@ pub enum Feature {
     FnCarrierConflict,
     /// Kernel calls beyond the supported set. [IPE-L0108]
     Kernels,
-    /// A call whose argument count differs from the callee's declared arity:
-    /// partial application (`add 2` where `add` takes two) or over-application
-    /// across the arity boundary (`f 1 2` where `f` takes one). [IPE-L0110]
-    PartialOverApplication,
     /// A functional update `{ r | … }` on a record whose type is generic (a field
     /// typed by a type variable). The backend copies the base record with
     /// `.clone()`, which needs the type parameter to be `Clone`-bounded —
@@ -2171,16 +2138,6 @@ pub enum Feature {
     /// and honoring it by reference would require matching the
     /// whole arm by reference — a materially larger redesign. [IPE-L0128]
     AliasOverRefutablePayload,
-    /// A routed `Web.tea` (Model with a `page` field + `routes`) compiled
-    /// with `--target wasm`. The browser client runs the single-page loop
-    /// today; the client-side router is a staged follow-up. [IPE-L0129]
-    WasmRoutedApp,
-    /// A data constructor named as a first-class function *value* — referenced
-    /// bare (`map Just xs`) or partially applied (`Node l 1` for a three-field
-    /// `Node`). The lowerer handles a *saturated* construction (`Just 5`, `Node l 1 r`);
-    /// constructor-as-function awaits the same first-class-value machinery as a
-    /// partially-applied top-level function. [IPE-L0113]
-    CtorAsFunction,
     /// A function value stored in a CONSTRUCTOR PAYLOAD — declared
     /// (`type Box = Mk (Int -> Int)`) or laundered there through a type variable
     /// (`type Box a = Mk a` applied as `Mk (\n -> n + 1)`). The generated Rust
@@ -2271,21 +2228,6 @@ pub enum Feature {
     /// seal the `CustomElement down up` boundary enforces. Fail closed here rather
     /// than serialise a value the boundary cannot prove safe. [IPE-L0148]
     JsPortBoundarySeal,
-    /// A collection element that embeds a function reached a collection kernel
-    /// that cannot represent it: an equality-/ordering-requiring kernel
-    /// (`List.member` / `List.sort` / `List.unique` / `List.maximum` /
-    /// `List.minimum`), or a higher-order kernel whose mapper/comparator frontier
-    /// is not yet function-aware (`List.partition` / `List.map2`…`5` / `Dict.map`
-    /// / `Dict.foldl`/`foldr` / `Dict.filter` / `Dict.partition`). A stored
-    /// function value is carried on the `Clone` `Arc<dyn Fn>` carrier, so it CAN
-    /// live in a `List`/`Dict` value and flow through the frontier-closed
-    /// `List.map` family; but the equality/ordering kernels have no comparison for
-    /// it, and the open-frontier kernels would pass it to a `Box`-carrier closure
-    /// parameter (`Arc`-vs-`Box` mismatch). Rejected here at lowering — the
-    /// element capability audit (`StdlibKernel::element_capability`) forbids these
-    /// kernels over a function element — rather than emitting Rust `cargo`
-    /// rejects. [IPE-L0134]
-    FunctionElementEquality,
     /// A higher-order kernel reference whose solved callback final result is a function.
     ///
     /// The runtime kernel takes an exact-arity closure, while the IR flattens a
@@ -2542,6 +2484,21 @@ impl DecodeFamily {
     }
 }
 
+/// Why a collection kernel refuses a function-carrying element.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ElementRefusal {
+    /// The kernel compares elements.
+    Equality,
+    /// The kernel orders elements.
+    Ordering,
+    /// The kernel hands its callback the element in a shape the lowerer
+    /// cannot re-carry.
+    OpenMapper,
+    /// The callback passed here has no parameter types the lowerer can
+    /// re-carry (a non-lambda callback that is unsolved or unlowerable).
+    UncarriedCallback,
+}
+
 /// Errors raised during lowering / emission: "not supported yet" or
 /// "inadmissible for the target" — distinct from `CompilerBug` ("the compiler is
 /// broken").
@@ -2551,6 +2508,16 @@ impl DecodeFamily {
 pub enum LowerError {
     /// A feature the lowerer does not implement. [IPE-L01##]
     Unsupported(Feature),
+    /// A collection kernel cannot represent a function-carrying element.
+    ///
+    /// A stored function is `Clone` but has no equality or order, and reaches a
+    /// callback only where the lowerer aligns its carrier. [IPE-L0134]
+    FunctionElementRefused {
+        /// The refusing kernel, qualified (`Dict.update`).
+        kernel: Box<str>,
+        /// What the kernel needs that a function element cannot give.
+        reason: ElementRefusal,
+    },
     /// A `Web`/`Terminal`/`WebView` app-entry Model type whose Rust rendering
     /// does not satisfy the runtime bound the entry requires (`Web` needs
     /// `serde::Serialize + serde::de::DeserializeOwned + Clone + PartialEq`;
@@ -2768,14 +2735,14 @@ pub enum LowerError {
     SecretFromStringUnapplied,
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Web`/`WebView`
     /// program. It paints directly to the terminal and has no denotation in a
-    /// browser view, so it is admissible only under the `Terminal` shape
-    /// (`Tui.tea` / `Cli.tea`). The carried [`AppShape`] is
-    /// the web-family shape that rejected it — the SECURITY-tier fail-closed
-    /// gate converts a would-be wrong-render into an ipe-time error. [IPE-L0132]
+    /// browser view, so it is admissible only under `Tui.tea`. The carried
+    /// [`AppShape`] is the web-family shape that rejected it: the SECURITY-tier
+    /// fail-closed gate converts a would-be wrong-render into an ipe-time error.
+    /// [IPE-L0132]
     UiCellsInWebShape(AppShape),
     /// `Ui.cells` (a raw terminal cell grid) appears in a `Cli`
-    /// (`Cli.tea`) program. A Cli view returns `String` (line I/O),
-    /// so a `Cells` grid has no string denotation. Rejected at ipe time.
+    /// (`Cli.tea`) program. A Cli view returns `Lines msg` (line output),
+    /// so a `Cells` grid has no denotation there. Rejected at ipe time.
     /// [IPE-L0153]
     UiCellsInCliShape(AppShape),
     /// A `CustomElement.fromFile` handle is constructed in a program that serves
@@ -3504,9 +3471,6 @@ pub enum Hint {
     ModuleHeaderExample,
     /// Suggest `..` or `Module.name` for a stray dot.
     UseDotDotOrQualified,
-    /// Name both readings of a space before `.` and point to the field-access
-    /// fix (remove the space); the accessor-function reading is unsupported.
-    RemoveSpaceBeforeDot,
     /// Suggest separating a number and a name with a space.
     SeparateWithSpace,
     /// State the `i64` integer-literal range.
@@ -3748,13 +3712,9 @@ impl Diagnostic {
     #[must_use]
     pub const fn severity(&self) -> Severity {
         match self {
-            Self::Parse {
-                msg: ParseError::DocOnUnexported { .. } | ParseError::MissingDocString { .. },
-                ..
-            }
             // A Script that imports a shape's UI still compiles — the hint is a
             // Warning, never a rejection of a legal Script.
-            | Self::Name {
+            Self::Name {
                 msg: NameError::ScriptImportsShapeView { .. },
                 ..
             } => Severity::Warning,
@@ -3951,7 +3911,7 @@ const fn type_code_family() -> Code {
     in_type(IPE_T0001)
 }
 const fn lower_code_family() -> Code {
-    in_lower(IPE_L0100)
+    in_lower(IPE_L0101)
 }
 const fn ffi_code_family() -> Code {
     in_ffi(IPE_F4400)
@@ -3969,7 +3929,6 @@ const fn parse_code(msg: &ParseError) -> Code {
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => IPE_P0003,
         ParseError::UnknownChar(_) => IPE_P0010,
         ParseError::StrayDot => IPE_P0011,
-        ParseError::SpaceBeforeDot => IPE_P0018,
         ParseError::NumberJoinedToName(_) => IPE_P0012,
         ParseError::IntLiteralOutOfRange => IPE_P0013,
         ParseError::FloatLiteralOutOfRange => IPE_P0016,
@@ -3989,8 +3948,6 @@ const fn parse_code(msg: &ParseError) -> Code {
         ParseError::MalformedIf(_) => IPE_P0062,
         ParseError::InvalidPathLiteral { .. } => IPE_P0063,
         ParseError::SteplessDo => IPE_P0065,
-        ParseError::DocOnUnexported { .. } => IPE_P0066,
-        ParseError::MissingDocString { .. } => IPE_P0067,
         ParseError::AnnotationWithoutBinding { .. } => IPE_P0068,
         ParseError::DuplicateAnnotation { .. } => IPE_P0069,
         ParseError::SourceTooLarge { .. } => IPE_P0070,
@@ -4099,6 +4056,7 @@ const fn lower_code(msg: &LowerError) -> Code {
     in_lower(match msg {
         LowerError::InDefinition { refusal, .. } => return lower_code(refusal),
         LowerError::Unsupported(f) => feature_code(*f),
+        LowerError::FunctionElementRefused { .. } => IPE_L0134,
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
         LowerError::FormTypeNotDecodable { .. } | LowerError::UndecodableFormHandler { .. } => {
@@ -4148,21 +4106,13 @@ const fn lower_code(msg: &LowerError) -> Code {
 
 const fn feature_code(f: Feature) -> Code {
     in_lower(match f {
-        Feature::CasePatternKinds => IPE_L0100,
         Feature::BinOps => IPE_L0101,
         Feature::Polymorphism => IPE_L0102,
-        Feature::HigherOrderValues => IPE_L0103,
-        Feature::TaskResults => IPE_L0104,
-        Feature::ParamPatterns => IPE_L0105,
-        Feature::UntypedFunctions => IPE_L0106,
         Feature::FirstClassFunctions | Feature::FnCarrierConflict => IPE_L0107,
         Feature::Kernels => IPE_L0108,
-        Feature::PartialOverApplication => IPE_L0110,
         Feature::BoundedRecordUpdate => IPE_L0111,
         Feature::NestedPayloadPatterns => IPE_L0112,
         Feature::AliasOverRefutablePayload => IPE_L0128,
-        Feature::WasmRoutedApp => IPE_L0129,
-        Feature::CtorAsFunction => IPE_L0113,
         Feature::CtorPayloadFunction
         | Feature::TaskLoopFunctionState
         | Feature::DecoderFunctionPayload => IPE_L0114,
@@ -4176,7 +4126,6 @@ const fn feature_code(f: Feature) -> Code {
         Feature::FunctionValueReuse => IPE_L0127,
         Feature::ForeignHandleReuse => IPE_L0130,
         Feature::RowPolyRecordAnnotation => IPE_L0131,
-        Feature::FunctionElementEquality => IPE_L0134,
         Feature::HofCallbackFunctionResult => IPE_L0154,
         Feature::EtaSiteLimit => IPE_L0155,
         Feature::NonCloneValueReuse => IPE_L0135,
@@ -4192,12 +4141,8 @@ fn bug_code(where_: &str) -> Code {
         "intern.resolve" => IPE_I0010,
         "intern.capacity" => IPE_I0011,
         "ir.match.unknown_variant" => IPE_I0100,
-        "ir.match.duplicate_arm" => IPE_I0101,
         "ir.match.non_exhaustive" => IPE_I0102,
-        "ir.match.arm_enum_mismatch" => IPE_I0103,
-        "backend.no_rust_name" => IPE_I0200,
         "backend.dangling_symbol" => IPE_I0201,
-        "backend.type_name_collision" => IPE_I0202,
         "backend.golden_anchor" => IPE_I0203,
         _ => IPE_I0001,
     })
@@ -4209,7 +4154,6 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
     match msg {
         ParseError::MalformedModuleHeader(_) => vec![HelpLine::Hint(Hint::ModuleHeaderExample)],
         ParseError::StrayDot => vec![HelpLine::Hint(Hint::UseDotDotOrQualified)],
-        ParseError::SpaceBeforeDot => vec![HelpLine::Hint(Hint::RemoveSpaceBeforeDot)],
         ParseError::NumberJoinedToName(_) => vec![HelpLine::Hint(Hint::SeparateWithSpace)],
         ParseError::IntLiteralOutOfRange => vec![HelpLine::Hint(Hint::IntegerLiteralRange)],
         ParseError::FloatLiteralOutOfRange => vec![HelpLine::Hint(Hint::FloatLiteralRange)],
@@ -4255,8 +4199,6 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
         | ParseError::MalformedIf(_)
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::MissingDocString { .. }
         | ParseError::AnnotationWithoutBinding { .. }
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::SourceTooLarge { .. }
@@ -5005,6 +4947,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            vec![HelpLine::Note(function_element_help(kernel, *reason))]
+        }
         LowerError::UndecodableFormHandler { .. } => vec![HelpLine::Note(
             "a form posts named text values: give the record one field per input, each a \
              `String`, `Int`, `Float`, `Bool`, `Char`, a custom type without payloads, or a \
@@ -5062,16 +5007,16 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         )],
         LowerError::UiCellsInWebShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a raw character grid onto the terminal, which a browser \
-             cannot render. Use it only under `Tui.tea`; \
-             for the same content in a Web view, render it with `Ui.text` (or a \
-             `Ui.column` of rows) instead."
+             cannot render (a desktop webview counts as the Web shape). Use it only \
+             under `Tui.tea`; for the same content in a Web view, render it with \
+             `Ui.text` (or a `Ui.column` of rows) instead."
                 .into(),
         )],
         LowerError::UiCellsInCliShape(_) => vec![HelpLine::Note(
             "`Ui.cells` paints a terminal character grid — a Cli (line-oriented) view \
-             returns `String`, so there is no character-grid surface to paint on. \
-             Use it only under `Tui.tea`; for line output, \
-             format the content as a `String` instead."
+             returns `Lines msg`, so there is no character-grid surface to paint on. \
+             Use it only under `Tui.tea`; for line output, format the content as a \
+             `String` and render it with `Ipe.Ui.Cli.text` instead."
                 .into(),
         )],
         LowerError::UiWidgetInNonWebShape { shape } => vec![HelpLine::Note(
@@ -5112,6 +5057,28 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
             store_select_projection_invalid_help(defect)
         }
     }
+}
+
+/// The fix for a [`LowerError::FunctionElementRefused`].
+fn function_element_help(kernel: &str, reason: ElementRefusal) -> Box<str> {
+    match reason {
+        ElementRefusal::Equality => format!(
+            "`{kernel}` compares elements, and functions can't be compared: keep a plain \
+             key beside each function and compare the key"
+        ),
+        ElementRefusal::Ordering => format!(
+            "`{kernel}` orders elements, and functions have no order: keep a plain key \
+             beside each function and order by the key"
+        ),
+        ElementRefusal::OpenMapper => format!(
+            "`{kernel}` can't hand a stored function to its callback: look the function up \
+             with `Dict.get` and call it, or replace the entry with `Dict.insert`"
+        ),
+        ElementRefusal::UncarriedCallback => format!(
+            "write the callback of `{kernel}` as an inline lambda (`\\x -> ...`) at this call"
+        ),
+    }
+    .into_boxed_str()
 }
 
 /// The help lines for [`LowerError::StoreSelectProjectionInvalid`], factored out
@@ -5843,7 +5810,7 @@ mod code_family_tests {
             (
                 Diagnostic::Lower {
                     span: Span::DUMMY,
-                    msg: LowerError::Unsupported(Feature::CasePatternKinds),
+                    msg: LowerError::Unsupported(Feature::BinOps),
                 },
                 Family::Lower,
             ),

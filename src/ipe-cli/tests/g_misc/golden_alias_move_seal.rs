@@ -1,4 +1,4 @@
-//! IPE-L0105 by-VALUE alias binding — the partial-move (E0382) SEAL regression.
+//! By-VALUE alias binding — the partial-move (E0382) SEAL regression.
 //!
 //! An `as`-alias over a destructure (`(a, b) as whole`) in a by-VALUE binding
 //! position binds BOTH the whole and its sub-parts. Rust's `name @ (a, b)`

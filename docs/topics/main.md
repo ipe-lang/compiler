@@ -104,22 +104,16 @@ main =
 
 When a `Task` fails, the runtime prints the error to stderr and exits non-zero.
 
-## Type annotation is required
+## Type annotation
 
-The top-level `main` binding requires a type annotation. Without one, the
-compiler reports IPE-L0106 (top-level function needs a type signature). Always
-annotate `main`:
-
-```ipe ipe:skip IPE-L0106 fires when building a project; standalone type-check accepts unannotated bindings
--- Wrong: no type annotation
-main =
-    Io.println "Hello!"
-```
+The compiler infers the type of `main`, so a signature is optional. Write one
+anyway: it states what the program is and keeps a type error close to its cause.
+The `no-missing-type-annotation` lint rule, off by default, reports a top-level
+binding that has none.
 
 ```ipe
 import Ipe.Io as Io
 
--- Correct: annotated
 main : Task Error ()
 main =
     Io.println "Hello!"

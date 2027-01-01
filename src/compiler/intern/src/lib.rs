@@ -193,7 +193,7 @@ impl Interner {
             return Ok(sym);
         }
         let id = u32::try_from(self.strings.len()).map_err(|_| Diagnostic::CompilerBug {
-            where_: "intern",
+            where_: "intern.capacity",
             detail: "symbol table exhausted (u32::MAX identifiers)".to_owned(),
         })?;
         let sym = Symbol(id);
@@ -201,7 +201,7 @@ impl Interner {
             .ok()
             .and_then(|len| self.held_bytes.checked_add(len))
             .ok_or_else(|| Diagnostic::CompilerBug {
-                where_: "intern",
+                where_: "intern.capacity",
                 detail: "interned byte count exceeds u64::MAX".to_owned(),
             })?;
         self.held_bytes = held_bytes;

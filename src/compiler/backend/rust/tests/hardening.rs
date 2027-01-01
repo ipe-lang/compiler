@@ -8,7 +8,7 @@
 //!   overflow on a deeply nested expression,
 //! * the checked ident resolver (IPE-I0201) refusing to emit an empty Rust
 //!   identifier,
-//! * the cross-module type-name collision guard (IPE-N0012, formerly IPE-I0202).
+//! * the cross-module type-name collision guard (IPE-N0012).
 //!
 //! The golden byte-equality contract itself lives in `golden.rs`.
 
@@ -389,7 +389,7 @@ fn empty_intended_symbol_is_rejected() -> DResult<()> {
 
 /// Two modules declaring a same-named type intern to the same `Symbol`; the
 /// backend cannot tell them apart from the bare key, so it must fail fast with
-/// IPE-I0202 rather than silently overwrite one mapping.
+/// IPE-N0012 rather than silently overwrite one mapping.
 #[test]
 #[allow(clippy::too_many_lines)] // two full body-free Module literals inline
 fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
@@ -511,8 +511,7 @@ fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
     let res = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner));
     assert!(res.is_err(), "type-name collision must error, got {res:?}");
     if let Err(err) = res {
-        // Pre-Defect-2-fix: IPE-I0202 (CompilerBug). Post-fix: clean IPE-N0012
-        // (NameError::DuplicateType) so the user sees a structured error not an ICE.
+        // `NameError::DuplicateType`: the user sees a structured error, not an ICE.
         assert_eq!(err.code(), IPE_N0012, "wrong code for type-name collision");
     }
     Ok(())

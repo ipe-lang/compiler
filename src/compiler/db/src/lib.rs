@@ -2266,23 +2266,29 @@ fn lower_rooted(
         widget_host(&program),
     )
     .map_err(|d| PipelineError::Lower(d, Vec::new()))?;
-    // The IPE-L0132 / IPE-L0153 terminal-grid gate rides it too, judged on the
-    // surfaces the lowered program links, so `Ui.cells` is refused at its own
-    // reference instead of spanless at emit. An API lowering emits no program.
-    if roots == ipe_lower::Roots::Entry {
-        let surface = ipe_canon::terminal_grid_gate::GridlessSurface::of(
-            program.modules.iter().any(|m| m.uses_web || m.uses_webview),
-            program.modules.iter().any(|m| m.uses_console),
-        );
-        let interner = db.interner().lock();
-        ipe_canon::terminal_grid_gate::check_terminal_grid_placement(
-            &linked.module,
-            &interner,
-            surface,
-        )
-        .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
-    }
+    // The `Ui.cells` placement gate (IPE-L0132 / IPE-L0153) rides the same
+    // admission, judged by the surfaces the lowered program links.
+    ipe_canon::custom_element_gate::check_ui_cells_placement(
+        &linked.module,
+        &db.interner().lock(),
+        roots,
+        cells_surface(&program),
+    )
+    .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
     Ok(Arc::new(program))
+}
+
+/// The surface `program` links, as far as `Ui.cells` goes: the same facts the
+/// backend's emit guard reads.
+fn cells_surface(program: &ipe_ir::Program) -> ipe_canon::custom_element_gate::CellsSurface {
+    use ipe_canon::custom_element_gate::CellsSurface;
+    if program.modules.iter().any(|m| m.uses_console) {
+        CellsSurface::Cli
+    } else if ipe_backend_rust::links_web_surface(program) {
+        CellsSurface::Web
+    } else {
+        CellsSurface::Paintable
+    }
 }
 
 /// Whether `program` can host a browser widget: it links the `web` runtime and

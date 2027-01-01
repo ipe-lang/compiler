@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipe_canon::ast as canon;
 use ipe_canon::reach::Roots;
 use ipe_diagnostics::{
-    CalleeDemand, DResult, Diagnostic, Feature, GenericAppEntryReach, InterceptContext, Located,
-    LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect, StoreSelectProjectionDefect,
-    UnmetLeaf,
+    CalleeDemand, DResult, Diagnostic, ElementRefusal, Feature, GenericAppEntryReach,
+    InterceptContext, Located, LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect, UnmetLeaf,
 };
 use ipe_intern::{Interner, Symbol, SynthStem};
 use ipe_ir::auto_traits::{AutoTrait, EffectCarrier, EffectDemand, held_effect};
@@ -39,7 +39,7 @@ use ipe_ir::{
     fun_value_arc_promotable, heads_slice, ir_type_holds, ir_type_is_serde, is_dispatch_free,
     is_irrefutable,
 };
-use ipe_kernels::{FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
+use ipe_kernels::{ElementCapability, FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
 use ipe_types::{
     EmittedHeads, RowTail, SignatureWildcards, SolvedTypes, Ty, TyBounds, ty_is_ground,
 };
@@ -12298,6 +12298,18 @@ pub const fn unsupported(span: Span, feature: Feature) -> Diagnostic {
     }
 }
 
+/// The IPE-L0134 refusal of `kernel` over a function-carrying element.
+fn function_element_refused(span: Span, kernel: KernelFn, reason: ElementRefusal) -> Diagnostic {
+    let def = kernel.def();
+    Diagnostic::Lower {
+        span,
+        msg: LowerError::FunctionElementRefused {
+            kernel: format!("{}.{}", def.qualifier, def.name).into_boxed_str(),
+            reason,
+        },
+    }
+}
+
 /// Whether `ty` is a legal seal for the Ipê↔JS port boundary — a plain, closed,
 /// concrete value type that may cross to/from JavaScript.
 ///
@@ -23539,12 +23551,12 @@ impl<'a> Lowerer<'a> {
         let Callee::Kernel(k) = resolved else {
             return Ok(());
         };
-        let Some(cap) = k.element_capability() else {
-            return Ok(());
+        let reason = match k.element_capability() {
+            None | Some(ElementCapability::CloneOk) => return Ok(()),
+            Some(ElementCapability::RequiresPartialEq) => ElementRefusal::Equality,
+            Some(ElementCapability::RequiresOrd) => ElementRefusal::Ordering,
+            Some(ElementCapability::MapperFrontierOpen) => ElementRefusal::OpenMapper,
         };
-        if !cap.forbids_function_element() {
-            return Ok(());
-        }
         // A collection argument whose STORABLE element embeds a function is the
         // unsound case. Check every argument's solved region type — the element
         // that reaches the comparison is one of the args' collections (the
@@ -23553,7 +23565,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ty) = self.region_ty(arg.span)
                 && collection_storable_element_carries_function(self.interner, ty)
             {
-                return Err(unsupported(arg.span, Feature::FunctionElementEquality));
+                return Err(function_element_refused(arg.span, *k, reason));
             }
         }
         if let Some(fn_ty) = self.region_ty(callee_span)
@@ -23561,7 +23573,7 @@ impl<'a> Lowerer<'a> {
                 .into_iter()
                 .any(|param| collection_storable_element_carries_function(self.interner, param))
         {
-            return Err(unsupported(callee_span, Feature::FunctionElementEquality));
+            return Err(function_element_refused(callee_span, *k, reason));
         }
         Ok(())
     }
@@ -24873,9 +24885,9 @@ impl<'a> Lowerer<'a> {
     ///
     /// A BARE payload constructor (`UserPage` with `UserPage : String -> Page`
     /// — the canonical `:param` route shape) lowers to a zero-arg
-    /// [`Expr::Ctor`] carrier instead of tripping the general
-    /// `Feature::CtorAsFunction` gate: in this one position the constructor is
-    /// never a first-class function value — `emit_web_call::WebRoute` folds
+    /// [`Expr::Ctor`] carrier instead of the general constructor-value
+    /// lowering: in this one position the constructor is never a first-class
+    /// function value — `emit_web_call::WebRoute` folds
     /// it into the route's builder closure, applying one type-directed
     /// `params.get(i)` conversion per declared payload field.
     ///
@@ -25363,11 +25375,10 @@ impl<'a> Lowerer<'a> {
                 // The canonical param-route shape passes a BARE payload
                 // constructor as the page builder (`Web.route "/u/:id"
                 // UserPage` with `UserPage : String -> Page`).  The uniform
-                // `lower_expr` path rejects a bare payload-constructor
-                // reference (`Feature::CtorAsFunction`) because a general
-                // first-class constructor value is unsupported — but in THIS
-                // position the constructor never becomes a first-class
-                // function: `emit_web_call::WebRoute` compiles it into the
+                // `lower_expr` path lowers a bare payload constructor to a
+                // first-class function value — but in THIS position the
+                // constructor never becomes one:
+                // `emit_web_call::WebRoute` compiles it into the
                 // route's `move |params| Ctor(param0, …)` builder closure (the
                 // `route_param_get` type-directed conversion path).  Lower it
                 // directly to a zero-arg `Expr::Ctor` carrier, mirroring the
@@ -26290,9 +26301,13 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             let Some(spine) = arg_ty(arg).and_then(|ty| MapperSpine::peel(ty, binding)) else {
-                return Err(unsupported(span, Feature::FunctionElementEquality));
+                return Err(function_element_refused(
+                    span,
+                    *kernel,
+                    ElementRefusal::UncarriedCallback,
+                ));
             };
-            site = self.wrap_mapper_value(shape, arity, arg, &spine, lowered, site, span)?;
+            site = self.wrap_mapper_value(*kernel, shape, arg, &spine, lowered, site, span)?;
         }
         Ok(site)
     }
@@ -26413,15 +26428,16 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)] // the site demand and span thread through the one choke point
     fn wrap_mapper_value(
         &self,
+        kernel: KernelFn,
         shape: &ipe_kernels::TyShape,
-        arity: u8,
         arg: usize,
         spine: &MapperSpine<'_>,
         lowered: &mut Expr,
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
-        let refuse = || unsupported(span, Feature::FunctionElementEquality);
+        let arity = kernel.def().arity;
+        let refuse = || function_element_refused(span, kernel, ElementRefusal::UncarriedCallback);
         let names = EtaDemand::mapper_wrap_names(shape, arity, arg, spine);
         if names == 0 {
             return Ok(site);
@@ -28918,17 +28934,11 @@ impl<'a> Lowerer<'a> {
     /// That single-`Apply` shape is sound **only when the surplus exactly
     /// saturates the returned closure**. The closure's arity is the callee
     /// type's full arrow depth minus the `arity` parameters the direct `Call`
-    /// already consumes; if the surplus is short of it, the result is itself a
-    /// partial application of a first-class value — which the lowerer cannot lower (the
-    /// returned closure is a flattened multi-parameter `Fn`; under-applying it
-    /// would need first-class-value partial application). So in that case we fail
-    /// closed with [`Feature::PartialOverApplication`] rather than emit
-    /// `(f(a0))(a_arity)` that passes too few arguments and cargo rejects with no
-    /// Ipê-level diagnostic. (A surplus that EXCEEDS the returned closure's arity
-    /// is ruled out earlier by type-checking — applying past the arity makes the
-    /// result a non-function.) A missing/non-arrow callee region type falls
-    /// through to the bare reshape, preserving behaviour for the exact-surplus
-    /// case the solver always types.
+    /// already consumes; a surplus short of it leaves the returned closure
+    /// partially applied, which [`Self::eta_expand_over_partial`] eta-expands.
+    /// A surplus past the returned closure's arity cannot type-check. A
+    /// missing or non-arrow callee region type falls through to the bare
+    /// reshape.
     fn saturate_over(
         &self,
         callee: &canon::Expr,
@@ -32734,11 +32744,12 @@ mod tests {
         matches!(
             res,
             Err(ipe_diagnostics::Diagnostic::Lower {
-                msg: ipe_diagnostics::LowerError::Unsupported(
-                    ipe_diagnostics::Feature::FunctionElementEquality
-                ),
+                msg: ipe_diagnostics::LowerError::FunctionElementRefused {
+                    kernel,
+                    reason: ipe_diagnostics::ElementRefusal::UncarriedCallback,
+                },
                 ..
-            })
+            }) if &**kernel == "List.map"
         )
     }
 

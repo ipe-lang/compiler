@@ -25,17 +25,18 @@ pub use diagnostic::{
     AssertedCallee, AssertedPathDefect, BindingSite, COMPARABLE_TYPES, CalleeDemand, Candidates,
     CaseDefect, ClassRefusal, CmdSubShapeMismatch, CodecAutoRejection, ConsentError, Construct,
     CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, DecodeFamily, Diagnostic,
-    DutyOrigin, EditTarget, EmitSite, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
-    FfiError, FormFieldsFault, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
-    HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs, InterceptContext,
-    InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT, MainRetName, ModelLeaf,
-    ModuleFile, ModulePlacementReason, ModulePlacementRejection, ModuleSpace, MountPrefixFault,
-    NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed, PackageSide, ParseError, QuotedByte,
-    ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect, RustNameFoldKind, SQL_PARAM_TYPES,
-    SandboxError, SealRejection, SortedNames, SpanRole, StdlibHome, StdlibReach, StepBudget,
-    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
-    TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf,
-    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    DutyOrigin, EditTarget, ElementRefusal, EmitSite, Expected, ExpectedSet, ExposedFault,
+    ExposingDefect, Feature, FfiError, FormFieldsFault, GenericAppEntryReach, HazardRefusal,
+    HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs,
+    InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
+    MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
+    ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
+    PackageSide, ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
+    RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
+    StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,
+    TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape,
+    WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
@@ -247,28 +248,12 @@ mod tests {
                 where_: "ir.match.unknown_variant",
                 detail: "test".into(),
             },
-            IPE_I0101 => Diagnostic::CompilerBug {
-                where_: "ir.match.duplicate_arm",
-                detail: "test".into(),
-            },
             IPE_I0102 => Diagnostic::CompilerBug {
                 where_: "ir.match.non_exhaustive",
                 detail: "test".into(),
             },
-            IPE_I0103 => Diagnostic::CompilerBug {
-                where_: "ir.match.arm_enum_mismatch",
-                detail: "test".into(),
-            },
-            IPE_I0200 => Diagnostic::CompilerBug {
-                where_: "backend.no_rust_name",
-                detail: "test".into(),
-            },
             IPE_I0201 => Diagnostic::CompilerBug {
                 where_: "backend.dangling_symbol",
-                detail: "test".into(),
-            },
-            IPE_I0202 => Diagnostic::CompilerBug {
-                where_: "backend.type_name_collision",
                 detail: "test".into(),
             },
             IPE_I0203 => Diagnostic::CompilerBug {
@@ -395,12 +380,12 @@ mod tests {
         assert_eq!(d.help(), Vec::new());
         let untyped = Diagnostic::Lower {
             span: Span::new(4, 9),
-            msg: LowerError::Unsupported(Feature::UntypedFunctions),
+            msg: LowerError::Unsupported(Feature::Polymorphism),
         };
         assert_eq!(
             untyped.help(),
             vec![HelpLine::Hint(Hint::FeatureRemedy(
-                Feature::UntypedFunctions
+                Feature::Polymorphism
             ))]
         );
     }
@@ -753,9 +738,7 @@ mod tests {
     fn code_reexport_covers_all_codes() {
         // Codes an enumerated re-export list had skipped — nameable here only
         // through the crate-root glob.
-        let previously_unreachable = [
-            IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069, IPE_L0153,
-        ];
+        let previously_unreachable = [IPE_P0065, IPE_P0068, IPE_P0069, IPE_L0153];
         for code in previously_unreachable {
             assert!(
                 ALL_CODES.contains(&code),

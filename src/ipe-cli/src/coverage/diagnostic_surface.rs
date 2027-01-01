@@ -1,5 +1,5 @@
 //! The diagnostic surface: one row per `IPE-XXXX` code in [`ALL_CODES`], judged
-//! on three aspect columns.
+//! on four aspect columns.
 //!
 //! Items are [`ipe_diagnostics::code::Code`] values drawn directly from the
 //! single-source-of-truth [`ALL_CODES`] slice, so the surface stays in sync with
@@ -25,7 +25,13 @@
 //!   2. The `Code` associated-constant identifier (e.g. `IPE_N0028`, optionally
 //!      qualified as `Code::IPE_N0028`).
 //!
-//! A code with no match in either form is a Hole — a rejection one edit can
+//! - **`produced`** — some production file raises the code (see
+//!   [`diagnostic_producers`](crate::coverage::diagnostic_producers)). A code
+//!   nothing raises is a page and a claim about a refusal that cannot happen; a
+//!   variant's code printed by hand-written text sends its reader to the wrong
+//!   page.
+//!
+//! A code with no match in either form of the test scan is a Hole — a rejection one edit can
 //! delete unnoticed. An [`ALLOWLIST`] in `diagnostic_coverage_matrix.rs` records
 //! known, tracked gaps.
 
@@ -36,6 +42,7 @@ use std::sync::Arc;
 use ipe_diagnostics::{ALL_CODES, Code, explain_page, title};
 
 use crate::coverage::contract::{AspectCheck, Cell, Surface};
+use crate::coverage::diagnostic_producers::{ProducerRefusal, Production, produced_codes};
 use crate::coverage::source_tree::{TreeRefusal, for_each_source};
 
 // ── surface ───────────────────────────────────────────────────────────────────
@@ -186,6 +193,58 @@ impl AspectCheck<Code> for RefusalTestedColumn {
     }
 }
 
+/// Column **`produced`**: some production file raises the code, as one refusal.
+pub struct ProducedColumn {
+    production: Result<Production, ProducerRefusal>,
+}
+
+impl ProducedColumn {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            production: produced_codes(
+                &workspace_path("src"),
+                &workspace_path("src/compiler/diagnostics/src/diagnostic.rs"),
+                &workspace_path("src/ipe-cli/text/messages.md"),
+            ),
+        }
+    }
+}
+
+impl Default for ProducedColumn {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AspectCheck<Code> for ProducedColumn {
+    fn name(&self) -> &'static str {
+        "produced"
+    }
+
+    fn check(&self, code: &Code) -> Cell {
+        match &self.production {
+            Err(refusal) => Cell::Hole(format!(
+                "{} cannot be checked for a producer: {refusal}",
+                code.as_str()
+            )),
+            Ok(production) if production.borrowed.contains(code.as_str()) => Cell::Hole(format!(
+                "{} ({}) is a variant's code that hand-written text also prints — \
+                     give that text its own code, or print the variant",
+                code.as_str(),
+                title(*code),
+            )),
+            Ok(production) if production.raised.contains(code.as_str()) => Cell::Ok,
+            Ok(_) => Cell::Hole(format!(
+                "{} ({}) has no production producer — retire the code, its page and \
+                 its variant",
+                code.as_str(),
+                title(*code),
+            )),
+        }
+    }
+}
+
 // ── test-scan ─────────────────────────────────────────────────────────────────
 
 /// The set of diagnostic wire strings confirmed present in source files.
@@ -250,6 +309,7 @@ fn is_authoring_file(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('\\', "/");
     s.contains("diagnostics/src/code.rs")
         || s.contains("ipe-cli/src/coverage/diagnostic_surface.rs")
+        || s.contains("ipe-cli/src/coverage/diagnostic_producers.rs")
         || s.contains("ipe-cli/tests/diagnostic_coverage_matrix.rs")
 }
 
@@ -362,7 +422,7 @@ fn extract_constant_idents(src: &str, found: &mut BTreeSet<String>) {
 }
 
 /// Whether `s` matches `IPE-[A-Z][0-9]{4}` exactly.
-fn is_valid_wire(s: &str) -> bool {
+pub(super) fn is_valid_wire(s: &str) -> bool {
     let Some(after_prefix) = s.strip_prefix("IPE-") else {
         return false;
     };
