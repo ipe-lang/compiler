@@ -698,6 +698,7 @@ markupNames =
     , ( "Input.labelAbove", Inert )
     , ( "Input.placeholder", Inert )
     , ( "Input.text", ListedOnly )
+    , ( "Ui.Attribute", Inert )
     , ( "Ui.Color", Inert )
     , ( "Ui.Element", Inert )
     , ( "Ui.LinkTarget", Inert )

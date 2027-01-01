@@ -217,7 +217,7 @@ const fn aggregate_discriminant(ty: &IrType) -> &'static str {
         IrType::Set(_) => "Set",
         IrType::Bytes => "Bytes",
         IrType::Json => "Json",
-        IrType::Decoder(_) => "Decoder",
+        IrType::Decoder { .. } => "Decoder",
         IrType::Db => "Db",
         IrType::Cmd(_) => "Cmd",
         IrType::Sub(_) => "Sub",

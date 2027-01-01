@@ -316,7 +316,7 @@ fn children_mut(ty: &mut IrType) -> Vec<&mut IrType> {
         | IrType::Task(x)
         | IrType::Cmd(x)
         | IrType::Sub(x)
-        | IrType::Decoder(x)
+        | IrType::Decoder { 0: x, .. }
         | IrType::WebRoute(x)
         | IrType::Ui { msg: x, .. } => vec![&mut **x],
         IrType::Result(x1, x2)

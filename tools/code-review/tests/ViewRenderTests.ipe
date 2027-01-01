@@ -57,6 +57,15 @@ has needle haystack =
     String.contains needle haystack
 
 
+-- The markup without the header's two page links, whose addresses are the
+-- app's own routes: any `href=` left is one a unit's content wrote.
+withoutNavHrefs : String -> String
+withoutNavHrefs markup =
+    markup
+        |> String.replace "href=\"/history\"" ""
+        |> String.replace "href=\"/\"" ""
+
+
 -- A button's label as the markup spells it: the text directly between tags.
 button : String -> String -> Bool
 button label html =
@@ -658,8 +667,8 @@ unsafeLinkHasNoHref loaded url =
     in
     has url onPage
         && has url onCard
-        && not (has "href=" onPage)
-        && not (has "href=" onCard)
+        && not (has "href=" (withoutNavHrefs onPage))
+        && not (has "href=" (withoutNavHrefs onCard))
 
 
 unsafeTargets : List String
@@ -701,7 +710,7 @@ hrefCeilingIsExact loaded =
     in
     has ("href=\"" ++ atCap ++ "\"") (shown atCap)
         && not (has "data-review-cut" (shown atCap))
-        && not (has "href=" (shown overCap))
+        && not (has "href=" (withoutNavHrefs (shown overCap)))
         && has "data-review-cut" (shown overCap)
         && isUntargetedKey (Lib.Links.linkKey (Lib.Links.external overCap))
         && isTargetedKey (Lib.Links.linkKey (Lib.Links.external atCap))
@@ -761,7 +770,7 @@ escapeCutUrlIsUnlinked loaded =
     in
     Label.textBytes url < Lib.Links.hrefByteCeiling
         && has "data-review-cut" shown
-        && not (has "href=" shown)
+        && not (has "href=" (withoutNavHrefs shown))
         && isUntargetedKey (Lib.Links.linkKey link)
 
 
@@ -911,7 +920,7 @@ seededChecks epoch a b =
     , ( "a withheld source offers no decision with the refusal panel open", List.all (withheldRefusePanelRefuses epoch a) withheldCases )
     , ( "the unit page shows a verified source and never a decision button", has sourceMarker shownPage && noDecisionButtons shownPage )
     , ( "an open refusal panel shows Confirm and Cancel in place of Approve and Refuse", button "Confirm" opened && button "Cancel" opened && not (button "Approve" opened) && not (button "Refuse" opened) )
-    , ( "the escaped needle differs from the raw hostile text, and a benign render holds no script tag, no href and shows the unit name", hostileEscaped /= hostileText && renderedForeign (codeText 8238) /= codeText 8238 && not (has "<script" shownCard) && not (has "href=" shownCard) && has "Lib.answer" shownCard )
+    , ( "the escaped needle differs from the raw hostile text, and a benign render holds no script tag, no href and shows the unit name", hostileEscaped /= hostileText && renderedForeign (codeText 8238) /= codeText 8238 && not (has "<script" shownCard) && not (has "href=" (withoutNavHrefs shownCard)) && has "Lib.answer" shownCard )
     , ( "a hostile unit name is escaped on the queue page and the unit page", escapesHostile (page (cardModel hostileName)) && escapesHostile (page (unitPageModel hostileName)) )
     , ( "a hostile unit path is escaped on the queue page and the unit page", escapesHostile (page (cardModel hostilePath)) && escapesHostile (page (unitPageModel hostilePath)) )
     , ( "a hostile history name is escaped", escapesHostile (page hostileHistory) )
@@ -922,6 +931,9 @@ seededChecks epoch a b =
             && has (placeOf (labelText unit.path)) twinCard
             && has (labelText unit.kind) shownCard
             && not (has (placeOf (labelText unit.path)) shownCard)
+      )
+    , ( "the header links to the queue and history pages by their route addresses"
+      , has "href=\"/\"" (page baseModel) && has "href=\"/history\"" (page baseModel)
       )
     , ( "every page has a title naming it, a language and one h1, and each unit card or history entry opens an h2"
       , documented "Queue" shownCard

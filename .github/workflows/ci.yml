@@ -357,12 +357,14 @@ jobs:
 
       - name: Scan production Rust
         if: steps.classify.outputs.panic_scan != 'false'
-        # `.rs` under src/ (the runtime lives at src/runtime/). The scanner owns
+        # Every workspace member's sources: `src` (the runtime lives at
+        # src/runtime/) and each member outside it (verify-manifest check 35
+        # derives the list from the root `Cargo.toml`). The scanner owns
         # the test-path and template-path rules: it skips a `tests/` directory
         # or `tests.rs` only after confirming its `#[cfg(test)] mod tests;`
         # declaration (or, for integration tests, the crate's `Cargo.toml`),
         # and exits 2 naming the file when that premise does not hold.
-        run: target/release/panic-scan --walk src
+        run: target/release/panic-scan --walk src tools/e2e-support/src tools/test-temp/src tools/git-https-fixture/src tools/nesting-shapes/src tools/ipe-ffi-inspector/src tools/regen-goldens/src tools/regen-cli-transcripts/src examples/wasm/language-playground/jail-runner/src tools/panic-scan/src
 
       - name: No panic-scan-relevant paths changed
         if: steps.classify.outputs.panic_scan == 'false'

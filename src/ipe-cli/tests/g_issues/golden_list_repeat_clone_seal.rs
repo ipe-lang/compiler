@@ -829,7 +829,7 @@ const fn clone_family(ty: &ipe_ir::IrType) -> Option<CloneFamily> {
         | IrType::Set(_)
         | IrType::Bytes
         | IrType::Json
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Db
         | IrType::ServerRequest
         | IrType::ServerResponse

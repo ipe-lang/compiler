@@ -419,6 +419,7 @@ fn undeclared_network_is_denied_at_the_os_boundary() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the unjailed control runs a bare child
 fn declared_network_reaches_the_network() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
@@ -725,6 +726,7 @@ fn nproc_scope_is_proven_on_this_host() {
 
 /// A `/bin/sh -c script` jail with `prlimit` OUTSIDE `bwrap`, so `cap` is set
 /// in the invoker's namespace and counts every task the user owns.
+#[allow(clippy::disallowed_methods)] // the canary starts outside the jail on purpose
 fn user_wide_canary(tools: &RunJailTools, cap: ProcCap, script: &str) -> CanaryExit {
     let tools = tools
         .bwrap_tools()
@@ -794,6 +796,7 @@ impl Drop for HostSleepers {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // bare sleepers make the user busy
 fn a_busy_user_does_not_starve_a_granted_jail() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;

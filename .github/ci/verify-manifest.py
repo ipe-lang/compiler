@@ -14,7 +14,9 @@ Checks performed
      top-level `permissions:`. No `permissions:` value, at any level of any
      workflow, is `write-all` or grants `statuses`/`checks` write (a token
      that could forge a required context); every other write grant is a
-     `WRITE_GRANTS` row, and a row nothing grants is refused as stale.
+     `WRITE_GRANTS` row, and a row nothing grants is refused as stale. A job
+     `outputs:` value reads only step outputs, needed jobs' outputs and
+     `github.event_name`, so no token or secret reaches another job through it.
   1. Every status context produced by .github/workflows/*.yml or *.yaml
      (matrix legs expanded) is present in the manifest.  An unclassified
      check is the exact "silent advisory red" this SSOT exists to forbid.
@@ -331,7 +333,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `!=`, `&&`, `||` and `!`; any other context, function, number literal
       or mixed-type comparison is refused.  `LATEST_WINS_PUSH_GROUPS` names the workflows whose run acts on the
       branch head it reads at run time, each with its reason, and every entry
-      must be a push-triggered workflow.
+      must be a push-triggered workflow. Every workflow- and job-level
+      `concurrency:` also equals its `CONCURRENCY_SITES` row.
   14. One lock per dependency graph: a tracked `Cargo.lock` other than the
       root one may resolve no path package (a workspace member or a path
       dependency) the root `Cargo.lock` also resolves, since two locks over
@@ -711,6 +714,11 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       miss).  It is `generate_wiring.plan`'s own verdict, so `--check` and
       this check cannot disagree.  A manifest entry's
       aggregator job is its `job:`, else its context.
+  35. The `panic-scan` scan step, its local mirror and the `panic_scan` path
+      scope cover `src/` and the `src/` of every root `Cargo.toml` member
+      outside it.  A member outside `src/` keeps every production target
+      under its own `src/` (no build script, no `lib`/`bin` path elsewhere),
+      and no path dependency outside `src/` goes unlisted.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not

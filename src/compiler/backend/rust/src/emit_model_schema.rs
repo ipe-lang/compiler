@@ -378,7 +378,7 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             h.update([TAG_SET]);
             hash_ty(ctx, inner, h, next)?;
         }
-        IrType::Decoder(inner) => {
+        IrType::Decoder { 0: inner, .. } => {
             h.update([TAG_DECODER]);
             hash_ty(ctx, inner, h, next)?;
         }

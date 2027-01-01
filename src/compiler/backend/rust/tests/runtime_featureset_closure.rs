@@ -1927,7 +1927,7 @@ fn gate_samples() -> Vec<IrType> {
         IrType::Task(unit()),
         IrType::Bytes,
         IrType::Json,
-        IrType::Decoder(unit()),
+        IrType::decoder(*unit()),
         IrType::Db,
         IrType::Cmd(unit()),
         IrType::Sub(unit()),

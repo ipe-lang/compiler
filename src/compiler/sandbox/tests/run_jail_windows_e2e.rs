@@ -83,6 +83,7 @@ fn ps_quoted(path: &Path) -> String {
 }
 
 /// Run the same PowerShell one-liner unjailed — the control half of the duality.
+#[allow(clippy::disallowed_methods)] // the unjailed control runs a bare child
 fn run_control(command: &str) -> Option<i32> {
     Command::new(powershell())
         .arg("-NoProfile")

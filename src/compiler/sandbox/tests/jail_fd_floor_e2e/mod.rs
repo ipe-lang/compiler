@@ -115,6 +115,7 @@ fn assert_floor(path: &str, listing: &str, planted: &Planted) {
 
 /// The unjailed control: a raw child of this process sees the planted
 /// descriptors, so their absence in a jail is the floor's.
+#[allow(clippy::disallowed_methods)] // the control is a raw child that must see the planted descriptors
 fn assert_control_sees(planted: &Planted) {
     let out = Command::new(LS)
         .args(["-l", "/proc/self/fd"])
@@ -250,6 +251,7 @@ fn the_build_jail_payload_inherits_only_stdio() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test binary re-runs itself
 fn the_exec_run_jail_payload_inherits_only_stdio() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
@@ -308,6 +310,7 @@ fn exec_jail_child() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // a raw sibling is what the floor is tested against
 fn a_sibling_child_never_inherits_a_jail_seccomp_descriptor() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;

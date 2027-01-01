@@ -653,7 +653,7 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
             IrType::Generic(g) | IrType::RowGeneric(g) => {
                 seen.insert((*g, slot == DecoderSlot::Payload));
             }
-            IrType::Decoder(inner) => walk(inner, DecoderSlot::Payload, seen),
+            IrType::Decoder { 0: inner, .. } => walk(inner, DecoderSlot::Payload, seen),
             IrType::Fun(params, ret)
             | IrType::SharedFun(params, ret)
             | IrType::FnOnceChain(params, ret) => {
@@ -930,7 +930,7 @@ fn decoder_held_enum_params<'d>(
                     out.insert((def.home.clone(), def.name, position));
                 }
             }
-            IrType::Decoder(inner) => walk(inner, true, def, held, out),
+            IrType::Decoder { 0: inner, .. } => walk(inner, true, def, held, out),
             IrType::Enum { home, name, args } => {
                 for (position, arg) in args.iter().enumerate() {
                     let arg_held = under || held.contains(&(home.clone(), *name, position));
@@ -3953,7 +3953,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         IrType::Task(inner)
         | IrType::Maybe(inner)
         | IrType::List(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::Set(inner)
@@ -4062,7 +4062,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
 /// it carries must be `Send + 'static` too. `None` for every other type.
 const fn ir_type_send_carrier_payload(ty: &IrType) -> Option<&IrType> {
     match ty {
-        IrType::Cmd(inner) | IrType::Sub(inner) | IrType::Decoder(inner) => Some(inner),
+        IrType::Cmd(inner) | IrType::Sub(inner) | IrType::Decoder { 0: inner, .. } => Some(inner),
         _ => None,
     }
 }
@@ -4096,7 +4096,7 @@ fn ir_type_generic_in_send_carrier(ty: &IrType, tv: Symbol) -> bool {
 /// structural-walk shape of [`body_boxes_generic_callback`] (the `'static`
 /// callback obligation) rather than the kernel-on-param matchers.
 fn ir_type_generic_in_decoder(ty: &IrType, tv: Symbol) -> bool {
-    ir_type_generic_in_carrier(ty, tv, |t| matches!(t, IrType::Decoder(_)))
+    ir_type_generic_in_carrier(ty, tv, |t| matches!(t, IrType::Decoder { .. }))
 }
 
 /// Does the type variable `tv` appear INSIDE a `Cmd` / `Sub` payload anywhere in `ty`?
@@ -4128,7 +4128,7 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         IrType::Task(inner)
         | IrType::Maybe(inner)
         | IrType::List(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
         | IrType::Set(inner)
@@ -4258,7 +4258,7 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         // run-through discipline), and a boxed function value is its own
         // `Send + Sync` carrier. Second, the nullary leaves + non-parametric
         // carriers mention no tvar at all. Both yield `false`.
-        IrType::Decoder(_)
+        IrType::Decoder { .. }
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
@@ -8458,7 +8458,7 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Set(_)
         | IrType::WebRoute(_)
         | IrType::Ui { .. }
@@ -12724,7 +12724,7 @@ const fn non_entry_main_type_name(ret: &IrType) -> MainRetName {
         IrType::Fun(..) | IrType::SharedFun(..) => MainRetName::Bare("function"),
         IrType::Cmd(_) => MainRetName::Bare("Cmd"),
         IrType::Sub(_) => MainRetName::Bare("Sub"),
-        IrType::Decoder(_) => MainRetName::Bare("Decoder"),
+        IrType::Decoder { .. } => MainRetName::Bare("Decoder"),
         _ => MainRetName::Phrase("value that is not a `Task`"),
     }
 }
@@ -12753,7 +12753,7 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::Record(_) => "record",
         IrType::Dict(_, _) => "Dict",
         IrType::Set(_) => "Set",
-        IrType::Decoder(_) => "Decoder",
+        IrType::Decoder { .. } => "Decoder",
         IrType::Db => "Db",
         IrType::Fun(_, _) | IrType::SharedFun(_, _) | IrType::FnOnceChain(_, _) => "function",
         IrType::Generic(_) => "generic",
@@ -13117,7 +13117,9 @@ fn rewrite_var_free_occurrences(
 /// named-enum variant payloads from `payloads` included — is descended exactly
 /// as every other held-value predicate descends it.
 fn ir_type_contains_decoder(ty: &IrType, payloads: &EnumPayloadTable) -> bool {
-    ir_type_holds(ty, payloads, &|t: &IrType| matches!(t, IrType::Decoder(_)))
+    ir_type_holds(ty, payloads, &|t: &IrType| {
+        matches!(t, IrType::Decoder { .. })
+    })
 }
 
 /// Rebuild `pat` with every bound name EXCEPT `keep` erased to
@@ -16044,7 +16046,9 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(IrType::Fun(out, Box::new(Self::map_ir_generics(*ret, f)?)))
             }
-            IrType::Decoder(inner) => Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?)),
+            IrType::Decoder { 0: inner, .. } => {
+                Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?))
+            }
             IrType::Cmd(inner) => Ok(IrType::Cmd(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Sub(inner) => Ok(IrType::Sub(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Enum { home, name, args } => {
@@ -25949,7 +25953,7 @@ impl<'a> Lowerer<'a> {
         // `Js.send`'s arg IS the payload. An `IrType::Decoder(inner)` is the only
         // shape that must be unwrapped; every other shape is the seal type itself.
         let seal_ty = match &ir {
-            IrType::Decoder(inner) => inner.as_ref(),
+            IrType::Decoder { 0: inner, .. } => inner.as_ref(),
             other => other,
         };
         // The enum oracle is the whole-program transitive port-seal fixpoint: a
@@ -35977,7 +35981,7 @@ mod tests {
             fun.clone(),
             IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Int)),
             IrType::Task(Box::new(IrType::Int)),
-            IrType::Decoder(Box::new(IrType::Int)),
+            IrType::decoder(IrType::Int),
             IrType::Maybe(Box::new(fun.clone())),
             IrType::Maybe(Box::new(IrType::Int)),
             IrType::Tuple(vec![IrType::Str, fun.clone()]),
@@ -37598,7 +37602,7 @@ mod tests {
         let p = interner.intern("p").unwrap();
         let lambda = Expr::Lambda {
             params: vec![(p, IrType::Unit)],
-            ret: IrType::Decoder(Box::new(IrType::Int)),
+            ret: IrType::decoder(IrType::Int),
             body: Box::new(Expr::Unit),
         };
         assert!(
@@ -37622,19 +37626,13 @@ mod tests {
         let ga = || IrType::Generic(a);
 
         // Fires: `Decoder a` directly, and `Decoder a` nested under carriers.
+        assert!(super::ir_type_generic_in_decoder(&IrType::decoder(ga()), a));
         assert!(super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(ga())),
+            &IrType::Result(Box::new(IrType::Error), Box::new(IrType::decoder(ga())),),
             a
         ));
         assert!(super::ir_type_generic_in_decoder(
-            &IrType::Result(
-                Box::new(IrType::Error),
-                Box::new(IrType::Decoder(Box::new(ga()))),
-            ),
-            a
-        ));
-        assert!(super::ir_type_generic_in_decoder(
-            &IrType::Fun(vec![IrType::Str], Box::new(IrType::Decoder(Box::new(ga())))),
+            &IrType::Fun(vec![IrType::Str], Box::new(IrType::decoder(ga()))),
             a
         ));
 
@@ -37651,11 +37649,11 @@ mod tests {
             a
         ));
         assert!(!super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(IrType::Generic(b))),
+            &IrType::decoder(IrType::Generic(b)),
             a
         ));
         assert!(!super::ir_type_generic_in_decoder(
-            &IrType::Decoder(Box::new(IrType::Int)),
+            &IrType::decoder(IrType::Int),
             a
         ));
     }
@@ -37747,7 +37745,7 @@ mod tests {
             single(IrType::Task),
             single(IrType::Cmd),
             single(IrType::Sub),
-            single(IrType::Decoder),
+            single(|payload| IrType::decoder(*payload)),
             single(IrType::WebRoute),
             (
                 IrType::Ui {
@@ -37925,7 +37923,7 @@ mod tests {
             &mut decoder_params,
             &std::collections::BTreeSet::new(),
             &[(x, IrType::Generic(a))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &IrType::decoder(IrType::Generic(a)),
             &Expr::Unit,
         );
         let decoder_bound = decoder_params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -38097,7 +38095,7 @@ mod tests {
             &mut params,
             &std::collections::BTreeSet::new(),
             &[(fallback, IrType::Generic(a))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &IrType::decoder(IrType::Generic(a)),
             &succeed_call,
         );
         let bound = params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -38114,8 +38112,8 @@ mod tests {
         super::apply_kernel_type_param_bounds(
             &mut carry_params,
             &std::collections::BTreeSet::new(),
-            &[(fallback, IrType::Decoder(Box::new(IrType::Generic(a))))],
-            &IrType::Decoder(Box::new(IrType::Generic(a))),
+            &[(fallback, IrType::decoder(IrType::Generic(a)))],
+            &IrType::decoder(IrType::Generic(a)),
             &Expr::Var(fallback),
         );
         let carry_bound = carry_params.first().map(|(_, b)| *b).unwrap_or_default();
@@ -38166,13 +38164,13 @@ mod tests {
                 (default, IrType::Generic(a)),
                 (
                     next,
-                    IrType::Decoder(Box::new(IrType::Fun(
+                    IrType::decoder(IrType::Fun(
                         vec![IrType::Generic(a)],
                         Box::new(IrType::Generic(b)),
-                    ))),
+                    )),
                 ),
             ],
-            &IrType::Decoder(Box::new(IrType::Generic(b))),
+            &IrType::decoder(IrType::Generic(b)),
             &optional_call,
         );
         let a_bound = params.first().map(|(_, bd)| *bd).unwrap_or_default();
@@ -39091,7 +39089,7 @@ mod tests {
             | ipe_ir::IrType::Fun(_, _)
             | ipe_ir::IrType::SharedFun(_, _)
             | ipe_ir::IrType::FnOnceChain(_, _)
-            | ipe_ir::IrType::Decoder(_)
+            | ipe_ir::IrType::Decoder { .. }
             | ipe_ir::IrType::Cmd(_)
             | ipe_ir::IrType::Sub(_)
             | ipe_ir::IrType::Enum { .. }
@@ -39188,7 +39186,7 @@ mod tests {
             ipe_ir::IrType::Fun(vec![any()], Box::new(ipe_ir::IrType::Int)),
             ipe_ir::IrType::SharedFun(vec![any()], Box::new(ipe_ir::IrType::Int)),
             ipe_ir::IrType::FnOnceChain(vec![any()], Box::new(ipe_ir::IrType::Int)),
-            ipe_ir::IrType::Decoder(Box::new(any())),
+            ipe_ir::IrType::decoder(any()),
             ipe_ir::IrType::Cmd(Box::new(any())),
             ipe_ir::IrType::Sub(Box::new(any())),
             ipe_ir::IrType::Enum {
@@ -41998,7 +41996,7 @@ mod tests {
             ("Task", IrType::Task(boxed())),
             ("Cmd", IrType::Cmd(boxed())),
             ("Sub", IrType::Sub(boxed())),
-            ("Decoder", IrType::Decoder(boxed())),
+            ("Decoder", IrType::decoder(*boxed())),
             ("Maybe", IrType::Maybe(boxed())),
             ("List", IrType::List(boxed())),
             ("Set", IrType::Set(boxed())),

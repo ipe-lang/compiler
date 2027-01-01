@@ -310,6 +310,7 @@ mod tests {
         /// Run the ignored child half `name`, calling `armed` with its pid once
         /// it prints `READY`, and wait for it to end.
         #[allow(clippy::panic)] // a hung child half is the test's failure
+        #[allow(clippy::disallowed_methods)] // the test binary re-runs itself as the child half
         fn run_child(name: &str, armed: impl FnOnce(u32) + Send + 'static) -> Ended {
             let exe = std::env::current_exe().expect("this test binary");
             let test = format!("run_jail::supervise::tests::ends::{name}");

@@ -40,9 +40,8 @@ pub use vcs_metadata::{
 };
 
 pub mod build_jail;
-// Names every path the root `clippy.toml` denies, so a stale path breaks the
-// test build instead of silently disabling its lint.
-#[cfg(test)]
+// Names the thread and process starts this crate's `clippy.toml` denies, so a
+// stale path fails clippy instead of silently disabling its ban.
 mod clippy_paths_resolve;
 mod covers;
 pub mod home;
@@ -1218,6 +1217,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::disallowed_methods)] // drives the capture path with a bare child
     fn an_overproducing_child_is_killed_promptly_on_cap_breach() {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -1252,6 +1252,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::disallowed_methods)] // drives the capture path with a bare child
     fn a_well_behaved_child_returns_its_bounded_output() {
         use std::process::{Command, Stdio};
 
@@ -1276,6 +1277,7 @@ mod tests {
     // be killed and reaped.
     #[cfg(target_os = "linux")]
     #[test]
+    #[allow(clippy::disallowed_methods)] // drives the capture path with a bare child
     fn a_refused_drain_thread_kills_and_reaps_the_child() {
         use std::process::{Command, Stdio};
 
@@ -1686,6 +1688,24 @@ mod tests {
         ("build_jail.rs", 6),
     ];
 
+    /// The ban-proof file: it names each banned start as a value in a `const`,
+    /// so nothing in it runs.
+    const BAN_PROOF_FILE: &str = "clippy_paths_resolve.rs";
+
+    /// What the ban-proof file's namings read as, pinned exactly so any other
+    /// start written there is refused.
+    const BAN_PROOF_NAMINGS: [&str; 9] = [
+        "::spawn",
+        "::status",
+        "::output",
+        "Command as",
+        "CommandExt",
+        "::exec",
+        "Command as",
+        "CommandExt",
+        "::pre_exec",
+    ];
+
     /// Every `.rs` file under `dir`, recursively.
     fn rust_sources(dir: &Path, found: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
@@ -1825,7 +1845,10 @@ mod tests {
                 .unwrap_or_default();
             match std::fs::read_to_string(file) {
                 Ok(source) => {
-                    let (raw, built) = process_starts(&source);
+                    let (mut raw, built) = process_starts(&source);
+                    if relative == BAN_PROOF_FILE && raw == BAN_PROOF_NAMINGS {
+                        raw.clear();
+                    }
                     violations.extend(raw.iter().map(|needle| format!("{relative}: `{needle}`")));
                     if built > 0 {
                         builds.push((relative, built));

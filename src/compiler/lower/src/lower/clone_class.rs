@@ -210,7 +210,7 @@ pub(super) fn clone_class(env: CloneEnv<'_>, t: &IrType) -> CloneClass {
         // The runtime `Decoder<E, T>` carries `run : Arc<dyn Fn + Send + Sync>`
         // with a hand-written unconditional `Clone`, so a `Decoder` slot is
         // `CloneOk` and never poisons its enclosing composite.
-        | IrType::Decoder(_) => CloneClass::CloneOk,
+        | IrType::Decoder { .. } => CloneClass::CloneOk,
         // Non-Clone: function-typed, task, Cmd, Sub.
         // Also Generic(_) until T5 (which injects `T: Clone`).
         IrType::Fun(_, _)

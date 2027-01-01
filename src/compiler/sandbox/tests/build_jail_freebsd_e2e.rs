@@ -230,6 +230,7 @@ fn give_dir(dir: &Path, owner: u32) {
 }
 
 /// Mount `source` read-only on `target` through `mount_nullfs(8)`.
+#[allow(clippy::disallowed_methods)] // the test mounts its own fixture
 fn mount_nullfs(source: &Path, target: &Path) -> ExitStatus {
     Command::new("/sbin/mount_nullfs")
         .args(["-o", "ro"])
@@ -240,6 +241,7 @@ fn mount_nullfs(source: &Path, target: &Path) -> ExitStatus {
 }
 
 /// Force the newest mount on `target` off through `umount(8)`.
+#[allow(clippy::disallowed_methods)] // the test unmounts its own fixture
 fn unmount(target: &Path) -> ExitStatus {
     Command::new("/sbin/umount")
         .arg("-f")
@@ -342,6 +344,7 @@ fn v3_umount_of_the_recorded_target_returns_it_to_the_covered_device() {
 /// V4: the base system defines `nobody` as 65534, and the password database
 /// the jail resolves `exec.jail_user` through agrees.
 #[test]
+#[allow(clippy::disallowed_methods)] // asks the host who `nobody` is
 fn v4_the_base_system_defines_nobody_as_65534() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
@@ -452,6 +455,7 @@ fn a_tree_swapped_for_a_symlink_after_hold_is_never_chowned_by_name() {
 /// The jail directories live under `HOME`; a home another user owns refuses
 /// the jail before root creates anything in it, naming that home.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test binary re-runs itself
 fn a_jail_base_under_a_user_writable_home_refuses() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
