@@ -19213,6 +19213,10 @@ mod tests {
             std::path::PathBuf::from(name)
         }
 
+        /// A close deadline no loaded host reaches: it bounds a hang, and these
+        /// tests prove what a finished close leaves, not how fast it finishes.
+        const CLOSES_IN: std::time::Duration = std::time::Duration::from_secs(60);
+
         /// Closing the owned pools checkpoints a WAL database: no `-wal` or `-shm`
         /// file is left and the file passes its integrity check.
         #[tokio::test]
@@ -19232,7 +19236,7 @@ mod tests {
                     .register(PoolRole::Cached, Box::new(pool.clone()), 4)
                     .is_ok()
             );
-            pools.close_all(std::time::Duration::from_secs(2)).await;
+            pools.close_all(CLOSES_IN).await;
             assert!(pool.is_closed());
             assert!(
                 !sidecar(&path, "-wal").exists(),
@@ -19304,7 +19308,7 @@ mod tests {
                         .register(PoolRole::SessionStore, Box::new(second.clone()), 4)
                         .is_ok()
                 );
-                pools.close_all(std::time::Duration::from_secs(2)).await;
+                pools.close_all(CLOSES_IN).await;
                 assert!(first.is_closed() && second.is_closed());
                 assert!(
                     !sidecar(&path, "-wal").exists(),
