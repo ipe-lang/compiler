@@ -928,9 +928,10 @@ mod tests {
     }
 
     /// A generic record signature instantiated at a record shape that lowering
-    /// folds to a runtime struct is judged on that struct's fields.
+    /// folds to a runtime struct is refused: the emitted generic record never
+    /// unifies with that struct.
     #[test]
-    fn a_record_signature_reads_the_fields_of_a_folded_record() {
+    fn a_generic_record_signature_at_a_folded_record_is_refused() {
         let mut interner = Interner::new();
         let a = interner.intern("a").expect("intern a");
         let [evictions, hits, misses, header, rows] =
@@ -948,14 +949,6 @@ mod tests {
             (hits, IrType::Generic(a)),
             (misses, IrType::Int),
         ]));
-        let checked = check_one_slot(
-            &[a],
-            stats,
-            super::SiteSlot::Lowered(IrType::CacheStats),
-            env,
-        );
-        assert!(checked.is_ok(), "an Int field is Clone: {checked:?}");
-
         let csv = IrType::Record(BTreeMap::from([
             (header, IrType::List(Box::new(IrType::Generic(a)))),
             (
@@ -963,28 +956,25 @@ mod tests {
                 IrType::List(Box::new(IrType::List(Box::new(IrType::Str)))),
             ),
         ]));
-        let checked = check_bounded_slot(
-            vec![(a, set_of(Bound::Copy))],
-            csv,
-            super::SiteSlot::Lowered(IrType::CsvDoc),
-            env,
-        );
-        assert!(
-            matches!(
-                checked,
-                Err((
-                    _,
-                    ipe_diagnostics::Diagnostic::Lower {
-                        msg: ipe_diagnostics::LowerError::CalleeBoundUnmet {
-                            demand: CalleeDemand::Copies,
+        for (sig, site) in [(stats, IrType::CacheStats), (csv, IrType::CsvDoc)] {
+            let checked = check_one_slot(&[a], sig, super::SiteSlot::Lowered(site), env);
+            assert!(
+                matches!(
+                    checked,
+                    Err((
+                        _,
+                        ipe_diagnostics::Diagnostic::Lower {
+                            msg: ipe_diagnostics::LowerError::CalleeBoundUnmet {
+                                demand: CalleeDemand::Generalizes,
+                                ..
+                            },
                             ..
-                        },
-                        ..
-                    }
-                ))
-            ),
-            "the folded struct's String field is not Copy: {checked:?}"
-        );
+                        }
+                    ))
+                ),
+                "a folded struct cannot instantiate a generic record: {checked:?}"
+            );
+        }
     }
 
     /// Lowering groups `Int -> (Int -> Int)` into one arrow; the callee's

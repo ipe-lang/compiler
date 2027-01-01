@@ -2271,14 +2271,23 @@ impl<'a> Printer<'a> {
                 }
             }
             Pattern_::PCons(h, t) => {
-                format!(
-                    "{} :: {}",
-                    self.pattern_atom(&h.value),
-                    self.pattern(&t.value)
-                )
+                // `|` binds looser than `::`, so an or-pattern tail keeps parens.
+                let tail = match t.value {
+                    Pattern_::POr(..) => self.pattern_atom(&t.value),
+                    _ => self.pattern(&t.value),
+                };
+                format!("{} :: {tail}", self.pattern_atom(&h.value))
             }
             Pattern_::PAlias(inner, name) => {
-                format!("{} as {}", self.pattern(&inner.value), self.sym(name.value))
+                // A cons tail takes its own `as`, so a compound inner keeps
+                // parens or the alias would bind only its last part.
+                let inner = match inner.value {
+                    Pattern_::PCons(..) | Pattern_::PAlias(..) | Pattern_::POr(..) => {
+                        self.pattern_atom(&inner.value)
+                    }
+                    _ => self.pattern(&inner.value),
+                };
+                format!("{inner} as {}", self.sym(name.value))
             }
             Pattern_::POr(alts) => {
                 let parts: Vec<String> = alts.iter().map(|a| self.pattern(&a.value)).collect();
@@ -2288,7 +2297,7 @@ impl<'a> Printer<'a> {
     }
 
     /// A pattern in atom position — parenthesised when it is a compound that
-    /// would otherwise bind wrongly (ctor-with-args, cons, tuple-as-arg).
+    /// would otherwise bind wrongly (ctor-with-args, cons, alias, or).
     fn pattern_atom(&self, p: &Pattern_) -> String {
         match p {
             Pattern_::PCtor(_, _, args) if !args.is_empty() => format!("({})", self.pattern(p)),
@@ -3907,6 +3916,7 @@ mod tests {
             "module M exposing (x)\n\n\nx =\n    1\n",
             "module M exposing (r)\n\n\nr =\n    { a = 1, b = 2 }\n",
             "module M exposing (l)\n\n\nl =\n    [ 1, 2, 3 ]\n",
+            "module M exposing (f)\n\n\nf xs =\n    case xs of\n        a :: ((b :: _) as rest) ->\n            1\n\n        _ ->\n            0\n",
             "module M exposing (f)\n\n\nf x =\n    case x of\n        0 ->\n            \"z\"\n\n        _ ->\n            \"n\"\n",
             "module M exposing (R)\n\n\ntype alias R =\n    { a : Int\n\n    -- mid\n    , b : Int\n    }\n",
         ];

@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use ipe_diagnostics::nesting::{COMPOSE_NESTING, SOURCE_NESTING_LIMIT};
-use ipe_diagnostics::{Diagnostic, InterpolationDefect, ParseError, Span};
+use ipe_diagnostics::{Diagnostic, IfDefect, InterpolationDefect, ParseError, Span};
 use ipe_intern::Interner;
 use ipe_parse::parse_module;
 use ipe_syntax::{Expr_, Pattern_};
@@ -767,7 +767,6 @@ fn a_body_cut_short_by_its_closer_is_body_ended() {
     for body in [
         "f (x",
         "[ 1, 2",
-        "if a then b",
         "case x of",
         "x +",
         "\\y ->",
@@ -781,6 +780,20 @@ fn a_body_cut_short_by_its_closer_is_body_ended() {
         );
     }
     assert!(parses(&module_with_main("\"\"\"a {{f (x)}} b\"\"\"")));
+    // A missing `else` is framed on its `if`, inside a body as anywhere else.
+    let src = module_with_main("\"\"\"a {{if a then b}} b\"\"\"");
+    assert_eq!(missing_else_span(&src), span_at(&src, "if", 0));
+}
+
+/// The span of the missing-`else` refusal of `src`, if that is its refusal.
+fn missing_else_span(src: &str) -> Option<Span> {
+    match parse_module(src, &mut Interner::new()) {
+        Err(Diagnostic::Parse {
+            span,
+            msg: ParseError::MalformedIf(IfDefect::MissingElse),
+        }) => Some(span),
+        _ => None,
+    }
 }
 
 /// A module that runs out of tokens mid-expression is refused at its last
@@ -790,7 +803,8 @@ fn running_out_of_tokens_points_at_the_last_token() {
     for (body, last) in [
         ("f (x", "x"),
         ("[ 1, 2", "2"),
-        ("if a then b", "b"),
+        // A missing `else` is framed on its `if`, not where the input ends.
+        ("if a then b", "if"),
         ("case x of", "of"),
         ("x +", "+"),
     ] {

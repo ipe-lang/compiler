@@ -2231,6 +2231,16 @@ impl LeafSupply {
         Ok(Self(supply))
     }
 
+    /// This supply with each of `vars` bounded by `bounds` as well.
+    fn assuming(&self, vars: &[SolverVar], bounds: TyBounds) -> Self {
+        let mut supply = self.0.clone();
+        for var in vars {
+            let have = supply.entry(*var).or_default();
+            *have = have.union(bounds);
+        }
+        Self(supply)
+    }
+
     /// Whether the variable the [`Ty::Var`] raw `raw` names is bounded by
     /// every bit of `bounds`. An annotation-symbol raw names no solver
     /// variable and is bounded by nothing.
@@ -2372,53 +2382,51 @@ fn carry_scheme_obligations(
     Ok(())
 }
 
-/// Whether `ty` holds a variable its use leaves undetermined: a flex or a
+/// Collect the variables of `ty` its use leaves undetermined: each flex or
 /// super-typed flex, never a typed binding's own rigid nor one of its
 /// wildcard generics (`generic_roots`).
-fn holds_undetermined_var(
+fn undetermined_vars(
     uf: &mut UnionFind<Content>,
     generic_roots: &BTreeSet<VarId>,
     ty: &Ty,
-) -> DResult<bool> {
-    Ok(match ty {
-        Ty::Var(raw) => match SolverVar::from_raw(*raw) {
-            Some(var) => {
+    found: &mut Vec<SolverVar>,
+) -> DResult<()> {
+    match ty {
+        Ty::Var(raw) => {
+            if let Some(var) = SolverVar::from_raw(*raw) {
                 let root = uf.find(var.var())?;
-                !generic_roots.contains(&root)
+                if !generic_roots.contains(&root)
                     && matches!(
                         uf.root_content(root)?,
                         Content::Flex | Content::Super { rigid: None, .. }
                     )
+                {
+                    found.push(var);
+                }
             }
-            None => false,
-        },
-        Ty::Unit | Ty::Wildcard => false,
+        }
+        Ty::Unit | Ty::Wildcard => {}
         Ty::Fun(arg, ret) => {
-            holds_undetermined_var(uf, generic_roots, arg)?
-                || holds_undetermined_var(uf, generic_roots, ret)?
+            undetermined_vars(uf, generic_roots, arg, found)?;
+            undetermined_vars(uf, generic_roots, ret, found)?;
         }
         Ty::Tuple(elems) => {
-            let mut any = false;
             for e in elems {
-                any = any || holds_undetermined_var(uf, generic_roots, e)?;
+                undetermined_vars(uf, generic_roots, e, found)?;
             }
-            any
         }
         Ty::Record(fields, _) => {
-            let mut any = false;
             for f in fields.values() {
-                any = any || holds_undetermined_var(uf, generic_roots, f)?;
+                undetermined_vars(uf, generic_roots, f, found)?;
             }
-            any
         }
         Ty::Con { args, .. } => {
-            let mut any = false;
             for a in args {
-                any = any || holds_undetermined_var(uf, generic_roots, a)?;
+                undetermined_vars(uf, generic_roots, a, found)?;
             }
-            any
         }
-    })
+    }
+    Ok(())
 }
 
 /// The IPE-T0014 refusal of a use that leaves the generic variable `var_sym`
@@ -2437,25 +2445,24 @@ fn generic_undetermined(
             detail: format!("an undetermined use meets every obligation in {bounds:?}"),
         };
     };
-    let var = if wildcard_bound_index(interner, var_sym).is_some() {
-        canon::WILDCARD_SPELLING
-    } else {
-        match interner.resolve(var_sym) {
-            Some(spelling) => spelling,
-            None => {
-                return Diagnostic::CompilerBug {
-                    where_: "ipe_types::generic_undetermined",
-                    detail: "an annotation variable has no spelling in the interner".to_owned(),
-                };
-            }
+    // A wildcard's variable is synthesised, so it is named as the wildcard renders.
+    let spelled = if wildcard_bound_index(interner, var_sym).is_some() {
+        match doc::ty_to_doc(&Ty::Wildcard, interner, &mut VarNamer::new()) {
+            Ok(ipe_diagnostics::TyDoc::Var(name)) => Some(name),
+            Ok(_) | Err(_) => None,
         }
+    } else {
+        interner.resolve(var_sym).map(Box::from)
+    };
+    let Some(var) = spelled else {
+        return Diagnostic::CompilerBug {
+            where_: "ipe_types::generic_undetermined",
+            detail: "an undetermined variable has no spelling".to_owned(),
+        };
     };
     Diagnostic::Type {
         span,
-        msg: TypeError::GenericUndetermined {
-            var: var.into(),
-            owed,
-        },
+        msg: TypeError::GenericUndetermined { var, owed },
     }
 }
 
@@ -2537,9 +2544,14 @@ fn check_scheme_applications(
             let ty = zonk_emitted(uf, budget, *fresh).map_err(InferError::unsited)?;
             if !super_bounds_supplied(interner, *b, &ty, enum_embeds, supply) {
                 let ok = |bit| super_bounds_supplied(interner, bit, &ty, enum_embeds, supply);
-                let diag = if holds_undetermined_var(uf, &generic_roots, &ty)
-                    .map_err(InferError::unsited)?
-                {
+                // The use is left undetermined only when pinning its free
+                // variables could still meet the obligation; a shape that
+                // fails either way is refused as that type.
+                let mut free = Vec::new();
+                undetermined_vars(uf, &generic_roots, &ty, &mut free)
+                    .map_err(InferError::unsited)?;
+                let assumed = supply.assuming(&free, *b);
+                let diag = if super_bounds_supplied(interner, *b, &ty, enum_embeds, &assumed) {
                     generic_undetermined(interner, *var_sym, *b, ok, app.span)
                 } else {
                     let site = RefusalSite {
