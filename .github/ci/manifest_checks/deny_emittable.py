@@ -1,4 +1,4 @@
-"""Check 33: deny.toml judges every emittable dependency, under the consented licenses and whole-graph advisory scopes."""
+"""Check 33: deny.toml judges every dependency a workspace feature adds, under the consented licenses and whole-graph advisory scopes."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from .shared import _load_toml
 
 
 # Check 33: the runtime manifest whose features name every dependency an
-# emitted program can link, the license set deny.toml may allow outright, and
+# emitted program can link (a workspace member the graph must cover), the
+# license set deny.toml may allow outright, and
 # the per-crate exceptions it may grant (crate -> licenses), each a maintainer
 # decision. A new allowance edits deny.toml and this table together.
 RUNTIME_MANIFEST = "src/runtime/rust/Cargo.toml"
@@ -43,10 +44,11 @@ _DENY_LICENSE_KEYS = frozenset({"allow", "exceptions", "confidence-threshold", "
 _DENY_EXCEPTION_KEYS = frozenset({"crate", "allow"})
 
 
-def _feature_edges(features: dict[str, object], optional: set[str], roots: list[str]) -> set[str] | None:
+def _feature_edges(features: dict[str, object], implicit: set[str], roots: list[str]) -> set[str] | None:
     """The dependency edges `roots` turn on through `features`: each `dep:x`
-    or optional dependency as `x`, each `x/f` or `x?/f` as `x` and `x/f`.
-    None when a feature value is not a list of strings."""
+    or implicit-feature dependency as `x`, each `x/f` as `x` and `x/f`, and
+    each `x?/f` as `x/f` alone (it never turns `x` on). None when a feature
+    value is not a list of strings."""
     seen: set[str] = set()
     edges: set[str] = set()
     stack = list(roots)
@@ -56,7 +58,7 @@ def _feature_edges(features: dict[str, object], optional: set[str], roots: list[
             continue
         seen.add(name)
         if name not in features:
-            if name in optional:
+            if name in implicit:
                 edges.add(name)
             continue
         value = features[name]
@@ -67,58 +69,111 @@ def _feature_edges(features: dict[str, object], optional: set[str], roots: list[
                 edges.add(item[4:])
             elif "/" in item:
                 dep, sub = item.split("/", 1)
-                dep = dep.removesuffix("?")
-                edges.update((dep, f"{dep}/{sub}"))
+                if not dep.endswith("?"):
+                    edges.add(dep)
+                    stack.extend([dep] if dep in implicit else [])
+                edges.add(f"{dep.removesuffix('?')}/{sub}")
             else:
                 stack.append(item)
     return edges
 
 
-def _optional_deps(doc: dict[str, object]) -> set[str]:
-    """The names of `doc`'s optional dependencies, target tables included."""
-    tables = [doc.get("dependencies")]
+def _implicit_features(doc: dict[str, object], features: dict[str, object]) -> set[str]:
+    """The optional dependencies of `doc`, target tables included, that cargo
+    exposes as a feature of their own name: those no value spells `dep:x`."""
+    tables = [doc.get("dependencies"), doc.get("build-dependencies")]
     targets = doc.get("target")
     if isinstance(targets, dict):
-        tables += [t.get("dependencies") for t in targets.values() if isinstance(t, dict)]
-    return {
+        for target in targets.values():
+            if isinstance(target, dict):
+                tables += [target.get("dependencies"), target.get("build-dependencies")]
+    optional = {
         name
         for table in tables
         if isinstance(table, dict)
         for name, spec in table.items()
         if isinstance(spec, dict) and spec.get("optional") is True
     }
+    explicit = {
+        item[4:]
+        for value in features.values()
+        if isinstance(value, list)
+        for item in value
+        if isinstance(item, str) and item.startswith("dep:")
+    }
+    return optional - explicit - set(features)
+
+
+def _workspace_manifests(repo: str, errors: list[str]) -> dict[str, dict[str, object]] | None:
+    """Each workspace member's parsed manifest by directory, or None (refused)."""
+    top = _load_toml(os.path.join(repo, "Cargo.toml"))
+    if isinstance(top, str):
+        errors.append(f"check 33: the root Cargo.toml {top}; refused")
+        return None
+    workspace = top.get("workspace")
+    members = workspace.get("members") if isinstance(workspace, dict) else None
+    if (
+        not isinstance(members, list)
+        or not members
+        or not all(isinstance(m, str) and not any(c in m for c in "*?[") for m in members)
+    ):
+        errors.append(
+            "check 33: the root Cargo.toml needs a literal, non-empty `[workspace].members` list; refused"
+        )
+        return None
+    out: dict[str, dict[str, object]] = {}
+    for member in members:
+        doc = _load_toml(os.path.join(repo, member, "Cargo.toml"))
+        if isinstance(doc, str):
+            errors.append(f"check 33: {member}/Cargo.toml {doc}; refused")
+            return None
+        out[member] = doc
+    return out
+
+
+def _unjudged_features(member: str, doc: dict[str, object], judged: list[str], errors: list[str]) -> None:
+    """Refuse each feature of `member` turning on an edge `judged` never reaches."""
+    features = doc.get("features", {})
+    if not isinstance(features, dict):
+        errors.append(f"check 33: {member}/Cargo.toml `[features]` is not a table; refused")
+        return
+    implicit = _implicit_features(doc, features)
+    covered = _feature_edges(features, implicit, judged)
+    reach = {feature: _feature_edges(features, implicit, [feature]) for feature in {*features, *implicit}}
+    if covered is None or any(edges is None for edges in reach.values()):
+        errors.append(f"check 33: {member}/Cargo.toml `[features]` holds a value that is not a list of names; refused")
+        return
+    for feature, edges in sorted(reach.items()):
+        missing = sorted((edges or set()) - covered)
+        if missing:
+            errors.append(
+                f"check 33: {member} feature {feature!r} turns on {missing}, which the deny.toml graph "
+                f"({judged}) never reaches, so a build that selects it links crates whose "
+                f"advisories, licenses, bans and sources no gate judges; add {feature!r} to "
+                "`[graph].features`; refused"
+            )
 
 
 def check_deny_judges_emittable(errors: list[str], root: str = REPO_ROOT) -> None:
     """Check 33 (see the module docstring)."""
     repo = os.path.dirname(root)
     deny = _load_toml(os.path.join(repo, "deny.toml"))
-    runtime = _load_toml(os.path.join(repo, RUNTIME_MANIFEST))
-    for name, doc in (("deny.toml", deny), (RUNTIME_MANIFEST, runtime)):
-        if isinstance(doc, str):
-            errors.append(f"check 33: {name} {doc}; refused")
-    if isinstance(deny, str) or isinstance(runtime, str):
+    if isinstance(deny, str):
+        errors.append(f"check 33: deny.toml {deny}; refused")
+        return
+    members = _workspace_manifests(repo, errors)
+    if members is None:
+        return
+    if RUNTIME_MANIFEST.removesuffix("/Cargo.toml") not in members:
+        errors.append(f"check 33: {RUNTIME_MANIFEST} is no workspace member; refused")
         return
     graph = deny.get("graph")
     judged = graph.get("features") if isinstance(graph, dict) else None
-    features = runtime.get("features")
-    if not isinstance(judged, list) or not all(isinstance(f, str) for f in judged) or not isinstance(features, dict):
-        errors.append(f"check 33: deny.toml `[graph].features` or {RUNTIME_MANIFEST} `[features]` is unreadable; refused")
+    if not isinstance(judged, list) or not all(isinstance(f, str) for f in judged):
+        errors.append("check 33: deny.toml `[graph].features` is unreadable; refused")
         return
-    optional = _optional_deps(runtime)
-    covered = _feature_edges(features, optional, list(judged))
-    reach = {feature: _feature_edges(features, optional, [feature]) for feature in features}
-    if covered is None or any(edges is None for edges in reach.values()):
-        errors.append(f"check 33: {RUNTIME_MANIFEST} `[features]` holds a value that is not a list of names; refused")
-        return
-    for feature, edges in sorted(reach.items()):
-        missing = sorted((edges or set()) - covered)
-        if missing:
-            errors.append(
-                f"check 33: runtime feature {feature!r} turns on {missing}, which the deny.toml graph "
-                f"({judged}) never reaches, so an emitted program that selects it links crates whose "
-                f"licenses, bans and sources no gate judges; add {feature!r} to `[graph].features`; refused"
-            )
+    for member, doc in members.items():
+        _unjudged_features(member, doc, list(judged), errors)
     advisories = deny.get("advisories")
     advisories = advisories if isinstance(advisories, dict) else {}
     for key in sorted(set(advisories) - _DENY_ADVISORY_KEYS):
@@ -171,12 +226,12 @@ def check_deny_judges_emittable(errors: list[str], root: str = REPO_ROOT) -> Non
 
 
 def _run(model: Model) -> list[str]:
-    """Check 33: deny.toml judges every emittable dependency."""
+    """Check 33: deny.toml judges every dependency a workspace feature adds."""
     errors: list[str] = []
     check_deny_judges_emittable(errors)
     return errors
 
 
 CHECKS = (
-    Check('33', 'deny.toml judges every emittable dependency', _run),
+    Check('33', 'deny.toml judges every dependency a workspace feature adds', _run),
 )

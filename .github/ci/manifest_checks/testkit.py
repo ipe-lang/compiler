@@ -1354,7 +1354,7 @@ db = ["dep:sqlx"]
 full = ["db", "serde/derive"]
 webview = ["dep:wry"]
 locale = ["icu_casemap"]
-wasm-client = ["web-sys?/Window"]
+wasm-client = ["web-sys", "web-sys?/Window"]
 """
 
 _DJ_EXCEPTIONS = "".join(

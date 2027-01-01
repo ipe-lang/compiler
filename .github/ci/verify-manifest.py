@@ -689,10 +689,11 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       it), its job carries no `if:` at all (a skipped required check reads
       as passing), and `.cargo/audit.toml` holds nothing but
       `[advisories].ignore`.
-  33. deny.toml judges every dependency an emitted program can link, under
-      consented licenses.  Every dependency edge a feature of
-      `RUNTIME_MANIFEST` turns on (`dep:x`, an optional dependency, `x/f`,
-      `x?/f`) is turned on by `[graph].features`.  `[advisories]` holds
+  33. deny.toml judges every dependency a workspace feature adds (the runtime's
+      among them: an emitted program links those), under consented licenses.
+      Every dependency edge a feature of a `[workspace].members` manifest turns
+      on (`dep:x`, an implicit optional-dependency feature, `x/f`, `x?/f`) is
+      turned on by `[graph].features`; a weak `x?/f` turns `x` on nowhere.  `[advisories]` holds
       only `ignore`, `unsound` and `unmaintained`, the two scopes `"all"`
       (cargo-deny's default reports them for workspace members' direct
       dependencies only).  `[licenses].allow` equals `DENY_LICENSE_ALLOW`
