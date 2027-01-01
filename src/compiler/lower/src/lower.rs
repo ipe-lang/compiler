@@ -25,6 +25,7 @@ use ipe_diagnostics::{
     UnmetLeaf,
 };
 use ipe_intern::{Interner, Symbol, SynthStem};
+use ipe_ir::auto_traits::{AutoTrait, EffectCarrier, EffectDemand, held_effect};
 use ipe_ir::free_vars::{
     mentions_free, pat_bound_symbols, pat_has_str_guard_slot, pat_moves_nested_part,
 };
@@ -462,6 +463,34 @@ fn app_entry_name(kernel: KernelFn) -> Box<str> {
 struct SchemeHeads<'h> {
     builtins: &'h ipe_types::Builtins,
     interner: &'h Interner,
+}
+
+/// The demander named by a capture demand of an emitted closure.
+const CLOSURE_DEMANDER: &str = "a function value";
+
+/// Every scheme variable `shape` mentions as a value.
+fn scheme_shape_vars(shape: &ipe_kernels::TyShape, out: &mut BTreeSet<u8>) {
+    use ipe_kernels::TyShape;
+    match shape {
+        TyShape::Var(v) => {
+            out.insert(*v);
+        }
+        TyShape::Fun(arg, res) => {
+            scheme_shape_vars(arg, out);
+            scheme_shape_vars(res, out);
+        }
+        TyShape::Con(_, items) | TyShape::Tuple(items) => {
+            for item in *items {
+                scheme_shape_vars(item, out);
+            }
+        }
+        TyShape::Record { fields, .. } => {
+            for (_, field) in *fields {
+                scheme_shape_vars(field, out);
+            }
+        }
+        TyShape::Unit => {}
+    }
 }
 
 /// The solved type scheme variable `var` is instantiated to, found by walking `shape` alongside `solved`.
@@ -13672,6 +13701,9 @@ pub struct Lowerer<'a> {
     /// carrier. Recorded by [`Self::reject_unmet_kernel_bounds`]; one left
     /// when its def is lowered is refused (IPE-L0164).
     pending_shared_fns: std::cell::RefCell<Vec<PendingSharedFn>>,
+    /// Auto-trait bounds the emitted crate places on values holding an effect
+    /// carrier; becomes [`Program::effect_demands`].
+    effect_demands: std::cell::RefCell<Vec<EffectDemand>>,
     /// The solved type of each call head whose span is its call's own, keyed
     /// like the region map. The region map holds one type per span, the
     /// call's result, so the head's instance is rebuilt from the call's
@@ -15976,6 +16008,7 @@ impl<'a> Lowerer<'a> {
             recorded_bounds: std::cell::RefCell::new(BTreeMap::new()),
             callee_instances: std::cell::RefCell::new(Vec::new()),
             pending_shared_fns: std::cell::RefCell::new(Vec::new()),
+            effect_demands: std::cell::RefCell::new(Vec::new()),
             span_shared_heads: std::cell::RefCell::new(BTreeMap::new()),
             toplevel_fn_aliases: std::cell::RefCell::new(BTreeMap::new()),
             local_string_literals: std::cell::RefCell::new(BTreeMap::new()),
@@ -18560,18 +18593,30 @@ impl<'a> Lowerer<'a> {
         propagate_call_site_bounds(&mut funcs, &callee_instances);
         // Every reference instantiates its callee's generics with types that
         // meet their finalized bounds, or is refused (IPE-L0164).
+        let home_of = |id: FuncId| {
+            usize::try_from(id.as_raw())
+                .ok()
+                .and_then(|idx| self.m.defs.get(idx))
+                .map(|def| def.home().to_vec())
+                .unwrap_or_default()
+        };
+        let mut instance_demands = Vec::new();
         reject_user_decoder_function_release(self.interner, &funcs, &callee_instances)
             .and_then(|()| {
-                instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
+                instance_bounds::check_user_instances(
+                    &funcs,
+                    &callee_instances,
+                    self.clone_env(),
+                    &mut instance_demands,
+                )
             })
-            .map_err(|(id, d)| {
-                let home = usize::try_from(id.as_raw())
-                    .ok()
-                    .and_then(|idx| self.m.defs.get(idx))
-                    .map(|def| def.home().to_vec())
-                    .unwrap_or_default();
-                (d, home)
-            })?;
+            .map_err(|(id, d)| (d, home_of(id)))?;
+        self.effect_demands
+            .borrow_mut()
+            .extend(instance_demands.into_iter().map(|(id, mut demand)| {
+                demand.home = ModPath(home_of(id));
+                demand
+            }));
         // Pins settle against the final signatures: only rendered entries stay,
         // and a `JsonVal` reading on a bound `JsonVal` cannot meet is refused.
         user_pins::settle_user_pins(&mut funcs, |id| {
@@ -19122,6 +19167,7 @@ impl<'a> Lowerer<'a> {
             // union-folded across every linked module. The scan reads it to
             // disclose each `js-port:<axis>`.
             imported_web_capabilities: self.m.imported_web_capabilities.clone(),
+            effect_demands: self.effect_demands.take(),
         };
         // The pass fact of every parameter is decided once over the whole
         // program and re-proven at lowering exit; `borrow::run` verifies.
@@ -23596,6 +23642,12 @@ impl<'a> Lowerer<'a> {
         let (captured, walk) =
             self.rewrite_lambda_captures(&all_param_pats, cur_body, span, body)?;
         body = captured;
+        // The emitted closure is `Send`, so every value it captures is too.
+        for (_, _, binder) in self.captured_locals_at(&all_param_pats, cur_body)? {
+            self.demand_auto_trait(binder.classified(), AutoTrait::Send, span, || {
+                CLOSURE_DEMANDER.into()
+            });
+        }
         // Fold each destructuring param's `Destructure` around the body through
         // the same shared fold as the def-head params, so every bound component
         // runs the move-ownership discipline. (Lambdas are not TCO'd, so there is
@@ -25427,7 +25479,13 @@ impl<'a> Lowerer<'a> {
                     })
                 }
             }
-            canon::Expr_::Call(callee, args) => self.lower_call(callee, args, e.span),
+            canon::Expr_::Call(callee, args) => {
+                let lowered = self.lower_call(callee, args, e.span)?;
+                if matches!(callee.value, canon::Expr_::Lambda(..)) {
+                    self.release_inlined_captures(&lowered, callee.span);
+                }
+                Ok(lowered)
+            }
             canon::Expr_::Lambda(params, body) => self.lower_lambda(params, body, e.span),
             canon::Expr_::Let(bindings, body) => self.lower_let(bindings, body),
             canon::Expr_::If(branches, else_expr) => {
@@ -30559,6 +30617,7 @@ impl<'a> Lowerer<'a> {
                 self.reject_unmet_kernel_bounds(*kernel, callee.span)?;
                 self.reject_unsealed_widget(*kernel, callee.span)?;
                 self.note_sync_captures(*kernel, callee.span);
+                self.note_kernel_sends(*kernel, callee.span);
             }
             Callee::Func(id) => self.note_callee_instance(*id, callee.span),
             Callee::Ffi { .. } => {}
@@ -30614,6 +30673,9 @@ impl<'a> Lowerer<'a> {
                     .borrow_mut()
                     .push(PendingSharedFn { span, kernel, var });
                 continue;
+            }
+            if demanded.contains(RuntimeBounds::SYNC) {
+                self.demand_auto_trait(&lowered, AutoTrait::Sync, span, || app_entry_name(kernel));
             }
             for bound in instance_bounds::Bound::of_runtime(demanded) {
                 if let Some(refusal) = instance_bounds::bound_met_by(env, bound, &lowered)
@@ -30995,15 +31057,20 @@ impl<'a> Lowerer<'a> {
         if captured.is_empty() && scheme_vars.is_empty() {
             return;
         }
-        let poly: BTreeSet<Symbol> = self.current_poly_tvars.borrow().values().copied().collect();
-        if poly.is_empty() {
-            return;
-        }
         let solved = self.callee_ty(span);
         let solved = solved.as_deref();
         // A missing region type yields no parameters and no instantiations, so
         // every listed entry falls to the fail-closed arm below.
         let arg_tys: Vec<&Ty> = solved.map(arrow_params).unwrap_or_default();
+        for &idx in captured {
+            self.demand_auto_trait_ty(arg_tys.get(idx).copied(), AutoTrait::Sync, span, || {
+                app_entry_name(kernel)
+            });
+        }
+        let poly: BTreeSet<Symbol> = self.current_poly_tvars.borrow().values().copied().collect();
+        if poly.is_empty() {
+            return;
+        }
         let heads = SchemeHeads {
             builtins: &self.builtins.kernel_types,
             interner: self.interner,
@@ -31035,6 +31102,107 @@ impl<'a> Lowerer<'a> {
         for tv in obliged {
             let slot = recorded.entry(tv).or_insert(BoundSet::UNBOUNDED);
             *slot = slot.with_sync();
+        }
+    }
+
+    /// Record that the emitted crate requires `need` of a value of type `ty`,
+    /// when that value holds an effect carrier.
+    fn demand_auto_trait(
+        &self,
+        ty: &IrType,
+        need: AutoTrait,
+        span: Span,
+        demander: impl FnOnce() -> Box<str>,
+    ) {
+        if let Some(carrier) = held_effect(ty, &self.enum_payloads) {
+            self.push_effect_demand(carrier, need, span, demander());
+        }
+    }
+
+    /// [`Self::demand_auto_trait`] for a solved type.
+    ///
+    /// Unfixed variables read as `JsonVal`, which holds no carrier. Fail-closed:
+    /// a missing or unlowerable type records a `Task` demand.
+    fn demand_auto_trait_ty(
+        &self,
+        ty: Option<&Ty>,
+        need: AutoTrait,
+        span: Span,
+        demander: impl FnOnce() -> Box<str>,
+    ) {
+        let lowered = ty.and_then(|t| {
+            self.ir_type_from_ty(t, span)
+                .or_else(|_| self.ir_type_from_ty_json(t, span))
+                .ok()
+        });
+        match lowered {
+            Some(lowered) => self.demand_auto_trait(&lowered, need, span, demander),
+            None => self.push_effect_demand(EffectCarrier::Task, need, span, demander()),
+        }
+    }
+
+    fn push_effect_demand(
+        &self,
+        carrier: EffectCarrier,
+        need: AutoTrait,
+        span: Span,
+        demander: Box<str>,
+    ) {
+        self.effect_demands.borrow_mut().push(EffectDemand {
+            home: ModPath(self.current_home.borrow().clone()),
+            lo: span.lo,
+            hi: span.hi,
+            demander,
+            carrier,
+            need,
+        });
+    }
+
+    /// Drop the capture demands of a lambda the emitter inlines.
+    ///
+    /// A lambda applied to exactly its parameters is emitted as `let` bindings
+    /// and its body, not as a closure, so nothing it reads is captured.
+    fn release_inlined_captures(&self, lowered: &Expr, lambda: Span) {
+        let Expr::Apply { func, args } = lowered else {
+            return;
+        };
+        let (Expr::Lambda { params, .. } | Expr::OnceLambda { params, .. }) = func.as_ref() else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        let home = self.current_home.borrow();
+        self.effect_demands.borrow_mut().retain(|demand| {
+            demand.demander.as_ref() != CLOSURE_DEMANDER
+                || demand.span() != lambda
+                || demand.home.0 != *home
+        });
+    }
+
+    /// Record the `Send` a kernel's wasm runtime function puts on its value generics.
+    ///
+    /// For a [`KernelFn::sends_instances`] kernel every scheme variable's
+    /// instance is judged: a `Task.succeed Cmd.none` instantiates the value
+    /// variable with a `Cmd`.
+    fn note_kernel_sends(&self, kernel: KernelFn, span: Span) {
+        if !kernel.sends_instances() {
+            return;
+        }
+        let Some(shape) = kernel.scheme_shape() else {
+            return;
+        };
+        let heads = SchemeHeads {
+            builtins: &self.builtins.kernel_types,
+            interner: self.interner,
+        };
+        let solved = self.callee_ty(span);
+        let solved = solved.as_deref();
+        let mut vars = BTreeSet::new();
+        scheme_shape_vars(shape, &mut vars);
+        for var in vars {
+            let instance = solved.and_then(|ty| scheme_var_instance(shape, ty, var, heads));
+            self.demand_auto_trait_ty(instance, AutoTrait::Send, span, || app_entry_name(kernel));
         }
     }
 

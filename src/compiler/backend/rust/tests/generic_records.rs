@@ -45,6 +45,7 @@ fn program(name: Symbol, funcs: Vec<Func>, records: Vec<IrType>, entry: Option<F
     Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![name]),
             types: vec![],

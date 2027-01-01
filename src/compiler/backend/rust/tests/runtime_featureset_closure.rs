@@ -574,6 +574,7 @@ fn emitted_module_references(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
@@ -602,6 +603,7 @@ fn selected_features(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     RustBackend::new(interner)
@@ -857,6 +859,7 @@ fn prelude_reference_gap_fails_closed() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 1 << 7)],
     };
     let backend = RustBackend::new(&interner);
@@ -928,6 +931,7 @@ fn ssot_selects_a_meaningful_subset_of_the_universe() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module_for_mask(main, 1 << bit)],
         };
         for f in RustBackend::new(&interner)
@@ -974,6 +978,7 @@ fn uses_locale_selects_locale_feature() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -1042,6 +1047,7 @@ fn uses_email_selects_email_feature() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -1161,6 +1167,7 @@ fn email_parse_address_only_cargo_builds() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -1263,6 +1270,7 @@ fn webview_vendored_cargo_builds() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module],
     };
 
@@ -1617,6 +1625,7 @@ fn time_programs_emit_no_dead_feature_or_chrono_tz() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 uses_time: true,
                 ..module_for_mask(main, mask)
@@ -1870,6 +1879,7 @@ fn links_web_runtime_is_the_widget_registration_target() {
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module_for_mask(main, mask)],
         };
         let emitted = RustBackend::new(&interner)
@@ -2385,6 +2395,7 @@ fn selected_type_only(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module],
     };
     RustBackend::new(interner)

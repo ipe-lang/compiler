@@ -1145,3 +1145,108 @@ fn compile_prepared_admits_through_the_db_query() {
         "compile_prepared must demand admitted_program before emit_manifest"
     );
 }
+
+/// Programs that hand a `Cmd` to something that must send it between threads,
+/// each defining `held : Task Error Int`.
+const EFFECT_SEND_SHAPES: &[(&str, &str)] = &[
+    (
+        "kernel",
+        "park : Cmd Msg -> Task Error (Cmd Msg)\n\
+         park c = Task.succeed c\n\
+         \n\
+         held : Task Error Int\n\
+         held = Task.map (\\_ -> 0) (park Cmd.none)\n",
+    ),
+    (
+        "closure_capture",
+        "ignore : Cmd Msg -> Int -> Task Error Int\n\
+         ignore _ n = Task.succeed n\n\
+         \n\
+         later : Cmd Msg -> Task Error Int\n\
+         later c = Task.andThen (\\n -> ignore c n) (Task.succeed 0)\n\
+         \n\
+         held : Task Error Int\n\
+         held = later Cmd.none\n",
+    ),
+];
+
+fn effect_send_app(defs: &str) -> String {
+    tea_app("import Ipe.Task as Task\n", defs, "Task.attempt Got held")
+}
+
+/// On wasm32 a `Cmd` is not `Send`: a program whose emitted crate would need
+/// it to be is refused with IPE-L0168, never left to `cargo build`.
+#[test]
+fn a_cmd_that_must_cross_threads_is_refused_under_wasm() {
+    for (name, defs) in EFFECT_SEND_SHAPES {
+        let rendered = wasm_refusal(&format!("wasm_gate_send_{name}"), &effect_send_app(defs));
+        assert!(
+            rendered.contains("AutoTraitUnmet"),
+            "{name}: expected IPE-L0168 AutoTraitUnmet, got: {rendered}"
+        );
+    }
+}
+
+/// Natively a `Cmd` is `Send`, so the same programs build.
+#[test]
+fn a_cmd_that_must_cross_threads_builds_natively() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    for (name, defs) in EFFECT_SEND_SHAPES {
+        let dir = scratch(&format!("native_send_{name}"));
+        let fixture = write_fixture(&effect_send_app(defs));
+        ipe::build_fixture_with_options(
+            &fixture,
+            &dir.join("out"),
+            &runtime,
+            &BuildOptions::default(),
+        )
+        .map_err(|e| format!("{name}: the native build must accept it: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// A web app applying a lambda, where it is written, that reads a `Cmd`.
+fn applied_lambda_reading_a_cmd() -> String {
+    tea_app(
+        "",
+        "pick : Cmd Msg -> Int -> Cmd Msg\n\
+         pick c n = n |> (\\_ -> c)\n",
+        "pick Cmd.none model.count",
+    )
+}
+
+/// A lambda applied where it is written is emitted without a closure, so what
+/// it reads need not be `Send`.
+#[test]
+fn an_applied_lambda_reading_a_cmd_passes_ipe() {
+    let fixture = write_fixture(&applied_lambda_reading_a_cmd());
+    let out = scratch("wasm_gate_applied_lambda_ipe").join("out");
+    let built = build_wasm(&fixture, &out);
+    assert!(built.is_ok(), "an applied lambda must build: {built:?}");
+}
+
+/// The emitted crate of an applied lambda builds for the client (THE SEAL).
+#[test]
+#[allow(clippy::panic)] // a test-environment setup failure fails the test with its cause
+fn an_applied_lambda_reading_a_cmd_builds_for_the_client() -> Result<(), Box<dyn std::error::Error>>
+{
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return Ok(());
+    }
+    let fixture = write_fixture(&applied_lambda_reading_a_cmd());
+    let out = scratch_isolated("wasm_gate_applied_lambda").join("out");
+    build_wasm(&fixture, &out).map_err(|e| format!("an applied lambda must build: {e:?}"))?;
+    assert!(wasm32_installed(), "IPE_E2E needs the wasm32 target");
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let Ok(isolated) = target::isolated(IsolationReason::ForeignTriple) else {
+        panic!("isolated build target")
+    };
+    let checked = cargo_check_wasm(
+        "wasm_gate_applied_lambda",
+        &out,
+        &runtime,
+        &BuildTarget::Isolated(isolated),
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    Ok(())
+}

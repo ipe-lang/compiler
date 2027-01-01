@@ -12,6 +12,7 @@
 //! exhaustiveness.
 
 mod alpha;
+pub mod auto_traits;
 pub mod borrow;
 mod carrier;
 mod entry;

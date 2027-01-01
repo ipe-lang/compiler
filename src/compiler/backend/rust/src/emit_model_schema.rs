@@ -555,6 +555,7 @@ mod tests {
             modules: vec![],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         }
     }
 
@@ -634,6 +635,7 @@ mod tests {
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![ipe_ir::Module {
                 name,
                 types,

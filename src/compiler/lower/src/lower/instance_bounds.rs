@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use ipe_diagnostics::{CalleeDemand, Diagnostic, LowerError, ModelLeaf, Span, UnmetLeaf};
 use ipe_intern::{Interner, Symbol};
+use ipe_ir::auto_traits::{AutoTrait, EffectDemand, held_effect};
 use ipe_ir::{BoundSet, CarrierLeaf, Func, FuncId, IrType, ModPath};
 
 use super::clone_class::{
@@ -590,6 +591,7 @@ pub(super) fn check_user_instances(
     funcs: &[Func],
     instances: &HashMap<FuncId, Vec<CalleeInstance>>,
     env: CloneEnv<'_>,
+    demands: &mut Vec<(FuncId, EffectDemand)>,
 ) -> Result<(), (FuncId, Diagnostic)> {
     let by_id: HashMap<FuncId, &Func> = funcs.iter().map(|f| (f.id, f)).collect();
     for caller in funcs {
@@ -606,7 +608,9 @@ pub(super) fn check_user_instances(
                     ),
                 ));
             };
-            check_instance(callee, instance, env).map_err(|d| (caller.id, d))?;
+            let mut found = Vec::new();
+            check_instance(callee, instance, env, &mut found).map_err(|d| (caller.id, d))?;
+            demands.extend(found.into_iter().map(|demand| (caller.id, demand)));
         }
     }
     Ok(())
@@ -617,6 +621,7 @@ fn check_instance(
     callee: &Func,
     instance: &CalleeInstance,
     env: CloneEnv<'_>,
+    demands: &mut Vec<EffectDemand>,
 ) -> Result<(), Diagnostic> {
     let slots = callee
         .params
@@ -679,6 +684,23 @@ fn check_instance(
                 ));
             }
             for ty in &found.types {
+                // A `Sync` bound set carries `Send` too; the stronger is recorded.
+                let need = if bounds.has_sync() {
+                    Some(AutoTrait::Sync)
+                } else {
+                    bounds.has_send().then_some(AutoTrait::Send)
+                };
+                if let Some((need, carrier)) = need.zip(held_effect(ty, env.payloads)) {
+                    // The caller fills `home` from the referencing definition.
+                    demands.push(EffectDemand {
+                        home: ModPath(Vec::new()),
+                        lo: instance.span.lo,
+                        hi: instance.span.hi,
+                        demander: name(),
+                        carrier,
+                        need,
+                    });
+                }
                 for bound in Bound::ALL.into_iter().filter(|b| b.in_set(bounds)) {
                     if let Some(refusal) = bound_met_by(env, bound, ty).refusal(instance.span, name)
                     {
@@ -700,6 +722,15 @@ mod tests {
     use ipe_ir::{BoundSet, EnumPayloadTable, IrType, ModPath};
 
     use super::{Bound, CloneEnv, Supply, bound_met_by, check_user_instances, role_blame};
+
+    /// [`check_user_instances`] for a test that reads only the verdict.
+    fn verdict(
+        funcs: &[ipe_ir::Func],
+        instances: &std::collections::HashMap<ipe_ir::FuncId, Vec<super::CalleeInstance>>,
+        env: CloneEnv<'_>,
+    ) -> Result<(), (ipe_ir::FuncId, ipe_diagnostics::Diagnostic)> {
+        check_user_instances(funcs, instances, env, &mut Vec::new())
+    }
 
     /// Run `check` with an empty classification context.
     fn with_env(check: impl FnOnce(CloneEnv<'_>)) {
@@ -788,7 +819,7 @@ mod tests {
             }],
         )]);
         with_env(|env| {
-            let checked = check_user_instances(std::slice::from_ref(&caller), &instances, env);
+            let checked = verdict(std::slice::from_ref(&caller), &instances, env);
             assert!(
                 matches!(
                     checked,
@@ -831,7 +862,7 @@ mod tests {
                 tails: vec![],
             }],
         )]);
-        check_user_instances(&funcs, &instances, env)
+        verdict(&funcs, &instances, env)
     }
 
     /// [`check_bounded_slot`] with every generic of `vars` bounded `Clone`.

@@ -35,6 +35,7 @@ fn program(name: Symbol, types: Vec<TypeDef>, funcs: Vec<Func>) -> Program {
     Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![name]),
             types,
@@ -414,6 +415,7 @@ fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![
             Module {
                 name: ModPath(vec![main_mod]),
@@ -1156,6 +1158,7 @@ fn colliding_type_fold_disambiguates_and_emits() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![
             module(std_palette, color),
             module(std_mod, palette_color),

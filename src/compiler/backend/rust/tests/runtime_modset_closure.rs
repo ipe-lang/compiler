@@ -2080,6 +2080,7 @@ fn declared_for_mask(interner: &Interner, main: ipe_intern::Symbol, mask: u32) -
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
@@ -2099,6 +2100,7 @@ fn mod_rs_for_mask(interner: &Interner, main: ipe_intern::Symbol, mask: u32) -> 
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
@@ -2297,6 +2299,7 @@ fn emit_module(interner: &Interner, module: Module, target: Target, intent: Buil
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module],
     };
     let emitted = RustBackend::new(interner)
@@ -2585,6 +2588,7 @@ fn web_shape_declares_tea() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 1 << 3)],
     };
     let emitted = RustBackend::new(&interner)
@@ -2677,6 +2681,7 @@ fn server_shape_declares_tea_without_http_stream() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 1 << 1)],
     };
     let emitted = RustBackend::new(&interner)
@@ -2703,6 +2708,7 @@ fn http_kernel_shape_declares_http_stream() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 1 << 11)],
     };
     let emitted = RustBackend::new(&interner)
@@ -2770,6 +2776,7 @@ fn wasm_vendored_modset_declares_app_config() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 0)],
     };
     let emitted = RustBackend::new(&interner)
@@ -2812,6 +2819,7 @@ fn wasm_vendored_modset_declares_seal_codec() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 0)],
     };
     let emitted = RustBackend::new(&interner)
@@ -2860,6 +2868,7 @@ fn every_emitted_modset_declares_narrow() {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![module_for_mask(main, 0)],
     };
     let emitted = RustBackend::new(&interner)

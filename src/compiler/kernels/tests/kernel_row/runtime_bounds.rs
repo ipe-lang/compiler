@@ -50,6 +50,8 @@ struct Generic {
     comparable: bool,
     /// Whether it is bound by a closure trait (`Fn`/`FnMut`/`FnOnce`).
     closure: bool,
+    /// Whether it is bound `Send`.
+    send: bool,
 }
 
 /// The parts of one runtime `pub fn` signature the scan reads.
@@ -58,6 +60,8 @@ struct Signature {
     generics: BTreeMap<String, Generic>,
     /// For each parameter, the type parameter it is typed as when bare.
     params: Vec<Option<String>>,
+    /// Whether no `cfg(not(target_arch = "wasm32"))` removes it from a wasm build.
+    wasm_visible: bool,
 }
 
 /// The vendored runtime source root, relative to this crate's manifest.
@@ -70,6 +74,7 @@ fn absorb(generic: &mut Generic, name: &str, parenthesized: bool) {
     match name {
         "Clone" => generic.bounds = generic.bounds.with(RuntimeBounds::CLONE),
         "PartialEq" | "Eq" => generic.bounds = generic.bounds.with(RuntimeBounds::PARTIAL_EQ),
+        "Send" => generic.send = true,
         "Sync" => generic.bounds = generic.bounds.with(RuntimeBounds::SYNC),
         "Ord" | "PartialOrd" | "Hash" => generic.comparable = true,
         "Fn" | "FnMut" | "FnOnce" => generic.closure = true,
@@ -104,8 +109,24 @@ fn bare_ident(ty: &Type) -> Option<String> {
     matches!(segment.arguments, PathArguments::None).then(|| segment.ident.to_string())
 }
 
+/// Whether `attrs` carry a `cfg` that keeps the item out of every wasm32 build.
+fn native_only(attrs: &[syn::Attribute]) -> bool {
+    const NOT_WASM: &str = "not(target_arch=\"wasm32\")";
+    attrs.iter().filter(|a| a.path().is_ident("cfg")).any(|a| {
+        a.meta.require_list().is_ok_and(|list| {
+            let cfg: String = list
+                .tokens
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            cfg.starts_with(NOT_WASM) || (cfg.starts_with("all(") && cfg.contains(NOT_WASM))
+        })
+    })
+}
+
 /// The scan's reading of one function signature.
-fn signature(sig: &syn::Signature) -> Signature {
+fn signature(sig: &syn::Signature, wasm_visible: bool) -> Signature {
     let mut generics: BTreeMap<String, Generic> = BTreeMap::new();
     for param in &sig.generics.params {
         if let GenericParam::Type(ty) = param {
@@ -131,21 +152,25 @@ fn signature(sig: &syn::Signature) -> Signature {
             FnArg::Receiver(_) => None,
         })
         .collect();
-    Signature { generics, params }
+    Signature {
+        generics,
+        params,
+        wasm_visible,
+    }
 }
 
 /// Records every bare `pub fn` of `items`, inline modules included.
-fn collect_items(items: &[Item], out: &mut BTreeMap<String, Vec<Signature>>) {
+fn collect_items(items: &[Item], wasm: bool, out: &mut BTreeMap<String, Vec<Signature>>) {
     for item in items {
         match item {
             Item::Fn(func) if matches!(func.vis, Visibility::Public(_)) => {
                 out.entry(func.sig.ident.to_string())
                     .or_default()
-                    .push(signature(&func.sig));
+                    .push(signature(&func.sig, wasm && !native_only(&func.attrs)));
             }
             Item::Mod(module) => {
                 if let Some((_, inner)) = &module.content {
-                    collect_items(inner, out);
+                    collect_items(inner, wasm && !native_only(&module.attrs), out);
                 }
             }
             _ => {}
@@ -171,7 +196,7 @@ fn collect_dir(dir: &Path, depth: usize, out: &mut Scan) -> Result<(), String> {
             let source =
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let file = syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-            collect_items(&file.items, &mut out.signatures);
+            collect_items(&file.items, !native_only(&file.attrs), &mut out.signatures);
             out.sources.push(source);
         }
     }
@@ -731,4 +756,30 @@ fn every_rewritten_row_is_listed_once() {
             .any(|(k, _, _)| k == kernel);
         assert!(!later, "{kernel:?} is listed twice");
     }
+}
+
+/// `sends_instances` is exactly "a wasm-visible runtime signature bounds a value generic `Send`".
+#[test]
+fn every_wasm_send_bound_is_declared() {
+    let scanned = runtime_signatures().expect("the runtime source must parse");
+    let mut failures = Vec::new();
+    for &kernel in StdlibKernel::ALL {
+        let sends = scanned
+            .get(kernel.def().runtime_fn)
+            .is_some_and(|signatures| {
+                signatures
+                    .iter()
+                    .filter(|signature| signature.wasm_visible)
+                    .flat_map(|signature| signature.generics.values())
+                    .any(|generic| generic.send && !generic.closure)
+            });
+        if sends != kernel.sends_instances() {
+            failures.push(format!("{kernel:?} {sends}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "`StdlibKernel::sends_instances` disagrees with the runtime:\n{}",
+        failures.join("\n")
+    );
 }

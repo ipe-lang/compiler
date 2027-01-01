@@ -1477,6 +1477,9 @@ fn lower_prose(msg: &LowerError) -> String {
             demand.phrase(),
             demand.passive()
         ),
+        LowerError::AutoTraitUnmet { carrier, .. } => {
+            format!("A `{carrier}` can't be passed along here on this target.")
+        }
         LowerError::RouteParamUnsupportedType { .. } => {
             "One of this route's fields has a type I can't read out of a URL.".to_string()
         }
@@ -3190,6 +3193,14 @@ fn lower_label(msg: &LowerError) -> String {
              proves it can be {}",
             demand.phrase(),
             demand.passive()
+        ),
+        LowerError::AutoTraitUnmet {
+            demander,
+            carrier,
+            auto_trait,
+        } => format!(
+            "{demander} requires `{auto_trait}` of its value, but the value holds a \
+             `{carrier}`, which is not `{auto_trait}` on this target"
         ),
         LowerError::RouteParamUnsupportedType {
             field_index,

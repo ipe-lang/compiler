@@ -748,6 +748,9 @@ code! {
     /// type, or a `Maybe` of one, or an argument that is not a record. The
     /// backend re-refuses an argument with no serde encoding (a `Secret`).
     IPE_L0167 = "IPE-L0167", "an `onSubmit` handler's argument cannot be decoded from a form", "IPE-L0167";
+    /// emitted code requires `Send` or `Sync` of a value holding a `Task`,
+    /// `Cmd`, or `Sub` that lacks it on the configured target
+    IPE_L0168 = "IPE-L0168", "a `Task`, `Cmd`, or `Sub` is used where the target cannot send or share it", "IPE-L0168";
     /// expression nests too deeply for the backend
     IPE_L0200 = "IPE-L0200", "expression nests too deeply for the backend", "IPE-L0200";
     /// a type nests too deeply for the backend

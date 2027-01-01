@@ -1880,6 +1880,7 @@ fn wasm_vendored_manifests() -> Vec<(String, crate::BuildIntent, String)> {
         modules: vec![],
         imports_unsafe_submodule: false,
         imported_web_capabilities: BTreeSet::new(),
+        effect_demands: Vec::new(),
     };
     let mut manifests = Vec::new();
     for intent in [crate::BuildIntent::Release, crate::BuildIntent::Development] {

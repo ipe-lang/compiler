@@ -577,7 +577,8 @@ pub const TARGET: EnvKey = EnvKey::new(
     Doc {
         default: "unset (native)",
         purpose: "Cross-compilation target for `ipe dev build`/`dev run`: a triple, or \
-                  `wasm`/`wasi` as shorthands. `ipe release build` accepts only a native \
+                  `wasm`/`wasi` as shorthands, and the target `ipe type-check` judges the \
+                  program for. `ipe release build` accepts only a native \
                   triple here; its browser bundle is `web client`.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,

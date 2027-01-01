@@ -53,6 +53,10 @@ pub struct Program {
     /// member so a browser import discloses its specific `js-port:<axis>` axis.
     /// Importing the module is the signal, regardless of dead code.
     pub imported_web_capabilities: BTreeSet<ipe_kernels::WebCapability>,
+    /// Every auto-trait bound the emitted crate places on a value holding an
+    /// effect carrier, recorded by the lowerer and judged for the configured
+    /// target at admission ([`crate::auto_traits::first_unmet`]).
+    pub effect_demands: Vec<crate::auto_traits::EffectDemand>,
 }
 
 /// A single module: its declared types and functions, plus an optional entry
@@ -6019,6 +6023,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -6579,6 +6584,7 @@ mod serde_persistence_tests {
         Ok(Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -6674,6 +6680,7 @@ mod serde_persistence_tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![f]),
                 types: vec![],

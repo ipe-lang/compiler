@@ -116,6 +116,7 @@ ISOLATED_TESTS: tuple[tuple[str, str], ...] = (
     ("emit_settings_paths", "eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime"),
     ("wasm_target_gate", "hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm"),
     ("wasm_target_gate", "routed_web_app_compiles_for_wasm"),
+    ("wasm_target_gate", "an_applied_lambda_reading_a_cmd_builds_for_the_client"),
     ("suite", "build_warnings::a_runtime_warning_under_an_emitted_feature_fails_the_build"),
     ("suite", "build_warnings::the_same_pair_without_the_dead_fn_builds"),
     ("cargo_name", "sanitized_name_project_cargo_builds"),

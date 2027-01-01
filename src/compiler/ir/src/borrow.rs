@@ -912,6 +912,7 @@ mod tests {
             modules: vec![module(funcs)],
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
         }
     }
 

@@ -5274,25 +5274,68 @@ pub fn typecheck_stage_target(target: &AnalysisTarget<'_>) -> Result<(), CliErro
 
 /// Judge every entry `target` names through the build front end short of emit.
 ///
-/// Each graph runs [`ipe_db::admit_entry`] under its entry's role, so a
-/// program this accepts has passed every settings-free stage `ipe dev build`
-/// runs: link, type-check, the decoder-direction gate, lowering, and, for a
-/// program root, the entry rule emit refuses a program with no `main` by
-/// (`IPE-L0136`). Libraries are judged the same way, short of the entry rule.
+/// A program root runs [`ipe_db::admit_built_program`]: every settings-free
+/// stage `ipe dev build` runs (link, type-check, the decoder-direction gate,
+/// lowering, the entry rule) and the refusals of the target it is judged for.
+/// The program `ipe dev build` builds is judged for its [`configured_target`],
+/// every other program and the test program natively. A library module runs
+/// [`ipe_db::admit_entry`], short of the entry rule.
 ///
 /// # Errors
 /// [`CliError::Pipeline`] carrying the first compiler diagnostic; every
-/// refusal of [`analysis_graphs`].
+/// refusal of [`analysis_graphs`] and [`configured_target`].
 pub fn lowering_check_target(target: &AnalysisTarget<'_>) -> Result<(), CliError> {
+    let (AnalysisTarget::Project { root, .. } | AnalysisTarget::Module { root, .. }) = *target;
+    let base = BuildOptions::from_env()?;
     crate::threads::run_compile(|| {
-        for graph in analysis_graphs(target)? {
-            let role = graph.role;
+        let built = root.manifest().resolved_entry()?;
+        for (key, graph) in entry_graphs(target)? {
+            match graph.role {
+                ipe_db::EntryRole::ProgramRoot => {}
+                role @ ipe_db::EntryRole::Module => {
+                    graph.run_attributed(graph.entry_path(), |db, root, file| {
+                        ipe_db::admit_entry(db, root, file, role).map(|_| ())
+                    })?;
+                    continue;
+                }
+            }
+            let mut settings = super::build_pipeline::served_dev_settings(root, &base);
+            settings.target = match graph.sources.get(&graph.entry_module_path) {
+                Some((_, main)) if key.is_program(&built) => configured_target(root, main)?,
+                _ => ipe_ir::Target::Native,
+            };
+            let config = ipe_db::BuildConfig::new(&graph.db, settings);
             graph.run_attributed(graph.entry_path(), |db, root, file| {
-                ipe_db::admit_entry(db, root, file, role).map(|_| ())
+                ipe_db::admit_built_program(db, root, file, config)
             })?;
         }
         Ok(())
     })?
+}
+
+/// The target the manifest and environment configure for the program whose
+/// entry text is `main`.
+///
+/// A `wasm` block admits only the browser build, and so does a sole `client`
+/// delivery. Otherwise `IPE_TARGET` names the target. A project declaring
+/// several deliveries has no one configured delivery, so it is judged by
+/// `IPE_TARGET` or natively; each `ipe dev build` judges the delivery it names.
+///
+/// # Errors
+/// A delivery the manifest cannot declare for `main`'s shape, or an
+/// `IPE_TARGET` that names no target.
+fn configured_target(root: &ProjectRoot, main: &str) -> Result<ipe_ir::Target, CliError> {
+    if root.manifest().wasm.implies_wasm_target() {
+        return Ok(ipe_ir::Target::WasmClient);
+    }
+    let shape = EntryMain::of(main).delivery_shape();
+    let declared = root.manifest().delivery.declared(shape)?;
+    let verb = Verb::DEV_BUILD.name();
+    let sole = declared.sole_dev_delivery(verb, None, |_| true, verb);
+    if sole.is_ok_and(|delivery| delivery.runtime() == Some(delivery::Runtime::Client)) {
+        return Ok(ipe_ir::Target::WasmClient);
+    }
+    Ok(CompileTarget::of_triple(build_plan::env_target()?).ir_target())
 }
 
 /// A whole-graph stage query: [`typecheck_query`].

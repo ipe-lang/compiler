@@ -2459,9 +2459,9 @@ pub fn verify_check_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> 
 /// Judge what `arg` names in the project at `cwd`: when there is none, every
 /// program the project builds, then its test program over the test view.
 ///
-/// The judge is [`lowering_check_target`]: type inference and lowering, the
-/// settings-free stages `ipe dev build` runs, so a program lowering refuses is
-/// refused here too, under the same diagnostic code.
+/// The judge is [`lowering_check_target`]: the stages `ipe dev build` runs
+/// before emit, so a program the build's front end refuses is refused here too,
+/// under the same diagnostic code.
 ///
 /// # Errors
 /// Every refusal of [`analysis_root`], [`analysis_target`] and
