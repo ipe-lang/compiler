@@ -1,11 +1,11 @@
 //! Where a declared type holds a UI message slot, by the lowerer's own reading.
 //!
 //! [`UI_MSG_SLOTS`] is the one table of UI message-slot constructors. The
-//! reader ([`super::Lowerer::ir_type_from_ty`]) selects its UI arm by
-//! [`lookup`] and reads the message argument through
-//! `ir_type_from_ty_ui_msg`, which lowers a free variable there to `()` and
-//! takes a [`MsgArg`], a value only [`lookup`] builds from a table row: a
-//! position no row names cannot be read as a message slot. The use-pin
+//! head table ([`super::Lowerer::head_kind`]) selects a UI head by
+//! [`lookup`]; both lowerings read its message argument as a [`MsgArg`], a
+//! value only [`lookup`] builds from a table row: a position no row names
+//! cannot be read as a message slot. `ir_type_from_ty_ui_msg` lowers a free
+//! variable there to `()`. The use-pin
 //! classifier ([`open_var_uses`]) asks the same lookup, so a pin for a callee
 //! type parameter reads it the way the use's own node types do.
 //!
@@ -66,11 +66,20 @@ impl UiMsgSlot {
 ///
 /// The field is private, so only [`lookup`] builds one: holding a `MsgArg` is
 /// the proof that its position is a table slot.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MsgArg<'t>(&'t Ty);
+#[derive(Debug)]
+pub(super) struct MsgArg<'t, A = Ty>(&'t A);
 
-impl<'t> MsgArg<'t> {
-    pub(super) const fn ty(self) -> &'t Ty {
+// Manual impls: a derive would demand `A: Copy` for a held reference.
+impl<A> Clone for MsgArg<'_, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A> Copy for MsgArg<'_, A> {}
+
+impl<'t, A> MsgArg<'t, A> {
+    pub(super) const fn ty(self) -> &'t A {
         self.0
     }
 }
@@ -114,7 +123,10 @@ pub(super) const UI_MSG_SLOTS: [UiMsgSlot; 12] = [
 
 /// The [`UI_MSG_SLOTS`] row of a constructor called `name` applied to `args`,
 /// with its message argument, when the name and the arity match a row.
-pub(super) fn lookup<'t>(name: &str, args: &'t [Ty]) -> Option<(&'static UiMsgSlot, MsgArg<'t>)> {
+pub(super) fn lookup<'t, A>(
+    name: &str,
+    args: &'t [A],
+) -> Option<(&'static UiMsgSlot, MsgArg<'t, A>)> {
     let row = UI_MSG_SLOTS
         .iter()
         .find(|s| s.name == name && s.arity == args.len())?;

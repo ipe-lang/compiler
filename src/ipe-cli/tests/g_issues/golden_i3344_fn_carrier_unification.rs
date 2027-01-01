@@ -7,7 +7,8 @@
 //! function slots directly, through a `let` alias, a `case` binder, an `if`,
 //! a pipe, and a partial application. The fixture
 //! `fn_carrier_unification_generic` passes a stored read through a user
-//! generic def, which `ipe` refuses before it can emit one.
+//! generic def, and `fn_carrier_unification_tuple` through `Tuple.first`,
+//! each of which `ipe` refuses before it can emit one.
 //!
 //! The fixture `fn_carrier_frontier` meets a stored read with a direct
 //! function at every carrier frontier: a def return, an `if`/`case` join, a
@@ -206,17 +207,12 @@ fn payload_carrier_conflict_is_refused() {
     );
 }
 
-/// A stored function read passed through a user generic def is refused by
-/// `ipe` with IPE-L0107, never emitted with its `Arc` carrier as the def's
-/// generic result into a direct function slot.
-#[test]
-fn stored_read_through_a_user_generic_def_is_refused() {
-    let dir = "fn_carrier_unification_generic";
-    let golden = golden_dir(dir);
-    let out = crate::support::scratch_root().join("ipec_i3344_generic");
+/// Assert `ipe` refuses the fixture `dir` with IPE-L0107, building into `out_name`.
+fn assert_generic_slot_refused(dir: &str, out_name: &str) {
+    let out = crate::support::scratch_root().join(out_name);
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let built = crate::support::build_golden(&golden, &out, &runtime);
+    let built = crate::support::build_golden(&golden_dir(dir), &out, &runtime);
     let got = match &built {
         Err(CliError::Pipeline { diag, .. }) => Some(diag.code()),
         _ => None,
@@ -226,6 +222,20 @@ fn stored_read_through_a_user_generic_def_is_refused() {
         Some(ipe_diagnostics::IPE_L0107),
         "`{dir}` must fail closed with IPE-L0107; got build result: {built:?}"
     );
+}
+
+/// A stored function read passed through a user generic def is refused by
+/// `ipe` with IPE-L0107, never emitted with its `Arc` carrier as the def's
+/// generic result into a direct function slot.
+#[test]
+fn stored_read_through_a_user_generic_def_is_refused() {
+    assert_generic_slot_refused("fn_carrier_unification_generic", "ipec_i3344_generic");
+}
+
+/// The same refusal through the stdlib's `Tuple.first`.
+#[test]
+fn stored_read_through_tuple_first_is_refused() {
+    assert_generic_slot_refused("fn_carrier_unification_tuple", "ipec_i3344_tuple");
 }
 
 const PARTIAL_FN_RESULT: &str = "fn_partial_fn_result";
