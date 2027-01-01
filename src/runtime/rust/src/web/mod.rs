@@ -2125,7 +2125,7 @@ enum EventRefusal {
 }
 
 /// The `409` stale-render refusal: the current epoch and full render, so the
-/// client replaces its DOM and never re-sends the refused event.
+/// client replaces its DOM and never re-posts the refused event.
 #[cfg(feature = "web")]
 fn stale_render_response<Model, Msg: Clone>(
     e: &SessionEntry<Model, Msg>,

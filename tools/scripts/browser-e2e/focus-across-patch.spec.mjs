@@ -150,6 +150,64 @@ test("focus-across-patch: typing survives patch", async ({ page }) => {
   await expect(field).toHaveValue("helXlo");
 });
 
+/**
+ * Gives the first `times` input events an epoch no render of this session has,
+ * so the server refuses them as stale; returns every input event posted.
+ */
+async function staleInputs(page, times) {
+  const posted = [];
+  await page.route("**/_ipe/event", async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.msg !== "input") return route.continue();
+    posted.push(body);
+    if (posted.length > times) return route.continue();
+    await route.continue({ postData: JSON.stringify({ ...body, epoch: `${"0".repeat(32)}.1` }) });
+  });
+  return posted;
+}
+
+test("focus-across-patch: an input refused as stale is delivered under the current render", async ({ page }) => {
+  await open(page);
+  const posted = await staleInputs(page, 1);
+  const field = page.locator("input#note");
+  await field.fill("hello");
+  await expect.poll(() => posted.length).toBe(2);
+  expect(posted[1].args).toEqual(["hello"]);
+  expect(posted[1].seq).toBeGreaterThan(posted[0].seq);
+  await expect(field).toHaveValue("hello");
+  // Out of the field the view owns it: the value stands only if `update` got it.
+  await page.locator("#add").click();
+  await expect(page.locator("#row")).toHaveCount(1);
+  await expect(field).toHaveValue("hello");
+});
+
+test("focus-across-patch: an input always refused is sent a bounded number of times", async ({ page }) => {
+  await open(page);
+  const posted = await staleInputs(page, Number.POSITIVE_INFINITY);
+  const field = page.locator("input#note");
+  await field.fill("hello");
+  await expect.poll(() => posted.length).toBe(4);
+  await expect(field).toHaveValue("");
+  await page.waitForTimeout(500);
+  expect(posted.length).toBe(4);
+});
+
+test("focus-across-patch: a click refused as stale is never sent again", async ({ page }) => {
+  await open(page);
+  let clicks = 0;
+  await page.route("**/_ipe/event", async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.msg === "input") return route.continue();
+    clicks += 1;
+    await route.continue({ postData: JSON.stringify({ ...body, epoch: `${"0".repeat(32)}.1` }) });
+  });
+  await page.locator("#add").click();
+  await expect.poll(() => clicks).toBe(1);
+  await page.waitForTimeout(500);
+  expect(clicks).toBe(1);
+  await expect(page.locator("#row")).toHaveCount(0);
+});
+
 test("focus-across-patch: no focus theft into body-level", async ({ page }) => {
   await open(page);
   await page.evaluate(() => {

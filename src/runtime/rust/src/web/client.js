@@ -1710,12 +1710,12 @@ var __ipeInputTimers = {};
 var __ipeInputPending = {};
 // `epoch` is the render epoch read with `hid` at the keystroke, and `focus` the
 // focus epoch read at that keystroke.
-function __ipeDebouncedSend(msgName, args, hid, delay, epoch, focus) {
+function __ipeDebouncedSend(msgName, args, hid, delay, epoch, focus, delivery) {
   var key = hid || msgName;
   clearTimeout(__ipeInputTimers[key]);
   // Re-inserted, so the pending map lists its keys by their latest edit.
   delete __ipeInputPending[key];
-  __ipeInputPending[key] = { msgName: msgName, args: args, hid: hid, epoch: epoch, focus: focus };
+  __ipeInputPending[key] = { msgName: msgName, args: args, hid: hid, epoch: epoch, focus: focus, delivery: delivery };
   __ipeInputTimers[key] = setTimeout(function() { __ipeSendPendingInput(key); }, delay);
 }
 // Send the pending debounced input of `key` now, if any, after every pending
@@ -1737,7 +1737,7 @@ function __ipeSendOnePendingInput(key) {
   if (!p) return;
   clearTimeout(__ipeInputTimers[key]);
   delete __ipeInputPending[key];
-  __ipeSendEvent(p.msgName, p.args, p.hid, { noLoader: true, epoch: p.epoch, focus: p.focus, coalesce: key });
+  __ipeSendEvent(p.msgName, p.args, p.hid, { noLoader: true, epoch: p.epoch, focus: p.focus, coalesce: key, delivery: p.delivery });
 }
 // Send every pending debounced input now, in the order of their latest edits.
 // Each was typed before the event about to be sent, so each is posted ahead of
@@ -1820,6 +1820,14 @@ function __ipeSendEvent(msgName, args, handlerId, opts) {
   var mySeq = __ipeClientSeq;
   // This event carries every posting value edited since the last event, and
   // the fields `opts.carries` names; the server's answer to it ends them.
+  var delivery = opts.delivery;
+  if (delivery) {
+    // The delivering event holds its field's value, not an earlier event that
+    // merely carried it.
+    var entry = __ipeInputs[delivery.sid];
+    if (entry) entry.pendingSeq = mySeq;
+    __ipeNewestDelivery.set(delivery.field, mySeq);
+  }
   __ipeStampEdited(mySeq, opts.carries);
   var snapshot = __ipeInputsSnapshot();
   var body = {
@@ -1837,6 +1845,7 @@ function __ipeSendEvent(msgName, args, handlerId, opts) {
   if (snapshot) body.inputState = snapshot;
   __ipeFocusSent(mySeq, opts.focus);
   if (typeof opts.coalesce === "string") __ipeCoalesceKey.set(body, opts.coalesce);
+  if (delivery) __ipeDelivers.set(body, delivery);
   if (__ipeLeaving) __ipeKeepAlive.add(body);
   __ipePostEvent(body);
 }
@@ -1862,6 +1871,13 @@ var __ipeReconnectSince = 0;
 // one carries the field's newer value and every pending value the first
 // carried, and its answer ends them all.
 var __ipeCoalesceKey = new WeakMap();
+// The input an input event delivers, by its body: the field and what it was
+// when typed in, and how many times its value has already been sent again.
+var __ipeDelivers = new WeakMap();
+// Field → seq of the newest input event built for it. Only that event's stale
+// refusal leaves the field's value undelivered.
+var __ipeNewestDelivery = new WeakMap();
+var __IPE_REDELIVER_MAX = 3;
 // How long a posted event waits for its answer before it is retried. The
 // server ends a request it cannot answer within its own request timeout (30 s
 // by default), so a post past this bound is lost on the way: it goes back to
@@ -1969,19 +1985,24 @@ function __ipeOnEventAnswer(attempt, r) {
   switch (kind) {
     case __IPE_EVENT_ANSWER.STALE:
       // The server refused the event's render epoch and sent the current
-      // render. Apply it and end here: the refused event is never re-sent,
-      // since its handler id may now name another handler. An unreadable
-      // refusal still answers the event: the events queued behind it go.
+      // render. The refused event is never re-posted, since its handler id may
+      // now name another handler. An input value it was to deliver is still the
+      // user's: the render leaves it, and __ipeRedeliver sends it as a new
+      // event. An unreadable refusal still answers the event: the events queued
+      // behind it go.
       return r.json().then(function(data) {
         if (!__ipeSettle(attempt, __IPE_POST_SETTLED.ANSWERED)) return;
         __ipeOnPostSuccess();
         // The server answered the event: its values are no longer the
         // user's alone, and the render it sent is the view's.
         __ipeRetirePending(body.seq);
+        var lost = __ipeUndelivered(body);
         if (!data || typeof data.body !== "string") return;
+        if (lost && __ipeInputs[lost.sid]) __ipeInputs[lost.sid].edited = true;
         // The epoch gate orders this render against the DOM on screen; the
         // seq it carries is the session's, which an earlier frame may equal.
         __ipeAdoptFullBody(data.epoch, function() { __ipePatch(data.body); }, data.route);
+        if (lost) __ipeRedeliver(lost);
       }, function() {
         __ipeSettle(attempt, __IPE_POST_SETTLED.ANSWERED);
       });
@@ -2052,6 +2073,44 @@ function __ipeOnEventAnswer(attempt, r) {
     if (!__ipeTabId) __ipeRetirePending(body.seq);
     else if (body.seq > __ipeAckedSeq) __ipeAckedSeq = body.seq;
   });
+}
+// What the input event about to be built for the field `t` delivers.
+function __ipeDelivery(t, msgName, hid) {
+  if (!__ipeIsField(t)) return null;
+  var sid = __ipeNode.attr(t, "ipe-id");
+  if (!sid) return null;
+  return {
+    field: t, sid: sid, hid: hid, msgName: msgName, type: t.type, name: t.name,
+    path: window.location.pathname, tries: 0
+  };
+}
+// The delivery a stale refusal of `body` left undone, or null: `body` is its
+// field's newest input event, no later edit waits to be sent, and the value
+// has tries left.
+function __ipeUndelivered(body) {
+  var d = __ipeDelivers.get(body);
+  if (!d || d.tries >= __IPE_REDELIVER_MAX) return null;
+  if (__ipeNewestDelivery.get(d.field) !== body.seq || __ipeInputPending[d.hid]) return null;
+  return d;
+}
+// Send the value of `d`'s field as a new event under the render on screen, only
+// while it is the same field, bound to the same handler on the same page: a
+// value is never sent to a handler it was not typed into. Otherwise a fresh
+// render gives the field back to the view.
+function __ipeRedeliver(d) {
+  if (__ipeStale) return;
+  var f = d.field;
+  if (f.isConnected && window.location.pathname === d.path && f.type === d.type &&
+      f.name === d.name && __ipeNode.attr(f, "ipe-id") === d.sid &&
+      __ipeNode.attr(f, "data-ipe-hid") === d.hid &&
+      __ipeNode.attr(f, "ipe-input") === d.msgName) {
+    var next = Object.assign({}, d, { tries: d.tries + 1 });
+    __ipeSendEvent(d.msgName, [__ipeFieldValue(f)], d.hid, { noLoader: true, coalesce: d.hid, delivery: next });
+    return;
+  }
+  var e = __ipeInputs[d.sid];
+  if (e) e.edited = false;
+  __ipeResyncRender();
 }
 // A refused event is never sent again. The values it carried are left out of
 // every later event until the user edits them, the refusal is said, and the
@@ -2397,7 +2456,7 @@ function __ipeBindOne(eventName) {
       if (!msgName && !hid) return;
       var args = __ipeExtractArgs(ev);
       if (ev.type === "input") {
-        __ipeDebouncedSend(msgName, args, hid, 150, epoch, focus);
+        __ipeDebouncedSend(msgName, args, hid, 150, epoch, focus, __ipeDelivery(target, msgName, hid));
         return;
       }
       var carries = __ipeCarriedFields(ev);
