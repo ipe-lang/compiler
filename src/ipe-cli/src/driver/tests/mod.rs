@@ -1250,7 +1250,7 @@ fn every_build_path_announces_before_its_first_slow_step() {
             .split_once(&format!("pub fn {name}("))
             .and_then(|(_, rest)| rest.split_once("\n}\n"))
             .and_then(|(body, _)| body.split_once("HeldBuild::read("))
-            .and_then(|(before_read, _)| before_read.rsplit_once("fetch_locked("))
+            .and_then(|(before_read, _)| before_read.rsplit_once("fetch_locked"))
             .is_some_and(|(before_fetch, _)| before_fetch.contains("announce_step("));
         assert!(
             announced,
@@ -2131,6 +2131,7 @@ fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, Cache
     let discovered = vec![project::DiscoveredModule::user(path, entry_path.clone())];
     let manifest_path = dir.join("package.ipe");
     fs::write(&manifest_path, FIX_MANIFEST).expect("write package.ipe");
+    fs::create_dir_all(dir.join("src")).expect("create the source root");
     let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");
     let cache_site = crate::cache::CacheSite::Explicit(dir.join("cache"));
     let (result, outcome) = compile_modules_observed(

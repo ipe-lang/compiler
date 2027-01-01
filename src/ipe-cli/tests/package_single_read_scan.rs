@@ -82,8 +82,47 @@ const CAPTURE_NAMES: &[&str] = &[
 const ADMISSION_BANNED: &[&str] = &["run_audit_as", "to_string_lossy"];
 
 /// Identifiers refused only in the native tier: it judges the wrapper Rust
-/// derived from the snapshot, so it names no on-disk FFI cache.
-const NATIVE_BANNED: &[&str] = &["FFI_CACHE_COMPONENTS", "FFI_CACHE_REL"];
+/// derived from the snapshot, so it names no on-disk FFI cache, and it reads a
+/// wrapper crate only where [`NATIVE_ADMITTED`] says.
+const NATIVE_BANNED: &[&str] = &[
+    "FFI_CACHE_COMPONENTS",
+    "FFI_CACHE_REL",
+    "read_wrapper_crate",
+];
+
+/// The native tier's sanctioned sites, each with the one function it may appear
+/// in and exactly how often there. The tier writes and removes its own scratch
+/// and resolves paths; its one working-tree read is the held read of each
+/// wrapper crate it copies into the scratch before the jailed build.
+const NATIVE_ADMITTED: &[(&str, &str, usize)] = &[
+    ("create_at", "OpenOptions", 1),
+    ("create_at", "fs::OpenOptions", 1),
+    ("drop", "fs::remove_file", 1),
+    ("native_tier2_over", "fs::create_dir_all", 1),
+    ("native_tier2_over", "fs::remove_dir_all", 1),
+    ("stage_wrapper_copies", "fs::canonicalize", 3),
+    ("stage_wrapper_copies", "fs::create_dir", 1),
+    ("stage_wrapper_copies", "fs::remove_dir_all", 1),
+    ("stage_wrapper_copies", "read_wrapper_crate", 1),
+];
+
+/// Take the `admitted` sites out of `found`; a row met any other number of
+/// times, a stale one included, is refused.
+fn admit(found: &mut Scan<'_>, admitted: &[(&str, &str, usize)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (site, name, count) in admitted {
+        let met = found
+            .reaches
+            .remove(&((*site).to_owned(), (*name).to_owned()))
+            .unwrap_or(0);
+        if met != *count {
+            out.push(format!(
+                "`{name}` {met}x in `{site}` (admitted exactly {count}x)"
+            ));
+        }
+    }
+    out
+}
 
 /// The captured snapshot's type: a second name for it would hide a capture
 /// from [`CAPTURES`], so an alias of it is refused.
@@ -169,8 +208,8 @@ struct Scan<'a> {
     also_banned: &'a [&'a str],
     /// The enclosing function names, innermost last.
     fns: Vec<String>,
-    /// Each banned reader met, with the function it sits in.
-    reaches: BTreeSet<(String, String)>,
+    /// Each banned reader met, with the function it sits in, counted.
+    reaches: BTreeMap<(String, String), usize>,
     /// The functions defined.
     defined: BTreeSet<String>,
     /// Each capture-family mention, with the function it sits in, counted.
@@ -198,11 +237,16 @@ impl Scan<'_> {
     fn name(&mut self, name: &str) {
         if (BANNED.contains(&name) || self.also_banned.contains(&name)) && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, name.to_owned()));
+            self.reach(site, name.to_owned());
         }
         if CAPTURE_NAMES.contains(&name) {
             self.capture(name.to_owned());
         }
+    }
+
+    /// Count one banned reader at `site`.
+    fn reach(&mut self, site: String, what: String) {
+        *self.reaches.entry((site, what)).or_insert(0) += 1;
     }
 
     /// Count one capture-family mention when judged.
@@ -220,7 +264,7 @@ impl Scan<'_> {
         let fs_read = owner == "fs" && !FS_WRITERS.contains(&member);
         if (type_read || fs_read) && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, format!("{owner}::{member}")));
+            self.reach(site, format!("{owner}::{member}"));
         }
         if owner == SNAPSHOT && member == "capture" {
             self.capture(format!("{owner}::{member}"));
@@ -232,7 +276,7 @@ impl Scan<'_> {
     fn fs_import(&mut self, name: &proc_macro2::Ident) {
         if name == "fs" && self.judged() {
             let site = self.site();
-            self.reaches.insert((site, "use fs".to_owned()));
+            self.reach(site, "use fs".to_owned());
         }
     }
 
@@ -279,10 +323,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if let syn::Item::Mod(module) = item
             && module.content.is_none()
             && matches!(self.scope, Scope::Whole)
-            && !AUDIT_SUBMODULES.iter().any(|judged| module.ident == judged)
         {
             let site = self.site();
-            self.reaches.insert((site, format!("mod {}", module.ident)));
+            self.reach(site, format!("mod {}", module.ident));
         }
         visit::visit_item(self, item);
     }
@@ -334,8 +377,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         self.fs_import(&rename.ident);
         if rename.ident == SNAPSHOT && self.judged() {
             let site = self.site();
-            self.reaches
-                .insert((site, format!("use {SNAPSHOT} as {}", rename.rename)));
+            self.reach(site, format!("use {SNAPSHOT} as {}", rename.rename));
         }
         visit::visit_use_rename(self, rename);
     }
@@ -343,8 +385,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
         if names_snapshot(&item.ty) && self.judged() {
             let site = self.site();
-            self.reaches
-                .insert((site, format!("type {} = {SNAPSHOT}", item.ident)));
+            self.reach(site, format!("type {} = {SNAPSHOT}", item.ident));
         }
         visit::visit_item_type(self, item);
     }
@@ -381,7 +422,7 @@ fn scan_banning<'a>(
         scope,
         also_banned,
         fns: Vec::new(),
-        reaches: BTreeSet::new(),
+        reaches: BTreeMap::new(),
         defined: BTreeSet::new(),
         captures: BTreeMap::new(),
     };
@@ -393,7 +434,7 @@ fn scan_banning<'a>(
 fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = found
         .reaches
-        .iter()
+        .keys()
         .map(|(site, name)| {
             format!("`{name}` in `{site}`: a working-tree read beside the snapshot")
         })
@@ -416,9 +457,6 @@ fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
     }
     out
 }
-
-/// The out-of-line modules of `audit.rs`, each judged whole like `audit.rs`.
-const AUDIT_SUBMODULES: &[&str] = &["waivers"];
 
 /// The admission functions of `commands_pkg.rs` the scan judges.
 const ADMISSION: &[&str] = &[
@@ -443,15 +481,6 @@ fn source_of(rel: &str) -> Result<String, String> {
 #[test]
 fn the_package_gate_reads_the_package_once() -> Result<(), String> {
     let mut refused = Vec::new();
-    for module in AUDIT_SUBMODULES {
-        let rel = format!("audit/{module}.rs");
-        let found = scan_banning(&source_of(&rel)?, Scope::Whole, &[])?;
-        refused.extend(
-            refusals(&found, &[])
-                .into_iter()
-                .map(|line| format!("{rel}: {line}")),
-        );
-    }
     for (rel, scope, required, also_banned) in [
         (
             "audit.rs",
@@ -479,10 +508,17 @@ fn the_package_gate_reads_the_package_once() -> Result<(), String> {
             if *parent == rel {
                 let declared = ("<file>".to_owned(), format!("mod {module}"));
                 assert!(
-                    found.reaches.remove(&declared),
+                    found.reaches.remove(&declared).is_some(),
                     "`{child}` is listed as a child of `{rel}`, which declares no such module"
                 );
             }
+        }
+        if rel == "audit_native.rs" {
+            refused.extend(
+                admit(&mut found, NATIVE_ADMITTED)
+                    .into_iter()
+                    .map(|line| format!("{rel}: {line}")),
+            );
         }
         refused.extend(
             refusals(&found, required)
@@ -568,6 +604,33 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         refusals(&scan(in_tests, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "test-only code is out of scope"
     );
+    Ok(())
+}
+
+/// An admitted site passes at exactly its count in its own function; one more
+/// of it, the same reader elsewhere, another reader beside it, or a stale row
+/// is refused.
+#[test]
+fn an_admitted_native_site_admits_nothing_more() -> Result<(), String> {
+    const ADMITTED: &[(&str, &str, usize)] = &[("stage", "read_wrapper_crate", 1)];
+    let judged = |source: &str| -> Result<Vec<String>, String> {
+        let mut found = scan_banning(source, Scope::Whole, NATIVE_BANNED)?;
+        let mut out = admit(&mut found, ADMITTED);
+        out.extend(refusals(&found, &[]));
+        Ok(out)
+    };
+    assert!(
+        judged("fn stage() { crate::ffi::read_wrapper_crate(p); }\n")?.is_empty(),
+        "the admitted held read passes"
+    );
+    for source in [
+        "fn stage() { read_wrapper_crate(p); read_wrapper_crate(q); }\n",
+        "fn stage() { read_wrapper_crate(p); }\nfn other() { read_wrapper_crate(p); }\n",
+        "fn stage() { read_wrapper_crate(p); std::fs::read(p); }\n",
+        "fn stage() {}\n",
+    ] {
+        assert!(!judged(source)?.is_empty(), "refused:\n{source}");
+    }
     Ok(())
 }
 

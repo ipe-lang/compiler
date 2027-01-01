@@ -205,6 +205,18 @@ const ADMITTED: &[(&str, &str, usize, &str)] = &[
         3,
         "`--plain` with `--json`, or `--agents` with a flag of the binary upgrade",
     ),
+    (
+        "driver/commands.rs",
+        "dispatch_argv",
+        1,
+        "the retired `pack` verb, answered with its delivery-grammar form",
+    ),
+    (
+        "driver/commands_pkg.rs",
+        "run_upgrade_binary",
+        1,
+        "an upgrade with no terminal to answer and no `--yes`",
+    ),
 ];
 
 /// Each `Usage` site that is neither command-line misuse nor project state, so
@@ -399,12 +411,6 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "driver/commands.rs",
-        "run_cli",
-        1,
-        "built in a file another lane owns; its route is decided there",
-    ),
-    (
-        "driver/commands.rs",
         "run_explain",
         1,
         "built in a file another lane owns; its route is decided there",
@@ -480,6 +486,18 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
         "pack_desktop",
         1,
         "built in a file another lane owns; its route is decided there",
+    ),
+    (
+        "driver/commands_pkg.rs",
+        "link_from",
+        1,
+        "an internal invariant: neither an argument nor the project",
+    ),
+    (
+        "driver/commands_pkg.rs",
+        "native_api",
+        1,
+        "an internal invariant: neither an argument nor the project",
     ),
     (
         "driver/commands_pkg.rs",
@@ -713,7 +731,13 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     (
         "index.rs",
         "admission_precheck",
-        4,
+        5,
+        "a registry-index entry refusal: neither an argument nor the project",
+    ),
+    (
+        "index.rs",
+        "require_one_source",
+        1,
         "a registry-index entry refusal: neither an argument nor the project",
     ),
     (
@@ -901,6 +925,10 @@ fn child_files(dir: &str, child: &str) -> [String; 2] {
 
 /// Record every out-of-line `mod x;` under `items` declared in `dir`: each
 /// child file is test-only when its declaration (or an enclosing one) is.
+///
+/// A `#[path]` module under a test-only declaration is not followed: a source
+/// file only it reaches is still reported as unreached. Any other `#[path]`
+/// module is refused.
 fn mark_children(
     items: &[syn::Item],
     dir: &str,
@@ -911,13 +939,16 @@ fn mark_children(
         let syn::Item::Mod(module) = item else {
             continue;
         };
+        let child_test = test || is_test_only(&module.attrs);
         if module.attrs.iter().any(|attr| attr.path().is_ident("path")) {
+            if child_test {
+                continue;
+            }
             return Err(format!(
                 "`#[path]` on `mod {}` in `{dir}`: the scan resolves module files by name only",
                 module.ident
             ));
         }
-        let child_test = test || is_test_only(&module.attrs);
         let name = module.ident.to_string();
         match &module.content {
             Some((_, inner)) => {
@@ -1686,4 +1717,18 @@ fn the_argv_parser_is_exempt_and_nothing_else() {
     let judged = judged(sites);
     assert_eq!(judged.len(), 1, "{judged:?}");
     assert_eq!(site(&judged, "a.rs", "f"), 1);
+}
+
+#[test]
+fn a_path_module_is_refused_outside_a_test_subtree() {
+    let parsed = |source: &str| {
+        syn::parse_file(source)
+            .map(|file| BTreeMap::from([("lib.rs".to_owned(), file)]))
+            .map_err(|e| e.to_string())
+    };
+    let production = parsed("#[path = \"elsewhere.rs\"] mod x;").and_then(|f| test_only_files(&f));
+    assert!(production.is_err(), "{production:?}");
+    let test_only =
+        parsed("#[cfg(test)] #[path = \"elsewhere.rs\"] mod x;").and_then(|f| test_only_files(&f));
+    assert_eq!(test_only, Ok(BTreeSet::new()));
 }

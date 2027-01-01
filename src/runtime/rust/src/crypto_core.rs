@@ -94,7 +94,7 @@ pub(crate) enum MacTag {
     ///
     /// Present only where `crypto::crypto_hmac_sha1_key` is compiled.
     #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
-    HmacSha1(hmac::digest::Output<hmac::Hmac<sha1::Sha1>>),
+    HmacSha1(DigestOutput<U20>),
 }
 
 impl MacTag {

@@ -307,6 +307,12 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ),
     (
         "HostIntent::Served",
+        "src/ipe-cli/src/project_root/fixture.rs",
+        "build_held_fixture",
+        1,
+    ),
+    (
+        "HostIntent::Served",
         "src/ipe-cli/src/driver/commands.rs",
         "run_eject",
         1,
@@ -315,7 +321,7 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
         "HostIntent::Served",
         "src/ipe-cli/src/driver/commands.rs",
         "release_pipeline",
-        3,
+        2,
     ),
     // A judge that writes no artifact and opens no window (the front check,
     // the capability report's frame judge) reads the served development
@@ -1150,7 +1156,7 @@ fn refused_by_scan(breaches: &[(&str, &str)]) -> Result<(), String> {
 
 /// One source per file, each holding every guarded spelling the file's
 /// admitted sites name.
-const fn admitted_sources() -> [(&'static str, &'static str); 7] {
+const fn admitted_sources() -> [(&'static str, &'static str); 8] {
     let pipeline = "src/ipe-cli/src/driver/build_pipeline.rs";
     let delivery = "src/ipe-cli/src/delivery.rs";
     [
@@ -1186,14 +1192,18 @@ const fn admitted_sources() -> [(&'static str, &'static str); 7] {
             "fn acknowledge_unsafe_imports() { gate(&manifest.capabilities_accept); }\n\
              fn gate_web_consent() { gate(&manifest.capabilities_accept); }\n\
              fn run_eject() { go(HostIntent::Served); }\n\
-             fn release_pipeline() { go(HostIntent::Served); go(HostIntent::Served); \
-             go(HostIntent::Served); }\n\
+             fn release_pipeline() { go(HostIntent::Served); go(HostIntent::Served); }\n\
              fn serve_client_bundle() { let b = manifest.delivery.browser.base.clone(); \
              let s = &manifest.delivery.servers; let f = &manifest.delivery.frame_origins; }\n",
         ),
         (
             "src/ipe-cli/src/run_sandbox.rs",
             "fn axis_for_driver() { match d { DbDriver::Sqlite => 1, DbDriver::Postgres => 2 } }\n",
+        ),
+        (
+            "src/ipe-cli/src/project_root/fixture.rs",
+            "fn build_fixture_with_options() { go(HostIntent::Served); }\n\
+             fn build_held_fixture() { go(HostIntent::Served); }\n",
         ),
         (
             delivery,

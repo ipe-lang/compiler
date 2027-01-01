@@ -121,8 +121,9 @@ fn crypto_rsa_verify_is_refused_for_the_browser() {
          \x20       Ok key -> Task.succeed (Crypto.verifyRsaSha256 key (Bytes.fromString \"m\") (Crypto.signatureFromBytes (Bytes.fromString \"s\")))\n\
          \x20       Err e -> Task.fail e\n",
     );
-    assert!(fixture.is_ok(), "fixture setup: {:?}", fixture.err());
-    let Ok(fixture) = fixture else { return };
+    let Ok(fixture) = fixture else {
+        panic!("fixture setup: {:?}", fixture.err());
+    };
     let out = crate::support::scratch_root().join("ipec_crypto_rsa_verify_wasm");
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();

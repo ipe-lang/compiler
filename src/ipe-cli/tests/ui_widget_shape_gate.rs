@@ -835,15 +835,48 @@ fn secret_nested_in_an_up_event_is_rejected() -> Result<(), BoxError> {
     assert_seal_refused("nested_secret_up_event", &source)
 }
 
-/// An unannotated helper generic over the down-state leaves the seal type open,
-/// so no codec bound can be proven for it.
+/// An imported unannotated helper is generic over both seal types, so no codec
+/// bound can be proven for the widget it mounts.
 #[test]
 fn widget_mounted_by_a_generic_helper_is_rejected() -> Result<(), BoxError> {
+    const HELPER: &str = "module Widgets exposing (mount)\n\n\
+        import Ipe.Ffi.Js.CustomElement as CustomElement\n\n\
+        mount element state toMsg =\n    CustomElement.node element state toMsg\n";
+    let source = WEB_UI_WIDGET
+        .replace(
+            "import Ipe.Tea.Web.Sub\n",
+            "import Ipe.Tea.Web.Sub\nimport Widgets\n",
+        )
+        .replace(
+            "CustomElement.node codeEditor model.state Edited\n",
+            "Widgets.mount codeEditor model.state Edited\n",
+        );
+    match compile_with_files(
+        "generic_widget_helper",
+        &source,
+        &[("js/x.js", WIDGET_JS), ("Widgets.ipe", HELPER)],
+    )? {
+        Ok(()) => Err("generic_widget_helper: expected IPE-N0039, but ipe accepted".into()),
+        Err(ipe::CliError::Pipeline { diag, .. }) if diag.code().as_str() == "IPE-N0039" => Ok(()),
+        Err(other) => {
+            Err(format!("generic_widget_helper: expected IPE-N0039, got {other:?}").into())
+        }
+    }
+}
+
+/// An unannotated helper is monomorphic within its own module, so its one use
+/// closes the seal types and the widget mounts.
+#[test]
+fn widget_mounted_by_a_same_module_helper_is_accepted() -> Result<(), BoxError> {
     let source = WEB_UI_WIDGET.replace(
         "    CustomElement.node codeEditor model.state Edited\n",
         "    mount codeEditor model.state\n\nmount element state =\n    CustomElement.node element state Edited\n",
     );
-    assert_seal_refused("generic_widget_helper", &source)
+    assert_accepted(
+        "same_module_widget_helper",
+        &source,
+        &[("js/x.js", WIDGET_JS)],
+    )
 }
 
 /// Assert the build refuses with `code`, framed against the file ending in

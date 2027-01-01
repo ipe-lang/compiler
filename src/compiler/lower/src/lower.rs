@@ -18403,6 +18403,8 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_lines)] // the module-assembly tail is one linear pass
     pub fn run(mut self, roots: Roots) -> Result<Program, (Diagnostic, Vec<Symbol>)> {
         let mut types_ir: Vec<TypeDef> = Vec::with_capacity(self.m.unions.len());
+        // The name span of each entry of `types_ir`, in the same order.
+        let mut union_spans: Vec<Span> = Vec::with_capacity(self.m.unions.len());
         for u in &self.m.unions {
             // `Ipe.Cache`'s opaque `type Cache k v = Cache Int` is backed
             // by the NON-generic runtime enum `IpeCacheHandle { Cache(i64) }` —
@@ -18436,6 +18438,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             types_ir.push(TypeDef::Enum(def));
+            union_spans.push(u.name_span);
         }
         let prelude_enums = self.synthetic_prelude_enums();
         self.decoder_held_params = decoder_held_enum_params(
@@ -18458,19 +18461,13 @@ impl<'a> Lowerer<'a> {
         );
         // A declaration is lowered before the set above exists, so its payloads
         // are checked here.
-        for TypeDef::Enum(def) in &types_ir {
+        for (TypeDef::Enum(def), &at) in types_ir.iter().zip(&union_spans) {
             if def
                 .variants
                 .iter()
                 .flat_map(|v| v.fields.iter())
                 .any(|field| applies_codomain_param_to_function(field, &self.codomain_params))
             {
-                let at = self
-                    .m
-                    .unions
-                    .iter()
-                    .find(|u| u.name == def.name && u.home == def.home.0)
-                    .map_or(Span::DUMMY, |u| u.name_span);
                 return Err((
                     unsupported(at, Feature::FnCarrierConflict),
                     def.home.0.clone(),
@@ -41199,7 +41196,9 @@ mod tests {
             ("Task", IrType::Task(boxed())),
             ("Cmd", IrType::Cmd(boxed())),
             ("Sub", IrType::Sub(boxed())),
-            ("Decoder", IrType::decoder(*boxed())),
+            // `IrType::decoder` carries a bare function payload as a once-callable
+            // chain, so the walk into a decoder is driven through a list.
+            ("Decoder", IrType::decoder(IrType::List(boxed()))),
             ("Maybe", IrType::Maybe(boxed())),
             ("List", IrType::List(boxed())),
             ("Set", IrType::Set(boxed())),

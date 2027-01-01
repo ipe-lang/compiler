@@ -5,7 +5,9 @@
 //! `Dsn`, `Task`), directly and inside a record and an enum (`Task` through
 //! `Debug.log`): `ipe` accepts it, and under `IPE_E2E=1` the emitted crate
 //! builds and runs, rendering each `Redacted` leaf as its marker and never the
-//! DSN password.
+//! DSN password. A Task is used once and no generic function takes it, so
+//! `Debug.log` is what renders it, and the fixture builds as a development
+//! build.
 //!
 //! `show_refused_foreign` shows an opaque `Rust.*` handle, which has no show
 //! row: `ipe` refuses it with IPE-T0014 before any Rust is emitted.
@@ -32,7 +34,11 @@ fn build_every_leaf() -> PathBuf {
     let out = crate::support::scratch_root().join("ipec_show_policy_every_leaf");
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let built = crate::support::build_golden(&entry, &out, &runtime);
+    let options = ipe::BuildOptions {
+        intent: ipe_backend_rust::BuildIntent::Development,
+        ..ipe::BuildOptions::default()
+    };
+    let built = ipe::build_golden_dir(&entry, &out, &runtime, &options);
     assert!(
         built.is_ok(),
         "showing every constructible leaf must compile: {:?}",
@@ -58,14 +64,11 @@ fn every_shown_leaf_renders_through_its_row() {
     let stdout = outcome.stdout;
     let stderr = outcome.stderr;
     assert!(
-        stderr.lines().any(|l| l == "task: <Ipe.Task.Task>"),
-        "Debug.log renders the Task marker:\n{stderr}"
-    );
-    assert!(
         !stderr.contains(DSN_PASSWORD),
         "the DSN password reached stderr:\n{stderr}"
     );
     for line in [
+        "task: <Ipe.Task.Task>",
         "bytes: <5 bytes>",
         "holds bytes: HoldsBytes <5 bytes>",
         "regex: <redacted>",

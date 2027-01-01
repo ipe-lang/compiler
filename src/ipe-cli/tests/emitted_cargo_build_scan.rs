@@ -559,7 +559,8 @@ fn admitted_with(rel: &str, extra: &str) -> String {
         "cargo_step.rs" => {
             "impl CargoBuild<'_> { fn command(&self) -> Command { build_command(self.cargo.path(), d) } }\n\
              impl WatchBuild<'_> { fn command(&self) -> Command { build_command(self.cargo, d) } }\n\
-             fn build_command(cargo: &Path, dir: &Path) -> Command { Command::new(cargo) }\n"
+             fn build_command(cargo: &Path, dir: &Path) -> Command { Command::new(cargo) }\n\
+             pub fn lock_handover(cargo: &Path, dir: &Path) { let build = build_command(cargo, dir); }\n"
         }
         "watch.rs" => {
             "fn spawn_cargo_build(krate: crate::DevMarkedCrate<'_>) {\n\

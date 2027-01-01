@@ -1,19 +1,18 @@
-#![forbid(unsafe_code)]
 //! The descriptor floor: the crate's `clippy.toml` keeps every root ban, adds
 //! the raw process starts, and the proof module names each `std` one.
 
-#[path = "../../db/tests/support/clippy_config.rs"]
-mod clippy_config;
+#[path = "../../../db/tests/support/clippy_config.rs"]
+mod config_policy;
 
-use clippy_config::{
+use config_policy::{
     EXPECT_METHOD, METHODS_KEY, Policy, declares_proof_module, kind_of, missing_from, parsed,
     proof_line_above,
 };
 
-const SANDBOX_CONFIG: &str = include_str!("../clippy.toml");
-const ROOT_CONFIG: &str = include_str!("../../../../clippy.toml");
-const PROOF: &str = include_str!("../src/clippy_paths_resolve.rs");
-const LIB: &str = include_str!("../src/lib.rs");
+const SANDBOX_CONFIG: &str = include_str!("../../clippy.toml");
+const ROOT_CONFIG: &str = include_str!("../../../../../clippy.toml");
+const PROOF: &str = include_str!("../../src/clippy_paths_resolve.rs");
+const LIB: &str = include_str!("../../src/lib.rs");
 
 /// The reason every raw-start entry carries.
 const REASON: &str = "descriptor floor: a child inherits every descriptor not close-on-exec; \

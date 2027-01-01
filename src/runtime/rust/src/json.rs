@@ -2896,7 +2896,7 @@ mod index_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod canonical_jcs_tests {
     use super::*;
 

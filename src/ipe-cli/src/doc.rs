@@ -9473,7 +9473,15 @@ mod tests {
             .unwrap_or_else(|| panic!("{page} must have a kernel-doc page"));
         assert!(!doc.comment.is_empty(), "{page} has no module comment");
         let expected: BTreeSet<&str> = [
-            "string", "int", "float", "bool", "null", "list", "object", "encode",
+            "string",
+            "int",
+            "float",
+            "bool",
+            "null",
+            "list",
+            "object",
+            "encode",
+            "canonical",
         ]
         .into_iter()
         .collect();

@@ -907,8 +907,13 @@ fn tea_app(extra_imports: &str, extra_defs: &str, increment_cmd: &str) -> String
 }
 
 /// The rendered diagnostic of a wasm build that must fail.
-#[allow(clippy::panic)] // test helper: a build that passes, or a non-pipeline error, IS the failure
 fn wasm_refusal(name: &str, source: &str) -> String {
+    format!("{:?}", wasm_diagnostic(name, source))
+}
+
+/// The diagnostic a wasm build of `source` is refused with.
+#[allow(clippy::panic)] // test helper: a build that passes, or a non-pipeline error, IS the failure
+fn wasm_diagnostic(name: &str, source: &str) -> ipe_diagnostics::Diagnostic {
     let dir = scratch(name);
     let fixture = write_fixture(source);
     let Err(err) = build_wasm(&fixture, &dir.join("out")) else {
@@ -917,7 +922,7 @@ fn wasm_refusal(name: &str, source: &str) -> String {
     let CliError::Pipeline { diag, .. } = err else {
         panic!("{name}: expected a pipeline diagnostic, got: {err:?}");
     };
-    format!("{diag:?}")
+    *diag
 }
 
 /// The gate judges what the client entry reaches, not what an import links:
@@ -1179,11 +1184,8 @@ fn effect_send_app(defs: &str) -> String {
 #[test]
 fn a_cmd_that_must_cross_threads_is_refused_under_wasm() {
     for (name, defs) in EFFECT_SEND_SHAPES {
-        let rendered = wasm_refusal(&format!("wasm_gate_send_{name}"), &effect_send_app(defs));
-        assert!(
-            rendered.contains("AutoTraitUnmet"),
-            "{name}: expected IPE-L0168 AutoTraitUnmet, got: {rendered}"
-        );
+        let refused = wasm_diagnostic(&format!("wasm_gate_send_{name}"), &effect_send_app(defs));
+        assert_eq!(refused.code().as_str(), "IPE-L0168", "{name}: {refused:?}");
     }
 }
 

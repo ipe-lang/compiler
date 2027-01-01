@@ -3916,7 +3916,7 @@ fn effect_illtyped_event_handler() {
 fn effect_onsubmit_handler_of_another_msg_type() {
     for (name, handler) in [
         ("effect_onsubmit_fixed", "\"x\""),
-        ("effect_onsubmit_decoder", "(\\name -> name)"),
+        ("effect_onsubmit_decoder", "(\\_ -> \"x\")"),
     ] {
         let src = format!(
             "{HEAD}import Ipe.Html as Html\n\

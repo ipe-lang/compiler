@@ -1540,7 +1540,7 @@ pub fn confine_to_gate(
     }
     let home = crate::env_dir::home().ok();
     if let Some(home) = &home {
-        command.env(ipe_sandbox::home::HOME_VAR, home.as_path());
+        ipe_sandbox::home::set_child_home(command, home);
     }
     let cargo_home =
         crate::env_dir::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref(), ".cargo")?;

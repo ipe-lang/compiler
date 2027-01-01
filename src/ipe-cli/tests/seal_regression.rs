@@ -1551,6 +1551,9 @@ import Ipe.String
 name : Maybe (List String) -> String
 name m =
     case m of
+        Nothing ->
+            "other"
+
         Just [ "a" ] ->
             "one"
 
@@ -1564,6 +1567,9 @@ name m =
 number : Maybe (List Int) -> String
 number m =
     case m of
+        Nothing ->
+            "other"
+
         Just [ 1, x ] ->
             String.fromInt x
 

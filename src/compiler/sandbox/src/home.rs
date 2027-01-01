@@ -27,6 +27,11 @@ mod home_core {
 
 pub use home_core::{HOME_VAR, HomeDir, HomeRefusal, WINDOWS_HOME_VAR};
 
+/// Sets `home` as the user home `command`'s child reads.
+pub fn set_child_home(command: &mut std::process::Command, home: &HomeDir) {
+    command.env(home_core::HOME_VAR, home.as_path());
+}
+
 /// The invoking user's home directory, or why the environment names none.
 ///
 /// The value is parsed by the shared [`HomeDir::try_parse`], the one

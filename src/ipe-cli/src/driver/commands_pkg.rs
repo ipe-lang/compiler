@@ -4561,9 +4561,10 @@ pub fn infer_on(
 ///
 /// A whole-API lowering links every module of the root, so the entries that
 /// declare no `main` all lower the same program: the best-ranked one stands for
-/// them. The program entry, a module declaring `main` (its `main` pins another
-/// shape), an unparsable module and a module with no source file are each
-/// lowered on their own.
+/// them. The program entry, a package or dependency module declaring `main`
+/// (its `main` pins another shape), an unparsable module and a module with no
+/// source file are each lowered on their own. A stdlib `main` is a library
+/// export (`Ipe.Html.main` is an element), never a program's.
 fn entries_to_lower<'a>(
     db: &ipe_db::IpeDatabase,
     source_root: ipe_db::SourceRoot,
@@ -4581,6 +4582,9 @@ fn entries_to_lower<'a>(
         let Ok(ast) = ipe_db::parse(db, file).clone() else {
             return true;
         };
+        if module.provenance() == project::ModuleProvenance::EmbeddedStdlib {
+            return false;
+        }
         let main = ipe_db::Db::interner(db).lock().lookup("main");
         main.is_some_and(|main| ast.values.iter().any(|v| v.value.name.value == main))
     };

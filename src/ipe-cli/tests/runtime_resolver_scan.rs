@@ -703,7 +703,8 @@ fn baseline(rel: &str) -> &'static str {
              fn from_env() { RuntimeEmit::from_env(); }\n\
              fn build_test_into() { RuntimeSource::resolve(o, None, r); }\n\
              fn build_project_into() { RuntimeSource::resolve(o, e, r); }\n\
-             fn compile_source_set_here(runtime: &RuntimeSource, options: &BuildOptions) { let runtime = options.runtime_origin.admitted_runtime(runtime); }\n"
+             fn compile_source_set_here(runtime: &RuntimeSource, options: &BuildOptions) { let runtime = options.runtime_origin.admitted_runtime(runtime); }\n\
+             fn linked_runtime_dep_under(runtime: &RuntimeSource, options: &BuildOptions) { let linked = options.runtime_origin.admitted_runtime(runtime); }\n"
         }
         HEALTH => "fn check_runtime() { runtime_check(RuntimeSource::resolve(o, None, r)); }\n",
         HARNESS => {

@@ -594,6 +594,10 @@ struct PublishedIndex {
 fn published_predecessor_index(name: &str, version: &str, lib: &str, main: &str) -> PublishedIndex {
     // The predecessor's source repo.
     let src_repo = temp_pkg(&format!("{name}-src-{version}"));
+    let manifest = format!(
+        "module Package exposing (package)\n\n\npackage =\n    {{ name = \"{name}\", version = \"{version}\" }}\n"
+    );
+    std::fs::write(src_repo.join("package.ipe"), manifest).expect("write baseline package.ipe");
     std::fs::write(src_repo.join("src").join("Lib.ipe"), lib).expect("write baseline Lib");
     std::fs::write(src_repo.join("src").join("Main.ipe"), main).expect("write baseline Main");
 

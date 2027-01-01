@@ -305,7 +305,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Notes:**
 
-- `ipe doc learn`, `ipe doc tutorial` and `ipe doc "getting started"` open the first guide, `guide:getting-started`.
+- `ipe doc learn`, `ipe doc tutorial` and the quoted two-word key `"getting started"` open the first guide, `guide:getting-started`.
 - Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
 - `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
 - A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe verify` does too, through its steps).
@@ -315,7 +315,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 - `[--out <dir>]` — write the documentation to <dir> (default: doc/); generate only
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
-- `[--type <type>]` — search by type signature instead of by name, as in `ipe doc --type "String -> Int"`; takes only `--plain` or `--json` beside it
+- `[--type <type>]` — look up by type signature instead of by name, as in `ipe doc --type "String -> Int"`; takes only `--plain` or `--json` beside it
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
 - `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched, its `kind` `doc-ambiguous` for a shared key and `doc-not-found` otherwise; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`, `contract` the prose of its doc comment and `examples` one `{input, expected, error}` per `-->` claim of its code
 

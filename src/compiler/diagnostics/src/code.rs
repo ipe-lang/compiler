@@ -1072,7 +1072,7 @@ mod tests {
         page.lines()
             .skip(1)
             .find(|line| !line.trim().is_empty())
-            .is_some_and(|line| !line.starts_with(['#', '`', '-', '|', '>']))
+            .is_some_and(|line| !line.starts_with(['#', '-', '|', '>']) && !line.starts_with("```"))
     }
 
     /// A `✔` mark, a heading that names the fix, or an `ipe` block that is not
@@ -1095,6 +1095,7 @@ mod tests {
         assert!(states_the_problem(page));
         assert!(!shows_a_fix(page));
         assert!(!states_the_problem("# IPE-X0000: t\n\n```ipe\nx\n```\n"));
+        assert!(states_the_problem("# IPE-X0000: t\n\n`x` is unbound.\n"));
     }
 
     #[test]

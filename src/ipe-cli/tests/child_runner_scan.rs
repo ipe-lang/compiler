@@ -15,7 +15,9 @@
 //! is `test`, an `all(..)` holding `test`, or an `any(..)` of test-only
 //! predicates is test code; every other `cfg` is production, so an unrecognised
 //! shape can only turn the scan red. A source file the walk never reaches, a
-//! `#[path]` module and an `include!` are refused, since each would hide source.
+//! production `#[path]` module and an `include!` are refused, since each would
+//! hide source. A test-only `#[path]` module is not followed: it holds no
+//! production code, and a file under `src/` only it reaches stays unreached.
 //!
 //! In production code it collects:
 //!
@@ -1269,7 +1271,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         if item.attrs.iter().any(names_a_path) {
-            self.refuse("a `#[path]` module");
+            if self.production {
+                self.refuse("a `#[path]` module");
+            }
             return;
         }
         let name = name_of(&item.ident);
@@ -3512,6 +3516,26 @@ fn a_test_only_file_is_scanned_as_test_code() {
         syn::parse_file("fn t(mut c: Command) { let _ = c.output(); }").expect("sample parses");
     let scan = scan_file("tests.rs", PathBuf::from("/nonexistent"), false, &syntax);
     assert!(scan.method_sinks.is_empty() && scan.refusals.is_empty());
+}
+
+#[test]
+fn a_path_module_is_skipped_only_as_test_code() {
+    let scan = |source: &str| {
+        let syntax = syn::parse_file(source).expect("sample parses");
+        scan_file("lib.rs", PathBuf::from("/nonexistent"), true, &syntax)
+    };
+    let test_only = scan("#[cfg(test)] #[path = \"x.rs\"] mod x;");
+    assert!(test_only.refusals.is_empty() && test_only.children.is_empty());
+    for production in [
+        "#[path = \"x.rs\"] mod x;",
+        "#[cfg(unix)] #[path = \"x.rs\"] mod x;",
+        "#[cfg(any(test, unix))] #[path = \"x.rs\"] mod x;",
+    ] {
+        assert!(
+            !scan(production).refusals.is_empty(),
+            "the scan must refuse: {production}"
+        );
+    }
 }
 
 #[test]

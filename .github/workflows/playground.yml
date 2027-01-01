@@ -103,7 +103,7 @@ jobs:
         run: cargo test -p ipe-wasm --target wasm32-unknown-unknown --release --test nesting_ceiling | python3 tools/scripts/wasm-test/wasm_test_count.py 8
 
       - name: Test the playground compile client (node)
-        run: node --test examples/wasm/language-playground/compile-client.test.mjs
+        run: node examples/wasm/language-playground/compile-client.test.mjs
 
       - name: Build playground-jail-runner
         run: cargo build -p playground-jail-runner

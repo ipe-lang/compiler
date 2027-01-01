@@ -5268,15 +5268,16 @@ fn locale_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::ICU_LOCALE_CORE.version,
     );
 
-    if !base.contains(INERT) {
+    // Promotion refuses a manifest that does not declare the feature.
+    let promoted = promote_default_feature(base, "locale", WHERE)?;
+    if !promoted.contains(INERT) {
         return Err(Diagnostic::CompilerBug {
             where_: WHERE,
             detail: format!("Cargo.toml anchor {INERT:?} not found — golden drifted"),
         });
     }
-    let upgraded = base.replacen(INERT, ACTIVE, 1);
-    let promoted = promote_default_feature(&upgraded, "locale", WHERE)?;
-    append_dependencies(&promoted, &icu_deps, WHERE)
+    let upgraded = promoted.replacen(INERT, ACTIVE, 1);
+    append_dependencies(&upgraded, &icu_deps, WHERE)
 }
 
 /// Build the URL-enabled `Cargo.toml` by appending the `url` dependency to the

@@ -520,17 +520,16 @@ fn timeout_refusal<E: FromIpeError>(refusal: TimeoutRefusal) -> E {
 
 /// Sends `req` and decodes the response body as text.
 #[cfg(not(target_arch = "wasm32"))]
-async fn do_request_text<
-    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
->(
+async fn do_request_text<E: FromIpeError + Send + 'static>(
     req: HttpRequest,
 ) -> IpeResult<E, HttpResponse> {
-    match do_request::<E>(req).await {
-        IpeResult::Ok(resp) => match text_response(resp) {
-            Ok(text) => ok_res(text),
-            Err(refused) => IpeResult::Err(refused),
-        },
-        IpeResult::Err(e) => IpeResult::Err(e),
+    let text = match do_request::<crate::error::IpeError>(req).await {
+        IpeResult::Ok(resp) => text_response::<crate::error::IpeError>(resp),
+        IpeResult::Err(e) => Err(e),
+    };
+    match text {
+        Ok(text) => ok_res(text),
+        Err(e) => IpeResult::Err(E::from_ipe_error(e)),
     }
 }
 
@@ -803,12 +802,15 @@ pub fn http_request<
 ///
 /// The same send path and body ceiling as [`http_request`], with no text decode.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn http_request_bytes<
-    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
->(
+pub fn http_request_bytes<E: FromIpeError + Send + 'static>(
     req: HttpRequest,
 ) -> IpeTask<E, HttpBytesResponse> {
-    Box::pin(do_request(req))
+    Box::pin(async move {
+        match do_request::<crate::error::IpeError>(req).await {
+            IpeResult::Ok(resp) => ok_res(resp),
+            IpeResult::Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+        }
+    })
 }
 
 /// `Http.parseQuery : String -> Result Error (Dict String String)` (pure).
@@ -1143,17 +1145,14 @@ async fn do_fetch<
 
 /// [`do_fetch`] with the response body decoded as text.
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-async fn do_fetch_text<
-    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
->(
-    req: HttpRequest,
-) -> IpeResult<E, HttpResponse> {
-    match do_fetch::<E>(req).await {
-        IpeResult::Ok(resp) => match text_response(resp) {
-            Ok(text) => ok_res(text),
-            Err(refused) => IpeResult::Err(refused),
-        },
-        IpeResult::Err(e) => IpeResult::Err(e),
+async fn do_fetch_text<E: FromIpeError + 'static>(req: HttpRequest) -> IpeResult<E, HttpResponse> {
+    let text = match do_fetch::<crate::error::IpeError>(req).await {
+        IpeResult::Ok(resp) => text_response::<crate::error::IpeError>(resp),
+        IpeResult::Err(e) => Err(e),
+    };
+    match text {
+        Ok(text) => ok_res(text),
+        Err(e) => IpeResult::Err(E::from_ipe_error(e)),
     }
 }
 
@@ -1266,12 +1265,15 @@ pub fn http_request<
 
 /// Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse (browser substitute)
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-pub fn http_request_bytes<
-    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
->(
+pub fn http_request_bytes<E: FromIpeError + 'static>(
     req: HttpRequest,
 ) -> IpeTask<E, HttpBytesResponse> {
-    Box::pin(do_fetch(req))
+    Box::pin(async move {
+        match do_fetch::<crate::error::IpeError>(req).await {
+            IpeResult::Ok(resp) => ok_res(resp),
+            IpeResult::Err(e) => IpeResult::Err(E::from_ipe_error(e)),
+        }
+    })
 }
 
 #[cfg(test)]

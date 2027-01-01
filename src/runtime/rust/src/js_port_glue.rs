@@ -111,17 +111,17 @@ const PORT_GLUE_JS_BRIDGE: &str = r#"  // The native bridge to a mobile shell. T
     var stack = [];
     for (var i = 0; i < text.length; i++) {
       var c = text.charAt(i);
-      var top = stack.length > 0 ? stack[stack.length - 1] : null;
+      var level = stack.length > 0 ? stack[stack.length - 1] : null;
       if (c === "\"") {
         var end = i + 1;
         while (end < text.length && text.charAt(end) !== "\"") {
           end += text.charAt(end) === "\\" ? 2 : 1;
         }
-        if (top !== null && top.keys !== null && top.expectKey) {
+        if (level !== null && level.keys !== null && level.expectKey) {
           var key = JSON.parse(text.slice(i, end + 1));
-          if (ownKey(top.keys, key)) return true;
-          top.keys[key] = true;
-          top.expectKey = false;
+          if (ownKey(level.keys, key)) return true;
+          level.keys[key] = true;
+          level.expectKey = false;
         }
         i = end;
       } else if (c === "{") {
@@ -130,8 +130,8 @@ const PORT_GLUE_JS_BRIDGE: &str = r#"  // The native bridge to a mobile shell. T
         stack.push({ keys: null, expectKey: false });
       } else if (c === "}" || c === "]") {
         stack.pop();
-      } else if (c === "," && top !== null && top.keys !== null) {
-        top.expectKey = true;
+      } else if (c === "," && level !== null && level.keys !== null) {
+        level.expectKey = true;
       }
     }
     return false;

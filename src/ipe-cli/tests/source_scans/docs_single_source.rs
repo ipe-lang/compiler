@@ -255,7 +255,7 @@ fn the_capabilities_help_names_every_tagged_plain_line() {
 
 /// Words naming the compiler's own guarantees and test layout, which a user page
 /// never needs.
-const COMPILER_PROCESS_WORDS: [&str; 3] = ["SEAL", "IPE_E2E", "tests/golden"];
+const COMPILER_PROCESS_WORDS: [&str; 3] = ["SEAL", e2e_support::bin::E2E_VAR, "tests/golden"];
 
 /// The pages a user reads, as directories under the repository root.
 const USER_DOC_DIRS: [&str; 6] = [

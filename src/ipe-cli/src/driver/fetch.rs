@@ -245,7 +245,18 @@ mod tests {
             && !words.contains("not")
     }
 
-    /// `stream` without the items a test-only `cfg` gates.
+    /// Whether `tree` is the attribute body `[cfg(test)]`, with no other
+    /// predicate beside `test`.
+    fn is_exactly_cfg_test(tree: &TokenTree) -> bool {
+        let TokenTree::Group(attribute) = tree else {
+            return false;
+        };
+        attribute.delimiter() == Delimiter::Bracket
+            && attribute.stream().to_string().replace(' ', "") == "cfg(test)"
+    }
+
+    /// `stream` without the items a test-only `cfg` gates. An inner
+    /// `#![cfg(test)]` gates the whole scope it opens.
     fn production(stream: TokenStream) -> Vec<TokenTree> {
         let mut kept = Vec::new();
         let mut gated = false;
@@ -254,6 +265,12 @@ mod tests {
             if is_punct(&tree, '#') && trees.peek().is_some_and(is_test_cfg) {
                 let _ = trees.next();
                 gated = true;
+            } else if is_punct(&tree, '#') && trees.peek().is_some_and(|t| is_punct(t, '!')) {
+                kept.push(tree);
+                kept.extend(trees.next());
+                if trees.peek().is_some_and(is_exactly_cfg_test) {
+                    return Vec::new();
+                }
             } else if gated {
                 gated = !(is_punct(&tree, ';') || is_brace(&tree));
             } else if let TokenTree::Group(group) = tree {
@@ -723,5 +740,19 @@ mod tests {
         );
         let found = name_breaches(&scratch);
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn only_a_test_only_inner_cfg_exempts_its_scope() {
+        let call = "fn f() { let _ = crate::run_cli(); }";
+        for (attribute, exempt) in [
+            ("#![cfg(test)]", true),
+            ("#![cfg(not(test))]", false),
+            ("#![cfg(any(test, unix))]", false),
+        ] {
+            let scratch = planted(&sources(), "lsp.rs", &format!("{attribute}\n{call}"));
+            let found = name_breaches(&scratch);
+            assert_eq!(found.is_empty(), exempt, "{attribute}: {found:#?}");
+        }
     }
 }

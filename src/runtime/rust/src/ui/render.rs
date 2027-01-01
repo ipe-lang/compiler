@@ -3639,13 +3639,27 @@ mod tests {
         ];
         let elem: Element<TestMsg> = Element::Text("hi".to_owned());
         let html = ui_layout(attrs, elem);
-        let s = render_html(&html);
-        assert!(s.contains("h|background-color:rgba(255,0,0,1)"), "{s}");
-        assert!(s.contains("v|border-color:rgba(0,0,255,1)"), "{s}");
+        // The style injector reads the markers off the tree; serialization
+        // keeps one attribute per name, so the HTML is not where they are
+        // counted.
+        let mut rules: Vec<&str> = Vec::new();
+        let mut pending: Vec<&Html<TestMsg>> = vec![&html];
+        while let Some(node) = pending.pop() {
+            if let Html::HElement(_, attrs, children) = node {
+                rules.extend(attrs.iter().filter_map(|a| match a {
+                    HtmlAttribute::Marker(RuntimeMarker::PcRules, rule) => Some(rule.as_str()),
+                    _ => None,
+                }));
+                pending.extend(children);
+            }
+        }
         assert_eq!(
-            s.matches("data-ipe-pc-rules").count(),
-            2,
-            "one marker attr per rule: {s}"
+            rules,
+            [
+                "h|background-color:rgba(255,0,0,1)",
+                "v|border-color:rgba(0,0,255,1)"
+            ],
+            "one marker attr per rule"
         );
     }
 
