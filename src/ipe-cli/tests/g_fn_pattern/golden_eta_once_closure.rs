@@ -19,6 +19,9 @@
 //! capture, and a point-free use is refused with IPE-L0152. A handler whose
 //! captures are `Clone` builds and runs, its sibling reads intact.
 //!
+//! `Cmd` and `Sub` captures are not `Clone` and take the same once verdict; a
+//! `Ui` capture is `Clone` and is copied into each call.
+//!
 //! ```text
 //! IPE_E2E=1 cargo nextest run -p ipe --test g_fn_pattern golden_eta_once_closure
 //! ```
@@ -1382,6 +1385,235 @@ fn point_free_kernel_references_build_and_run() {
     assert!(
         outcome.stdout.contains("2,1,0,0,7,[\"x\"]\n"),
         "each reference must reach its saturated arm; got: {:?}",
+        outcome.stdout
+    );
+}
+
+/// Once closures over `Cmd` and `Sub` captures, and a recalled closure over a
+/// `Clone` `Ui` capture.
+const EFFECT_CARRIERS_ADMITTED: &str = r#"module Main exposing (main)
+
+import Ipe.List as List
+import Ipe.Task as Task
+import Ipe.Tea.Cli as Cli
+import Ipe.Ui.Cli as Ui
+import Ipe.Ui.Cli exposing (Lines)
+import Ipe.Tea.Terminal.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+
+
+type Msg
+    = Performed
+    | Ticked
+    | GotLine String
+
+
+type alias Model =
+    { done : Bool }
+
+
+-- `c` moves into a closure applied once.
+withNone : Cmd Msg -> Cmd Msg
+withNone c =
+    (\extra -> Cmd.batch [ c, extra ]) Cmd.none
+
+
+-- `s` moves into a closure applied once.
+withTicks : Sub Msg -> Sub Msg
+withTicks s =
+    (\extra -> Sub.batch [ s, extra ]) (Sub.every 500 Ticked)
+
+
+-- `header` is copied into each call of the mapped closure.
+rows : Lines Msg -> List String -> Lines Msg
+rows header names =
+    Ui.lines (List.map (\n -> Ui.lines [ header, Ui.text n ]) names)
+
+
+init : () -> ( Model, Cmd Msg )
+init _unit =
+    ( { done = False }
+    , withNone (Cmd.perform (Task.succeed 1) (\_result -> Performed))
+    )
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Performed ->
+            ( { model | done = True }, Cmd.none )
+
+        Ticked ->
+            ( model, Cmd.none )
+
+        GotLine _line ->
+            ( model, Cmd.none )
+
+
+view : Model -> Lines Msg
+view _model =
+    rows (Ui.text "head") [ "one", "two" ]
+
+
+onLine : String -> Msg
+onLine line =
+    GotLine line
+
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    withTicks (Sub.onLine onLine)
+
+
+main =
+    Cli.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A recalled closure moving a `Cmd` capture.
+const RECALLED_CMD_CAPTURE: &str = r#"module Main exposing (main)
+
+import Ipe.List as List
+import Ipe.Tea.Cli as Cli
+import Ipe.Ui.Cli as Ui
+import Ipe.Ui.Cli exposing (Lines)
+import Ipe.Tea.Terminal.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+
+
+type Msg
+    = GotLine String
+
+
+replay : Cmd Msg -> List (Cmd Msg)
+replay c =
+    List.map (\extra -> Cmd.batch [ c, extra ]) [ Cmd.none ]
+
+
+init : () -> ( Int, Cmd Msg )
+init _unit =
+    ( 0, Cmd.batch (replay Cmd.none) )
+
+
+update : Msg -> Int -> ( Int, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+
+view : Int -> Lines Msg
+view _model =
+    Ui.text "ok"
+
+
+subscriptions : Int -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+
+main =
+    Cli.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A recalled closure moving a `Sub` capture.
+const RECALLED_SUB_CAPTURE: &str = r#"module Main exposing (main)
+
+import Ipe.List as List
+import Ipe.Tea.Cli as Cli
+import Ipe.Ui.Cli as Ui
+import Ipe.Ui.Cli exposing (Lines)
+import Ipe.Tea.Terminal.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+
+
+type Msg
+    = GotLine String
+
+
+replay : Sub Msg -> List (Sub Msg)
+replay s =
+    List.map (\extra -> Sub.batch [ s, extra ]) [ Sub.none ]
+
+
+init : () -> ( Int, Cmd Msg )
+init _unit =
+    ( 0, Cmd.none )
+
+
+update : Msg -> Int -> ( Int, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+
+view : Int -> Lines Msg
+view _model =
+    Ui.text "ok"
+
+
+subscriptions : Int -> Sub Msg
+subscriptions _model =
+    Sub.batch (replay Sub.none)
+
+
+main =
+    Cli.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A `List.map` callback runs once per element, so it cannot move a `Cmd`.
+#[test]
+fn recalled_closure_moving_a_cmd_is_refused_at_the_capture() {
+    assert_source_refused_at_capture("once_cmd_recalled", RECALLED_CMD_CAPTURE, "c, extra");
+}
+
+/// A `List.map` callback runs once per element, so it cannot move a `Sub`.
+#[test]
+fn recalled_closure_moving_a_sub_is_refused_at_the_capture() {
+    assert_source_refused_at_capture("once_sub_recalled", RECALLED_SUB_CAPTURE, "s, extra");
+}
+
+/// Once `Cmd` / `Sub` captures and a copied `Ui` capture pass ipe.
+#[test]
+fn effect_carrier_captures_pass_ipe() {
+    let (built, _) = build_source("once_effect_carriers", EFFECT_CARRIERS_ADMITTED);
+    assert!(
+        built.is_ok(),
+        "once Cmd/Sub captures and a copied Ui capture must pass ipe: {:?}",
+        built.err()
+    );
+}
+
+/// cargo-0 and run-correct for the carrier captures: gated on `IPE_E2E=1` (THE SEAL).
+#[test]
+fn effect_carrier_captures_build_and_run() {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let (built, out) = build_source("once_effect_carriers_e2e", EFFECT_CARRIERS_ADMITTED);
+    assert!(built.is_ok(), "the build must succeed: {:?}", built.err());
+    let outcome =
+        crate::support::build_and_run_emitted_with_stdin("once_effect_carriers", &out, b"");
+    assert_eq!(
+        outcome.exit_code,
+        Some(0),
+        "the carrier captures must build and exit 0; stdout: {:?}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("one") && outcome.stdout.contains("two"),
+        "each mapped call must render its row; got: {:?}",
         outcome.stdout
     );
 }
