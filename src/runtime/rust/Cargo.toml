@@ -485,8 +485,8 @@ tui = ["unicode-width", "crossterm", "tokio", "random"]
 # `webview` backend all imply it. A render-core `#[cfg]` in the source keys off
 # THIS feature (not `web`), so the core compiles wherever any of the three is
 # selected. `serde_json` backs the webview IPC parse + the floor wire; `json`
-# pulls `serde` (the `Patch`/`FormData` derives); `serde_urlencoded` is the typed
-# form-record decode (`dom/form.rs`); `encoding` is the strict percent-decoder
+# pulls `serde` (the `Patch`/`FormData` derives); `serde_urlencoded` is declared so
+# clippy's ban on its lenient readers resolves; `encoding` is the strict percent-decoder
 # the route matcher decodes each path segment with (`web/route.rs`).
 web-core = ["dep:serde_json", "json", "serde", "dep:serde_urlencoded", "encoding"]
 # Real native-window Webview backend (opt-in; needs the system webview dev libs).
@@ -537,8 +537,8 @@ websocket_client = ["tokio", "tokio/net", "tokio/sync", "tokio-tungstenite", "to
 # The session-id / CSRF-token mints draw from `entropy::fill_entropy`, so `web`
 # needs no `aes-gcm`; `subtle` (constant-time compare) and `sha2` (client-JS SRI
 # integrity hash) ride the `crypto-core` feature `web` lists below. `serde` (the
-# floor-type wire derives) + `serde_urlencoded` (typed form-record decode, whose
-# `dom/form.rs` module is web/wasm-gated) are listed here — the Live wire is the
+# floor-type wire derives) + `serde_urlencoded` (named only by clippy's ban on its
+# lenient readers) are listed here — the Live wire is the
 # consumer of both. `tokio/signal`+`tokio/process`: the Live console reverse-proxy
 # (`web/console_proxy.rs`, `web/mod.rs`) spawns a child (`tokio::process`) and
 # handles signals (`tokio::signal`) — matching the emitted `web_cargo_toml`
@@ -631,10 +631,9 @@ wasm-client = [
     "dep:gloo-timers",
     # The static wasm module set declares `json`, the floor serde derives, and
     # `dom/form.rs` unconditionally, so `wasm-client` implies `json` (which pulls
-    # `serde`) and `serde_urlencoded` (the browser form-decode sink). The closed
-    # WASM app template (`WASM_CARGO_TOML`) declares `serde`/`serde_json`/
-    # `serde_urlencoded` non-optional regardless, so the emitted-app dep graph is
-    # unchanged.
+    # `serde`); `serde_urlencoded` is named only by clippy's ban on its lenient
+    # readers. The closed WASM app template (`WASM_CARGO_TOML`) declares
+    # `serde`/`serde_json` non-optional regardless.
     "json",
     "serde",
     "dep:serde_urlencoded",

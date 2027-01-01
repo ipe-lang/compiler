@@ -104,6 +104,22 @@ fn bare_ident(ty: &Type) -> Option<String> {
     matches!(segment.arguments, PathArguments::None).then(|| segment.ident.to_string())
 }
 
+/// Whether `input` exists only in a `--debugger` build, where the emitter
+/// appends it beside the call's own arguments.
+fn debugger_only(input: &FnArg) -> bool {
+    let attrs = match input {
+        FnArg::Typed(typed) => &typed.attrs,
+        FnArg::Receiver(receiver) => &receiver.attrs,
+    };
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .is_ok_and(|list| list.tokens.to_string() == r#"feature = "debugger""#)
+    })
+}
+
 /// The scan's reading of one function signature.
 fn signature(sig: &syn::Signature) -> Signature {
     let mut generics: BTreeMap<String, Generic> = BTreeMap::new();
@@ -126,6 +142,7 @@ fn signature(sig: &syn::Signature) -> Signature {
     let params = sig
         .inputs
         .iter()
+        .filter(|input| !debugger_only(input))
         .map(|input| match input {
             FnArg::Typed(typed) => bare_ident(&typed.ty).filter(|n| generics.contains_key(n)),
             FnArg::Receiver(_) => None,

@@ -308,7 +308,6 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
-serde_urlencoded = "0.7"
 regex = "1"
 unicode-general-category = "1"
 base64 = "0.22"
@@ -4890,8 +4889,7 @@ fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
 /// The crate is required because the runtime's `web` feature enables code
 /// that imports it (`web/store.rs`). The emitted project vendors the runtime
 /// source directly, so it must appear as an explicit `[dependencies]` entry in
-/// the emitted manifest. `serde_urlencoded` rides the `web-core` feature
-/// `web` implies.
+/// the emitted manifest.
 ///
 /// The base manifest already declares `web = []` as a non-default feature
 /// (present in the golden's `[features]` section).  This function promotes
@@ -4917,10 +4915,6 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
     // cfg-gated declaration covers every need — adding it again would emit a
     // duplicate `rustix` key and produce invalid TOML.
     // Versions + names from the SSOT; this is a bare `name = "ver"` dep.
-    // `serde_urlencoded` is NOT appended here: the base manifest's `web-core`
-    // feature, which `web` implies, turns it on for its one user, the
-    // `web-core`-gated `dom/form.rs`. `rustix` is NOT appended either — see the
-    // note above.
     let web_deps = format!(
         "{} = \"{}\"\n\n",
         crate_specs::ASYNC_TRAIT.name,

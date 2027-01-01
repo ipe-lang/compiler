@@ -1187,8 +1187,11 @@ fn custom_cfg_scan_reads_predicates() {
 /// sources (`main.rs` and its split modules), outside `#[cfg(test)]` items.
 ///
 /// The vendored `ipe_runtime/mod.rs` texts (`RUNTIME_MOD_RS*`,
-/// `WASM_RUNTIME_MOD_RS`) and the manifest texts (`*CARGO_TOML`) are excluded:
-/// the first are read by the vendored scan, the second are not Rust.
+/// `WASM_RUNTIME_MOD_RS`), the manifest texts (`*CARGO_TOML`) and the vendored
+/// crate-root attributes (`RUNTIME_CRATE_ROOT_ATTRS`, placed only beside the
+/// vendored build script that declares their cfgs) are excluded: the first are
+/// read by the vendored scan, the second are not Rust, and the last is held by
+/// `vendored_crate_root_attrs_are_the_runtime_root_cfg_attrs`.
 fn app_crate_strings(src: &str) -> Vec<String> {
     let toks = lex(src);
     let mut out = Vec::new();
@@ -1213,6 +1216,7 @@ fn app_crate_strings(src: &str) -> Vec<String> {
                     name.starts_with("RUNTIME_MOD_RS")
                         || name.starts_with("WASM_RUNTIME_MOD_RS")
                         || name.ends_with("CARGO_TOML")
+                        || name == "RUNTIME_CRATE_ROOT_ATTRS"
                 });
                 if !excluded {
                     out.push(s.clone());

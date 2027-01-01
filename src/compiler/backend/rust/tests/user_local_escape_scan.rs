@@ -90,12 +90,16 @@ fn bare_calls(text: &str) -> usize {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
         let opens = bytes.get(after) == Some(&b'(');
+        // The head of an attribute names no value, so no local can shadow it.
+        let attribute = text
+            .get(..start)
+            .is_some_and(|pre| pre.ends_with("#[") || pre.ends_with("#!["));
         let glued = before.is_some_and(|b| b":.'$#-!}".contains(&b));
         let defined = text
             .get(..start)
             .and_then(|pre| pre.trim_end().strip_suffix("fn"))
             .is_some_and(|pre| !pre.bytes().next_back().is_some_and(ident));
-        if head && opens && !glued && !defined && !NOT_A_CALL.contains(&word) {
+        if head && opens && !glued && !attribute && !defined && !NOT_A_CALL.contains(&word) {
             count += 1;
         }
         start = end;
@@ -501,6 +505,7 @@ fn each_bare_underscore_free_call_is_refused() -> Result<(), String> {
             1,
         ),
         (r#"fn emit() -> &'static str { "curry2(f)" }"#, "emit", 1),
+        (r#"fn emit() -> &'static str { "[curry2(f)]" }"#, "emit", 1),
         (
             r#"fn emit() -> &'static str { "let y = (helper(x));" }"#,
             "emit",
@@ -532,6 +537,7 @@ fn qualified_and_non_call_parentheses_are_accepted() -> Result<(), String> {
         r#"fn ok() -> &'static str { "pub(crate) fn go(x: i64) {}" }"#,
         r#"fn ok() -> &'static str { "vec![x]; format!("{}", x)" }"#,
         r##"fn ok() -> &'static str { "#[cfg(not(any(test)))] #[derive(Clone)]" }"##,
+        r##"fn ok() -> &'static str { "#[serde(rename = \"a\")] #![recursion(1)]" }"##,
         r#"fn ok() -> &'static str { "cubic-bezier(0, 0, 1, 1)" }"#,
         r#"fn ok(p: &str) -> String { format!("{p}x(y)") }"#,
         r#"fn ok() -> &'static str { "if (x) { match (y) {} }" }"#,

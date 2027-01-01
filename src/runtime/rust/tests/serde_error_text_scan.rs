@@ -100,6 +100,14 @@ const ADMITTED_SITES: &[Admitted] = &[
                  `Display` is a fixed grammar phrase and a position, never input bytes",
     },
     Admitted {
+        file: "dom/form.rs",
+        function: "decode_form",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "the form deserializer's error is `FormDecodeError`, whose `Error::custom` \
+                 drops the message, so it holds a field name at most, never input",
+    },
+    Admitted {
         file: "config_decode.rs",
         function: "toml_to_value",
         kind: SiteKind::Forwarded,

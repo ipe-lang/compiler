@@ -465,13 +465,29 @@ impl RuntimeFeature {
             | Self::Uuid
             | Self::Random
             | Self::TimeCore
-            | Self::Decimal
             | Self::CharCategory => &[],
+            Self::Decimal => &["decimal"],
             Self::Compression => &["compression"],
             Self::Regex => &["regex"],
             Self::Json => &["json", "serde"],
-            Self::DbSqlite => &["db", "db-sqlite", "encoding", "json", "secret", "serde"],
-            Self::DbPostgres => &["db", "db-postgres", "encoding", "json", "secret", "serde"],
+            Self::DbSqlite => &[
+                "db",
+                "db-sqlite",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
+            Self::DbPostgres => &[
+                "db",
+                "db-postgres",
+                "decimal",
+                "encoding",
+                "json",
+                "secret",
+                "serde",
+            ],
             Self::Server => &["encoding", "server"],
             Self::Web => &[
                 "encoding",
@@ -511,6 +527,7 @@ impl RuntimeFeature {
             Self::Crypto => &["crypto", "encoding"],
             Self::Jwt => &["crypto", "encoding", "json", "jwt", "secret", "serde"],
             Self::WasmClient => &[
+                "decimal",
                 "encoding",
                 "json",
                 "log",
@@ -526,6 +543,7 @@ impl RuntimeFeature {
             Self::DbOperator => &[
                 "db",
                 "db-operator",
+                "decimal",
                 "encoding",
                 "json",
                 "secret",
