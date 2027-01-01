@@ -315,11 +315,13 @@ fn repo_root() -> PathBuf {
 /// `g_misc::golden_show_policy::showing_a_rust_handle_is_refused_before_cargo`.
 #[test]
 fn showing_a_transparent_union_is_accepted() {
-    let (_fixture, _out) = build_show_transparent();
+    let (_fixture, _out) = build_show_transparent("accepted");
 }
 
 /// Writes and builds the `show_transparent_foreign` project; returns the fixture and build output.
-fn build_show_transparent() -> (RootFixture, PathBuf) {
+///
+/// `caller` names the output tree: each test empties and removes the one it claims.
+fn build_show_transparent(caller: &str) -> (RootFixture, PathBuf) {
     let runtime = e2e_support::require_runtime().into_path_buf();
     let source = repo_root()
         .join("tests")
@@ -330,7 +332,8 @@ fn build_show_transparent() -> (RootFixture, PathBuf) {
     let main =
         fs::read_to_string(&source).unwrap_or_else(|e| panic!("read {}: {e}", source.display()));
     let fixture = ffi_fixture(&main);
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("show_transparent_foreign_out");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("show_transparent_foreign_out-{caller}"));
     e2e_support::scratch::fresh(&out);
     if let Err(err) = ipe::build_fixture(&fixture, &out, &runtime) {
         panic!("showing a transparent union must be accepted, got: {err}")
@@ -343,7 +346,7 @@ fn showing_a_transparent_union_renders_it() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
-    let (_fixture, out) = build_show_transparent();
+    let (_fixture, out) = build_show_transparent("renders");
     let tmp = scratch("ipec_show_transparent_foreign");
     let run = run_against_local_tm("ffi_show_transparent", &tmp, &out);
     let stdout = &run.stdout;
