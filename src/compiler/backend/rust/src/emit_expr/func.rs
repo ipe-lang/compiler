@@ -752,7 +752,7 @@ pub fn ipe_main_wrap_decision(
     elided_ret: Option<&IrType>,
     func_ret: &IrType,
 ) -> (bool, Option<IrType>) {
-    if name != "ipe_main" || elided_ret.is_some() {
+    if name != crate::naming::ENTRY_FN || elided_ret.is_some() {
         return (false, None);
     }
     match func_ret {
@@ -1005,7 +1005,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     // EVERY leaf in tail position is a `Task.run` / `Task.perform` call — a
     // partial elision is never produced, so the rewritten body always has a
     // single uniform `Task<A>` shape.
-    let elided: Option<(Expr, IrType)> = if name == "ipe_main"
+    let elided: Option<(Expr, IrType)> = if name == crate::naming::ENTRY_FN
         && let IrType::Result(_, ok_ty) = &func.ret
     {
         elide_task_run_tail(&func.body).map(|body| (body, IrType::Task(ok_ty.clone())))
@@ -1088,7 +1088,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     // keeps the direct inline emission.
     let is_caf = func.params.is_empty()
         && func.type_params.is_empty()
-        && name != "ipe_main"
+        && name != crate::naming::ENTRY_FN
         && is_share_once_safe(ret_ty);
 
     // M is inferred bottom-up from concrete element/attrs types

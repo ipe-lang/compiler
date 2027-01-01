@@ -1975,6 +1975,13 @@ impl<'a> EmitCtx<'a> {
         // IPE-N0048 diagnostic. `func_names` is keyed by `FuncId`, which does not
         // recover a source spelling on its own.
         let mut func_ipe_names: BTreeMap<String, String> = BTreeMap::new();
+        // The function the IR names as the entry takes [`naming::ENTRY_FN`], the
+        // name the epilogue calls. The name is reserved before any function is
+        // named, so no other value can take it.
+        let entry_func = ipe_ir::ProgramEntry::of(program)
+            .ok()
+            .map(ipe_ir::ProgramEntry::func);
+        func_ipe_names.insert(naming::ENTRY_FN.to_owned(), "main".to_owned());
         let mut impl_fn_params: BTreeMap<FuncId, Vec<usize>> = BTreeMap::new();
         let mut generic_layouts: BTreeMap<FuncId, GenericLayout> = BTreeMap::new();
         for module in &program.modules {
@@ -2082,30 +2089,38 @@ impl<'a> EmitCtx<'a> {
                     .iter()
                     .map(|s| resolve_sym(interner, *s))
                     .collect::<DResult<Vec<&str>>>()?;
-                let rust_name = naming::module_value(&func_segs, resolve_sym(interner, func.name)?);
-                // Mirror the enum guard above. `naming::module_value`'s snake_case
-                // fold is not injective over the (home, name) split —
-                // `["Std", "Ui"]/borderRounded` and `["Std", "Ui", "Border"]/rounded`
-                // both fold to `std_ui_border_rounded` — so two DISTINCT functions
-                // would otherwise emit the same Rust fn and trip `rustc` E0428.
-                // Disambiguate the loser to a free name so the legal program still
-                // emits; a degenerate name space fails closed with the fold
-                // diagnostic (IPE-N0048) naming both Ipê values.
-                let this_dotted = ipe_dotted_name(&func_segs, resolve_sym(interner, func.name)?);
-                let Some(rust_name) = disambiguated_rust_name(&rust_name, "_", &func_ipe_names)
-                else {
-                    let first_dotted = func_ipe_names.get(&rust_name).cloned().unwrap_or_default();
-                    return Err(Diagnostic::Name {
-                        span: Span::DUMMY,
-                        msg: NameError::RustNameFold {
-                            first: first_dotted.into_boxed_str(),
-                            second: this_dotted.into_boxed_str(),
-                            rust_name: rust_name.into_boxed_str(),
-                            kind: RustNameFoldKind::Value,
-                        },
-                    });
+                let rust_name = if Some(func.id) == entry_func {
+                    naming::ENTRY_FN.to_owned()
+                } else {
+                    let rust_name =
+                        naming::module_value(&func_segs, resolve_sym(interner, func.name)?);
+                    // Mirror the enum guard above. `naming::module_value`'s snake_case
+                    // fold is not injective over the (home, name) split —
+                    // `["Std", "Ui"]/borderRounded` and `["Std", "Ui", "Border"]/rounded`
+                    // both fold to `std_ui_border_rounded` — so two DISTINCT functions
+                    // would otherwise emit the same Rust fn and trip `rustc` E0428.
+                    // Disambiguate the loser to a free name so the legal program still
+                    // emits; a degenerate name space fails closed with the fold
+                    // diagnostic (IPE-N0048) naming both Ipê values.
+                    let this_dotted =
+                        ipe_dotted_name(&func_segs, resolve_sym(interner, func.name)?);
+                    let Some(rust_name) = disambiguated_rust_name(&rust_name, "_", &func_ipe_names)
+                    else {
+                        let first_dotted =
+                            func_ipe_names.get(&rust_name).cloned().unwrap_or_default();
+                        return Err(Diagnostic::Name {
+                            span: Span::DUMMY,
+                            msg: NameError::RustNameFold {
+                                first: first_dotted.into_boxed_str(),
+                                second: this_dotted.into_boxed_str(),
+                                rust_name: rust_name.into_boxed_str(),
+                                kind: RustNameFoldKind::Value,
+                            },
+                        });
+                    };
+                    func_ipe_names.insert(rust_name.clone(), this_dotted);
+                    rust_name
                 };
-                func_ipe_names.insert(rust_name.clone(), this_dotted);
                 func_names.insert(func.id, rust_name);
                 // Record which of this function's `Fn`-typed params were
                 // monomorphized to `impl Fn` so the call-site emitter passes the
@@ -2126,7 +2141,6 @@ impl<'a> EmitCtx<'a> {
                 }
             }
         }
-        refuse_entry_not_ipe_main(program, &func_names)?;
 
         // Prepass: collect every distinct CLOSED record shape the program uses
         // (recursing into nested records / tuples), so each gets one synthesised
@@ -4653,38 +4667,6 @@ fn type_reaches_enum(
         // `Ui { ctor, msg }` — descend into `msg`.
         IrType::Ui { msg, .. } => type_reaches_enum(msg, target, enums, visited),
     }
-}
-
-/// Refuse a program whose lowered entry is not the function rendered as
-/// [`naming::ENTRY_FN`].
-///
-/// The epilogue's `fn main` calls `ipe_main`, the name
-/// [`naming::module_value`] gives `Main.main`, while its run form is read from
-/// `Module.entry`. Two witnesses of one fact: when they name different
-/// functions the run site expects one return type and the call yields
-/// another, so the disagreement is a `CompilerBug` here, never a crate
-/// `cargo` refuses.
-fn refuse_entry_not_ipe_main(
-    program: &Program,
-    func_names: &BTreeMap<FuncId, String>,
-) -> DResult<()> {
-    for module in &program.modules {
-        let Some(entry) = module.entry else {
-            continue;
-        };
-        let rendered = func_names.get(&entry).map(String::as_str);
-        if rendered != Some(naming::ENTRY_FN) {
-            return Err(Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::EmitCtx::build::entry_is_ipe_main",
-                detail: format!(
-                    "the lowered entry renders as `{}`, not the `{}` the epilogue calls",
-                    rendered.unwrap_or("<unnamed>"),
-                    naming::ENTRY_FN
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// The app surface the program's entry `main` pins, from its lowered return type.

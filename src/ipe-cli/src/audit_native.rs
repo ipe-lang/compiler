@@ -1397,17 +1397,11 @@ fn emit_probe_and_build_argv(
 ) -> Result<Vec<OsString>, CliError> {
     let emitted_dir = emitted_dir.as_path();
     let scratch = scratch.as_path();
-    // The probe bin is its own crate root, so it does not inherit `main.rs`'s
-    // crate-root runtime prelude. `src/ffi.rs` opens with `use crate::*;` and
-    // names `IpeResult` / `IpeError` / `ok_res` / `ipe_error_from_panic`
-    // unqualified, expecting the crate root to re-export the runtime — exactly
-    // what `main.rs` provides. Re-export the SAME runtime prelude here (then
-    // `mod ffi;`, which re-reads the SSOT `src/ffi.rs`) so the shared wrappers
-    // resolve against the probe crate root too. The runtime is an extern crate in
-    // the emitted app crate (the dep-model emit the audit build produces), so the
-    // glob resolves against it directly.
-    let crate_prelude = "pub use ipe_runtime::*;\npub use ipe_runtime::error::IpeError;\nmod ffi;";
-    let probe_src = ipe_ffi::probe::emit_probe_main(wrapper_paths, crate_prelude);
+    // The probe bin is its own crate root, so it does not inherit `main.rs`'s.
+    // It takes the FFI crate scope the shipped crate carries, then `mod ffi;`
+    // over the shared `src/ffi.rs`, so a binding builds here exactly when it
+    // builds in the app.
+    let probe_src = ipe_ffi::probe::emit_probe_main(wrapper_paths, &ipe_intern::ffi_crate_root());
     let probe_file = emitted_dir.join("src").join("tier2_probe.rs");
     std::fs::write(&probe_file, &probe_src)
         .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &probe_file, e))?;

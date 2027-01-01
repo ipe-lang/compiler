@@ -1,4 +1,5 @@
-//! The crate-root names emitted `src/ffi.rs` resolves through `use crate::*;`.
+//! The crate-root names emitted `src/ffi.rs` resolves through `use crate::*;`,
+//! and the shape of that module.
 //!
 //! Every crate that compiles emitted FFI bindings — the emitted program, the
 //! Tier-2 probe, the FFI seal apps — takes its crate root from these items, so
@@ -34,6 +35,9 @@ pub const FFI_SCOPE_ITEMS: [&str; 5] = [
 /// The crate-root alias an effectful binding's task type names.
 pub const FFI_TASK_ALIAS: &str = "IpeTask";
 
+/// The crate-root declaration of the bindings module, `src/ffi.rs`.
+pub const FFI_MOD_ITEM: &str = "mod ffi;";
+
 /// The FFI crate scope as crate-root source, one item per line.
 #[must_use]
 pub fn ffi_crate_scope() -> String {
@@ -44,7 +48,14 @@ pub fn ffi_crate_scope() -> String {
 /// with: the FFI crate scope, then the bindings module's declaration.
 #[must_use]
 pub fn ffi_crate_root() -> String {
-    format!("{}\nmod ffi;\n", ffi_crate_scope())
+    format!("{}\n{FFI_MOD_ITEM}\n", ffi_crate_scope())
+}
+
+/// One package's section of `src/ffi.rs`: its `bindings` in `pub mod <slug>`,
+/// re-exported so `ffi::<name>` reaches every binding.
+#[must_use]
+pub fn ffi_package_module(slug: &str, bindings: &str) -> String {
+    format!("pub mod {slug} {{\n{bindings}}}\npub use {slug}::*;\n")
 }
 
 /// The task type carrying `inner`, spelled through the scope's one-argument alias.
@@ -56,8 +67,8 @@ pub fn ffi_task_type(inner: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope,
-        ffi_task_type,
+        FFI_MOD_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, TASK_ALIAS_ITEM, ffi_crate_root,
+        ffi_crate_scope, ffi_package_module, ffi_task_type,
     };
 
     #[test]
@@ -72,7 +83,15 @@ mod tests {
     fn the_crate_root_is_the_scope_then_the_bindings_module() {
         let root = ffi_crate_root();
         assert!(root.starts_with(&ffi_crate_scope()));
-        assert_eq!(root.matches("mod ffi;").count(), 1);
+        assert_eq!(root.matches(FFI_MOD_ITEM).count(), 1);
+    }
+
+    #[test]
+    fn a_package_module_wraps_and_re_exports_its_bindings() {
+        assert_eq!(
+            ffi_package_module("sv", "pub fn f() {}\n"),
+            "pub mod sv {\npub fn f() {}\n}\npub use sv::*;\n"
+        );
     }
 
     #[test]

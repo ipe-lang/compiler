@@ -507,7 +507,6 @@ pub struct AssembledEmit {
 /// rather than discovered by `cargo`; [`FfiPrepError::TransparentWithoutShape`]
 /// when a binding names a transparent shape the catalog does not carry.
 pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>, FfiPrepError> {
-    use std::fmt::Write as _;
     if catalog.is_empty() {
         return Ok(None);
     }
@@ -553,13 +552,11 @@ pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>
             }
             foreign_types.insert(key, format!("crate::ffi::{}::{name}", c.slug));
         }
-        // Writing into a String is infallible.
-        let _ = write!(
-            bindings_source,
-            "\npub mod {slug} {{\n{body}}}\npub use {slug}::*;\n",
-            slug = c.slug,
-            body = c.bindings_source
-        );
+        bindings_source.push('\n');
+        bindings_source.push_str(&ipe_intern::ffi_package_module(
+            &c.slug.to_string(),
+            &c.bindings_source,
+        ));
     }
     let merged = merge_catalog_deps(catalog).map_err(FfiPrepError::DependencyMerge)?;
     let dep_lines: Vec<String> = merged
