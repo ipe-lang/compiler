@@ -88,6 +88,30 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
     fn_param_ty(update_e, 0)
 }
 
+/// Gate the role types of an app entry of shape `app`: its Model, read off
+/// `view_e`, and its Msg, read off `update_e`, when the shape bounds one
+/// ([`AppShape::gates_msg`]).
+///
+/// # Errors
+///
+/// As [`check_admissible_model`] and [`check_admissible_msg`].
+pub fn check_app_roles(
+    ctx: &EmitCtx,
+    view_e: &Expr,
+    update_e: &Expr,
+    app: AppShape,
+) -> DResult<()> {
+    if let Some(model_ty) = model_ty_of_view(view_e) {
+        check_admissible_model(ctx, model_ty, app)?;
+    }
+    if app.gates_msg()
+        && let Some(msg_ty) = msg_ty_of_update(update_e)
+    {
+        check_admissible_msg(ctx, msg_ty, app)?;
+    }
+    Ok(())
+}
+
 /// Gate the Msg type of an app entry against the runtime's derivable bound.
 ///
 /// All three app shapes (`Web`, `Tui`, `Webview`) require their Msg to be
@@ -104,7 +128,7 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
 /// InadmissibleAppMsg`] (`IPE-L0125`) with the offending variant/field and leaf
 /// kind. The IR carries no spans at emit, so the span is [`Span::DUMMY`] and
 /// the message is self-contained.
-pub fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DResult<()> {
+fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DResult<()> {
     // Msg admissibility is always derivable (Clone + Debug + PartialEq),
     // regardless of the app shape. Web needs Send+Sync+Debug+'static;
     // Tui/Webview need Clone+Send+'static. The derivable predicate is strictly
@@ -141,7 +165,7 @@ pub fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DR
 /// The IR carries no spans at emit, so the span is [`Span::DUMMY`] and the
 /// message is self-contained (precedent: the backend's `Span::DUMMY` `Name`
 /// diagnostics). Normal plain-data Models pass unchanged.
-pub fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -> DResult<()> {
+fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -> DResult<()> {
     let ok = match app {
         AppShape::Web => ir_type_is_serde(model_ty, &|home, name| ctx.enum_is_serde(home, name)),
         AppShape::Tui | AppShape::WebView | AppShape::Cli => {

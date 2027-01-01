@@ -2199,8 +2199,8 @@ pub enum Feature {
     /// discriminating on their nested sub-patterns (`Som (Som x)` then `Som Non`
     /// then `Non`) ARE supported — each arm lowers one-to-one to a Rust arm in
     /// source order. This gate is reserved for the shapes that still lack their
-    /// carrier: a list pattern in a constructor whose elements or tail are not
-    /// plain binders, or that sits below a direct argument; a binding list
+    /// carrier: a list pattern in a constructor whose elements are not binders
+    /// or literals, or that sits below a direct argument; a binding list
     /// pattern over effect elements in a constructor; an aliased cons tail or a
     /// string literal over effect elements; a nested list arm with no final
     /// catch-all; and an or-pattern that cannot be split into arms. The
@@ -2365,6 +2365,20 @@ pub enum AppShape {
     /// `Ipe.Tea.Cli` — the line-oriented terminal app form. The Model is kept in
     /// memory, so it must be `Clone`. Folds onto the `Terminal` canonical shape.
     Cli,
+}
+
+impl AppShape {
+    /// Whether this shape's loop bounds its `Msg`, so an admissibility gate
+    /// judges it. Every shape gates its Model.
+    ///
+    /// The one table lowering and the backend both read.
+    #[must_use]
+    pub const fn gates_msg(self) -> bool {
+        match self {
+            Self::Web | Self::WebView | Self::Tui => true,
+            Self::Cli => false,
+        }
+    }
 }
 
 /// A delivery shape that serves no browser page.

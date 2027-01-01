@@ -3853,8 +3853,9 @@ const fn feature_label(f: Feature) -> &'static str {
         }
         Feature::NestedCtorDiscrimination => {
             "this pattern shape can't be compiled yet: a list pattern inside a \
-             constructor whose elements or tail are not plain names or `_`, or that \
-             sits below a direct argument (`Just [ 1 ]`, `Ok (Just (h :: t))`); a \
+             constructor whose elements are not names, `_` or literals, or that \
+             sits below a direct argument (`Just [ ( a, b ) ]`, \
+             `Ok (Just (h :: t))`); a \
              list pattern inside a constructor that binds effect values (`Task`, \
              `Cmd`, `Sub`); an aliased cons tail or a string literal in a list of \
              effect values; a list pattern inside a constructor with no final \

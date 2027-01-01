@@ -143,11 +143,111 @@ main =
         }
 "#;
 
+/// Assert the refusal carries `expected_code` and its span starts at the
+/// `Ui.cells` reference, never at no location.
+fn assert_refused_at_reference(
+    test_name: &str,
+    source: &str,
+    expected_code: &str,
+) -> Result<(), BoxError> {
+    match compile(test_name, source)? {
+        Ok(()) => Err(format!("{test_name}: expected {expected_code}, but ipec succeeded").into()),
+        Err(ipe::CliError::Pipeline { diag, src, .. }) => {
+            assert_eq!(
+                diag.code().as_str(),
+                expected_code,
+                "{test_name}: wrong code"
+            );
+            let lo = usize::try_from(diag.primary_span().lo)?;
+            match src.get(lo..) {
+                Some(rest) if rest.starts_with("Ui.cells") => Ok(()),
+                rest => Err(format!(
+                    "{test_name}: expected the span at `Ui.cells`, got {:?}",
+                    rest.map(|r| r.chars().take(40).collect::<String>())
+                )
+                .into()),
+            }
+        }
+        Err(other) => Err(format!("{test_name}: expected {expected_code}, got {other:?}").into()),
+    }
+}
+
 /// A `Web.tea` view painting `Ui.cells` is a terminal-only node in a web-family
-/// build: rejected fail-closed with IPE-L0132, not a cargo failure or a panic.
+/// build: rejected fail-closed with IPE-L0132 at the reference.
 #[test]
 fn web_view_with_ui_cells_is_rejected() -> Result<(), BoxError> {
-    assert_rejected_with("web_ui_cells", WEB_UI_CELLS, "IPE-L0132")
+    assert_refused_at_reference("web_ui_cells", WEB_UI_CELLS, "IPE-L0132")
+}
+
+/// A `Cli.tea` entry that reaches a `Ui.cells` helper through `update`.
+const CLI_REACHES_UI_CELLS_HELPER: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Cli as Cli
+import Ipe.Tea.Cli.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Cli as CliUi
+import Ipe.Ui.Cli exposing (Lines)
+
+type Msg
+    = NoOp
+
+type alias Model =
+    { count : Int }
+
+preview : Model -> Element Msg
+preview _model =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+init : () -> ( Model, Cmd Msg )
+init _unit =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    let
+        _preview = preview model
+    in
+    ( model, Cmd.none )
+
+view : Model -> Lines Msg
+view _model =
+    CliUi.text "ok"
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Cli.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A Cli build that reaches a `Ui.cells` helper is refused IPE-L0153 at the
+/// helper's reference.
+#[test]
+fn cli_entry_reaching_a_ui_cells_helper_is_rejected() -> Result<(), BoxError> {
+    assert_refused_at_reference(
+        "cli_reaches_ui_cells",
+        CLI_REACHES_UI_CELLS_HELPER,
+        "IPE-L0153",
+    )
+}
+
+/// A `Ui.cells` helper no entry reaches is never emitted, so a web build that
+/// holds one is accepted.
+#[test]
+fn web_entry_with_unreached_ui_cells_helper_is_accepted() -> Result<(), BoxError> {
+    let source = WEB_UI_CELLS.replace(
+        "view _model =\n    Ui.cells [ [ 'h', 'i' ] ]\n",
+        "view _model =\n    Ui.text \"ok\"\n\npreview : Element Msg\npreview =\n    Ui.cells [ [ 'h', 'i' ] ]\n",
+    );
+    assert_ne!(source, WEB_UI_CELLS, "the fixture edit must apply");
+    assert_accepted("web_unreached_ui_cells", &source)
 }
 
 /// Non-regression control: `Cells.cells` under `Tui.tea` is the
@@ -162,11 +262,8 @@ fn terminal_view_with_ui_cells_is_accepted() -> Result<(), BoxError> {
 /// `Cli.tea` requires `view : Model -> Lines msg`. `Ui.cells` returns
 /// `Element msg` (a 2D cell grid), which is incompatible with `Lines msg`. The
 /// type checker rejects the program with IPE-T0001 (type mismatch) before the
-/// backend shape gate (IPE-L0153) is reached. The shape gate is defense-in-depth:
-/// unreachable helper functions containing `Ui.cells` are eliminated by dead
-/// code analysis before emission, so the gate fires only if the type system
-/// is bypassed (e.g., programmatic IR construction). This test confirms
-/// the type-level rejection.
+/// shape gate (IPE-L0153) is reached. This test confirms the type-level
+/// rejection; a reached helper is the gate's own case.
 const CLI_UI_CELLS: &str = r"module Main exposing (main)
 
 import Ipe.Tea.Cli as Cli

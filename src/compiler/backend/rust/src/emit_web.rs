@@ -393,27 +393,14 @@ fn emit_web_app_inner(
     let view_e = lookup_field(ctx, fields, "view")?;
     let subs_e = lookup_field(ctx, fields, "subscriptions")?;
 
-    // seal: gate the Model type against `web_app`'s serde+Clone+PartialEq
-    // bound BEFORE emitting. A non-serialisable Model (e.g. a field of type
-    // `Cmd`/`Sub`/`Task`/`Decoder`/`Db`/function, or `Html`/`Element`/`Color`)
-    // would otherwise `ipe`-succeed and then `cargo`-fail on the missing trait.
-    // The gate converts that into a fail-closed `IPE-L0120` diagnostic.
-    if let Some(model_ty) = crate::emit_model_gate::model_ty_of_view(view_e) {
-        crate::emit_model_gate::check_admissible_model(
-            ctx,
-            model_ty,
-            ipe_diagnostics::AppShape::Web,
-        )?;
-    }
-
-    // seal: gate the Msg type against `web_app`'s Clone+Send+Sync+Debug
-    // bound. The predicate is ir_type_is_derivable (NOT serde): no web entry
-    // bounds `Msg` by serde, so a `Secret`- or Html-carrying Msg is accepted
-    // and the debugger codec records it trace-only. A Cmd/Sub/Task/function in
-    // Msg would cargo-fail; the gate makes it a fail-closed IPE-L0125 error.
-    if let Some(msg_ty) = crate::emit_model_gate::msg_ty_of_update(update_e) {
-        crate::emit_model_gate::check_admissible_msg(ctx, msg_ty, ipe_diagnostics::AppShape::Web)?;
-    }
+    // seal: gate the Model against `web_app`'s serde+Clone+PartialEq bound and
+    // the Msg against its Clone+Send+Sync+Debug bound BEFORE emitting. A
+    // non-serialisable Model (e.g. a field of type `Cmd`/`Sub`/`Task`/
+    // `Decoder`/`Db`/function, or `Html`/`Element`/`Color`) would otherwise
+    // `ipe`-succeed and then `cargo`-fail (IPE-L0120). The Msg predicate is
+    // derivability, not serde: a `Secret`- or Html-carrying Msg is accepted and
+    // the debugger codec records it trace-only (IPE-L0125).
+    crate::emit_model_gate::check_app_roles(ctx, view_e, update_e, ipe_diagnostics::AppShape::Web)?;
 
     let tag_const = schema_tag_const(ctx, view_e)?;
 

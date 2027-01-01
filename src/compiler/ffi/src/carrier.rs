@@ -712,7 +712,7 @@ pub enum ClosureRet {
 
 impl ClosureRet {
     /// Whether this return is async (the adapter must emit the spawned-await
-    /// containment and the `AbortOnDrop` cancel guard).
+    /// containment, which cancels on drop).
     #[must_use]
     pub const fn is_async(&self) -> bool {
         matches!(self, Self::AsyncResult(_) | Self::AsyncOption(_))

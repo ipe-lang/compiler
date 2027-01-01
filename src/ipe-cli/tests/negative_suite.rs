@@ -3871,6 +3871,26 @@ fn effect_illtyped_event_handler() {
     assert_rejected("effect_illtyped_event", &src, "IPE-T0001");
 }
 
+/// `Ipe.Html.Events.onSubmit` must build the view's own message type, whether
+/// the handler is a fixed value or a payload decoder.
+#[test]
+fn effect_onsubmit_handler_of_another_msg_type() {
+    for (name, handler) in [
+        ("effect_onsubmit_fixed", "\"x\""),
+        ("effect_onsubmit_decoder", "(\\name -> name)"),
+    ] {
+        let src = format!(
+            "{HEAD}import Ipe.Html as Html\n\
+             import Ipe.Html.Events as Event\n\
+             type Msg = Saved\n\
+             view : Html.Html Msg\n\
+             view =\n    Html.form [ Event.onSubmit {handler} ] []\n\
+             main = 1\n"
+        );
+        assert_rejected(name, &src, "IPE-T0001");
+    }
+}
+
 /// A `Secret` concatenated with `++` into a plain `String` — `Secret` does not
 /// satisfy the append obligation, so the accidental-leak path is a compile-time
 /// type mismatch, never a silent stringification of a secret.
@@ -6779,4 +6799,42 @@ fn dict_form_handler_compiles() {
     for (name, on_submit) in [("form_dict", form.as_str()), ("form_dict_html", HTML_FORM)] {
         assert_compiles(name, &dict_form_fixture(defs, on_submit));
     }
+}
+
+/// A union parameter its payload holds as a function result, bound to a
+/// function type, is refused by `ipe`: the flat closure of the value cannot
+/// fill the generic payload. The same union at a non-function type builds.
+#[test]
+fn codomain_parameter_bound_to_a_function() {
+    let program = |arg: &str, make: &str, apply: &str| {
+        format!(
+            "module Main exposing (main)\n\
+             \n\
+             import Ipe.Io as Io\n\
+             \n\
+             type Parser a\n\
+             \x20   = Parser (String -> a)\n\
+             \n\
+             make : Parser {arg}\n\
+             make =\n\
+             \x20   Parser {make}\n\
+             \n\
+             run : Parser {arg} -> String\n\
+             run p =\n\
+             \x20   case p of\n\
+             \x20       Parser f ->\n\
+             \x20           {apply}\n\
+             \n\
+             main =\n\
+             \x20   Io.println (run make)\n"
+        )
+    };
+    let refused = program(
+        "(String -> String)",
+        "(\\s -> \\t -> s ++ t)",
+        "f \"a\" \"b\"",
+    );
+    assert_rejected("codomain_param_fn", &refused, "IPE-L0107");
+    let accepted = program("String", "(\\s -> s)", "f \"a\"");
+    assert_compiles("codomain_param_value", &accepted);
 }

@@ -27,6 +27,7 @@ pub mod shape_runtime;
 pub mod shape_source;
 mod stdlib_exports;
 pub mod target_gate;
+pub mod terminal_grid_gate;
 
 use std::collections::{BTreeMap, BTreeSet};
 

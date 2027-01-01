@@ -425,8 +425,8 @@ enum AppRole {
 
 /// The app shape whose admissibility gate judges each role of a surface's app, if one does.
 ///
-/// Mirrors the backend's gates: every app-shaped surface gates its Model;
-/// only the Web and Tui loops gate their Msg; a worker or script has no gate.
+/// A worker or script has no gate. Which shapes gate their Msg is
+/// [`ipe_diagnostics::AppShape::gates_msg`].
 #[derive(Clone, Copy)]
 struct AppRoleGates {
     model: Option<ipe_diagnostics::AppShape>,
@@ -437,12 +437,16 @@ impl AppRoleGates {
     const fn of(surface: ipe_kernels::AppSurface) -> Self {
         use ipe_diagnostics::AppShape;
         use ipe_kernels::AppSurface;
-        let (model, msg) = match surface {
-            AppSurface::Web => (Some(AppShape::Web), Some(AppShape::Web)),
-            AppSurface::WebView => (Some(AppShape::WebView), Some(AppShape::WebView)),
-            AppSurface::Tui => (Some(AppShape::Tui), Some(AppShape::Tui)),
-            AppSurface::Cli => (Some(AppShape::Cli), None),
-            AppSurface::Worker | AppSurface::Script => (None, None),
+        let model = match surface {
+            AppSurface::Web => Some(AppShape::Web),
+            AppSurface::WebView => Some(AppShape::WebView),
+            AppSurface::Tui => Some(AppShape::Tui),
+            AppSurface::Cli => Some(AppShape::Cli),
+            AppSurface::Worker | AppSurface::Script => None,
+        };
+        let msg = match model {
+            Some(app) if app.gates_msg() => Some(app),
+            _ => None,
         };
         Self { model, msg }
     }
@@ -967,6 +971,102 @@ fn decoder_held_enum_params<'d>(
         held = next;
     }
     held
+}
+
+/// The `(home, enum, position)` of every enum type parameter that is the result
+/// of a function a payload holds, directly or through another enum's such
+/// parameter.
+///
+/// A function type is flat: `a -> b -> c` is one closure of two arguments.
+/// Binding such a parameter to a function type merges the two arrows in every
+/// value, while the generic Rust declaration keeps them apart, so no emitted
+/// value can fill the payload.
+///
+/// A fixpoint over the declarations: each round marks at least one new
+/// parameter or stops, so it runs at most once per declared parameter.
+fn codomain_enum_params<'d>(
+    defs: impl IntoIterator<Item = &'d EnumDef>,
+) -> BTreeSet<(ModPath, Symbol, usize)> {
+    fn walk(
+        ty: &IrType,
+        result: bool,
+        def: &EnumDef,
+        held: &BTreeSet<(ModPath, Symbol, usize)>,
+        out: &mut BTreeSet<(ModPath, Symbol, usize)>,
+    ) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                if result && let Some(position) = def.type_params.iter().position(|p| p == g) {
+                    out.insert((def.home.clone(), def.name, position));
+                }
+            }
+            IrType::Fun(params, ret)
+            | IrType::SharedFun(params, ret)
+            | IrType::FnOnceChain(params, ret) => {
+                for param in params {
+                    walk(param, false, def, held, out);
+                }
+                walk(ret, true, def, held, out);
+            }
+            IrType::Enum { home, name, args } => {
+                for (position, arg) in args.iter().enumerate() {
+                    let arg_result = held.contains(&(home.clone(), *name, position));
+                    walk(arg, arg_result, def, held, out);
+                }
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, false, def, held, out);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, false, def, held, out);
+                    }
+                }
+            }
+        }
+    }
+    let defs: Vec<&EnumDef> = defs.into_iter().collect();
+    let rounds = defs.iter().map(|d| d.type_params.len()).sum::<usize>();
+    let mut held = BTreeSet::new();
+    for _ in 0..=rounds {
+        let mut next = held.clone();
+        for def in &defs {
+            for field in def.variants.iter().flat_map(|v| v.fields.iter()) {
+                walk(field, false, def, &held, &mut next);
+            }
+        }
+        if next.len() == held.len() {
+            break;
+        }
+        held = next;
+    }
+    held
+}
+
+/// Whether `ty` applies an enum to a function type at a position `held` names
+/// ([`codomain_enum_params`]).
+fn applies_codomain_param_to_function(
+    ty: &IrType,
+    held: &BTreeSet<(ModPath, Symbol, usize)>,
+) -> bool {
+    match ty {
+        IrType::Enum { home, name, args } => args.iter().enumerate().any(|(position, arg)| {
+            (matches!(
+                arg,
+                IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+            ) && held.contains(&(home.clone(), *name, position)))
+                || applies_codomain_param_to_function(arg, held)
+        }),
+        IrType::Record(fields) => fields
+            .values()
+            .any(|field| applies_codomain_param_to_function(field, held)),
+        other => ipe_ir::paired_children(other, other).is_some_and(|mut children| {
+            children.any(|(child, _)| applies_codomain_param_to_function(child, held))
+        }),
+    }
 }
 
 /// Whether a value of `ty` holds a function on any carrier.
@@ -9775,12 +9875,20 @@ enum NestedTail {
     Rest(NestedBinder),
 }
 
+/// One element of a nested list pattern.
+enum NestedElem {
+    /// A name or a wildcard.
+    Bind(NestedBinder),
+    /// A literal, tested by the arm guard against the element.
+    Literal(Expr),
+}
+
 /// The flattened shape of a SUPPORTABLE list / cons sub-pattern nested inside a
 /// constructor payload, for the Class 4 item C2 desugaring. `prefix`
-/// holds one binder per leading element; `tail` records whether the pattern is
+/// holds one entry per leading element; `tail` records whether the pattern is
 /// closed (exact length) or open (a rest binder).
 struct FlatNestedList {
-    prefix: Vec<NestedBinder>,
+    prefix: Vec<NestedElem>,
     tail: NestedTail,
 }
 
@@ -9792,12 +9900,14 @@ impl FlatNestedList {
         matches!(self.tail, NestedTail::Closed)
     }
 
-    /// Does any head element or the open tail bind a name?
-    fn binds_any(&self) -> bool {
-        self.prefix
-            .iter()
-            .any(|b| matches!(b, NestedBinder::Named(_)))
-            || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
+    /// Does any part copy out of the list: a name to bind or a literal to test?
+    fn reads_elements(&self) -> bool {
+        self.prefix.iter().any(|e| {
+            matches!(
+                e,
+                NestedElem::Bind(NestedBinder::Named(_)) | NestedElem::Literal(_)
+            )
+        }) || matches!(self.tail, NestedTail::Rest(NestedBinder::Named(_)))
     }
 }
 
@@ -9805,7 +9915,7 @@ impl FlatNestedList {
 fn unresolved_nested_cons_elem() -> Diagnostic {
     bug(
         "ipe_lower::desugar_ctor_nested_special_args",
-        "a nested list binds a head element but its element type was not resolved",
+        "a nested list reads a head element but its element type was not resolved",
     )
 }
 
@@ -9889,14 +9999,38 @@ fn guard_can_cover(guard: &Expr) -> bool {
     }
 }
 
-/// Classify a single list-element / tail sub-pattern as a plain binder for the
-/// C2 desugaring: a `PVar` / `PAnything`. Any refutable sub-pattern is
-/// `None` (the whole nested list is then not desugarable).
+/// Classify a list tail sub-pattern as a plain binder for the C2 desugaring.
+/// Any refutable sub-pattern is `None`.
 const fn nested_simple_binder(p: &canon::Pattern) -> Option<NestedBinder> {
     match &p.value {
         canon::Pattern_::PVar(s) => Some(NestedBinder::Named(*s)),
-        canon::Pattern_::PAnything => Some(NestedBinder::Wildcard),
+        canon::Pattern_::PAnything | canon::Pattern_::PDebugAnything | canon::Pattern_::PUnit => {
+            Some(NestedBinder::Wildcard)
+        }
         _ => None,
+    }
+}
+
+/// Classify a list element sub-pattern for the C2 desugaring: a binder, or a
+/// literal the arm guard tests. Any other shape is `None` (the whole nested
+/// list is then not desugarable).
+fn nested_elem(p: &canon::Pattern) -> Option<NestedElem> {
+    match &p.value {
+        canon::Pattern_::PInt(n) => Some(NestedElem::Literal(Expr::Int(*n))),
+        canon::Pattern_::PBool(b) => Some(NestedElem::Literal(Expr::Bool(*b))),
+        canon::Pattern_::PChar(c) => Some(NestedElem::Literal(Expr::Char(c.clone()))),
+        canon::Pattern_::PStr(s) => Some(NestedElem::Literal(Expr::Str(s.clone()))),
+        canon::Pattern_::PVar(_)
+        | canon::Pattern_::PAnything
+        | canon::Pattern_::PDebugAnything
+        | canon::Pattern_::PUnit => nested_simple_binder(p).map(NestedElem::Bind),
+        canon::Pattern_::PTuple(_)
+        | canon::Pattern_::PRecord(_)
+        | canon::Pattern_::PCtor { .. }
+        | canon::Pattern_::PList(_)
+        | canon::Pattern_::PCons(_, _)
+        | canon::Pattern_::PAlias(_, _)
+        | canon::Pattern_::POr(_) => None,
     }
 }
 
@@ -13283,6 +13417,9 @@ pub struct Lowerer<'a> {
     /// ([`decoder_held_enum_params`]), filled with [`Self::enum_param_use`]:
     /// an application of one to a function is refused (IPE-L0114).
     decoder_held_params: BTreeSet<(ModPath, Symbol, usize)>,
+    /// The union parameters a payload holds as a function result
+    /// ([`codomain_enum_params`]).
+    codomain_params: BTreeSet<(ModPath, Symbol, usize)>,
     /// The constructors of those transparent unions, keyed `(home, ctor)` —
     /// the one `Rust.*` constructor set a user program may legitimately
     /// construct and match.
@@ -15799,6 +15936,7 @@ impl<'a> Lowerer<'a> {
             enum_derivable: BTreeMap::new(),
             enum_param_use: ipe_ir::EnumParamUse::default(),
             decoder_held_params: BTreeSet::new(),
+            codomain_params: BTreeSet::new(),
             transparent_ffi_ctors,
             eta_params,
             eta_base: Cell::new(0),
@@ -18270,6 +18408,36 @@ impl<'a> Lowerer<'a> {
                 })
                 .chain(prelude_enums.iter()),
         );
+        self.codomain_params = codomain_enum_params(
+            types_ir
+                .iter()
+                .map(|td| {
+                    let TypeDef::Enum(def) = td;
+                    def
+                })
+                .chain(prelude_enums.iter()),
+        );
+        // A declaration is lowered before the set above exists, so its payloads
+        // are checked here.
+        for TypeDef::Enum(def) in &types_ir {
+            if def
+                .variants
+                .iter()
+                .flat_map(|v| v.fields.iter())
+                .any(|field| applies_codomain_param_to_function(field, &self.codomain_params))
+            {
+                let at = self
+                    .m
+                    .unions
+                    .iter()
+                    .find(|u| u.name == def.name && u.home == def.home.0)
+                    .map_or(Span::DUMMY, |u| u.name_span);
+                return Err((
+                    unsupported(at, Feature::FnCarrierConflict),
+                    def.home.0.clone(),
+                ));
+            }
+        }
         // A parameter no field uses, directly or through a used parameter of
         // another enum, carries nothing: erase it from every declaration here
         // and, through `enum_param_use`, from every application lowered after.
@@ -21069,6 +21237,54 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Refuse a function type filling a type argument the union's payload
+    /// holds as a function result ([`codomain_enum_params`]).
+    fn refuse_codomain_function(
+        &self,
+        home: &[Symbol],
+        name: Symbol,
+        position: usize,
+        arg: &IrType,
+        at: Span,
+    ) -> DResult<()> {
+        if matches!(
+            arg,
+            IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+        ) && self
+            .codomain_params
+            .contains(&(ModPath(home.to_vec()), name, position))
+        {
+            return Err(unsupported(at, Feature::FnCarrierConflict));
+        }
+        Ok(())
+    }
+
+    /// [`Self::refuse_codomain_function`] for a constructor reference or
+    /// application: the union it builds is read off the solved type at `at`,
+    /// past the constructor's remaining arrows. A value built and matched in
+    /// one body names its union type nowhere else.
+    fn refuse_codomain_function_built(&self, at: Span) -> DResult<()> {
+        let Some(mut ty) = self.region_ty(at) else {
+            return Ok(());
+        };
+        while let Ty::Fun(_, rest) = ty {
+            ty = rest;
+        }
+        let Ty::Con { module, name, args } = ty else {
+            return Ok(());
+        };
+        for (position, arg) in args.iter().enumerate() {
+            if matches!(arg, Ty::Fun(..))
+                && self
+                    .codomain_params
+                    .contains(&(ModPath(module.to_vec()), *name, position))
+            {
+                return Err(unsupported(at, Feature::FnCarrierConflict));
+            }
+        }
+        Ok(())
+    }
+
     /// Lower an annotated program-union application to its `IrType::Enum`.
     fn program_enum_from_canon(
         &self,
@@ -21093,6 +21309,7 @@ impl<'a> Lowerer<'a> {
             // flip is a no-op for every non-function argument.
             let arg = self.ir_type_from_canon(a, generics, at)?;
             self.refuse_decoder_held_function(home, name, position, &arg, at)?;
+            self.refuse_codomain_function(home, name, position, &arg, at)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         let home = ModPath(home.to_vec());
@@ -21284,6 +21501,7 @@ impl<'a> Lowerer<'a> {
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
             let arg = self.ir_type_from_ty(a, span)?;
             self.refuse_decoder_held_function(module, name, position, &arg, span)?;
+            self.refuse_codomain_function(module, name, position, &arg, span)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         Ok(IrType::Enum {
@@ -25099,6 +25317,7 @@ impl<'a> Lowerer<'a> {
                     "False" => return Ok(Expr::Bool(false)),
                     _ => {}
                 }
+                self.refuse_codomain_function_built(e.span)?;
                 // A bare constructor reference. A nullary constructor is its own
                 // zero-payload value (`Nothing`, `Leaf`); a payload constructor
                 // referenced without arguments is a constructor-as-function value,
@@ -27647,6 +27866,7 @@ impl<'a> Lowerer<'a> {
                 // count here is always partial.
                 let ctor_home = ModPath(home.clone());
                 let arity = self.ctor_arity_of(&ctor_home, *name)?;
+                self.refuse_codomain_function_built(call_span)?;
                 if args.len() == arity {
                     // `Ok x` whose `Result e a` error type `e` is still
                     // unconstrained after solving would emit an ambiguous
@@ -33044,13 +33264,14 @@ impl<'a> Lowerer<'a> {
     /// precede the tail `List.drop`, which MOVES it — so ownership is sound;
     /// the string-literal shape contributes no `bindings`, only a guard).
     ///
-    /// SUPPORTED nested list shapes are exactly the two verified repros: a
-    /// `PCons` chain / `PList` whose every element sub-pattern AND open tail
-    /// is a plain `PVar` / `PAnything` binder. Any refutable element (a
-    /// literal / ctor / deeper list) makes that argument NOT desugarable here
-    /// — it falls back to `lower_payload_pat` and stays fail-closed (residual
-    /// scope, documented in the spec). The string-literal shape has no such
-    /// residual scope — every direct `PStr` ctor arg desugars.
+    /// SUPPORTED nested list shapes are a `PCons` chain / `PList` whose every
+    /// element is a binder or a literal ([`nested_elem`]) and whose open tail
+    /// is a binder. A literal element adds an equality test to the guard,
+    /// after the length check that bounds its index. Any other element (a
+    /// ctor / tuple / deeper list) makes that argument NOT desugarable here
+    /// — it falls back to `lower_payload_pat` and stays fail-closed. The
+    /// string-literal shape has no such residual scope — every direct `PStr`
+    /// ctor arg desugars.
     #[allow(clippy::type_complexity)]
     fn desugar_ctor_nested_special_args(
         &self,
@@ -33136,18 +33357,27 @@ impl<'a> Lowerer<'a> {
                     exact: flat.closed(),
                 });
                 // Head-element binders BORROW `fresh` (index + clone), so they
-                // precede the tail binder that MOVES it.
-                for (idx, binder) in flat.prefix.iter().enumerate() {
-                    if let NestedBinder::Named(sym) = binder {
-                        let elem = elem.clone().ok_or_else(unresolved_nested_cons_elem)?;
-                        bindings.push((
-                            *sym,
-                            Expr::ListIndexClone {
-                                list: Box::new(Expr::Var(fresh)),
-                                index: idx,
-                                elem,
-                            },
-                        ));
+                // precede the tail binder that MOVES it. A literal test follows
+                // the length check above, which keeps its index in bounds.
+                for (idx, part) in flat.prefix.into_iter().enumerate() {
+                    if let NestedElem::Bind(NestedBinder::Wildcard) = part {
+                        continue;
+                    }
+                    let element = Expr::ListIndexClone {
+                        list: Box::new(Expr::Var(fresh)),
+                        index: idx,
+                        elem: elem.clone().ok_or_else(unresolved_nested_cons_elem)?,
+                    };
+                    match part {
+                        NestedElem::Bind(NestedBinder::Named(sym)) => {
+                            bindings.push((sym, element));
+                        }
+                        NestedElem::Literal(literal) => guards.push(Expr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(element),
+                            rhs: Box::new(literal),
+                        }),
+                        NestedElem::Bind(NestedBinder::Wildcard) => {}
                     }
                 }
                 if let NestedTail::Rest(NestedBinder::Named(rest_sym)) = flat.tail {
@@ -33176,13 +33406,14 @@ impl<'a> Lowerer<'a> {
         Ok(Some((ir_pat, guard, bindings)))
     }
 
-    /// The element type of the nested list `flat` at `span`, when it binds a part.
+    /// The element type of the nested list `flat` at `span`, when it reads a part.
     ///
-    /// A binding shape copies each head out by `ListIndexClone` and takes the
-    /// tail by `List.drop`, so its element must be `Clone`; any other element
-    /// is refused (IPE-L0116). A shape that binds nothing reads no element.
+    /// A shape that binds or tests a part copies each head out by
+    /// `ListIndexClone` and takes the tail by `List.drop`, so its element must
+    /// be `Clone`; any other element is refused (IPE-L0116). A shape of
+    /// wildcards reads no element.
     fn nested_cons_elem(&self, flat: &FlatNestedList, span: Span) -> DResult<Option<IrType>> {
-        if !flat.binds_any() {
+        if !flat.reads_elements() {
             return Ok(None);
         }
         let elem = self.list_storage_elem_ir(span)?;
@@ -33191,13 +33422,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Classify a constructor-arg sub-pattern as a SUPPORTABLE nested list for
-    /// the C2 desugaring: a `PList` / `PCons` whose every element AND open
-    /// tail is a plain `PVar` / `PAnything`. Returns the flattened prefix (each
-    /// entry `Some(sym)` for a named binder, `None` for a wildcard), whether it
-    /// is `closed` (a `PList` literal / a cons chain ending in `[]`), and the
-    /// open `rest` tail binder (`Some(Some(sym))` named, `Some(None)` wildcard,
-    /// `None` when closed). Any refutable element makes it NOT desugarable →
-    /// `None` (the caller keeps it fail-closed).
+    /// the C2 desugaring: a `PList` / `PCons` whose every element is a binder
+    /// or a literal ([`nested_elem`]) and whose open tail is a binder. Returns
+    /// the flattened prefix and tail; any other element makes it NOT
+    /// desugarable → `None` (the caller keeps it fail-closed).
     fn simple_nested_list(a: &canon::Pattern) -> Option<FlatNestedList> {
         // Only a directly-nested list / cons is in this item's scope.
         if !matches!(
@@ -33206,14 +33434,14 @@ impl<'a> Lowerer<'a> {
         ) {
             return None;
         }
-        let mut prefix: Vec<NestedBinder> = Vec::new();
+        let mut prefix: Vec<NestedElem> = Vec::new();
         let mut cur = a;
         loop {
             match &cur.value {
                 canon::Pattern_::PList(elems) => {
-                    // A closed list literal: every element must be a simple binder.
+                    // A closed list literal: every element a binder or a literal.
                     for e in elems {
-                        prefix.push(nested_simple_binder(e)?);
+                        prefix.push(nested_elem(e)?);
                     }
                     return Some(FlatNestedList {
                         prefix,
@@ -33221,7 +33449,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 canon::Pattern_::PCons(head, tail) => {
-                    prefix.push(nested_simple_binder(head)?);
+                    prefix.push(nested_elem(head)?);
                     match &tail.value {
                         canon::Pattern_::PCons(_, _) | canon::Pattern_::PList(_) => cur = tail,
                         // A variable / wildcard tail is the open rest binder; a

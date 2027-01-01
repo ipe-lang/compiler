@@ -1355,3 +1355,143 @@ fn a_web_model_holding_every_serde_leaf_builds() -> Result<(), Box<dyn std::erro
     );
     Ok(())
 }
+
+/// A web app using `Ipe.Html.Events.onSubmit` with each handler shape: a payload
+/// decoder, a fixed message, a generic helper's message, and a message read from
+/// a record field (typed only after the deferred field-access pass).
+const HTML_ON_SUBMIT_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Html exposing (..)
+import Ipe.Html.Attributes exposing (..)
+import Ipe.Html.Events exposing (onSubmit)
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+
+type alias Login =
+    { name : String }
+
+type Msg
+    = Submitted Login
+    | Confirm
+
+type alias Model =
+    { sent : Bool }
+
+submitting : msg -> Html msg
+submitting done =
+    form [ onSubmit done ] [ button [ type_ "submit" ] [ text "Go" ] ]
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { sent = False }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | sent = True }, Cmd.none )
+
+        Confirm ->
+            ( { model | sent = True }, Cmd.none )
+
+htmlView : Model -> Html Msg
+htmlView _model =
+    let
+        actions =
+            { save = Confirm }
+    in
+    div []
+        [ form [ onSubmit Submitted ] [ input [ type_ "text", name "name" ] ]
+        , form [ onSubmit actions.save ] [ button [ type_ "submit" ] [ text "Save" ] ]
+        , submitting Confirm
+        ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view model =
+    Ui.html (htmlView model)
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = Confirm
+        }
+"#;
+
+/// Every `Ipe.Html.Events.onSubmit` handler shape the type checker accepts builds.
+#[test]
+fn every_html_on_submit_handler_shape_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "html_on_submit_shapes",
+        HTML_ON_SUBMIT_MAIN,
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// Literal elements of a list pattern in a constructor payload match by value:
+/// a list of another length or another element falls through to the next arm.
+#[test]
+fn literal_elements_in_a_ctor_list_pattern_build_and_run() {
+    assert_accepted(
+        "ctor_list_literal_elements",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String
+
+
+name : Maybe (List String) -> String
+name m =
+    case m of
+        Just [ "a" ] ->
+            "one"
+
+        Just ("a" :: second :: _) ->
+            second
+
+        _ ->
+            "other"
+
+
+number : Maybe (List Int) -> String
+number m =
+    case m of
+        Just [ 1, x ] ->
+            String.fromInt x
+
+        Just (2 :: _) ->
+            "two"
+
+        _ ->
+            "other"
+
+
+main : Task Error ()
+main =
+    Io.println
+        (String.join ","
+            [ name (Just [ "a" ])
+            , name (Just [ "a", "b" ])
+            , name (Just [ "b" ])
+            , name (Just [])
+            , number (Just [ 1, 7 ])
+            , number (Just [ 2 ])
+            , number (Just [ 3 ])
+            , number Nothing
+            ]
+        )
+"#,
+        "one,b,other,other,7,two,other,other\n",
+    );
+}

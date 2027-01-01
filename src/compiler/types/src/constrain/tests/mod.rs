@@ -1637,7 +1637,7 @@ mod zonk_row_tail_tests {
         let generated = Builder::run(&mut uf, &mut i, &m).map_err(|e| format!("{e:?}"))?;
         crate::solve::solve_attributed(&mut uf, &mut budget, &i, &generated.constraints)
             .map_err(|e| format!("{e:?}"))?;
-        promote_untyped_boundaries(&mut uf, &mut budget, &mut i, &generated)
+        promote_untyped_boundaries(&mut uf, &mut budget, &mut i, &generated, &[])
             .map_err(|e| format!("{e:?}"))?;
         let req = crate::RequestFields::build(&mut i).map_err(|e| format!("{e:?}"))?;
         let web_req = crate::WebReqFields::build(&mut i).map_err(|e| format!("{e:?}"))?;
