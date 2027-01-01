@@ -813,8 +813,10 @@ fn audit_entry_rejects_a_package_that_fails_the_tier1_audit() {
         .args(["package", "audit-entry"])
         .arg(&entry_path)
         .envs(server.client_env())
-        // No `--index`: an isolated (empty) baseline, so the version is "new" and
-        // fully audited, and the enforced-semver check has no predecessor to fetch.
+        // An empty checkout as the baseline, so the version is "new" and fully
+        // audited, and the enforced-semver check has no predecessor to fetch.
+        .arg("--index")
+        .arg(temp_dir("audit-tier1-baseline"))
         .env("IPE_REGISTRY_URL", "")
         .output()
         .expect("ipe runs");
@@ -909,11 +911,16 @@ fn pushed_package(tag: &str) -> (PathBuf, PathBuf) {
 
 /// `ipe package publish --dry-run` in `pkg`, air-gapped.
 fn publish_dry_run(pkg: &Path) -> std::process::Output {
+    // An empty index checkout: a first publish. With no checkout and no
+    // registry the published versions are unknown, which publish refuses.
+    let index = pkg.with_file_name("index");
+    std::fs::create_dir_all(&index).expect("empty index checkout");
     Command::new(ipe_bin())
         .args(["package", "publish", "--dry-run"])
         .current_dir(pkg)
         // Air-gap the run: an empty registry URL disables the Pages fast-path.
         .env("IPE_REGISTRY_URL", "")
+        .env("IPE_INDEX_DIR", index)
         .output()
         .expect("ipe runs")
 }
@@ -1048,6 +1055,9 @@ fn audit_entry_refuses_capabilities_other_than_the_audited_set() {
         .args(["package", "audit-entry"])
         .arg(&entry_path)
         .envs(server.client_env())
+        // An empty checkout as the baseline: the version is "new".
+        .arg("--index")
+        .arg(temp_dir("lying-caps-baseline"))
         .env("IPE_REGISTRY_URL", "")
         .output()
         .expect("ipe runs");
