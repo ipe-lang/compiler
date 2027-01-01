@@ -2024,9 +2024,9 @@ fn find_single_cache_entry(cache_root: &Path) -> Option<PathBuf> {
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
 fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
+    const SENTINEL: &str = "# CACHE-HIT-SENTINEL\n";
     let (settings_project, manifest_path) = settings_fixture();
     let settings = served(settings_project.root().manifest(), &manifest_path);
-    const SENTINEL: &str = "# CACHE-HIT-SENTINEL\n";
 
     let runtime = RuntimeSource::Embedded;
 
@@ -2128,10 +2128,7 @@ fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, Cache
     let path = dir.join("Main.ipe");
     let mut sources: BTreeMap<Vec<String>, (PathBuf, String)> = BTreeMap::new();
     sources.insert(entry_path.clone(), (path.clone(), source.to_owned()));
-    let discovered = vec![project::DiscoveredModule::user(
-        path.clone(),
-        entry_path.clone(),
-    )];
+    let discovered = vec![project::DiscoveredModule::user(path, entry_path.clone())];
     let manifest_path = dir.join("package.ipe");
     fs::write(&manifest_path, FIX_MANIFEST).expect("write package.ipe");
     let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");

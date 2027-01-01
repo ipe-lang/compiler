@@ -720,7 +720,7 @@ fn stage_wrapper_copies(emitted_dir: &Path, root: &Path) -> Result<(), CliError>
 fn toml_path_values(item: &toml_edit::Item, out: &mut Vec<String>) {
     match item {
         toml_edit::Item::Table(table) => {
-            for (key, value) in table.iter() {
+            for (key, value) in table {
                 if key == "path"
                     && let Some(path) = value.as_str()
                 {
@@ -730,8 +730,8 @@ fn toml_path_values(item: &toml_edit::Item, out: &mut Vec<String>) {
             }
         }
         toml_edit::Item::ArrayOfTables(tables) => {
-            for table in tables.iter() {
-                for (key, value) in table.iter() {
+            for table in tables {
+                for (key, value) in table {
                     if key == "path"
                         && let Some(path) = value.as_str()
                     {
@@ -759,7 +759,7 @@ fn toml_path_values(item: &toml_edit::Item, out: &mut Vec<String>) {
 fn toml_value_path_values(value: &toml_edit::Value, out: &mut Vec<String>) {
     match value {
         toml_edit::Value::InlineTable(table) => {
-            for (key, value) in table.iter() {
+            for (key, value) in table {
                 if key == "path"
                     && let Some(path) = value.as_str()
                 {
@@ -769,7 +769,7 @@ fn toml_value_path_values(value: &toml_edit::Value, out: &mut Vec<String>) {
             }
         }
         toml_edit::Value::Array(values) => {
-            for value in values.iter() {
+            for value in values {
                 toml_value_path_values(value, out);
             }
         }

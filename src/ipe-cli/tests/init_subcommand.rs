@@ -275,6 +275,7 @@ fn init_unknown_flag_returns_usage_error() {
 
 /// `ipe lint --json <target>` reports no finding of any severity: a warning
 /// exits 0, so only the empty findings list proves a clean first run.
+#[allow(clippy::expect_used)] // test helper: a binary that cannot run IS the failure
 fn assert_no_lint_findings(label: &str, target: &str) {
     let output = std::process::Command::new(e2e_support::cargo_bin!("ipe").into_path_buf())
         .args(["lint", "--json", target])

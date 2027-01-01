@@ -367,7 +367,7 @@ pub(super) fn served_frame_site_step(
 /// A command that judges that build without writing an artifact or opening a
 /// window (the front check, the capability report's frame judge) reads these,
 /// so it judges the program the served build compiles.
-pub(crate) fn served_dev_settings(
+pub fn served_dev_settings(
     root: &ProjectRoot,
     base: &BuildOptions,
 ) -> ipe_backend_rust::EmitSettings {

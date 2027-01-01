@@ -535,11 +535,7 @@ fn the_ir_entry_takes_the_entry_name_whatever_its_spelling() -> DResult<()> {
             }
         }
         let project = RustBackend::new(&interner).emit(&program)?;
-        let all: String = project
-            .files
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect();
+        let all: String = project.files.values().map(String::as_str).collect();
         assert_eq!(
             all.matches("fn ipe_main(").count(),
             1,

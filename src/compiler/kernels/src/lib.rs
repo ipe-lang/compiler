@@ -10500,7 +10500,7 @@ mod tests {
     }
 
     /// The `WasmClient` allowlist is default-deny: every server-effect family
-    /// is denied and the pure floor + render surface is allowed.
+    /// is denied.
     #[test]
     fn wasm_client_allowlist_is_default_deny() {
         use super::Target;
@@ -10561,6 +10561,12 @@ mod tests {
                 "{denied:?} must have no wasm-client denotation"
             );
         }
+    }
+
+    /// The `WasmClient` allowlist admits the pure floor and the render surface.
+    #[test]
+    fn wasm_client_allowlist_admits_the_pure_floor() {
+        use super::Target;
         // The floor + the headline render surface + the M4 Cmd/Sub browser
         // effects bridge (Log/Random/Http/WebSocket substitutes, timers,
         // in-tab pub/sub) + client-side router.

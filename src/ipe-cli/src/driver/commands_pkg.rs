@@ -3988,6 +3988,7 @@ pub fn unreached_api(
                 name: interner.resolve(def.name().value).unwrap_or("?").to_owned(),
             })
             .collect();
+        drop(interner);
         Ok(Some(api.difference(&reached).cloned().collect()))
     })
 }
@@ -4247,7 +4248,7 @@ impl PackageSourceSet {
             deps: view.compiled_deps().clone(),
             looked_in: TestView::DIR.looked_in(),
             program: Some(ProgramEntry {
-                module_path: view.entry().to_vec(),
+                module_path: view.entry().clone(),
                 exposed: false,
             }),
         }

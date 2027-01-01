@@ -1795,7 +1795,7 @@ mod tests {
             table.apply_patch(&[(0, body.to_owned())]);
             let patched = build_anim(
                 "r.0#div",
-                &[anim_attr("anim", "300ms ease", &table.get(0), true)],
+                &[anim_attr("anim", "300ms ease", table.get(0), true)],
             );
 
             assert_eq!(

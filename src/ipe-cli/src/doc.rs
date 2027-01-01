@@ -3678,7 +3678,7 @@ fn list_modules(
 
 /// The page kinds written to be read, in the order a newcomer reads them, each
 /// with its label and site section.
-fn curated_sections() -> [(DocKind, &'static str, NavSection); 4] {
+const fn curated_sections() -> [(DocKind, &'static str, NavSection); 4] {
     use crate::text;
     [
         (DocKind::Guide, text::site_guides(), NavSection::Guide),

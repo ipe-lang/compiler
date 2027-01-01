@@ -555,6 +555,12 @@ fn a_planted_working_tree_read_is_refused() -> Result<(), String> {
         refusals(&scan(in_tests, Scope::Whole)?, &["run_audit_over"]).is_empty(),
         "test-only code is out of scope"
     );
+    Ok(())
+}
+
+/// The scoped scans judge only their named functions, and refuse a planted read in each.
+#[test]
+fn a_planted_read_in_a_scoped_function_is_refused() -> Result<(), String> {
     let admission =
         "fn audit_version() { Lockfile::read(root); }\nfn unrelated() { parse_manifest(p); }\n";
     let found = scan(admission, Scope::Only(&["audit_version"]))?;

@@ -5122,11 +5122,7 @@ fn http_client_cargo_toml(base: &str) -> DResult<String> {
 ///
 /// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the base
 /// does not declare `feature`, or the `default` list is absent or unclosed.
-pub(crate) fn promote_default_feature(
-    base: &str,
-    feature: &str,
-    where_: &'static str,
-) -> DResult<String> {
+pub fn promote_default_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
     require_declared(base, FEATURES_TABLE, feature, where_)?;
     append_default_entry(base, feature, where_)
 }
@@ -5166,10 +5162,7 @@ fn require_declared(manifest: &str, table: &str, name: &str, where_: &'static st
 /// # Errors
 ///
 /// Returns [`Diagnostic::CompilerBug`] when the list is absent or unclosed.
-pub(crate) fn default_list_span(
-    manifest: &str,
-    where_: &'static str,
-) -> DResult<std::ops::Range<usize>> {
+pub fn default_list_span(manifest: &str, where_: &'static str) -> DResult<std::ops::Range<usize>> {
     const DEFAULT_PREFIX: &str = "default = [";
     let start = manifest
         .match_indices(DEFAULT_PREFIX)

@@ -687,7 +687,7 @@ mod tests {
     use super::*;
 
     /// A code map with one direct arm per variant and one delegated map.
-    const MAP: &str = r#"
+    const MAP: &str = r"
         impl Diagnostic {
             pub fn code(&self) -> Code {
                 match self {
@@ -706,7 +706,7 @@ mod tests {
                 LowerError::Shaped(_) => IPE_L0004,
             })
         }
-    "#;
+    ";
 
     /// The codes a fixture tree holding `lib` (and `extra` files) raises.
     fn produced(

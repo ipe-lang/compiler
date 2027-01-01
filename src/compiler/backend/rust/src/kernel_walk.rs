@@ -376,26 +376,34 @@ fn walk<'e>(
             |scope| walk(body, scope, visit),
         ),
         Expr::CaptureClones { body, .. } => walk(body, scope, visit),
-        Expr::Apply { func, args } => {
-            if let Expr::FuncValue {
-                callee: Callee::Kernel(k),
-                ..
-            } = func.as_ref()
-            {
-                visit(KernelSite::Applied {
-                    kernel: *k,
-                    args,
-                    scope,
-                })?;
-            }
-            walk(func, scope, visit)?;
-            all(args, scope, visit)
-        }
+        Expr::Apply { func, args } => applied(func, args, scope, visit),
         Expr::TaskSeq { effect, rest } => {
             walk(effect, scope, visit)?;
             walk(rest, scope, visit)
         }
     }
+}
+
+/// Visit the sites of `func` applied to `args`.
+fn applied<'e>(
+    func: &'e Expr,
+    args: &'e [Expr],
+    scope: &mut Vec<Binding<'e>>,
+    visit: &mut impl FnMut(KernelSite<'_, '_>) -> DResult<()>,
+) -> DResult<()> {
+    if let Expr::FuncValue {
+        callee: Callee::Kernel(k),
+        ..
+    } = func
+    {
+        visit(KernelSite::Applied {
+            kernel: *k,
+            args,
+            scope,
+        })?;
+    }
+    walk(func, scope, visit)?;
+    all(args, scope, visit)
 }
 
 /// What a `let` binding `name = value` makes `name` stand for in its body.

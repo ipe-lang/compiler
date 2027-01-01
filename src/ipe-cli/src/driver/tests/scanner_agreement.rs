@@ -121,7 +121,7 @@ fn both_readers_agree_on_every_runtime_file() -> Result<(), CliError> {
 /// same in both.
 #[test]
 fn both_readers_agree_on_hostile_spellings() {
-    const TEXT: &str = r##"
+    const TEXT: &str = r#"
 pub mod r#async;
 mod r#type {
     mod r#match;
@@ -134,7 +134,7 @@ const A: &[u8] = include_bytes!("a.bin");
 fn f() { let b = vec![include_str!("b.txt"), concat!(include_str!("c.txt"), "x")]; }
 // mod in_comment;
 const S: &str = "mod in_string; include_str!(no)";
-"##;
+"#;
     let scan = scan_module(TEXT);
     assert!(scan.is_ok(), "{scan:?}");
     let Ok(scan) = scan else {

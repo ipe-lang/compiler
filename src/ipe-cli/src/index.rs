@@ -1423,6 +1423,35 @@ pub fn validate_entry_file(path: &Path) -> Result<IndexEntry, CliError> {
 /// fail-closed.
 pub const MAX_ENTRY_VERSIONS: usize = 1024;
 
+/// Source continuity (anti-squat): every version's source equals the package's
+/// established source, the baseline's first published version's, or on a first
+/// publish the submission's own first.
+///
+/// # Errors
+/// [`CliError::Usage`] naming the first version published from another source.
+fn require_one_source(
+    submitted: &IndexEntry,
+    baseline: Option<&IndexEntry>,
+) -> Result<(), CliError> {
+    let established_source: Option<&str> = baseline
+        .and_then(|e| e.versions.first())
+        .map(|v| v.source.as_str())
+        .or_else(|| submitted.versions.first().map(|v| v.source.as_str()));
+    if let Some(expected_source) = established_source {
+        for version in &submitted.versions {
+            if version.source.as_str() != expected_source {
+                return Err(CliError::Usage(crate::text::msg::index_entry_source_moved(
+                    &submitted.name,
+                    &version.version,
+                    &version.source.as_str(),
+                    &expected_source,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The structural admission checks that need no fetch.
 ///
 /// Covers the version-count ceiling, per-version immutability against the
@@ -1556,24 +1585,7 @@ pub fn admission_precheck<'a>(
         }
     }
 
-    // Source continuity (anti-squat): every version's source must equal the
-    // package's established source.
-    let established_source: Option<&str> = baseline
-        .and_then(|e| e.versions.first())
-        .map(|v| v.source.as_str())
-        .or_else(|| submitted.versions.first().map(|v| v.source.as_str()));
-    if let Some(expected_source) = established_source {
-        for version in &submitted.versions {
-            if version.source.as_str() != expected_source {
-                return Err(CliError::Usage(crate::text::msg::index_entry_source_moved(
-                    &submitted.name,
-                    &version.version,
-                    &version.source.as_str(),
-                    &expected_source,
-                )));
-            }
-        }
-    }
+    require_one_source(submitted, baseline)?;
 
     // Publisher continuity: a published package keeps its publisher; an
     // ownership transfer is a curator edit, never a publisher PR.

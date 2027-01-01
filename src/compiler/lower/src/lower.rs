@@ -21324,7 +21324,7 @@ impl<'a> Lowerer<'a> {
             if matches!(arg, Ty::Fun(..))
                 && self
                     .codomain_params
-                    .contains(&(ModPath(module.to_vec()), *name, position))
+                    .contains(&(ModPath(module.clone()), *name, position))
             {
                 return Err(unsupported(at, Feature::FnCarrierConflict));
             }
@@ -32229,7 +32229,7 @@ impl<'a> Lowerer<'a> {
                 // precede the tail binder that MOVES it. A literal test follows
                 // the length check above, which keeps its index in bounds.
                 for (idx, part) in flat.prefix.into_iter().enumerate() {
-                    if let NestedElem::Bind(NestedBinder::Wildcard) = part {
+                    if matches!(part, NestedElem::Bind(NestedBinder::Wildcard)) {
                         continue;
                     }
                     let element = Expr::ListIndexClone {
