@@ -903,7 +903,7 @@ mod tests {
             },
             CliError::FileOutsideRoot {
                 arg: root.join("other/Main.ipe"),
-                root: root.clone(),
+                root: None,
             },
         ] {
             let got = load_error(&project);

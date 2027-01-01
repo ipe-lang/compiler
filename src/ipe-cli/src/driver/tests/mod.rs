@@ -667,6 +667,23 @@ fn ipe_fix_never_rewrites_qualified_token_whole() {
     );
 }
 
+/// `ipe fix` on a file it cannot fix exits non-zero, naming the command that shows the error.
+#[test]
+fn ipe_fix_fails_while_the_file_still_has_an_error() {
+    let dir = fix_project(
+        "fix_no_suggestion",
+        FIX_MANIFEST,
+        &[("Main.ipe", "module Main exposing (main)\n\nmain = (1 +\n")],
+    );
+    let args = ["src/Main.ipe".to_owned(), "--yes".to_owned()];
+    let fixed = super::commands::run_fix_in(&dir, &args);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        matches!(&fixed, Err(CliError::CheckFailed(m)) if m.to_string().contains("`ipe type-check src/Main.ipe`")),
+        "{fixed:?}"
+    );
+}
+
 /// A module that defines `lenght` and exposes it.
 const HELPERS_EXPOSING_LENGHT: &str =
     "module Helpers exposing (lenght)\n\nlenght : Int\nlenght = 1\n";
@@ -698,15 +715,21 @@ const FIX_MANIFEST: &str =
     "module Package exposing (package)\n\n\npackage =\n    { name = \"fix\" }\n";
 
 /// Run `ipe fix --yes` in the root `dir` over the optional file argument `arg`, reporting to `out`.
-fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<(), CliError> {
+fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<FixVerdict, CliError> {
     let (root, file) = analysis_root(dir, arg.map(Path::new))?;
-    apply_fixes_cmd(&root, file.as_ref(), true, out)
+    apply_fixes_cmd(
+        &root,
+        file.as_ref(),
+        true,
+        crate::screen::Stream::Stdout,
+        out,
+    )
 }
 
 /// Run `ipe fix --yes` on `src/Main.ipe` of `dir`, then remove `dir`.
 ///
 /// Returns the command's result, its report, and `Main.ipe` as it was left.
-fn fix_main_of(dir: &Path) -> (Result<(), CliError>, String, Option<String>) {
+fn fix_main_of(dir: &Path) -> (Result<FixVerdict, CliError>, String, Option<String>) {
     let main = dir.join("src").join("Main.ipe");
     let mut out = Vec::new();
     let fixed = fix_in(dir, Some("src/Main.ipe"), &mut out);
@@ -790,8 +813,15 @@ fn ipe_fix_tries_every_entry_past_a_refusal() {
         failed: false,
         kept: Vec::new(),
     };
-    let fixed = analysis_root(&dir, None)
-        .and_then(|(root, file)| apply_fixes_cmd(&root, file.as_ref(), true, &mut out));
+    let fixed = analysis_root(&dir, None).and_then(|(root, file)| {
+        apply_fixes_cmd(
+            &root,
+            file.as_ref(),
+            true,
+            crate::screen::Stream::Stdout,
+            &mut out,
+        )
+    });
     let helpers_after = fs::read_to_string(dir.join("src").join("Helpers.ipe")).ok();
     let _ = fs::remove_dir_all(&dir);
     let out = String::from_utf8_lossy(&out.kept);
@@ -815,16 +845,20 @@ fn ipe_fix_reports_every_unfixed_entry() {
         path: PathBuf::from(name),
         source: std::io::ErrorKind::NotFound.into(),
     };
-    let none = super::commands_pkg::entries_outcome(Vec::new(), &mut out);
+    let stream = crate::screen::Stream::Stdout;
+    let none = super::commands_pkg::entries_outcome(Vec::new(), stream, &mut out);
     assert!(none.is_ok(), "{none:?}");
-    let one = super::commands_pkg::entries_outcome(vec![refused("a.ipe")], &mut out);
+    let one = super::commands_pkg::entries_outcome(vec![refused("a.ipe")], stream, &mut out);
     assert!(
         matches!(&one, Err(CliError::Io { path, .. }) if path == Path::new("a.ipe")),
         "{one:?}"
     );
     assert!(out.is_empty(), "a lone refusal is returned, not reported");
-    let two =
-        super::commands_pkg::entries_outcome(vec![refused("a.ipe"), refused("b.ipe")], &mut out);
+    let two = super::commands_pkg::entries_outcome(
+        vec![refused("a.ipe"), refused("b.ipe")],
+        stream,
+        &mut out,
+    );
     let out = String::from_utf8_lossy(&out);
     assert!(
         matches!(&two, Err(CliError::ProjectRefused(m))
@@ -1089,6 +1123,22 @@ fn a_mistyped_command_names_its_nearest_command() {
 fn typo_suggests_grouped_verb() {
     assert_eq!(nearest_command("buld"), Some("dev build"));
     assert_eq!(nearest_command("check"), Some("type-check"));
+}
+
+#[test]
+fn another_toolchains_word_suggests_the_command_that_does_it() {
+    for (word, command) in [
+        ("new", "init"),
+        ("format", "fmt"),
+        ("install", "add"),
+        ("uninstall", "remove"),
+        ("publish", "package publish"),
+    ] {
+        assert_eq!(nearest_command(word), Some(command), "{word}");
+        let first = command.split(' ').next().unwrap_or(command);
+        assert!(crate::help::is_command(first), "{command}");
+        assert!(!crate::help::is_command(word), "{word} is a real command");
+    }
 }
 
 #[test]
@@ -1721,11 +1771,7 @@ fn a_test_run_naming_a_file_outside_src_and_tests_is_refused() {
         test_run_in(dir, Some("scripts/Y.ipe"))
             .err()
             .map(|e| e.to_string()),
-        Some(outside_root_text(
-            dir,
-            "scripts/Y.ipe",
-            &dir.join("scripts")
-        ))
+        Some(outside_root_text(dir, "scripts/Y.ipe"))
     );
     assert!(matches!(
         test_run_in(dir, Some("src/Main.ipe")),
@@ -3818,14 +3864,13 @@ fn blamed_on<T>(result: &Result<T, CliError>, rel: &str) -> bool {
     matches!(result, Err(CliError::Pipeline { file, .. }) if file.ends_with(rel))
 }
 
-/// The `FileOutsideRoot` refusal text for `arg` (joined to `cwd`), suggesting `root`.
-fn outside_root_text(cwd: &Path, arg: &str, root: &Path) -> String {
+/// The `FileOutsideRoot` refusal text for `arg` (joined to `cwd`) that shows no other project.
+fn outside_root_text(cwd: &Path, arg: &str) -> String {
     format!(
         "error[IPE-E0011]: {} names no module of this project: a file argument must lie under \
-         `src/` or `tests/` of the current directory, or be its package.ipe; cd into {} and run \
-         ipe there",
-        cwd.join(arg).display(),
-        root.display()
+         `src/` or `tests/` of the current directory, or be its package.ipe; move the module \
+         under `src/`, or name one that is there",
+        cwd.join(arg).display()
     )
 }
 
@@ -3876,7 +3921,7 @@ fn a_file_outside_src_and_tests_is_refused_by_every_analysis() {
     let dir = project.root().path();
     fs::create_dir_all(dir.join("scripts")).expect("scripts/");
     fs::write(dir.join("scripts").join("Y.ipe"), CLEAN_MAIN).expect("scripts/Y.ipe");
-    let want = outside_root_text(dir, "scripts/Y.ipe", &dir.join("scripts"));
+    let want = outside_root_text(dir, "scripts/Y.ipe");
     let checked = typecheck_in(dir, Some("scripts/Y.ipe"));
     let caps = capabilities_in(dir, Some("scripts/Y.ipe"));
     let ir = emit_ir_in(dir, Some("scripts/Y.ipe"));

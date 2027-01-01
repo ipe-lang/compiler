@@ -38,3 +38,4 @@ ipe lint [<path>]
 - `no-redundant-concat` — `List.concat` / `String.concat` of a single-element list, which restates that element
 - `no-missing-type-annotation` — a top-level declaration with no `: T` signature
 - a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` (optionally followed by ` -- <reason>`) in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
+- a module that does not parse is reported with its parse diagnostic, and the run fails with nothing linted or rewritten

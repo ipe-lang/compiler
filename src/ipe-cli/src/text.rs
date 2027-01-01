@@ -711,6 +711,8 @@ messages! {
     port_invalid(command, value) = "port-invalid";
     /// `ipe fix` without its path.
     fix_usage = "fix-usage";
+    /// The file `ipe fix` was given still has an error.
+    fix_unfixed(path) = "fix-unfixed";
     /// `ipe fix` found every backup slot taken.
     fix_backups_full(file, dir, slots) = "fix-backups-full";
     /// One entry `ipe fix` could not fix, among several.
@@ -770,7 +772,6 @@ messages! {
     /// The FFI cache holds a crate `package.ipe` does not declare.
     ffi_cache_crate_undeclared(slug, cache) = "ffi-cache-crate-undeclared";
     /// `ipe add`/`ipe remove` outside a package.
-    pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
     publish_single_path = "publish-single-path";
     /// `ipe diff` misuse.
@@ -1152,6 +1153,8 @@ messages! {
     project_symlink_in_source(path) = "project-symlink-in-source";
     /// A file argument lies outside the project's `src/` and `tests/`.
     project_file_outside_root(arg, root) = "project-file-outside-root";
+    /// A file argument names no module, and shows no other project to run from.
+    project_file_names_no_module(arg) = "project-file-names-no-module";
     /// A build command was given a file where it takes a project directory.
     project_directory_expected(arg, verb, parent) = "project-directory-expected";
     /// A `tests/` module has the module path of a `src/` module.
@@ -1461,7 +1464,6 @@ messages! {
     /// An index entry's publisher is not the attested pull-request author.
     index_entry_publisher_not_attested(name: &crate::package_name::PackageName, publisher, attested) = "index-entry-publisher-not-attested";
     /// `ipe clean` ran outside a project root.
-    clean_no_manifest = "clean-no-manifest";
     /// `ipe diff` was given a version the package index would refuse.
     diff_invalid_version(refusal) = "diff-invalid-version";
     /// `ipe fmt` found no `.ipe` files.
@@ -2337,7 +2339,7 @@ messages! {
     /// `ipe add` was given a malformed version requirement.
     pkg_invalid_requirement(requirement, detail) = "pkg-invalid-requirement";
     /// The usage line of `ipe add` / `ipe remove`.
-    pkg_usage(command) = "pkg-usage";
+    pkg_usage(command, argument) = "pkg-usage";
     /// `ipe package publish`'s `--fork` is not a GitHub account.
     publish_fork_not_login(raw, refusal) = "publish-fork-not-login";
     /// `ipe package publish`'s `--index` is not an `owner/name` repository.

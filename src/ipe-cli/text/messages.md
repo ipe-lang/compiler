@@ -100,6 +100,10 @@ ipe {command}: --port `{value}` is not a port number (1-65535)
 
 usage: ipe fix <path> [--yes]
 
+## fix-unfixed
+
+ipe fix: {path} does not check yet; `ipe type-check {path}` shows the error
+
 ## fix-backups-full
 
 no free backup name for {file} in `{dir}/` ({slots} taken); file left unchanged; remove old backups there and run `ipe fix` again
@@ -215,10 +219,6 @@ ipe rust add/remove: no `package.ipe` in the current directory; Rust crates are 
 ## ffi-cache-crate-undeclared
 
 the FFI cache {cache} holds crate `{slug}`, which package.ipe declares in neither `rustDependencies` nor `wrapper`; declare it and run `ipe rust install`, or run `ipe rust remove {slug}`
-
-## pkg-no-manifest
-
-ipe add/remove: no `package.ipe` in the current directory (run inside an Ipê project)
 
 ## publish-single-path
 
@@ -997,6 +997,10 @@ error[IPE-E0010]: {path} is a symbolic link; ipe never follows a link inside a p
 
 error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; cd into {root} and run ipe there
 
+## project-file-names-no-module
+
+error[IPE-E0011]: {arg} names no module of this project: a file argument must lie under `src/` or `tests/` of the current directory, or be its package.ipe; move the module under `src/`, or name one that is there
+
 ## project-directory-expected
 
 error[IPE-E0012]: `{arg}` is a file; `ipe {verb}` takes a project directory. Pass the directory instead: `ipe {verb} {parent}`
@@ -1639,10 +1643,6 @@ ipe package audit-entry: `{name}` declares publisher `{publisher}`, but its publ
 ipe package audit-entry: `{name}` declares publisher `{publisher}`, but the pull request was opened by `{attested}`. Only the declared publisher may submit an entry for its package.
 
 # Tooling commands
-
-## clean-no-manifest
-
-clean: no package.ipe here — run it from an Ipê project root
 
 ## diff-invalid-version
 
@@ -2989,7 +2989,7 @@ ipe add: `{requirement}` is not a valid version requirement: {detail}
 
 ## pkg-usage
 
-usage: ipe {command} <package>[@<version>]
+usage: ipe {command} {argument}
 
 ## publish-fork-not-login
 

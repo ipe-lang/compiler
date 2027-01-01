@@ -736,6 +736,10 @@ fn run_diff_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<(), Cl
 
     match check {
         None => {
+            // Both trees are read first, so a bad path is refused before any
+            // note about it.
+            let old_api = extract_tree(&old_tree)?;
+            let new_api = extract_tree(&new_tree)?;
             // Report mode: the required bump depends on the predecessor's release
             // line, so it is measured from `<old>`'s declared version. The
             // proposed version is unknown here, so `satisfied` is not reported.
@@ -751,8 +755,6 @@ fn run_diff_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<(), Cl
                     Version::new(0, 0, 0)
                 }
             };
-            let old_api = extract_tree(&old_tree)?;
-            let new_api = extract_tree(&new_tree)?;
             let rep =
                 report(&old_api, &new_api, &predecessor, &predecessor).map_err(DiffError::from)?;
             print_report(&rep, format, MachineStatus::Ok);
@@ -824,6 +826,15 @@ fn parse_version(raw: &str) -> Result<Version, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_tree_is_refused_before_any_note() {
+        let mut notices = Vec::new();
+        let args = ["no-such-old".to_owned(), "no-such-new".to_owned()];
+        let result = run_diff_with(&args, &mut |m| notices.push(m.to_owned()));
+        assert!(result.is_err());
+        assert!(notices.is_empty(), "{notices:?}");
+    }
 
     /// A change whose text holds a combining mark, a control, or a bidi
     /// override still yields a `--json` record that parses back to it.

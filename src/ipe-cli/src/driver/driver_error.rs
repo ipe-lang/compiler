@@ -660,8 +660,8 @@ pub enum CliError {
     FileOutsideRoot {
         /// The file argument.
         arg: PathBuf,
-        /// The directory to run ipe from instead.
-        root: PathBuf,
+        /// The other project directory the argument is spelled under, if any.
+        root: Option<PathBuf>,
     },
     /// A build command was given a file where it takes a project directory (`IPE-E0012`).
     DirectoryExpected {
@@ -1587,10 +1587,16 @@ impl std::fmt::Display for CliError {
             Self::SymlinkInSource { path } => {
                 f.write_str(&text::project_symlink_in_source(&path.display()))
             }
-            Self::FileOutsideRoot { arg, root } => f.write_str(&text::project_file_outside_root(
+            Self::FileOutsideRoot {
+                arg,
+                root: Some(root),
+            } => f.write_str(&text::project_file_outside_root(
                 &arg.display(),
                 &root.display(),
             )),
+            Self::FileOutsideRoot { arg, root: None } => {
+                f.write_str(&text::project_file_names_no_module(&arg.display()))
+            }
             Self::DirectoryExpected { verb, arg, parent } => f.write_str(
                 &text::project_directory_expected(&arg.display(), &verb.name(), &parent.display()),
             ),

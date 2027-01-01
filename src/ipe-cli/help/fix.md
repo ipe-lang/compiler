@@ -11,3 +11,7 @@ ipe fix <path>
 ## Options
 
 - `[--yes|-y]` — apply every fix without per-edit confirmation
+
+## Notes
+
+- Exits non-zero while the file still has an error: no edit to offer, an edit declined or refused, an error in another file, or a further error after the applied edits.

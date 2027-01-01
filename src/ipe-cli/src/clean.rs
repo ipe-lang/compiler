@@ -101,7 +101,7 @@ pub(crate) fn parse_clean_args(rest: &[String]) -> Result<CleanArgs, CliError> {
 ///
 /// # Errors
 /// [`CliError::Usage`] on any unrecognised argument;
-/// [`CliError::ProjectRefused`] when the current directory is not an Ipê
+/// [`CliError::NoManifest`] when the current directory is not an Ipê
 /// project (no `package.ipe`); [`CliError::Io`] on a
 /// filesystem failure while removing a directory.
 pub fn run_clean(rest: &[String]) -> Result<(), CliError> {
@@ -336,17 +336,18 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
 /// real, symlink-resolved paths.
 ///
 /// # Errors
-/// [`CliError::ProjectRefused`] when there is no `package.ipe` here (fail-closed: no
-/// project, nothing to clean), with the legacy-toml hint when only a legacy
-/// `ipe.toml` is present; [`CliError::Io`] when the directory cannot be
-/// canonicalised.
+/// [`CliError::NoManifest`] when there is no `package.ipe` here (fail-closed: no
+/// project, nothing to clean); [`CliError::ProjectRefused`] with the legacy-toml
+/// hint when only a legacy `ipe.toml` is present; [`CliError::Io`] when the
+/// directory cannot be canonicalised.
 fn project_root() -> Result<PathBuf, CliError> {
     let cwd = PathBuf::from(".");
     if crate::project::manifest_in_dir(&cwd).is_none() {
         if crate::project::has_only_legacy_toml(&cwd) {
             return Err(CliError::ProjectRefused(text::msg::legacy_toml_hint()));
         }
-        return Err(CliError::ProjectRefused(text::msg::clean_no_manifest()));
+        let shown = std::env::current_dir().unwrap_or(cwd);
+        return Err(CliError::no_manifest(shown));
     }
     std::fs::canonicalize(&cwd).map_err(|e| CliError::Io {
         role: crate::PathRole::WorkingDir,

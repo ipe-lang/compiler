@@ -572,9 +572,19 @@ pub fn command_names() -> Vec<&'static str> {
     COMMANDS.iter().map(|c| c.name).collect()
 }
 
+/// The words other toolchains use for a command here, each with the invocation
+/// it stands for.
+const FOREIGN_SPELLINGS: [(&str, &str); 5] = [
+    ("new", "init"),
+    ("format", "fmt"),
+    ("install", "add"),
+    ("uninstall", "remove"),
+    ("publish", "package publish"),
+];
+
 /// Every way a command may be meant, each paired with the invocation (the words
 /// after `ipe`) it stands for: a command or group name, a word of a hyphenated
-/// name, and a grouped verb's word or help key.
+/// name, a grouped verb's word or help key, and a [`FOREIGN_SPELLINGS`] word.
 ///
 /// The spelling universe of the unknown-command suggestion. A spelling is a
 /// hint only: none of them dispatches.
@@ -590,7 +600,11 @@ pub(crate) fn command_spellings() -> impl Iterator<Item = (&'static str, &'stati
         let invocation = m.verb.name();
         [(m.verb.sub(), invocation), (m.verb.help_key(), invocation)]
     });
-    names.map(|name| (name, name)).chain(words).chain(verbs)
+    names
+        .map(|name| (name, name))
+        .chain(words)
+        .chain(verbs)
+        .chain(FOREIGN_SPELLINGS)
 }
 
 /// Every documented page key: each top-level command name, then each grouped

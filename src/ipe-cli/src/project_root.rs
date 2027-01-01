@@ -522,7 +522,7 @@ impl ProjectRoot {
     ) -> Result<AnalysisTarget<'_>, CliError> {
         let outside = || CliError::FileOutsideRoot {
             arg: arg.path.clone(),
-            root: suggested_root(&arg.path),
+            root: self.other_root(&arg.path),
         };
         let Some(rel) = self.below_root(&arg.path)? else {
             return Err(outside());
@@ -561,6 +561,18 @@ impl ProjectRoot {
                 source: std::io::ErrorKind::NotFound.into(),
             }),
         }
+    }
+
+    /// The project directory the spelling of `arg` shows, when it is not this one.
+    fn other_root(&self, arg: &Path) -> Option<PathBuf> {
+        let shown = suggested_root(arg)?;
+        let this = self.dir.path();
+        let same = shown == this
+            || matches!(
+                (ResolvedPath::of(&shown), ResolvedPath::of(this)),
+                (Ok(a), Ok(b)) if a.as_path() == b.as_path()
+            );
+        (!same).then_some(shown)
     }
 
     /// The path of `arg` below the project directory, or `None` when it lies outside.
@@ -766,10 +778,11 @@ pub(crate) fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliErr
     })
 }
 
-/// The directory to run ipe from for `arg`: the parent of its last `src` or `tests` component.
+/// The project directory `arg` is spelled under: the parent of its last `src` or `tests`
+/// component, or `None` when it has neither.
 ///
-/// Lexical only; failing such a component, the file's own directory.
-fn suggested_root(arg: &Path) -> PathBuf {
+/// Lexical only.
+fn suggested_root(arg: &Path) -> Option<PathBuf> {
     let mut root = None;
     let mut prefix = PathBuf::new();
     for component in arg.components() {
@@ -780,8 +793,7 @@ fn suggested_root(arg: &Path) -> PathBuf {
         }
         prefix.push(component);
     }
-    root.or_else(|| arg.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+    root
 }
 
 /// The directory a build command should be pointed at instead of the file `arg`.
@@ -1195,7 +1207,7 @@ mod tests {
             (
                 CliError::FileOutsideRoot {
                     arg: p.join("other/Main.ipe"),
-                    root: p.clone(),
+                    root: Some(p.clone()),
                 },
                 ipe_diagnostics::IPE_E0011,
             ),
@@ -1324,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_outside_src_and_tests_is_refused_naming_the_root() {
+    fn a_file_outside_src_and_tests_is_refused_with_no_directory_to_change_into() {
         let s = app("outside-root");
         s.write("other/Thing.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
@@ -1332,8 +1344,31 @@ mod tests {
         let err = root
             .target(&file_arg(arg.clone()), WholeProject::ProgramsAndTests)
             .expect_err("refused");
-        assert!(matches!(&err, CliError::FileOutsideRoot { arg: a, .. } if *a == arg));
+        assert!(matches!(
+            &err,
+            CliError::FileOutsideRoot { arg: a, root: None } if *a == arg
+        ));
         assert!(err.to_string().contains("IPE-E0011"));
+        assert!(!err.to_string().contains("cd into"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_file_of_this_project_never_says_to_cd_into_it() {
+        let s = app("same-root");
+        s.write("src/notes.txt", "notes");
+        let root = resolve(s.path()).expect("project resolves");
+        for arg in ["nope.ipe", "src/notes.txt"] {
+            let err = root
+                .target(
+                    &file_arg(s.path().join(arg)),
+                    WholeProject::ProgramsAndTests,
+                )
+                .expect_err("refused");
+            assert!(
+                matches!(&err, CliError::FileOutsideRoot { root: None, .. }),
+                "{arg}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1364,7 +1399,8 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(
             &err,
-            CliError::FileOutsideRoot { root, .. } if *root == s.path().join("vendor/pkg")
+            CliError::FileOutsideRoot { root: Some(root), .. }
+                if *root == s.path().join("vendor/pkg")
         ));
         assert!(
             err.to_string()
@@ -1386,7 +1422,7 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(
             err,
-            CliError::FileOutsideRoot { root, .. } if root == other.path()
+            CliError::FileOutsideRoot { root: Some(root), .. } if root == other.path()
         ));
     }
 

@@ -178,6 +178,26 @@ fn resolve_own(
     })
 }
 
+/// Refuse the first of `held`'s own modules that does not parse.
+///
+/// # Errors
+/// [`CliError::Pipeline`] carrying that module's parse diagnostic.
+fn refuse_unparsable(held: &BTreeMap<ModulePath, SnapshotModule>) -> Result<(), CliError> {
+    for module in held.values() {
+        if !matches!(module.origin(), SourceOrigin::Own(_)) {
+            continue;
+        }
+        if let Err(diag) = ipe_parse::parse_module(module.text(), &mut crate::Interner::new()) {
+            return Err(CliError::Pipeline {
+                file: module.path().to_path_buf(),
+                src: module.text().to_owned(),
+                diag: Box::new(diag),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The modules of one lint universe whose findings and rewrites are reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reported {
@@ -252,12 +272,18 @@ impl LintScope {
     ///
     /// Each module carries the project resolver's answers over `held`.
     ///
+    /// The rules judge only parsed modules, so a module that does not parse
+    /// refuses the whole lint rather than pass it with no findings.
+    ///
     /// # Errors
-    /// [`CliError::ThreadRefused`] when the OS refused the compile thread.
+    /// [`CliError::Pipeline`] with the parse diagnostic of the first module of
+    /// `held`'s own that does not parse; [`CliError::ThreadRefused`] when the OS
+    /// refused the compile thread.
     fn over(
         held: &BTreeMap<ModulePath, SnapshotModule>,
         reported: Reported,
     ) -> Result<Self, CliError> {
+        refuse_unparsable(held)?;
         let mut resolutions = resolve_own(held)?;
         let mut modules = Vec::new();
         let mut files = BTreeMap::new();
@@ -990,6 +1016,25 @@ mod tests {
                 && Path::new(file).ends_with(&tests_report)),
             "{found:?}"
         );
+    }
+
+    /// A module that does not parse refuses the lint instead of yielding no findings.
+    #[allow(clippy::expect_used)] // a fixture that cannot be built is a broken test host
+    #[test]
+    fn a_module_that_does_not_parse_refuses_the_lint() {
+        let tree = SourceTree::main(MAIN).module(
+            "Report",
+            "module Report exposing (report)\n\n\nreport =\n    (1 +\n",
+        );
+        let project = tree.resolve().expect("the fixture project resolves");
+        let target = AnalysisTarget::Project {
+            root: project.root(),
+            whole: WholeProject::Programs,
+        };
+        assert!(matches!(
+            LintScope::of(&target),
+            Err(CliError::Pipeline { .. })
+        ));
     }
 
     /// A `src/` module the test program's universe also reads is reported once, from the build universe.

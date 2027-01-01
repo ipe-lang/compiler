@@ -36,7 +36,8 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
 /// [`CliError::Usage`] when no package is named; [`CliError::ProjectRefused`]
 /// when there is no `package.ipe` here; [`CliError::Io`] on a filesystem failure.
 pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
-    let package = package_arg(rest, "remove")?;
+    let package = package_arg(rest, "remove", "<package>")?;
+    crate::package_name::PackageName::parse(package)?;
     let project_root = project_root()?;
     crate::resolve::resolve_and_remove(&project_root, package, &crate::resolve::index_root()?)
 }
@@ -47,8 +48,9 @@ pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
 ///
 /// # Errors
 /// [`CliError::Io`] if the current directory cannot be read;
-/// [`CliError::ProjectRefused`] when there is no `package.ipe` here (with the legacy-toml hint when only a
-/// legacy `ipe.toml` is present).
+/// [`CliError::NoManifest`] when there is no `package.ipe` here;
+/// [`CliError::ProjectRefused`] with the legacy-toml hint when only a legacy
+/// `ipe.toml` is present.
 fn project_root() -> Result<PathBuf, CliError> {
     let cwd = std::env::current_dir().map_err(|e| CliError::Io {
         role: crate::PathRole::WorkingDir,
@@ -61,8 +63,11 @@ fn project_root() -> Result<PathBuf, CliError> {
     if crate::project::has_only_legacy_toml(&cwd) {
         return Err(CliError::ProjectRefused(text::msg::legacy_toml_hint()));
     }
-    Err(CliError::ProjectRefused(text::msg::pkg_no_manifest()))
+    Err(CliError::no_manifest(cwd))
 }
+
+/// The argument `ipe add` takes, as its usage line spells it.
+const ADD_ARGUMENT: &str = "<package>[@<version>]";
 
 /// Parse `ipe add`'s single argument into a package name and a version
 /// requirement. The `name@req` split takes the requirement after the first `@`;
@@ -72,10 +77,10 @@ fn project_root() -> Result<PathBuf, CliError> {
 /// [`CliError::Usage`] on the wrong number of arguments or a malformed
 /// requirement.
 fn parse_add_arg(rest: &[String]) -> Result<(&str, semver::VersionReq), CliError> {
-    let arg = package_arg(rest, "add")?;
+    let arg = package_arg(rest, "add", ADD_ARGUMENT)?;
     let (name, req_str) = arg.split_once('@').map_or((arg, "*"), |(n, r)| (n, r));
     if name.is_empty() {
-        return Err(CliError::Usage(text::msg::pkg_usage(&"add")));
+        return Err(CliError::Usage(text::msg::pkg_usage(&"add", &ADD_ARGUMENT)));
     }
     let req = req_str
         .parse::<semver::VersionReq>()
@@ -92,10 +97,33 @@ fn parse_add_arg(rest: &[String]) -> Result<(&str, semver::VersionReq), CliError
 /// # Errors
 /// [`CliError::Usage`] naming the command's usage, or the shared
 /// unknown-flag phrasing on a leading-`-` token.
-fn package_arg<'a>(rest: &'a [String], command: &str) -> Result<&'a str, CliError> {
+fn package_arg<'a>(rest: &'a [String], command: &str, argument: &str) -> Result<&'a str, CliError> {
     match rest {
         [one] if one.starts_with('-') => Err(crate::cli_args::usage_unknown_flag(command, one)),
         [one] => Ok(one.as_str()),
-        _ => Err(CliError::Usage(text::msg::pkg_usage(&command))),
+        _ => Err(CliError::Usage(text::msg::pkg_usage(&command, &argument))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_refuses_a_versioned_name_instead_of_finding_nothing_to_remove() {
+        let result = run_remove(&["example@1.0.0".to_owned()]);
+        assert!(
+            matches!(&result, Err(CliError::Resolve(m)) if m.contains("example@1.0.0")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn remove_usage_offers_no_version() {
+        let result = run_remove(&[]);
+        assert!(
+            matches!(&result, Err(CliError::Usage(m)) if !m.contains("<version>")),
+            "{result:?}"
+        );
     }
 }
