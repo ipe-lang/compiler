@@ -1763,6 +1763,9 @@ pub struct PackageSnapshot {
     sources: ModuleSources,
     /// The kept `tests/` files of the same walk, decoded only by [`Self::test_modules`].
     test_files: BTreeMap<String, crate::cache::KeptFile>,
+    /// The kept Rust crate files (`*.rs`, `Cargo.toml`) of the same walk, by
+    /// tree-relative path: the only bytes a wrapper crate is built from.
+    rust_files: BTreeMap<String, crate::cache::KeptFile>,
     tree: crate::cache::TreeDigest,
     sidecar: crate::ffi::SidecarRustFfi,
 }
@@ -1880,6 +1883,9 @@ impl PackageSnapshot {
             )
         };
         let (tree, kept) = capture.into_parts();
+        let (rust_files, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = kept
+            .into_iter()
+            .partition(|(rel, _)| rust_keep_cap(rel).is_some());
         let test_files = kept
             .iter()
             .filter(|(rel, _)| {
@@ -1894,9 +1900,21 @@ impl PackageSnapshot {
             modules,
             sources,
             test_files,
+            rust_files,
             tree,
             sidecar,
         })
+    }
+
+    /// The captured bytes of the Rust crate file at tree-relative `rel`
+    /// (forward-slash separated): `None` when the walk kept no such file, or
+    /// kept it only as past its cap.
+    #[must_use]
+    pub fn rust_file(&self, rel: &str) -> Option<&[u8]> {
+        match self.rust_files.get(rel)? {
+            crate::cache::KeptFile::Bytes(bytes) => Some(bytes.as_slice()),
+            crate::cache::KeptFile::Oversize { .. } => None,
+        }
     }
 
     /// The parsed `package.ipe`.
@@ -1966,11 +1984,27 @@ fn snapshot_keep_cap(rel: &str) -> Option<u64> {
         Some(MANIFEST_READ_CAP)
     } else if rel == crate::lockfile::LOCKFILE_NAME {
         Some(SMALL_FILE_READ_CAP)
+    } else if let Some(cap) = rust_keep_cap(rel) {
+        Some(cap)
     } else {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         name.strip_suffix(".ipe")
             .is_some_and(is_well_formed_segment)
             .then_some(SOURCE_READ_CAP)
+    }
+}
+
+/// The byte cap a Rust crate file at tree-relative `rel` is kept under, the
+/// cap the held wrapper read uses for it; `None` for any other file.
+fn rust_keep_cap(rel: &str) -> Option<u64> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if name == "Cargo.toml" {
+        Some(crate::io_bounded::SMALL_FILE_READ_CAP)
+    } else {
+        Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            .then_some(crate::io_bounded::FFI_CACHE_READ_CAP)
     }
 }
 

@@ -2659,6 +2659,9 @@ pub(crate) enum StageRefusal {
     InheritsWorkspace(String),
     /// A source path is not a plain relative path below the crate.
     NotBelow(PathBuf),
+    /// A file the copy would carry is not the one the package capture read:
+    /// changed since, or outside what the capture keeps (a hidden directory).
+    NotCaptured(PathBuf),
 }
 
 impl std::fmt::Display for StageRefusal {
@@ -2673,6 +2676,12 @@ impl std::fmt::Display for StageRefusal {
             Self::NotBelow(path) => write!(
                 f,
                 "the wrapper source `{}` is not a plain path below the wrapper crate",
+                path.display()
+            ),
+            Self::NotCaptured(path) => write!(
+                f,
+                "the wrapper file `{}` is not the one the package capture read: it changed \
+                 since, or it lies in a hidden directory the package digest does not cover",
                 path.display()
             ),
         }
@@ -2706,6 +2715,57 @@ impl HeldWrapperCrate {
         }
         doc.remove("workspace");
         Ok(doc.to_string())
+    }
+
+    /// Require every file the copy carries to hold exactly the captured bytes.
+    ///
+    /// `captured` answers the bytes the package capture kept for a path
+    /// relative to the captured root; `prefix` is the crate directory's own
+    /// relative path there (empty for the root itself). A file the capture
+    /// did not keep, or kept with other bytes, refuses, so a copy can only
+    /// ever carry bytes the certified digest covers.
+    ///
+    /// # Errors
+    /// [`StageRefusal::NotBelow`] for a source path that is not plain;
+    /// [`StageRefusal::NotCaptured`] naming the first file that differs.
+    pub(crate) fn require_captured<'c>(
+        &self,
+        prefix: &str,
+        captured: impl Fn(&str) -> Option<&'c [u8]>,
+    ) -> Result<(), StageRefusal> {
+        let key = |rel: &Path| -> Result<String, StageRefusal> {
+            let mut parts: Vec<&str> = Vec::new();
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            for component in rel.components() {
+                match component {
+                    std::path::Component::Normal(part) => parts.push(
+                        part.to_str()
+                            .ok_or_else(|| StageRefusal::NotBelow(rel.to_path_buf()))?,
+                    ),
+                    std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::CurDir
+                    | std::path::Component::ParentDir => {
+                        return Err(StageRefusal::NotBelow(rel.to_path_buf()));
+                    }
+                }
+            }
+            Ok(parts.join("/"))
+        };
+        let manifest = Path::new("Cargo.toml");
+        let files = std::iter::once((manifest, self.manifest_text.as_str())).chain(
+            self.sources
+                .iter()
+                .map(|(rel, src)| (rel.as_path(), src.as_str())),
+        );
+        for (rel, text) in files {
+            if captured(&key(rel)?) != Some(text.as_bytes()) {
+                return Err(StageRefusal::NotCaptured(rel.to_path_buf()));
+            }
+        }
+        Ok(())
     }
 
     /// Write the held crate as a fresh standalone copy at `dest`, which must not exist.

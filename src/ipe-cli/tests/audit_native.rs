@@ -1297,6 +1297,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            captured: &ipe::project::PackageSnapshot::capture(&pkg).expect("capture the package"),
             bindings: None,
             emitted_dir: provisioned.dir(),
         });
@@ -1375,6 +1376,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            captured: &ipe::project::PackageSnapshot::capture(&pkg).expect("capture the package"),
             bindings: None,
             emitted_dir: provisioned.dir(),
         });
@@ -1593,6 +1595,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            captured: &ipe::project::PackageSnapshot::capture(&pkg).expect("capture the package"),
             bindings: None,
             emitted_dir: &out,
         });
@@ -1725,6 +1728,7 @@ mod real_jail {
             declared: &declared,
             has_rust_deps: true,
             root: &pkg,
+            captured: &ipe::project::PackageSnapshot::capture(&pkg).expect("capture the package"),
             bindings: None,
             emitted_dir: provisioned.dir(),
         });

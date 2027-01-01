@@ -594,11 +594,40 @@ fn wrapper_unstageable(reason: &str) -> Rejection {
     }
 }
 
-/// Bind every wrapper crate the emitted `[dependencies]` name under the package
-/// `root` to a copy, inside `emitted_dir`, written from one held read of it.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+/// `path` below `root` as a forward-slash tree-relative path of plain UTF-8
+/// components (empty for `root` itself); `None` for any other path.
+fn tree_relative(root: &Path, path: &Path) -> Option<String> {
+    let parts = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    Some(parts.join("/"))
+}
+
+/// Bind every wrapper crate the emitted `[dependencies]` name under the
+/// `captured` package's root to a copy, inside `emitted_dir`, written from one
+/// held read of it that must equal the capture's bytes.
 ///
-/// The jailed build then compiles exactly the bytes that read returned: an
-/// edit to the package tree after the read cannot reach the build. Any other
+/// The jailed build then compiles exactly the bytes the verdict judged and
+/// the digest pins: an edit to the package tree after the capture refuses,
+/// and one after the read cannot reach the build. Any other
 /// absolute path dependency left under `root`, in any table, is refused, so
 /// no wrapper is ever built from the package tree by name.
 ///
@@ -606,7 +635,8 @@ fn wrapper_unstageable(reason: &str) -> Rejection {
 /// [`CliError::PackageAudit`] carrying a [`Check::NativeTier2`] [`Rejection`]
 /// for an unparseable emitted manifest, a wrapper path that does not resolve,
 /// a dependency key or copy path that cannot be spelled, or a path left
-/// under `root`; the refusals of [`crate::ffi::read_wrapper_crate`] and
+/// under `root`; [`CliError::ProjectRefused`] for a wrapper file that is not
+/// the captured one; the refusals of [`crate::ffi::read_wrapper_crate`] and
 /// [`crate::ffi::HeldWrapperCrate::stage_at`]; [`CliError::Io`] on a write.
 #[cfg(any(
     all(
@@ -617,8 +647,12 @@ fn wrapper_unstageable(reason: &str) -> Rejection {
     target_os = "freebsd",
     target_os = "windows"
 ))]
-fn stage_wrapper_copies(emitted_dir: &Path, root: &Path) -> Result<(), CliError> {
+fn stage_wrapper_copies(
+    emitted_dir: &Path,
+    captured: &crate::project::PackageSnapshot,
+) -> Result<(), CliError> {
     let reject = |reason: &str| CliError::PackageAudit(wrapper_unstageable(reason));
+    let root = captured.manifest().root.as_path();
     let manifest_path = emitted_dir.join("Cargo.toml");
     let Some(text) = crate::ffi::read_project_file(
         crate::PathRole::BuildOutput,
@@ -665,6 +699,10 @@ fn stage_wrapper_copies(emitted_dir: &Path, root: &Path) -> Result<(), CliError>
                 ));
             }
             let held = crate::ffi::read_wrapper_crate(&canonical)?;
+            let prefix = tree_relative(&root, &canonical)
+                .ok_or_else(|| reject("the wrapper path is not a plain path below the package"))?;
+            held.require_captured(&prefix, |rel| captured.rust_file(rel))
+                .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
             if !staged {
                 if stage_root.exists() {
                     std::fs::remove_dir_all(&stage_root)
@@ -850,6 +888,9 @@ pub struct NativeAudit<'a> {
     /// The package root. It names the probe's scratch directory; no judged
     /// input is read below it.
     pub root: &'a Path,
+    /// The package capture the verdict judges: every wrapper crate the build
+    /// compiles must carry exactly its bytes.
+    pub captured: &'a crate::project::PackageSnapshot,
     /// The FFI wrapper Rust the emitted app crate carries, as derived from the
     /// captured package; `None` when it binds no crate.
     pub bindings: Option<&'a str>,
@@ -1121,7 +1162,7 @@ fn native_tier2_over(
     //    the binds, the build argv, and the payload env all derive from these.
     let scratch = probe_scratch_dir(audit.root)?;
     let emitted_dir = canonical_jail_path(audit.emitted_dir)?;
-    stage_wrapper_copies(emitted_dir.as_path(), audit.root)?;
+    stage_wrapper_copies(emitted_dir.as_path(), audit.captured)?;
     let build_argv = emit_probe_and_build_argv(&emitted_dir, &link_paths, &scratch, roots)?;
     // Resolved after the unpack, so a `registry` tree the unpack created is bound.
     let toolchain = ToolchainHomes::from_roots(roots)?;
@@ -3498,6 +3539,7 @@ mod tests {
             let root = dir.path().join("pkg");
             let wrapper = root.join("w");
             std::fs::create_dir_all(wrapper.join("src")).expect("wrapper src");
+            std::fs::create_dir_all(root.join("src")).expect("package src");
             std::fs::write(
                 wrapper.join("Cargo.toml"),
                 "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -3505,6 +3547,16 @@ mod tests {
             .expect("wrapper manifest");
             std::fs::write(wrapper.join("src").join("lib.rs"), "pub fn read() {}\n")
                 .expect("wrapper lib");
+            std::fs::write(
+                root.join("package.ipe"),
+                "module Package exposing (package)\n\npackage =\n    { name = \"pkg\" }\n",
+            )
+            .expect("package manifest");
+            std::fs::write(
+                root.join("src").join("Main.ipe"),
+                "module Main exposing (main)\nmain = 0\n",
+            )
+            .expect("package module");
             let emitted = dir.path().join("emitted");
             std::fs::create_dir_all(emitted.join("src")).expect("emitted src");
             (dir, root, emitted)
@@ -3512,6 +3564,73 @@ mod tests {
 
         fn write_emitted(emitted: &Path, body: &str) {
             std::fs::write(emitted.join("Cargo.toml"), body).expect("emitted manifest");
+        }
+
+        fn captured(root: &Path) -> crate::project::PackageSnapshot {
+            crate::project::PackageSnapshot::capture(root).expect("the package captures")
+        }
+
+        /// A wrapper edited between the package capture and the staging read
+        /// is refused: the copy may carry only bytes the verdict judged.
+        #[test]
+        fn a_wrapper_edited_after_the_capture_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-captured");
+            let wrapper = std::fs::canonicalize(root.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let snapshot = captured(&root);
+            std::fs::write(
+                wrapper.join("src").join("lib.rs"),
+                "pub fn read() { std::fs::read(\"x\").ok(); }\n",
+            )
+            .expect("edit after the capture");
+            let refused = stage_wrapper_copies(&emitted, &snapshot);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CliError::ProjectRefused(m)) if m.to_string().contains("not the one the package capture read")
+                ),
+                "a wrapper changed since the capture is refused: {refused:?}"
+            );
+            assert!(
+                !emitted
+                    .join(STAGED_WRAPPERS_DIR)
+                    .join("w")
+                    .join("Cargo.toml")
+                    .exists(),
+                "nothing is staged for a refused wrapper"
+            );
+        }
+
+        /// A wrapper under a hidden directory is outside the package digest, so
+        /// the capture keeps none of its bytes and staging refuses it.
+        #[test]
+        fn a_wrapper_in_a_hidden_directory_is_refused() {
+            let (_dir, root, emitted) = fixture("ipe-tier2-copy-hidden");
+            let hidden = root.join(".vendor");
+            std::fs::create_dir_all(&hidden).expect("hidden dir");
+            std::fs::rename(root.join("w"), hidden.join("w")).expect("move wrapper");
+            let wrapper = std::fs::canonicalize(hidden.join("w")).expect("wrapper");
+            write_emitted(
+                &emitted,
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nw = {{ path = {:?} }}\n",
+                    wrapper.to_str().expect("utf-8 fixture path")
+                ),
+            );
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CliError::ProjectRefused(m)) if m.to_string().contains("not the one the package capture read")
+                ),
+                "a wrapper outside the digest is refused: {refused:?}"
+            );
         }
 
         #[test]
@@ -3525,7 +3644,7 @@ mod tests {
                     wrapper.to_str().expect("utf-8 fixture path")
                 ),
             );
-            stage_wrapper_copies(&emitted, &root).expect("a plain wrapper stages");
+            stage_wrapper_copies(&emitted, &captured(&root)).expect("a plain wrapper stages");
             std::fs::write(
                 wrapper.join("src").join("lib.rs"),
                 "edited after the read\n",
@@ -3561,7 +3680,7 @@ mod tests {
                     wrapper.to_str().expect("utf-8 fixture path")
                 ),
             );
-            let refused = stage_wrapper_copies(&emitted, &root);
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
             assert!(
                 matches!(refused, Err(CliError::PackageAudit(ref r)) if matches!(r.check, Check::NativeTier2)),
                 "a wrapper bound by name outside `[dependencies]` is refused: {refused:?}"
@@ -3584,7 +3703,7 @@ mod tests {
                     wrapper.to_str().expect("utf-8 fixture path")
                 ),
             );
-            let refused = stage_wrapper_copies(&emitted, &root);
+            let refused = stage_wrapper_copies(&emitted, &captured(&root));
             assert!(
                 matches!(refused, Err(CliError::ProjectRefused(_))),
                 "a field the copy would lose is refused: {refused:?}"

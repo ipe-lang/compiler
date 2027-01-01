@@ -693,6 +693,7 @@ fn audit_gate(
             declared: &manifest.capabilities,
             has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
             root: &manifest.root,
+            captured: &prepared.snapshot,
             bindings: build.bindings.as_deref(),
             emitted_dir: build.dir.path(),
         })
