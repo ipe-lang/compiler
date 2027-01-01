@@ -113,6 +113,7 @@ const SITES: &[Site] = &[
     ),
     ("ffi.rs", "write_inspector_manifest", SiteClass::Cache),
     ("ffi.rs", "write_inspector_manifest_chunk", SiteClass::Cache),
+    ("file_lock.rs", "open_no_follow", SiteClass::Cache),
     ("login.rs", "logout_at", SiteClass::Cache),
     (
         "lsp.rs",
@@ -168,6 +169,7 @@ const SITES: &[Site] = &[
     ("runtime_embed/shared.rs", "build", SiteClass::Cache),
     ("runtime_embed/shared.rs", "discard", SiteClass::Cache),
     ("runtime_embed/shared.rs", "fill", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "private_root", SiteClass::Cache),
     ("runtime_embed/shared.rs", "set_aside", SiteClass::Cache),
     (
         "secret_file.rs",
@@ -176,7 +178,7 @@ const SITES: &[Site] = &[
     ),
     ("secret_file.rs", "create_owner_dir", SiteClass::NewFile),
     ("target_dir.rs", "drop_shared_write", SiteClass::Cache),
-    ("target_dir.rs", "open_no_follow", SiteClass::Cache),
+    ("target_dir.rs", "ensure_private_dir", SiteClass::Cache),
     ("target_dir.rs", "remove_locked_dir", SiteClass::Cache),
 ];
 

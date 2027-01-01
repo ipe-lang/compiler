@@ -1502,15 +1502,14 @@ fn apply_tool_homes(homes: ToolHomes<'_>, child: &mut Command) {
     }
 }
 
-/// The inherited variables a gate's cargo-family children keep.
+/// The inherited variables, beside `PATH`, a gate's cargo-family children keep.
 ///
 /// Everything else is dropped: no `CARGO_*` setting, rustc wrapper or target
 /// runner beyond what is named here or set by [`confine_to_gate`].
-pub const GATE_ENV_PASSTHROUGH: [&str; 4] = [
-    "PATH",
-    "RUSTUP_HOME",
-    "RUSTUP_TOOLCHAIN",
-    "CARGO_NET_OFFLINE",
+const GATE_ENV_PASSTHROUGH: [ipe_env::registry::HostKey; 3] = [
+    ipe_env::registry::RUSTUP_HOME,
+    ipe_env::registry::RUSTUP_TOOLCHAIN,
+    ipe_env::registry::CARGO_NET_OFFLINE,
 ];
 
 /// Confine a gate's cargo-family child to `scratch`: its working directory,
@@ -1532,14 +1531,17 @@ pub fn confine_to_gate(
         .env_clear()
         .current_dir(scratch)
         .env("TMPDIR", scratch);
-    for name in GATE_ENV_PASSTHROUGH {
-        if let Some(value) = ipe_env::var_os(name) {
-            command.env(name, value);
+    if let Some(path) = ipe_env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    for key in GATE_ENV_PASSTHROUGH {
+        if let Some(value) = key.var_os() {
+            command.env(key.name(), value);
         }
     }
     let home = crate::env_dir::home().ok();
     if let Some(home) = &home {
-        command.env("HOME", home.as_path());
+        command.env(ipe_sandbox::home::HOME_VAR, home.as_path());
     }
     let cargo_home =
         crate::env_dir::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref(), ".cargo")?;
@@ -1588,8 +1590,9 @@ pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliEr
             std::io::Error::new(std::io::ErrorKind::NotFound, refusal.to_string()),
         )
     })?;
-    let cargo = found.as_path();
-    let mut metadata = Command::new(&cargo);
+    let program = found.as_path();
+    let cargo = program.as_path();
+    let mut metadata = Command::new(cargo);
     metadata
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(crate_dir.join("Cargo.toml"))
@@ -1600,7 +1603,7 @@ pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliEr
         crate::remote_ingest::RESOLUTION_LIMITS,
         LocalSource::SupplyChainScan,
     )
-    .map_err(|e| local_run_error(&cargo, e))
+    .map_err(|e| local_run_error(cargo, e))
 }
 
 impl LockEnv<'_> {

@@ -156,7 +156,7 @@ impl CrateToolchain {
     /// read or parsed, or a foreign toolchain file above the crate when the
     /// project has none.
     pub fn decide(anchor: &Path, crate_dir: &Path) -> Result<Self, RustcUnresolved> {
-        let selected = ipe_env::var_os("RUSTUP_TOOLCHAIN");
+        let selected = ipe_env::registry::RUSTUP_TOOLCHAIN.var_os();
         Self::decide_under(anchor, crate_dir, selected.as_deref())
     }
 
@@ -204,7 +204,7 @@ impl CrateToolchain {
     /// the crate; [`RustcUnresolved::Dir`] or
     /// [`RustcUnresolved::ToolchainFileUnreadable`] when the walk cannot tell.
     pub fn require_operator(crate_dir: &Path) -> Result<(), RustcUnresolved> {
-        let selected = ipe_env::var_os("RUSTUP_TOOLCHAIN");
+        let selected = ipe_env::registry::RUSTUP_TOOLCHAIN.var_os();
         Self::require_operator_under(crate_dir, selected.as_deref())
     }
 
