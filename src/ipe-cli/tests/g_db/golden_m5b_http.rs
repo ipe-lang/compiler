@@ -155,7 +155,7 @@ fn http_response_fields() {
 /// inline struct-literal emission risked cannot arise.
 ///
 /// This is the default-gate (emit-only, no `IPE_E2E`) companion to
-/// `http_response_fields` above: it needs only `ipe::build` to succeed and
+/// `http_response_fields` above: it needs only `ipe::build_project` to succeed and
 /// inspects the emitted Rust text, so it runs without a cargo build and
 /// cannot be silently reintroduced without failing `cargo nextest` (unlike
 /// the `IPE_E2E`-gated golden, which is invisible to the default gate).

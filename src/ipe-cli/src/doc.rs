@@ -5323,8 +5323,7 @@ fn claim_site(
     use crate::output_dir::{OutputRoot, ProjectPaths};
     let project = match crate::project::manifest_in_dir(path) {
         Some(manifest) => ProjectPaths::from_manifest(&crate::project::parse_manifest(&manifest)?),
-        None if path.is_dir() => ProjectPaths::of_file(path),
-        None => ProjectPaths::discover(path)?,
+        None => ProjectPaths::of_file(path),
     };
     let project = match inputs {
         DocInputs::Tree(tree) => project.with_sources(tree),
@@ -12105,6 +12104,30 @@ serve app
         assert!(
             claim_site(&pkg, &tree(&pkg), &pkg.join("doc")).is_ok(),
             "a site inside the package is claimed"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The output claim of an input with no manifest of its own reads no
+    /// `package.ipe` above it: an unparsable one in the parent changes nothing.
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn claim_site_never_reads_a_parent_manifest() {
+        use std::fs;
+        let tmp = ipe_test_temp::temp_root().join(format!("ipe-doc-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let inner = tmp.join("inner");
+        fs::create_dir_all(&inner).expect("inner dir");
+        fs::write(
+            tmp.join(crate::package_manifest::PACKAGE_IPE),
+            "not a manifest (",
+        )
+        .expect("unparsable parent manifest");
+
+        let site = claim_site(&inner, &DocInputs::StdlibOnly, &tmp.join("site"));
+        assert!(
+            site.is_ok(),
+            "the parent manifest must be ignored: {site:?}"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

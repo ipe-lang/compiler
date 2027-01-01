@@ -760,7 +760,7 @@ mod root_tests {
             .path()
             .join(crate::package_manifest::PACKAGE_IPE);
         crate::driver::emit_settings(
-            &crate::driver::SettingsSource::Manifest {
+            &crate::driver::SettingsSource {
                 manifest: scratch.root().manifest(),
                 manifest_path: &manifest_path,
                 host: crate::delivery::HostIntent::Served,

@@ -133,10 +133,8 @@ fn run_subcommand_builds_and_executes_hello_program() {
     }
 }
 
-/// After `ipe dev build` on a single-file program (no manifest) the emitted
-/// `Cargo.toml` must carry `name = "ipe-app"`, and after `ipe build_project`
-/// on a manifest that names the project the emitted `Cargo.toml` must carry
-/// that name — not `"ipe-app"`.
+/// After `build_project` on a manifest that names the project, the emitted
+/// `Cargo.toml` must carry that name's crate identity.
 ///
 /// This is the structural guarantee that `ipe dev run` relies on: it reads the
 /// binary name from the emitted `Cargo.toml` (the same file cargo just built
@@ -149,26 +147,11 @@ fn emitted_cargo_toml_name_matches_binary_ipe_run_will_exec() {
     if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
         let runtime_dir = e2e_support::require_runtime().into_path_buf();
 
-        // --- Case 1: single-file build (no manifest) → name must be "ipe-app" ---
         let dir =
             std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ipe_run_bin_name_e2e");
         e2e_support::scratch::fresh(&dir);
-        let entry = dir.join("Main.ipe");
-        let created = fs::create_dir_all(&dir).and_then(|()| fs::write(&entry, SRC));
-        assert!(created.is_ok(), "write source: {created:?}");
 
-        let out_single = dir.join("out_single");
-        let built = ipe::build(&entry, &out_single, &runtime_dir);
-        assert!(built.is_ok(), "single-file build must succeed: {built:?}");
-
-        let cargo_toml_text = fs::read_to_string(out_single.join("Cargo.toml"))
-            .expect("emitted Cargo.toml must exist");
-        assert!(
-            cargo_toml_text.contains("name = \"ipe-app\""),
-            "single-file build must emit name = \"ipe-app\", got:\n{cargo_toml_text}"
-        );
-
-        // --- Case 2: manifest build → name is the FRIENDLY slug + a path-derived
+        // The emitted name is the FRIENDLY slug + a path-derived
         // crate-identity hash suffix. The manifest name "crc32-checksum" yields the
         // emitted crate identity "crc32-checksum-<hash>", so
         // two same-named projects at different paths own separate shared-target slots.
@@ -205,7 +188,7 @@ fn emitted_cargo_toml_name_matches_binary_ipe_run_will_exec() {
         );
         assert_ne!(
             name_pkg, "ipe-app",
-            "a manifest build must NOT collapse to the single-file default"
+            "a manifest build must NOT collapse to a fixed default name"
         );
 
         // Deterministic: re-emitting the SAME project (same canonical path) yields

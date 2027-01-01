@@ -118,7 +118,7 @@ fn sanitize(name: &str) -> String {
 /// unique to this golden, letting every golden's binary coexist in the one
 /// shared cargo target. Returns the unique package name.
 ///
-/// The emitted package name is `ipe-app` for a single-file build but the slug
+/// The emitted package name is `ipe-app` for a compile with no project but the slug
 /// from `package.ipe` for a project build, so the rewrite targets the first
 /// `name = "..."` line inside the `[package]` section (whatever its value)
 /// rather than a fixed anchor string.

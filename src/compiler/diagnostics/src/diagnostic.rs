@@ -693,7 +693,7 @@ pub enum ModuleSpace {
 pub enum LookedIn {
     /// The front end does not know the directories (LSP, wasm, a bare db query).
     Unrecorded,
-    /// Each directory, in search order, relative to the project root or the loose entry's directory.
+    /// Each directory, in search order, relative to the project root.
     Dirs(Box<[Box<str>]>),
 }
 

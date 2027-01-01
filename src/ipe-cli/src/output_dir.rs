@@ -1653,18 +1653,17 @@ pub const DEFAULT_OUTPUT_DIR: &str = "out";
 pub struct ProjectPaths {
     /// The project root.
     ///
-    /// The `package.ipe` directory, or a single-file entry's directory.
+    /// The `package.ipe` directory, or the directory of a path given to [`Self::of_file`].
     root: PathBuf,
     /// The recursive source trees the output must stay clear of.
     ///
     /// A manifest project's source root, plus any further tree a command reads
-    /// ([`Self::with_sources`]). A single-file build reads only its own
-    /// directory's files, so it starts with none.
+    /// ([`Self::with_sources`]). A tree without a manifest starts with none.
     sources: Vec<PathBuf>,
     /// Where the default `out/` goes.
     ///
     /// The project root of a manifest project, the working directory for a
-    /// single-file build.
+    /// tree without a manifest.
     default_base: PathBuf,
 }
 
@@ -1679,21 +1678,7 @@ impl ProjectPaths {
         }
     }
 
-    /// Derive the project paths for `entry`, a `.ipe` file or a project directory.
-    ///
-    /// The entry's `package.ipe` is read when one is found.
-    ///
-    /// # Errors
-    /// Manifest discovery / parse errors.
-    pub fn discover(entry: &Path) -> Result<Self, CliError> {
-        if let Some(manifest) = crate::driver::discover_manifest(entry)? {
-            let parsed = crate::project::parse_manifest(&manifest)?;
-            return Ok(Self::from_manifest(&parsed));
-        }
-        Ok(Self::of_file(entry))
-    }
-
-    /// The paths of a build without a manifest: `entry`'s own directory.
+    /// The paths of a source tree without a manifest: `entry`'s own directory.
     ///
     /// `entry` is a `.ipe` file or the directory holding it.
     #[must_use]
@@ -1746,7 +1731,7 @@ impl OutputRoot {
     /// Resolve the output root from `--out <dir>` or the default `out/`.
     ///
     /// `requested` is relative to the working directory; the default sits under
-    /// the project root (the working directory for a single-file build).
+    /// the project root (the working directory for [`ProjectPaths::of_file`]).
     ///
     /// # Errors
     /// [`CliError::OutputRefused`] when the path is a symlink, overlaps the

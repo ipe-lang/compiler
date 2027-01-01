@@ -115,18 +115,6 @@ const HEALTH: &str = "src/ipe-cli/src/health.rs";
 
 /// Each admitted site: what is spelled, the file, the function, and how often.
 const ADMITTED: &[(&str, &str, &str, usize)] = &[
-    (
-        "RuntimeSource::resolve",
-        PIPELINE,
-        "build_with_options_into",
-        1,
-    ),
-    (
-        "RuntimeSource::resolve",
-        PIPELINE,
-        "build_loose_file_into",
-        1,
-    ),
     ("RuntimeSource::resolve", PIPELINE, "build_test_into", 1),
     ("RuntimeSource::resolve", PIPELINE, "build_project_into", 1),
     ("RuntimeSource::resolve", COMMANDS, "run_watch", 1),
@@ -705,8 +693,6 @@ fn baseline(rel: &str) -> &'static str {
         PIPELINE => {
             "use crate::runtime_embed::{RuntimeEmit, RuntimeSource};\n\
              fn from_env() { RuntimeEmit::from_env(); }\n\
-             fn build_with_options_into() { RuntimeSource::resolve(o, e, r); }\n\
-             fn build_loose_file_into() { RuntimeSource::resolve(o, e, r); }\n\
              fn build_test_into() { RuntimeSource::resolve(o, None, r); }\n\
              fn build_project_into() { RuntimeSource::resolve(o, e, r); }\n\
              fn compile_source_set_here(runtime: &RuntimeSource, options: &BuildOptions) { let runtime = options.runtime_origin.admitted_runtime(runtime); }\n"

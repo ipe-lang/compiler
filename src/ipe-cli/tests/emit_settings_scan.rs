@@ -21,12 +21,12 @@
 //! bypasses the pin; the accepted capabilities are read elsewhere only by the
 //! desktop packager, the permission report and the build's consent gates.
 //!
-//! Every `EmitSettings` comes from `build_pipeline::emit_settings`, which picks
-//! one of its two constructors from the build shape: the constructors are
-//! called nowhere else, a settings value is spelled out only inside them (or
-//! updated from one they built), and the CLI names the no-manifest database
-//! driver only at the manifest's own reader and its one constant, so no build
-//! path re-picks the driver behind the manifest.
+//! Every `EmitSettings` comes from `build_pipeline::emit_settings`, which
+//! calls its one constructor, `manifest_emit_settings`: the constructor is
+//! called nowhere else, a settings value is spelled out only inside it (or
+//! updated from one it built), and the CLI names the default database driver
+//! only at the manifest's own reader and its one constant, so no build path
+//! re-picks the driver behind the manifest.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ const GUARDED: &[(&str, &str)] = &[
 
 /// The settings constructors, called only from `emit_settings`; any path
 /// naming one counts.
-const CONSTRUCTORS: &[&str] = &["loose_emit_settings", "manifest_emit_settings"];
+const CONSTRUCTORS: &[&str] = &["manifest_emit_settings"];
 
 /// The label of a settings value spelled out field by field.
 const SETTINGS_LITERAL: &str = "EmitSettings {..}";
@@ -344,28 +344,16 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
         "gate_desktop",
         1,
     ),
-    // The one settings function picks a constructor by the build shape.
-    (
-        "loose_emit_settings()",
-        "src/ipe-cli/src/driver/build_pipeline.rs",
-        "emit_settings",
-        1,
-    ),
+    // The one settings function calls the one constructor.
     (
         "manifest_emit_settings()",
         "src/ipe-cli/src/driver/build_pipeline.rs",
         "emit_settings",
         1,
     ),
-    // A settings value is spelled out by its two constructors; the dependency
+    // A settings value is spelled out by its constructor; the dependency
     // model and the watch loop update a constructed one; the wasm playground,
     // which has no manifest, builds its own.
-    (
-        SETTINGS_LITERAL,
-        "src/ipe-cli/src/driver/build_pipeline.rs",
-        "loose_emit_settings",
-        1,
-    ),
     (
         SETTINGS_LITERAL,
         "src/ipe-cli/src/driver/build_pipeline.rs",
@@ -380,7 +368,7 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ),
     (SETTINGS_LITERAL, "src/ipe-cli/src/watch.rs", "run_inner", 1),
     (SETTINGS_LITERAL, "src/wasm/src/lib.rs", "compile_inner", 1),
-    // The no-manifest driver is one constant; the manifest reader turns the
+    // The undeclared driver is one constant; the manifest reader turns the
     // spelled driver into its value.
     (
         "DbDriver::Sqlite",
@@ -989,7 +977,7 @@ fn a_planted_site_is_refused() -> Result<(), String> {
 }
 
 /// Each planted settings source outside the one settings function, and each
-/// planted no-manifest driver, is refused.
+/// planted driver default, is refused.
 #[test]
 fn a_planted_settings_source_is_refused() -> Result<(), String> {
     let pipeline = "src/ipe-cli/src/driver/build_pipeline.rs";
@@ -997,7 +985,7 @@ fn a_planted_settings_source_is_refused() -> Result<(), String> {
     let breaches = [
         (
             pipeline,
-            "fn build_test_into() { loose_emit_settings(&o, BundleRole::Scratch); }\n",
+            "fn build_test_into() { manifest_emit_settings(m, p, &o, h, r); }\n",
         ),
         (
             pipeline,
@@ -1005,11 +993,12 @@ fn a_planted_settings_source_is_refused() -> Result<(), String> {
         ),
         (
             pipeline,
-            "fn other() { let f = super::loose_emit_settings; }\n",
+            "fn other() { let f = super::manifest_emit_settings; }\n",
         ),
         (
             pipeline,
-            "fn emit_settings() { loose_emit_settings(o, r); loose_emit_settings(o, r); }\n",
+            "fn emit_settings() { manifest_emit_settings(m, p, o, h, r); \
+             manifest_emit_settings(m, p, o, h, r); }\n",
         ),
         (
             pipeline,
@@ -1076,7 +1065,7 @@ fn a_planted_browser_delivery_read_is_refused() -> Result<(), String> {
         ),
         (
             pipeline,
-            "fn loose_emit_settings() { let e = m.wasm.public_env; }\n",
+            "fn other_settings() { let e = m.wasm.public_env; }\n",
         ),
         (
             pipeline,
@@ -1176,9 +1165,7 @@ const fn admitted_sources() -> [(&'static str, &'static str); 7] {
              fn manifest_emit_settings() { let e = m.wasm.public_env.to_names(); \
              let b = m.delivery.browser.base.clone(); let h = w.mode == WasmMode::Hydrate; \
              let v = m.delivery.servers.clone(); let f = m.delivery.frame_origins.clone(); }\n\
-             fn emit_settings() { match s { Loose => loose_emit_settings(o, r), \
-             Manifest { .. } => manifest_emit_settings(m, p, o, h, r) } }\n\
-             fn loose_emit_settings() { EmitSettings { db_driver: d }; }\n\
+             fn emit_settings() { manifest_emit_settings(m, p, o, h, r) }\n\
              fn manifest_emit_settings() { EmitSettings { db_driver: d }; }\n\
              fn compile_source_set_here() { EmitSettings { ffi, ..settings }; }\n",
         ),
@@ -1278,7 +1265,7 @@ fn an_admitted_site_is_not_refused() -> Result<(), String> {
         planted(
             "src/ipe-cli/src/driver/other.rs",
             "#[cfg(test)]\nmod tests { fn t() { EmitSettings { db_driver: DbDriver::Sqlite }; \
-             loose_emit_settings(o, r); } }\n"
+             manifest_emit_settings(m, p, o, h, r); } }\n"
         )?,
         Vec::<String>::new(),
         "test code configures its own emits"

@@ -18,7 +18,7 @@
 //! `HttpRequest` fieldset in an annotation). That limitation is closed (see
 //! `golden_m5b_http.rs`'s `http_default_request_emits_without_signature_consumer`
 //! for the dedicated regression) — `http_stream_open_full_emit_succeeds` below
-//! now exercises the full `ipe::build` path this fixture originally had to
+//! now exercises the full `ipe::build_project` path this fixture originally had to
 //! route around.
 
 use std::path::{Path, PathBuf};

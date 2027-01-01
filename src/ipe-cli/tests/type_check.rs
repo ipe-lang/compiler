@@ -789,7 +789,7 @@ fn type_check_from(cwd: &Path, arg: &str) -> Result<(bool, String), Box<dyn Erro
 
 /// A cwd-relative file argument is project-rooted: the nested import resolves
 /// against the whole `src/` tree, which only a source-rooted analysis sees
-/// (the loose closure rooted at `src/Api/` cannot find `Api.Types`). The root
+/// (a closure rooted at `src/Api/` cannot find `Api.Types`). The root
 /// is the current directory alone, so the same file named from `src/` — a
 /// directory with no `package.ipe` — is refused, never walked up from.
 #[test]

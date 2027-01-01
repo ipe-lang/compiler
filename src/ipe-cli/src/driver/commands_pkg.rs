@@ -5316,7 +5316,7 @@ pub const BACKUP_DIR: &str = ".ipe-backup";
 /// Extract the source span from a diagnostic, returning [`ipe_diagnostics::Span::DUMMY`]
 /// for the span-less [`Diagnostic::CompilerBug`] variant.
 ///
-/// Used by the cross-module error-attribution path in [`compile_modules`] to
+/// Used by the cross-module error-attribution path of the compile pipeline to
 /// locate the source file that owns a diagnostic.
 pub const fn diag_span(d: &Diagnostic) -> ipe_diagnostics::Span {
     match d {

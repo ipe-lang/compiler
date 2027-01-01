@@ -224,33 +224,9 @@ ipe add/remove: no `package.ipe` in the current directory (run inside an Ipê pr
 
 ipe package publish: expected a single <path> argument
 
-## watch-dir-no-manifest
-
-directory supplied but no package.ipe found inside it
-
-## webview-needs-manifest
-
-a `web desktop` build needs a project: its desktop window comes from `delivery.desktop` in `package.ipe`, and this entry file has none
-
 ## legacy-toml-hint
 
 no package.ipe in this directory (found a legacy ipe.toml — package.ipe is the project manifest the toolchain reads)
-
-## manifest-untrusted
-
-refusing to use the project manifest `{path}` found above the entry file: it is not owned by the current user, or another user can write or replace it. Fix its ownership/permissions, or pass the project directory explicitly
-
-## manifest-symlink
-
-refusing to use the project manifest `{path}` found above the entry file: it is a symbolic link. Replace it with the file itself, or pass the project directory explicitly
-
-## manifest-unverifiable
-
-refusing to use the project manifest `{path}` found above the entry file: its ownership cannot be verified on this platform. Pass the project directory instead of the file (for example `ipe dev build path/to/project`), whose `package.ipe` is then used as named
-
-## no-entry
-
-nothing to build here — pass a source file or run inside a project (a package.ipe, or a src/Main.ipe)
 
 ## internal-entry-not-in-source-map
 
@@ -1079,7 +1055,7 @@ unknown command `{attempted}`
 
 ## cli-io-not-found-entry
 
-no such file `{path}` — pass a source file, or run inside an Ipê project (a directory with a package.ipe, or a src/Main.ipe)
+no such file `{path}` — pass a source file of an Ipê project (a directory with a package.ipe), or run inside one
 
 ## cli-io-not-found-module
 

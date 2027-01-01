@@ -162,8 +162,6 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/src/help.rs": Bounded(("src/ipe-cli/help/",)),
     # root: src/ipe-cli/src/.
     "src/ipe-cli/src/index.rs": Bounded(("src/ipe-cli/src/",)),
-    # root: a user project; no walk of this repository.
-    "src/ipe-cli/src/loose_file.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/src/lsp.rs": Bounded(("src/ipe-cli/",)),
     # roots: docs/ minus its history trees (`markdown_files_under` sets them
     # aside), README.md, the CLI help pages and the message catalog.

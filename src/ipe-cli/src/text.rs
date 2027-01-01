@@ -773,24 +773,12 @@ messages! {
     pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
     publish_single_path = "publish-single-path";
-    /// `ipe dev watch`/`ipe dev build` given a directory with no manifest inside it.
-    watch_dir_no_manifest = "watch-dir-no-manifest";
-    /// A `web desktop` build of an entry file with no `package.ipe`.
-    webview_needs_manifest = "webview-needs-manifest";
     /// `ipe diff` misuse.
     diff_usage = "diff-usage";
     /// `ipe init --shape` without its value.
     init_shape_needs_value = "init-shape-needs-value";
     /// A directory carries a legacy `ipe.toml` but no `package.ipe`.
     legacy_toml_hint = "legacy-toml-hint";
-    /// A `package.ipe` above the entry file is foreign-owned or writable by another user.
-    manifest_untrusted(path) = "manifest-untrusted";
-    /// A `package.ipe` above the entry file is a symbolic link.
-    manifest_symlink(path) = "manifest-symlink";
-    /// A `package.ipe` above the entry file cannot be owner-checked on this platform.
-    manifest_unverifiable(path) = "manifest-unverifiable";
-    /// `build`/`run`/`watch` found no entry and none could be discovered.
-    no_entry = "no-entry";
     /// The entry module was not found in the source map (an internal invariant).
     internal_entry_not_in_source_map = "internal-entry-not-in-source-map";
     /// A module in topo order was not found in the source map (an internal invariant).
