@@ -3980,15 +3980,16 @@ import String
     }
 
     /// A source root spelled through a hidden directory is refused even where a
-    /// link there resolves to a visible directory: the walk never lists the link.
+    /// link there resolves to a visible directory and the walk never reaches the
+    /// link, as inside ipe's own unwalked cache directory.
     #[cfg(unix)]
     #[test]
     fn a_source_root_spelled_through_a_hidden_link_is_refused() {
         let root = snapshot_dir("hidden_link_src");
         fs::create_dir_all(root.join("app")).expect("create app");
-        fs::create_dir_all(root.join(".h")).expect("create .h");
-        std::os::unix::fs::symlink("../app", root.join(".h").join("link"))
-            .expect("plant .h/link -> app");
+        fs::create_dir_all(root.join(".ipe")).expect("create .ipe");
+        std::os::unix::fs::symlink("../app", root.join(".ipe").join("link"))
+            .expect("plant .ipe/link -> app");
         let capture = crate::cache::capture_tree_within(
             &root,
             crate::remote_ingest::PACKAGE_SOURCE.tree(),
@@ -3996,7 +3997,7 @@ import String
         )
         .expect("capture");
         let live_app = fs::canonicalize(root.join("app")).expect("canonical app");
-        let result = src_root_prefix(&root, ".h/link", &live_app, &capture);
+        let result = src_root_prefix(&root, ".ipe/link", &live_app, &capture);
         let _ = fs::remove_dir_all(&root);
         assert!(invalid_because(&result, "hidden directory"));
     }

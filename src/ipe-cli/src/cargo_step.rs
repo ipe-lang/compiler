@@ -1029,8 +1029,7 @@ fn establish_lock(
     if verbosity == Verbosity::Quiet {
         return derive_lock(build, crate_dir);
     }
-    let stderr = std::io::stderr();
-    let mode = Mode::for_stream(&stderr);
+    let (stderr, mode) = stage_stream();
     let mut stage = Stage::with_mode(stderr, mode, RESOLVING);
     let locked = timed(&mut stage, mode, RESOLVING, || {
         derive_lock(build, crate_dir)
@@ -1084,9 +1083,9 @@ fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
         .arg(build_target(build))
         .current_dir(dir);
     forward_build_env(build, &mut fetch);
-    let mode = Mode::for_stream(&std::io::stderr());
+    let (_, mode) = stage_stream();
     let (fetched, stage) = shown_when_notable(
-        || Stage::with_mode(std::io::stderr(), mode, FETCHING),
+        || Stage::with_mode(stage_stream().0, mode, FETCHING),
         mode,
         FETCHING,
         FETCH_QUIET_FOR,

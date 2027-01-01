@@ -529,7 +529,7 @@ fn machine_output_is_never_framed() -> TestResult {
 /// `lint --plain` leads each record with the severity, and the help page says so.
 #[test]
 fn plain_record_leads_with_the_severity_the_help_names() -> TestResult {
-    let dir = fixture_project("plain_fields", "prim_param.ipe")?;
+    let dir = fixture_project("plain-fields", "prim_param.ipe")?;
     let (_ok, plain, _e) = run_ipe_in(&dir, &["lint", "--plain"])?;
     assert!(!plain.is_empty(), "the fixture has a finding");
     assert!(

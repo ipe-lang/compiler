@@ -1652,11 +1652,16 @@ mod tests {
     fn an_index_edge_to_a_name_declared_as_a_path_dependency_is_refused() {
         let consumer = SourceTree::main(&module_source("Main", &["Lib"]))
             .field("dependencies = [ depPath \"v-lib\" \"v-lib\", dep \"t-lib\" \"^1.0\" ]");
-        let tree = library_tree(
-            cached_tree(consumer, &t_lib_requiring_v_lib("^1.0")),
-            "v-lib",
-            &[("Vlib", &module_source("Vlib", &[]))],
-        );
+        // `v-lib` exposes a module it holds and `t-lib` does not, so the edge is
+        // the only fault in the build.
+        let tree = cached_tree(consumer, &t_lib_requiring_v_lib("^1.0"))
+            .file(
+                "v-lib/package.ipe",
+                library_manifest("v-lib")
+                    .replace("\"Lib\"", "\"Vlib\"")
+                    .as_bytes(),
+            )
+            .file("v-lib/src/Vlib.ipe", module_source("Vlib", &[]).as_bytes());
         let scratch = resolve(&tree);
         lock_cached(&scratch);
         let result = read(&scratch, Limits::DEFAULT);

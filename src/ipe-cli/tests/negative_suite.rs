@@ -2294,12 +2294,7 @@ fn build_with_widget_library(name: &str, main: &str, library: &str) -> Result<()
         crate::support::expect_scratch_step(name, std::fs::write(&path, contents));
     }
     let runtime = e2e_support::require_runtime().into_path_buf();
-    ipe::build_project_with_options(
-        &base.join("project").join("package.ipe"),
-        &base.join("out"),
-        &runtime,
-        &BuildOptions::default(),
-    )
+    ipe::build_held_fixture(&base.join("project"), &base.join("out"), &runtime)
 }
 
 /// A dependency's `CustomElement.fromFile` is refused, naming the dependency,
@@ -3865,7 +3860,7 @@ fn effect_illtyped_event_handler() {
          import Ipe.Html.Events as Event\n\
          type Msg = SetChecked Bool\n\
          view : Html.Html Msg\n\
-         view =\n    Html.input [ Event.onInput (\\b -> SetChecked b) ] []\n\
+         view =\n    Html.input [ Event.onInput (\\b -> SetChecked b) ]\n\
          main = 1\n"
     );
     assert_rejected("effect_illtyped_event", &src, "IPE-T0001");
@@ -6671,7 +6666,7 @@ fn ui_form(handler: &str) -> String {
 
 /// `Ipe.Html.Events.onSubmit handle` on an HTML form with a named input and a
 /// submit button.
-const HTML_FORM: &str = "Ui.html (form [ Events.onSubmit handle ] [ input [ name \"email\" ] [], button [ type_ \"submit\" ] [ text \"Go\" ] ])";
+const HTML_FORM: &str = "Ui.html (form [ Events.onSubmit handle ] [ input [ name \"email\" ], button [ type_ \"submit\" ] [ text \"Go\" ] ])";
 
 /// A record field with no form encoding (`Secret`, `List String`, a nested
 /// record, a `Maybe` of a list) and a non-record argument (`String`) are each
@@ -6740,7 +6735,7 @@ fn undecodable_form_handler_refused() {
 /// Every shape the form decoder builds still compiles: a record of each
 /// scalar and a `Maybe` of one (a checkbox as `Bool`, a `<select>` as a
 /// payload-free custom type), a wildcard handler that ignores the form, and a
-/// bare `Msg`.
+/// bare `Msg` through `Ipe.Html.Events.onSubmit`.
 #[test]
 fn decodable_form_handler_compiles() {
     assert_compiles(
@@ -6766,7 +6761,21 @@ fn decodable_form_handler_compiles() {
         "form_wildcard_handler",
         &form_fixture("", &ui_form("(\\_ -> Noop)")),
     );
-    assert_compiles("form_bare_msg", &form_fixture("", &ui_form("Noop")));
+    assert_compiles(
+        "form_bare_msg",
+        &form_fixture("", &HTML_FORM.replace("onSubmit handle", "onSubmit Noop")),
+    );
+}
+
+/// `Ui.onSubmit` takes a function of the submitted record, so a bare `Msg` is a
+/// type mismatch.
+#[test]
+fn ui_on_submit_bare_msg_refused() {
+    assert_rejected(
+        "form_ui_bare_msg",
+        &form_fixture("", &ui_form("Noop")),
+        "IPE-T0001",
+    );
 }
 
 /// A `Dict String String` handler receives every submitted name and value,

@@ -7439,7 +7439,10 @@ fn release_eject_names_the_crate_after_the_project() {
         manifest.contains("\nname = \"eject-webapp\"\n"),
         "the package is named after the project, with no suffix:\n{manifest}"
     );
-    assert!(!cached, "an ejected project carries none of the build cache");
+    assert!(
+        !cached,
+        "an ejected project carries none of the build cache"
+    );
 }
 
 /// A project named like a crate it can depend on does not take that crate's name.

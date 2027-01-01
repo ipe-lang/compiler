@@ -2075,8 +2075,9 @@ fn bare_port_error_names_typed_flag() -> io::Result<()> {
     Ok(())
 }
 
-/// Every type name a project template writes in a declaration opens a type
-/// page under `ipe doc`, spelled as the template spells it.
+/// Every type name a project template writes in a declaration opens a page
+/// under `ipe doc`, spelled as the template spells it: its type page, or, for
+/// a name that is also a standard library module (`Error`), that module's page.
 #[test]
 fn every_template_type_name_opens_a_page() -> io::Result<()> {
     let dir = fresh_dir("template_types")?;
@@ -2088,12 +2089,14 @@ fn every_template_type_name_opens_a_page() -> io::Result<()> {
     for name in &names {
         let (ok, stdout, stderr) = run_in(&dir, &["doc", name, "--plain"]);
         assert!(ok, "`ipe doc {name}` opens:\n{stderr}");
+        let type_page = stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("type "));
+        let (module_ok, module_page, _) = run_in(&dir, &["doc", &format!("Ipe.{name}"), "--plain"]);
         assert!(
-            stdout
-                .lines()
-                .next()
-                .is_some_and(|line| line.starts_with("type ")),
-            "`ipe doc {name}` opens a type page:\n{stdout}"
+            type_page || (module_ok && stdout == module_page),
+            "`ipe doc {name}` opens a type page or the `Ipe.{name}` module:\n{stdout}"
         );
     }
     Ok(())

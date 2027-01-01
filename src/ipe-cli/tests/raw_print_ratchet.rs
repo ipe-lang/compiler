@@ -105,7 +105,7 @@ const ROW_OWNERS: &[&str] = &["progress.rs", "screen.rs"];
 /// row does not see. A new site fails the scan until it routes through `progress::Door` or is
 /// admitted here with that reason.
 const ADMITTED: &[(&str, usize)] = &[
-    ("cargo_step.rs", 3),
+    ("cargo_step.rs", 1),
     ("doc.rs", 2),
     ("driver/commands.rs", 7),
     ("driver/commands_pkg.rs", 13),
