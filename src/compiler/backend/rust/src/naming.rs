@@ -532,6 +532,10 @@ mod tests {
         assert_eq!(kernel_name(KernelFn::HttpGet), "http_get");
         assert_eq!(kernel_name(KernelFn::HttpPost), "http_post");
         assert_eq!(kernel_name(KernelFn::HttpRequest), "http_request");
+        assert_eq!(
+            kernel_name(KernelFn::HttpRequestBytes),
+            "http_request_bytes"
+        );
         assert_eq!(kernel_name(KernelFn::HttpParseQuery), "http_parse_query");
         assert_eq!(
             kernel_name(KernelFn::HttpDefaultRequest),
@@ -540,6 +544,10 @@ mod tests {
         assert_eq!(kernel_name(KernelFn::HttpWithMethod), "http_with_method");
         assert_eq!(kernel_name(KernelFn::HttpWithTimeout), "http_with_timeout");
         assert_eq!(kernel_name(KernelFn::HttpWithBody), "http_with_body");
+        assert_eq!(
+            kernel_name(KernelFn::HttpWithBodyBytes),
+            "http_with_body_bytes"
+        );
         assert_eq!(kernel_name(KernelFn::HttpWithHeader), "http_with_header");
         assert_eq!(kernel_name(KernelFn::HttpWithUrl), "http_with_url");
         assert_eq!(

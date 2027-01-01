@@ -903,12 +903,14 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::HttpGet
         | KernelFn::HttpPost
         | KernelFn::HttpRequest
+        | KernelFn::HttpRequestBytes
         | KernelFn::HttpParseQuery
         | KernelFn::HttpDefaultRequest
         | KernelFn::HttpDefaultRequestFromString
         | KernelFn::HttpWithMethod
         | KernelFn::HttpWithTimeout
         | KernelFn::HttpWithBody
+        | KernelFn::HttpWithBodyBytes
         | KernelFn::HttpWithHeader
         | KernelFn::HttpWithUrl
         | KernelFn::HttpWithRedirects

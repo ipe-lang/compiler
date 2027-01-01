@@ -29,8 +29,9 @@
 -- What the program is protected from:
 --
 --   * A status such as 404 or 500 is a normal `HttpResponse`; check `status`.
---   * The body is the exact text the server sent. Bytes that are not UTF-8 fail
---     with a `Decode` error naming the byte offset.
+--   * A response body from `get`, `post` or `request` is the exact text the
+--     server sent. Bytes that are not UTF-8 fail with a `Decode` error naming
+--     the byte offset; `requestBytes` returns any body as `Bytes`.
 --   * A body longer than `IPE_HTTP_MAX_BODY_BYTES`, or a redirect chain longer
 --     than the request allows, fails with `LimitExceeded`.
 --   * Requests to loopback, private-network and link-local addresses are
@@ -46,6 +47,7 @@
 -- `package.ipe` (see `Ipe.Package`).
 module Ipe.Http exposing
     ( HttpMethod(..)
+    , HttpBytesResponse
     , HttpRequest
     , HttpResponse
     , RedirectPolicy(..)
@@ -57,7 +59,9 @@ module Ipe.Http exposing
     , parseQuery
     , post
     , request
+    , requestBytes
     , withBody
+    , withBodyBytes
     , withHeader
     , withMethod
     , withRedirects
@@ -66,6 +70,7 @@ module Ipe.Http exposing
     )
 
 
+import Ipe.Bytes as Bytes exposing (Bytes)
 import Ipe.Dict exposing (Dict)
 import Ipe.Duration as Duration exposing (Duration)
 import Ipe.Error as Error exposing (Error)
@@ -101,10 +106,15 @@ type alias HttpResponse =
     { status : Int, body : String, headers : Dict String String }
 
 
--- | A request ready to send with `request`. Build one with `defaultRequest`;
--- `timeout` is in milliseconds.
+-- | `HttpResponse` with the body as the bytes the server sent.
+type alias HttpBytesResponse =
+    { status : Int, body : Bytes, headers : Dict String String }
+
+
+-- | A request ready to send with `request` or `requestBytes`. Build one with
+-- `defaultRequest`; `timeout` is in milliseconds.
 type alias HttpRequest =
-    { body : String
+    { body : Bytes
     , headers : List ( String, String )
     , method : HttpMethod
     , redirects : RedirectPolicy
@@ -133,6 +143,13 @@ post =
 request : HttpRequest -> Task Error HttpResponse
 request =
     Kernel.kernel "Http_request"
+
+
+-- | `requestBytes req` sends a request like `request` and returns the response
+-- body as `Bytes`, for a file, an image or any other body that is not text.
+requestBytes : HttpRequest -> Task Error HttpBytesResponse
+requestBytes =
+    Kernel.kernel "Http_requestBytes"
 
 
 -- | Decode a form-encoded query string into its key/value pairs. A leading `?`
@@ -214,7 +231,7 @@ defaultRequest url =
     case narrowHttpScheme url of
         Ok ok ->
             Ok
-                { body = ""
+                { body = Bytes.empty
                 , headers = []
                 , method = Get
                 , redirects = FollowRedirects 10
@@ -255,9 +272,15 @@ withTimeout span req =
     { req | timeout = Duration.toMillis span }
 
 
--- | Set the request body.
+-- | Set the request body to a text, sent as its UTF-8 bytes.
 withBody : String -> HttpRequest -> HttpRequest
 withBody b req =
+    { req | body = Bytes.fromString b }
+
+
+-- | Set the request body to bytes, sent unchanged.
+withBodyBytes : Bytes -> HttpRequest -> HttpRequest
+withBodyBytes b req =
     { req | body = b }
 
 

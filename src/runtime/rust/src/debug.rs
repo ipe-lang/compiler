@@ -263,7 +263,7 @@ mod tests {
             case(
                 "HttpRequest",
                 &crate::http_client::HttpRequest {
-                    body: String::new(),
+                    body: Vec::new(),
                     headers: vec![("Accept".to_owned(), "text/html".to_owned())],
                     method: crate::http_method::HttpMethod::Get,
                     redirects: crate::http_client::RedirectPolicy::NoRedirects,
@@ -446,7 +446,7 @@ mod tests {
             )),
             dev(&request),
             dev(&crate::http_client::HttpRequest {
-                body: String::new(),
+                body: Vec::new(),
                 headers: vec![header("AUTHORIZATION"), header("X-Api-Key")],
                 method: crate::http_method::HttpMethod::Get,
                 redirects: crate::http_client::RedirectPolicy::NoRedirects,

@@ -5,7 +5,7 @@
 //! rank-1 polymorphic (over [`TyShape::Var`]). Constants are named by their
 //! curried signature, and one constant serves every row with that spine.
 
-use crate::{BuiltinTag, FieldTag, HTTP_RESPONSE, RowTailShape, TyShape};
+use crate::{BuiltinTag, FieldTag, HTTP_BYTES_RESPONSE, HTTP_RESPONSE, RowTailShape, TyShape};
 
 /// Whether a kernel's type scheme is backed end to end, and if not, where its
 /// reference is refused.
@@ -2132,7 +2132,7 @@ pub const DURATION: TyShape = TyShape::Con(BuiltinTag::Duration, &[]);
 // redirects — NOT alphabetical order.
 pub const HTTP_REQUEST: TyShape = TyShape::Record {
     fields: &[
-        (FieldTag::HttpBody, &STRING),
+        (FieldTag::HttpBody, &BYTES),
         (FieldTag::HttpHeaders, &LIST_TUPLE_STRING_STRING),
         (FieldTag::HttpMethod, &HTTP_METHOD),
         (FieldTag::HttpUrl, &STRING),
@@ -2415,6 +2415,9 @@ pub const HTTP_GET: TyShape = TyShape::Fun(&URL, &TASK_HTTP_RESPONSE);
 pub const STRING_TO_TASK_HTTP_RESPONSE: TyShape = TyShape::Fun(&STRING, &TASK_HTTP_RESPONSE);
 pub const HTTP_POST: TyShape = TyShape::Fun(&URL, &STRING_TO_TASK_HTTP_RESPONSE);
 pub const HTTP_DO_REQUEST: TyShape = TyShape::Fun(&HTTP_REQUEST, &TASK_HTTP_RESPONSE);
+pub const TASK_HTTP_BYTES_RESPONSE: TyShape =
+    TyShape::Con(BuiltinTag::Task, &[HTTP_BYTES_RESPONSE]);
+pub const HTTP_DO_REQUEST_BYTES: TyShape = TyShape::Fun(&HTTP_REQUEST, &TASK_HTTP_BYTES_RESPONSE);
 pub const RESULT_ERROR_HTTP_REQUEST: TyShape =
     TyShape::Con(BuiltinTag::Result, &[ERROR, HTTP_REQUEST]);
 pub const HTTP_DEFAULT_REQUEST: TyShape = TyShape::Fun(&URL, &RESULT_ERROR_HTTP_REQUEST);
@@ -2426,6 +2429,7 @@ pub const HTTP_WITH_TIMEOUT: TyShape = TyShape::Fun(&DURATION, &HTTP_REQUEST_TO_
 pub const HTTP_WITH_REDIRECTS: TyShape =
     TyShape::Fun(&REDIRECT_POLICY, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const HTTP_WITH_BODY: TyShape = TyShape::Fun(&STRING, &HTTP_REQUEST_TO_HTTP_REQUEST);
+pub const HTTP_WITH_BODY_BYTES: TyShape = TyShape::Fun(&BYTES, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const STRING_TO_HTTP_REQUEST_TO_HTTP_REQUEST: TyShape =
     TyShape::Fun(&STRING, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const HTTP_WITH_HEADER: TyShape =

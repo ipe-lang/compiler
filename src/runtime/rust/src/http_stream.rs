@@ -1705,7 +1705,7 @@ mod tests {
 
     fn loopback_request(port: u16) -> HttpRequest {
         HttpRequest {
-            body: String::new(),
+            body: Vec::new(),
             headers: Vec::new(),
             method: HttpMethod::Get,
             redirects: RedirectPolicy::NoRedirects,

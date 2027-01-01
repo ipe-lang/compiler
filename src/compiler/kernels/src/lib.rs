@@ -791,6 +791,25 @@ pub const HTTP_RESPONSE: TyShape = TyShape::Record {
     tail: RowTailShape::Closed,
 };
 
+/// `Ipe.Http`'s `HttpBytesResponse { body, headers, status }`, `body : Bytes`.
+pub const HTTP_BYTES_RESPONSE: TyShape = TyShape::Record {
+    fields: &[
+        (FieldTag::HttpBody, &TyShape::Con(BuiltinTag::Bytes, &[])),
+        (
+            FieldTag::HttpHeaders,
+            &TyShape::Con(
+                BuiltinTag::Dict,
+                &[
+                    TyShape::Con(BuiltinTag::String, &[]),
+                    TyShape::Con(BuiltinTag::String, &[]),
+                ],
+            ),
+        ),
+        (FieldTag::HttpStatus, &TyShape::Con(BuiltinTag::Int, &[])),
+    ],
+    tail: RowTailShape::Closed,
+};
+
 /// A type alias a stdlib kernel module exports.
 ///
 /// `module` is the canonical qualifier of the exporting module (`"Http"`);
@@ -806,11 +825,18 @@ pub struct KernelTypeAlias {
 }
 
 /// Every type alias a stdlib kernel module exports.
-pub const KERNEL_TYPE_ALIASES: &[KernelTypeAlias] = &[KernelTypeAlias {
-    module: "Http",
-    name: "HttpResponse",
-    body: &HTTP_RESPONSE,
-}];
+pub const KERNEL_TYPE_ALIASES: &[KernelTypeAlias] = &[
+    KernelTypeAlias {
+        module: "Http",
+        name: "HttpResponse",
+        body: &HTTP_RESPONSE,
+    },
+    KernelTypeAlias {
+        module: "Http",
+        name: "HttpBytesResponse",
+        body: &HTTP_BYTES_RESPONSE,
+    },
+];
 
 /// Byte equality of two strings, usable in a `const` context.
 const fn alias_str_eq(a: &str, b: &str) -> bool {
@@ -3262,6 +3288,8 @@ pub enum StdlibKernel {
     HttpGet,
     HttpPost,
     HttpRequest,
+    /// `Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse`.
+    HttpRequestBytes,
     HttpParseQuery,
     /// `Http.defaultRequest : Url -> Result Error HttpRequest` — primary
     /// request constructor over a typed `Url`; narrows the scheme to
@@ -3274,6 +3302,8 @@ pub enum StdlibKernel {
     HttpWithMethod,
     HttpWithTimeout,
     HttpWithBody,
+    /// `Http.withBodyBytes : Bytes -> HttpRequest -> HttpRequest`.
+    HttpWithBodyBytes,
     HttpWithHeader,
     /// `Http.withUrl : Url -> HttpRequest -> Result Error HttpRequest` —
     /// retarget to a typed `Url`, re-narrowing the scheme (fail-closed).
@@ -5569,12 +5599,14 @@ impl StdlibKernel {
         Self::HttpGet,
         Self::HttpPost,
         Self::HttpRequest,
+        Self::HttpRequestBytes,
         Self::HttpParseQuery,
         Self::HttpDefaultRequest,
         Self::HttpDefaultRequestFromString,
         Self::HttpWithMethod,
         Self::HttpWithTimeout,
         Self::HttpWithBody,
+        Self::HttpWithBodyBytes,
         Self::HttpWithHeader,
         Self::HttpWithUrl,
         Self::HttpWithRedirects,
@@ -7422,12 +7454,14 @@ impl StdlibKernel {
             Self::HttpGet
                 | Self::HttpPost
                 | Self::HttpRequest
+                | Self::HttpRequestBytes
                 | Self::HttpParseQuery
                 | Self::HttpDefaultRequest
                 | Self::HttpDefaultRequestFromString
                 | Self::HttpWithMethod
                 | Self::HttpWithTimeout
                 | Self::HttpWithBody
+                | Self::HttpWithBodyBytes
                 | Self::HttpWithHeader
                 | Self::HttpWithUrl
                 | Self::HttpWithRedirects
@@ -10552,6 +10586,7 @@ mod tests {
             StdlibKernel::HttpGet,
             StdlibKernel::HttpPost,
             StdlibKernel::HttpRequest,
+            StdlibKernel::HttpRequestBytes,
             StdlibKernel::HttpParseQuery,
             // `Http.get`/`post` take a typed `Url`; the `url` crate parser has a
             // wasm build, so the constructor + accessors are client-available.

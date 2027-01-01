@@ -22,14 +22,19 @@ Six knots.
   parse boundary for an inbound verb string (say, a method read off a request
   line); an unrecognised verb is `Nothing`, never a silent default.
 - **Building is pure; sending is a task.** `defaultRequest` and the `with*`
-  builders (`withMethod`, `withHeader`, `withBody`, `withTimeout`) are ordinary
-  pure functions that refine the typed request. Only `get` / `post` / `request`
-  are effects. So you assemble and inspect a request with no I/O at all.
-- **A response body is UTF-8 text or a `Decode` error.** The body a client
-  call returns, and every chunk a stream delivers, is the exact text the server
-  sent. Bytes that are not UTF-8 refuse the call with `Decode`, on any status,
-  and the error names the byte offset, never the bytes. A character split
-  across two network reads arrives whole in one chunk.
+  builders (`withMethod`, `withHeader`, `withBody`, `withBodyBytes`,
+  `withTimeout`) are ordinary pure functions that refine the typed request. Only
+  `get` / `post` / `request` / `requestBytes` are effects. So you assemble and
+  inspect a request with no I/O at all.
+- **A request body is `Bytes`.** `withBody` sends a text as its UTF-8 bytes;
+  `withBodyBytes` sends any bytes unchanged.
+- **A text response is UTF-8 or a `Decode` error.** The body `get`, `post` or
+  `request` returns, and every chunk a stream delivers, is the exact text the
+  server sent. Bytes that are not UTF-8 refuse the call with `Decode`, on any
+  status, and the error names the byte offset, never the bytes. A character
+  split across two network reads arrives whole in one chunk. For a file, an
+  image or any other binary body, send with `requestBytes`, which returns the
+  body as `Bytes`.
 - **A status code is data, not an error.** A `404` or `500` is an ordinary
   `Ok` response: read `response.status`. An `Err` means there is no response to
   read, because the call was refused, timed out, or broke a limit.
@@ -98,7 +103,9 @@ decoded query value `red shoes`.
 
 `Http.get` takes a `Url`, `Http.post` a `Url` and a body, and `Http.request` a
 built `HttpRequest`; each is a `Task Error HttpResponse`, where the response is
-a record of `status`, `body`, and `headers`. The terminal app
+a record of `status`, `body`, and `headers`. `Http.requestBytes` takes the same
+`HttpRequest` and gives an `HttpBytesResponse`, the same record with a `Bytes`
+body. The terminal app
 [`examples/shapes/terminal/http-shell`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/terminal/http-shell/src/Main.ipe)
 reads a URL per line and fetches it, projecting the response down to what it
 shows:
