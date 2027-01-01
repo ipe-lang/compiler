@@ -1164,7 +1164,7 @@ impl HeldDir {
     /// # Errors
     /// [`CliError::Io`] when the parent cannot be opened or stat'd.
     pub fn parent(&self) -> Result<Option<Self>, CliError> {
-        let path = self.path.parent().unwrap_or(&self.path).to_path_buf();
+        let path = parent_path(&self.path);
         match self.dir.parent() {
             Ok(dir) => Ok(dir.map(|dir| Self {
                 dir,
@@ -2504,12 +2504,52 @@ fn subdir_released(path: &Path) {
 #[cfg(not(test))]
 const fn subdir_released(_path: &Path) {}
 
+/// The path naming the parent of the directory `path` names.
+///
+/// [`Path::parent`] is textual: it turns `.` into the empty path and `..` into
+/// `.`, neither of which names the parent. A trailing name is never a link in a
+/// held path, so dropping it is exact; any other ending climbs with `..`.
+fn parent_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    match path.components().next_back() {
+        Some(Component::Normal(_)) => match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+        Some(Component::CurDir) | None => PathBuf::from(".."),
+        Some(Component::ParentDir) => path.join(".."),
+        Some(Component::RootDir | Component::Prefix(_)) => path.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// A held directory's parent is named by a path that reaches it, however the
+    /// child was spelled.
+    #[test]
+    fn a_parent_path_names_the_parent() {
+        for (child, parent) in [
+            ("a/b", "a"),
+            ("a", "."),
+            ("./a", "."),
+            (".", ".."),
+            ("..", "../.."),
+            ("../a", ".."),
+            ("/a", "/"),
+            ("/", "/"),
+        ] {
+            assert_eq!(
+                parent_path(Path::new(child)),
+                PathBuf::from(parent),
+                "{child}"
+            );
+        }
+    }
 
     /// A listed name `EntryName::new` refuses is unnameable; one it admits is the entry it spells.
     #[test]

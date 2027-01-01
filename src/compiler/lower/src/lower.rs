@@ -762,15 +762,20 @@ fn generic_instances(
                 .is_some_and(|cb| generic_instances(interner, ca, target, cb, out))
         }),
         (IrType::Record(a), _) => nominal_record_fields(site, interner).is_some_and(|fields| {
-            out.folded.get_or_insert_with(|| site.clone());
-            a.len() == fields.len()
+            let aligned = a.len() == fields.len()
                 && a.iter().all(|(field, ca)| {
                     let name = interner.resolve(*field);
                     fields
                         .iter()
                         .find(|(n, _)| Some(*n) == name)
                         .is_some_and(|(_, cb)| generic_instances(interner, ca, target, cb, out))
-                })
+                });
+            // Only a struct of the template's own shape is a folded instance; any
+            // other site is a shape mismatch, which the caller reports as a bug.
+            if aligned {
+                out.folded.get_or_insert_with(|| site.clone());
+            }
+            aligned
         }),
         // A nullary function is its own shape, on any carrier.
         (

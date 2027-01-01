@@ -337,7 +337,19 @@ problem found =
         Invalid why ->
             why
 
-        _ ->
+        Missing ->
+            "other"
+
+        NeedsDigit ->
+            "other"
+
+        NeedsSymbol ->
+            "other"
+
+        TooLong _ ->
+            "other"
+
+        TooShort _ ->
             "other"
 
 
@@ -772,15 +784,20 @@ fn a_record_let_shadowed_by_another_binder_is_refused() {
             vec![record.as_str()],
             "case 1 of\n        campos ->\n            Form.fields campos",
         ),
-        (
-            "shadowed_by_alias_let",
-            vec![record.as_str(), "other = campos"],
-            "let\n        campos = other\n    in\n    Form.fields campos",
-        ),
     ] {
         let body = bad_let(&bindings, result);
         assert_fault_at(name, &body, FormFieldsFault::NotALocalRecord, CAMPOS);
     }
+    // A `let` never rebinds a name, so an alias cannot hide the record at all.
+    assert_code_at(
+        "rebound_by_alias_let",
+        &bad_let(
+            &[&record, "other = campos"],
+            "let\n        campos = other\n    in\n    Form.fields campos",
+        ),
+        ipe_diagnostics::IPE_N0054,
+        ("", "campos", " = other"),
+    );
 }
 
 #[test]
@@ -947,7 +964,7 @@ fn every_call_form_reads_a_let_bound_record() {
 }
 
 #[test]
-fn an_inner_record_let_shadows_an_outer_one() {
+fn an_inner_record_let_rebinding_an_outer_one_is_refused() {
     let body = r#"report =
     let
         campos =
@@ -959,7 +976,16 @@ fn an_inner_record_let_shadows_an_outer_one() {
     in
     shown (Form.map emailOf (Form.fields campos))
 "#;
-    assert_accepted("bound_shadowing", &reporting(body), "v");
+    let source = format!("{HEADER}\n{SHOWN}\n\n{}", reporting(body));
+    let (_, res) = build_main("bound_shadowing", &source);
+    let site = ("let\n        ", "campos", " =\n");
+    assert_refused_at(
+        "bound_shadowing",
+        &res,
+        &source,
+        ipe_diagnostics::IPE_N0054,
+        site,
+    );
 }
 
 #[test]
@@ -993,11 +1019,7 @@ named wire =
         campos =
             { email = Form.field (Form.text wire) }
     in
-    let
-        wire =
-            "other"
-    in
-    wire ++ ":" ++ shown (Form.map emailOf (Form.fields campos))
+    (\wire -> wire ++ ":" ++ shown (Form.map emailOf (Form.fields campos))) "other"
 
 
 report =

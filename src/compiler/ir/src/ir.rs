@@ -5040,6 +5040,7 @@ mod tests {
             (IrType::ServerRequest, RuntimeFeatureId::Server),
             (IrType::StreamWriter, RuntimeFeatureId::Server),
             (IrType::AuthConfig, RuntimeFeatureId::Server),
+            (IrType::TuiApp, RuntimeFeatureId::Tea),
             (IrType::HttpRequest, RuntimeFeatureId::HttpClient),
             (
                 IrType::WebRoute(Box::new(IrType::Unit)),
@@ -5071,7 +5072,6 @@ mod tests {
             IrType::Principal,
             IrType::Setting,
             IrType::Locale,
-            IrType::TuiApp,
             IrType::UiPlain(UiPlain::Color),
             IrType::Generic(Symbol::from_raw(0)),
             // Carriers: `Some` requirement only ever comes from carried leaves,

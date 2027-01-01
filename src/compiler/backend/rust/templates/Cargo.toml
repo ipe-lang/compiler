@@ -20,7 +20,7 @@ dev-posture = []
 db-operator = ["db", "server"]
 serde = []
 # The page renderer shared by every user interface.
-web-core = ["dep:serde_urlencoded"]
+web-core = []
 widget-assets = []
 web = ["web-core", "widget-assets"]
 redis_store = []

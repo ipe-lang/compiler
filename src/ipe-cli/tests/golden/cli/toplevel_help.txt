@@ -15,6 +15,8 @@ exit: 0
     ipe verify      Run the whole project gate: format, type-check, build, then test. A library builds no program, so its build stage is reported as skipped.
 
   Dependencies
+    ipe add     Add a published package to package.ipe and pin it in ipe.lock.
+    ipe remove  Remove a dependency from package.ipe and ipe.lock.
 
   Package authoring
     ipe login    Authorize ipe with GitHub (device flow), store a publish token, and offer to set up a publish signing key.

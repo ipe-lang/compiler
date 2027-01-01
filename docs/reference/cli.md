@@ -658,6 +658,12 @@ ipe release eject [<dir>]
 
 - `[<dir>]` — a project directory (default: the current directory)
 
+**Notes:**
+
+- the project ships the `Cargo.lock` of the dependency set ipe tested; build it with `cargo build --release --locked`
+- eject needs `cargo` to write the lock, and the network when the crates are not cached
+- after editing `Cargo.toml`, a build without `--locked` resolves dependencies outside that set
+
 **Flags:**
 
 - `--out <dir>` — write the standalone project to <dir>, which must be absent or empty and outside out/, .ipe/ and any other ipe-owned tree (required)
