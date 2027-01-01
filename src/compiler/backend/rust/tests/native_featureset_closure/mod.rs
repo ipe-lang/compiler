@@ -226,6 +226,7 @@ impl Case {
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![self.module],
         }
     }

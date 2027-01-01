@@ -6128,6 +6128,7 @@ main =
             modules: Vec::new(),
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         assert!(matches!(frame_site_step(&runner, &test), Ok(())));
         assert!(matches!(

@@ -154,6 +154,7 @@ fn empty_program() -> Program {
         modules: vec![],
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
     }
 }
 

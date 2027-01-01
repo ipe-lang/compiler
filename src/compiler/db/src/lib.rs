@@ -2161,7 +2161,8 @@ pub enum EntryRole {
 
 /// Admit `entry` through the build front end short of emit, as `role` demands.
 ///
-/// Every stage of [`lower_program`]; then, for a [`EntryRole::ProgramRoot`],
+/// Every stage of [`lower_program`] and every `Send` / `Sync` demand no target
+/// meets (IPE-L0168); then, for a [`EntryRole::ProgramRoot`],
 /// the entry rule emit refuses a program root by
 /// ([`ipe_ir::ProgramEntry::of_root`]), so a program root with no `main` is
 /// refused here with the `IPE-L0136` the build gives, blamed on the entry
@@ -2177,6 +2178,9 @@ pub fn admit_entry(
     role: EntryRole,
 ) -> LowerResult {
     let program = lower_program(db, root, entry).clone()?;
+    // A demand native cannot meet is met by no target.
+    reject_unmet_auto_trait(&program, ipe_ir::Target::Native)
+        .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
     match role {
         EntryRole::ProgramRoot => {
             if let Err(diag) = ipe_ir::ProgramEntry::of_root(&program) {
@@ -2190,6 +2194,29 @@ pub fn admit_entry(
         EntryRole::Module => {}
     }
     Ok(program)
+}
+
+/// [`admit_entry`] for a program root `config` builds, its target's refusals too.
+///
+/// The order is the build's: [`target_admission`] first, then type-check and
+/// lowering, then [`admitted_program`]'s post-lowering judgements.
+///
+/// # Errors
+/// The first refusal of any of those stages, or of [`admit_entry`].
+pub fn admit_built_program(
+    db: &dyn Db,
+    root: SourceRoot,
+    entry: SourceFile,
+    config: BuildConfig,
+) -> Result<(), PipelineError> {
+    target_admission(db, root, entry, config)
+        .clone()
+        .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
+    lower_program(db, root, entry).clone()?;
+    admitted_program(db, root, entry, config)
+        .clone()
+        .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
+    admit_entry(db, root, entry, EntryRole::ProgramRoot).map(drop)
 }
 
 /// The body of [`lower_program`] and [`lower_package_api`], lowered from `roots`.
@@ -2423,7 +2450,8 @@ pub type EmitProgramResult = Result<Arc<ipe_ir::Program>, (Diagnostic, Vec<Symbo
 /// Admission runs in order: [`target_admission`], then type-check and
 /// lowering (through [`folded_program`]), then the post-lowering re-judge of
 /// every function the emitted crate contains against the target's
-/// allowlist, then the production `Debug.*` gate (IPE-L0140). Every emit
+/// allowlist, then the target's `Send` / `Sync` demands (IPE-L0168), then the
+/// production `Debug.*` gate (IPE-L0140). Every emit
 /// query ([`emit_project`], [`emit_spine_file`], [`emit_rust_file`],
 /// [`emit_manifest`]) demands this query instead of [`folded_program`], so no
 /// consumer can obtain emitted Rust for a target its admission refuses.
@@ -2459,8 +2487,29 @@ pub fn admitted_program(
             .map_err(|refusal| (refusal.diag, refusal.home))?;
         }
     }
+    reject_unmet_auto_trait(&program, target)?;
     reject_dev_only_in_production(db, &program, config)?;
     Ok(program)
+}
+
+/// Refuse (IPE-L0168) the first recorded `Send` / `Sync` demand that `target`
+/// cannot meet, so cargo never sees the unmet bound.
+fn reject_unmet_auto_trait(
+    program: &ipe_ir::Program,
+    target: ipe_ir::Target,
+) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+    let Some(demand) = ipe_ir::auto_traits::first_unmet(&program.effect_demands, target) else {
+        return Ok(());
+    };
+    let diag = Diagnostic::Lower {
+        span: demand.span(),
+        msg: ipe_diagnostics::LowerError::AutoTraitUnmet {
+            demander: demand.demander.clone(),
+            carrier: demand.carrier.name(),
+            auto_trait: demand.need.name(),
+        },
+    };
+    Err((diag, demand.home.0.clone()))
 }
 
 /// Emit [`lower_program`]'s IR to a Rust [`ipe_backend::EmittedProject`].

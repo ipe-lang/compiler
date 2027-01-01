@@ -832,6 +832,7 @@ fn listed_wasm_entry() -> DResult<String> {
         imported_web_capabilities: std::collections::BTreeSet::from([
             ipe_kernels::WebCapability::Camera,
         ]),
+        effect_demands: Vec::new(),
     };
     let interner = ipe_intern::Interner::new();
     let ctx = EmitCtx::build(&interner, &program, settings)?;
@@ -6448,6 +6449,7 @@ mod tests {
             imported_web_capabilities: std::collections::BTreeSet::from([
                 ipe_kernels::WebCapability::Camera,
             ]),
+            effect_demands: Vec::new(),
         };
         let settings = crate::EmitSettings {
             target: ipe_ir::Target::WasmClient,

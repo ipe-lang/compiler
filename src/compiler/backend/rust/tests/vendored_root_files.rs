@@ -39,6 +39,7 @@ fn minimal_program() -> (Program, Interner) {
     let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],

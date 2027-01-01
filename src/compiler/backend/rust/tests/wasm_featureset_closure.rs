@@ -298,6 +298,7 @@ fn selected_features(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![wasm_module_for_mask(main, mask)],
     };
     wasm_backend(interner, mask)
@@ -314,6 +315,7 @@ fn emitted_module_references(
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![wasm_module_for_mask(main, mask)],
     };
     let emitted = wasm_backend(interner, mask)

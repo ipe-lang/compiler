@@ -142,6 +142,7 @@ fn build_identity_program(interner: &mut Interner) -> DResult<Program> {
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -336,6 +337,7 @@ fn build_bounded_program(interner: &mut Interner) -> DResult<Program> {
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -499,6 +501,7 @@ fn build_unlowered_pin_program(interner: &mut Interner, param_ty: IrType) -> DRe
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],

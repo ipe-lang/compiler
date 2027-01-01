@@ -2076,6 +2076,7 @@ mod show_pin_agreement {
             modules: vec![aliased_module],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         let backend = RustBackend::new(&interner);
         let ctx = backend.emit_ctx_for_tests(&program).expect("build EmitCtx");
@@ -2256,6 +2257,7 @@ mod decoder_payload_render {
             modules: vec![],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         let backend = RustBackend::new(&interner);
         let ctx = backend.emit_ctx_for_tests(&program).expect("build EmitCtx");

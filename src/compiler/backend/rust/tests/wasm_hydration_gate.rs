@@ -79,6 +79,7 @@ fn hydrate_program_named(
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![TypeDef::Enum(hs_def)],
@@ -215,6 +216,7 @@ fn no_hydration_state_type_passes_gate() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -304,6 +306,7 @@ fn hydrate_program_with_record_projection(interner: &mut Interner) -> DResult<Pr
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -403,6 +406,7 @@ fn no_projection_emits_no_hydrate_glue() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -524,6 +528,7 @@ fn hydrate_program_with_nested_adt(
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![TypeDef::Enum(inner_def), TypeDef::Enum(hs_def)],
