@@ -1575,12 +1575,15 @@ pub const fn default_ro_binds() -> Vec<CanonicalPath> {
     Vec::new()
 }
 
-/// The toolchain homes Tier-2 reads, resolved once and spelled as resolved.
+/// The toolchain Tier-2 reads: its homes and the operator's selection, resolved
+/// once and spelled as resolved.
 ///
 /// The cargo home, the Rustup home and the user home every Tier-2 step uses:
 /// the host-side lock derivation and source unpack get them explicitly
 /// ([`Self::host_homes`]), and the jail's [`ToolchainHomes`] is resolved from
-/// the same value, so the host steps and the jail never name two homes.
+/// the same value, so the host steps and the jail never name two homes. The
+/// host steps inherit the operator's `RUSTUP_TOOLCHAIN`; the jail's payload
+/// names it too, so neither builds with a compiler the other does not.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1597,6 +1600,9 @@ struct ToolchainRoots {
     // The Windows jail exports no toolchain env, so only POSIX reads it.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     user: Option<crate::env_dir::HomeDir>,
+    // The Windows jail exports no toolchain env, so only POSIX reads it.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    selector: Option<std::ffi::OsString>,
 }
 
 #[cfg(any(
@@ -1629,6 +1635,9 @@ impl ToolchainRoots {
                 ".rustup",
             )?,
             user: user_home,
+            selector: ipe_env::registry::RUSTUP_TOOLCHAIN
+                .var_os()
+                .filter(|name| !name.is_empty()),
         })
     }
 
@@ -1672,6 +1681,9 @@ pub struct ToolchainHomes {
     /// its own scrubbed env instead.
     #[cfg(not(target_os = "windows"))]
     env: Vec<(&'static str, CanonicalPath)>,
+    /// The operator's `RUSTUP_TOOLCHAIN`, exported beside [`Self::env`].
+    #[cfg(not(target_os = "windows"))]
+    selector: Option<std::ffi::OsString>,
 }
 
 #[cfg(any(
@@ -1699,11 +1711,15 @@ impl ToolchainHomes {
     /// # Errors
     /// As [`Self::from_homes`].
     fn from_roots(roots: &ToolchainRoots) -> Result<Self, CliError> {
-        Self::from_homes(
+        let homes = Self::from_homes(
             roots.cargo.clone(),
             roots.rustup.clone(),
             roots.user.clone(),
-        )
+        )?;
+        Ok(Self {
+            selector: roots.selector.clone(),
+            ..homes
+        })
     }
 
     /// The toolchain over the given homes, each resolved to its canonical form
@@ -1746,12 +1762,18 @@ impl ToolchainHomes {
         Ok(Self {
             ro_binds,
             env: cargo_home_env(cargo_home, rustup_home, user_home),
+            selector: None,
         })
     }
 
     /// The `NAME`/value pairs the payload exports for the toolchain.
     fn env(&self) -> &[(&'static str, CanonicalPath)] {
         &self.env
+    }
+
+    /// The operator's toolchain selection, `None` when `rustup` picks it.
+    fn selector(&self) -> Option<&std::ffi::OsStr> {
+        self.selector.as_deref()
     }
 }
 
@@ -2273,6 +2295,9 @@ impl JailProbeRunner<'_> {
         if let Some(toolchain) = self.exercise.toolchain() {
             for (name, home) in toolchain.env() {
                 invocation_prefix.push(assignment(name, home.as_path().as_os_str()));
+            }
+            if let Some(selector) = toolchain.selector() {
+                invocation_prefix.push(assignment("RUSTUP_TOOLCHAIN", selector));
             }
         }
         invocation_prefix.push(OsString::from("/bin/sh"));
@@ -3559,6 +3584,47 @@ mod tests {
                     ),
                     "{what} at `/` contains the cargo home, so the jail refuses it"
                 );
+            }
+        }
+
+        #[test]
+        fn the_payload_names_the_operators_toolchain_only_when_one_is_chosen() {
+            let tree = tree();
+            let link = &tree.link;
+            for chosen in [Some("1.98.1"), None] {
+                let roots = ToolchainRoots {
+                    cargo: Some(tool(&link.join("cargo"))),
+                    rustup: Some(tool(&link.join("rustup"))),
+                    user: Some(user(link)),
+                    selector: chosen.map(OsString::from),
+                };
+                let toolchain = ToolchainHomes::from_roots(&roots).expect("disjoint homes resolve");
+                let tools = inert_tools();
+                let exercise = ProbeExercise::real_build(vec![OsString::from("cargo")], toolchain)
+                    .expect("non-empty argv");
+                let runner = JailProbeRunner::new(
+                    &tools,
+                    TrustedWrapper { source: "exit 0" },
+                    canonical(link),
+                    canonical(&link.join("worktree")),
+                    Vec::new(),
+                    Vec::new(),
+                    exercise,
+                )
+                .expect("paths disjoint from the cargo home");
+                let payload =
+                    runner.probe_payload(std::ffi::OsStr::new("none"), &runner.escape_path());
+                let named: Vec<String> = payload
+                    .argv()
+                    .iter()
+                    .map(|token| token.to_string_lossy().into_owned())
+                    .filter(|token| token.starts_with("RUSTUP_TOOLCHAIN="))
+                    .collect();
+                let expected: Vec<String> = chosen
+                    .map(|name| format!("RUSTUP_TOOLCHAIN={name}"))
+                    .into_iter()
+                    .collect();
+                assert_eq!(named, expected);
             }
         }
 
