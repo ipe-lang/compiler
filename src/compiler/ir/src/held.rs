@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipe_intern::Symbol;
 
-use crate::ir::{EnumDef, IrType, ModPath};
+use crate::ir::{EnumDef, IrType, ModPath, Program, TypeDef};
 
 /// Every named enum's variants as `(variant name, payload field types)`, keyed by `(home, name)`.
 ///
@@ -40,6 +40,21 @@ pub fn enum_payload_table<'a>(defs: impl IntoIterator<Item = &'a EnumDef>) -> En
             ((def.home.clone(), def.name), variants)
         })
         .collect()
+}
+
+/// The payload table of every enum `program` declares.
+///
+/// The one table every stage after lowering reads: the borrow analysis, its
+/// verifier and the emitter, so all of them agree on which field reads move.
+#[must_use]
+pub fn program_enum_payloads(program: &Program) -> EnumPayloadTable {
+    enum_payload_table(
+        program
+            .modules
+            .iter()
+            .flat_map(|m| m.types.iter())
+            .map(|TypeDef::Enum(def)| def),
+    )
 }
 
 /// Does a value of type `ty` hold a component satisfying `leaf`?

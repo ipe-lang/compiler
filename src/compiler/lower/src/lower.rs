@@ -27,7 +27,6 @@ use ipe_diagnostics::{
 use ipe_intern::{Interner, Symbol, SynthStem};
 use ipe_ir::free_vars::{
     mentions_free, pat_bound_symbols, pat_has_str_guard_slot, pat_moves_nested_part,
-    pat_moves_scrutinee,
 };
 use ipe_ir::let_inline::{inlined_let_body, let_value_is_inlined};
 use ipe_ir::once_closure::{CaptureScope, ClosureKind};
@@ -7058,9 +7057,8 @@ fn reject_fn_value_reuse(
 /// consume only when a by-value slot moves a part out, as decided by
 /// [`PartialMove::of_pattern`] — the same classifier [`nonclone_read_after_move`]
 /// uses. A slot over a field in `copy_fields` copies it; a wildcard binds
-/// nothing; a nested string literal is matched through a hidden by-value slot
-/// and moves its part. A `Match` counts one consume when ANY arm's pattern
-/// moves a part.
+/// nothing; a nested string literal is matched through a hidden slot that
+/// borrows. A `Match` counts one consume when ANY arm's pattern moves a part.
 #[allow(clippy::too_many_lines)] // exhaustive IR match; every arm is structurally required
 fn count_value_consumes(sym: Symbol, copy_fields: &BTreeSet<Symbol>, expr: &Expr) -> usize {
     match expr {
@@ -7238,12 +7236,11 @@ fn base_move_consumes(sym: Symbol, copy_fields: &BTreeSet<Symbol>, record: &Expr
 
 /// Which parts of the non-`Clone` binding a pattern match has moved out.
 ///
-/// A `match sym { .. }` / `let <pat> = sym;` binds by value, so every by-value
-/// slot of the pattern — a named binder or the hidden slot a nested string
-/// literal is matched through — moves its part out of `sym` (a partial move),
-/// except a slot over a `Copy` record field, which copies it. A later read of
-/// a moved part, or of `sym` as a whole, observes a moved value (E0382); a read
-/// of an untouched or copied record field stays sound.
+/// A `match sym { .. }` / `let <pat> = sym;` binds by value, so every named
+/// binder of the pattern moves its part out of `sym` (a partial move), except
+/// one over a `Copy` record field, which copies it. A later read of a moved
+/// part, or of `sym` as a whole, observes a moved value (E0382); a read of an
+/// untouched or copied record field stays sound.
 #[derive(Clone, Default, PartialEq, Eq)]
 enum PartialMove {
     /// No pattern has moved any part of the binding.
@@ -7259,11 +7256,10 @@ enum PartialMove {
 impl PartialMove {
     /// The parts `pat` moves out of a by-value scrutinee.
     ///
-    /// The by-value slots are the ones the emitter creates
-    /// ([`pat_moves_scrutinee`]); a slot over a record field in `copy_fields`
-    /// copies the field rather than moving it.
+    /// Only a named binder moves ([`pat_moves_nested_part`]); a binder over a
+    /// record field in `copy_fields` copies the field rather than moving it.
     fn of_pattern(pat: &Pat, copy_fields: &BTreeSet<Symbol>) -> Self {
-        if !pat_moves_scrutinee(pat) {
+        if !pat_moves_nested_part(pat) {
             return Self::Intact;
         }
         match pat {
@@ -7407,10 +7403,9 @@ impl<'a> NonCloneMoveState<'a> {
 /// left-to-right position stays accepted.
 ///
 /// A `Match` scrutinee or `Destructure` value of bare `sym` is matched by
-/// value: each by-value slot of the pattern (a binder, or the hidden slot of a
-/// nested string literal) moves its part out. A later read of a moved
-/// record field, or of `sym` whole, is the same hazard; a read of a field the
-/// pattern left untouched stays accepted.
+/// value: each named binder of the pattern moves its part out. A later read of
+/// a moved record field, or of `sym` whole, is the same hazard; a read of a
+/// field the pattern left unbound stays accepted.
 ///
 /// A binder of a record field whose type in `ir_ty` proves `Copy` copies the
 /// field instead of moving it, so a later read of that field stays accepted.
@@ -7434,7 +7429,8 @@ fn nonclone_read_after_move(env: CloneEnv<'_>, sym: Symbol, ir_ty: &IrType, expr
 /// when its type embeds an effect carrier; as a list length probe
 /// or index clone base it is a whole borrow; as a `Match` scrutinee or a
 /// `Destructure` value it is a whole borrow followed by the pattern's partial
-/// move. Every other occurrence of `sym` moves it. `Update` field values run
+/// move. A closure that mentions `sym` moves it, and its body is walked from an
+/// owned `sym` of its own. Every other occurrence of `sym` moves it. `Update` field values run
 /// before the base move (`emit_update` binds them to temporaries first).
 /// Branch alternatives each continue from the pre-branch state and merge
 /// conservatively.
@@ -7446,8 +7442,15 @@ fn nonclone_move_walk(sym: Symbol, expr: &Expr, state: &mut NonCloneMoveState<'_
                 state.read_whole(true);
             }
         }
-        Expr::Lambda { .. } | Expr::SharedLambda { .. } | Expr::OnceLambda { .. } => {
+        // The closure takes `sym` into its environment, so its body answers to
+        // the same rule: a second move inside it observes a moved value.
+        Expr::Lambda { body, .. }
+        | Expr::SharedLambda { body, .. }
+        | Expr::OnceLambda { body, .. } => {
             if lambda_body_refs_sym(sym, expr) {
+                let mut inner = NonCloneMoveState::new(state.copy_fields, state.payloads);
+                nonclone_move_walk(sym, body, &mut inner);
+                state.hazard |= inner.hazard;
                 state.read_whole(true);
             }
         }
@@ -37477,17 +37480,15 @@ mod tests {
         ));
     }
 
-    /// A string literal nested in a by-value arm pattern moves the part it matches.
+    /// A string literal nested in a by-value arm pattern borrows the part it matches.
     ///
-    /// The emitter matches a nested literal through a hidden by-value slot plus
-    /// an equality guard, so `case p of ( "go", _ ) -> .. ; _ -> ..` followed by a
-    /// whole-value use of `p` is a double move (IPE-L0135), as are the
-    /// constructor-payload and record-field forms and a read of the matched
-    /// record field. A top-level literal matches a borrowed scrutinee and moves
-    /// nothing.
+    /// The emitter matches a nested literal through a hidden borrowing slot plus
+    /// an equality guard, so `case p of ( "go", _ ) -> .. ; _ -> ..` leaves `p`
+    /// whole, as do the constructor-payload and record-field forms. A named
+    /// binder beside the literal still moves its part (IPE-L0135 on reuse).
     #[test]
     #[allow(clippy::too_many_lines)] // one refusal twin per by-value literal position
-    fn nonclone_nested_str_literal_arm_moves_part() {
+    fn nonclone_nested_str_literal_arm_borrows_part() {
         use ipe_diagnostics::Feature;
         use ipe_ir::{Arm, Expr, IrType, Match, ModPath, Pat};
 
@@ -37547,17 +37548,13 @@ mod tests {
 
         // Tuple element: `w : (String, Task Int)`, `case w of ("go", _)` then `w`.
         let pair = IrType::Tuple(vec![IrType::Str, task.clone()]);
-        let str_column = || Pat::Tuple(vec![lit(), Pat::Wildcard]);
+        let str_column = |other: Pat| Pat::Tuple(vec![lit(), other]);
         assert!(matches!(
-            match_then(str_column(), Expr::Var(w)),
-            Ok(ref e) if count_value_consumes(w, &BTreeSet::new(), e) == 2 && hazard(&pair, e)
+            match_then(str_column(Pat::Wildcard), Expr::Var(w)),
+            Ok(ref e) if count_value_consumes(w, &BTreeSet::new(), e) == 1 && !hazard(&pair, e)
         ));
-        assert!(refused(&pair, str_column(), Expr::Var(w)));
-        assert!(accepted(
-            &pair,
-            Pat::Tuple(vec![Pat::Wildcard, Pat::Wildcard]),
-            Expr::Var(w)
-        ));
+        assert!(accepted(&pair, str_column(Pat::Wildcard), Expr::Var(w)));
+        assert!(refused(&pair, str_column(Pat::Var(s)), Expr::Var(w)));
 
         // Constructor payload: `w : Wrap (Task Int)`, `case w of Say "go"` then `w`.
         let wrap_task = IrType::Enum {
@@ -37571,8 +37568,8 @@ mod tests {
             variant: say,
             args: vec![arg],
         };
-        assert!(refused(&wrap_task, say_pat(lit()), Expr::Var(w)));
-        assert!(accepted(&wrap_task, say_pat(Pat::Wildcard), Expr::Var(w)));
+        assert!(accepted(&wrap_task, say_pat(lit()), Expr::Var(w)));
+        assert!(refused(&wrap_task, say_pat(Pat::Var(s)), Expr::Var(w)));
 
         // Record field: `w : { name : String, action : Task Int }`,
         // `case w of { name = "go" }` then `w`, or then `w.name`.
@@ -37581,20 +37578,29 @@ mod tests {
             (action, task.clone()),
         ]));
         assert!(copy_record_fields(env, &msg).is_empty());
-        let name_pat = || Pat::Record(vec![(name, lit()), (action, Pat::Wildcard)]);
+        let name_pat = |act: Pat| Pat::Record(vec![(name, lit()), (action, act)]);
         let read = |field, field_ty: IrType| Expr::Access {
             record: Box::new(Expr::Var(w)),
             field,
             field_ty,
         };
-        assert!(refused(&msg, name_pat(), Expr::Var(w)));
+        assert!(accepted(&msg, name_pat(Pat::Wildcard), Expr::Var(w)));
+        assert!(accepted(
+            &msg,
+            name_pat(Pat::Wildcard),
+            read(name, IrType::Str)
+        ));
+        assert!(refused(&msg, name_pat(Pat::Var(s)), Expr::Var(w)));
+        // The literal's field stays owned; the bound `action` field moved.
+        assert!(accepted(
+            &msg,
+            name_pat(Pat::Var(s)),
+            read(name, IrType::Str)
+        ));
         assert!(matches!(
-            match_then(name_pat(), read(name, IrType::Str)),
+            match_then(name_pat(Pat::Var(s)), read(action, task)),
             Ok(ref e) if hazard(&msg, e)
         ));
-        assert!(refused(&msg, name_pat(), read(name, IrType::Str)));
-        // The untouched `action` field stays owned.
-        assert!(accepted(&msg, name_pat(), read(action, task)));
 
         // A top-level literal borrows the scrutinee (`w.as_str()`): no consume,
         // unlike a whole-value binder over the same scrutinee.
@@ -41662,7 +41668,7 @@ mod tests {
                 owned_slice_refusal(SliceOwnership::OwnedMove, prefix, span),
                 Err(unsupported(span, Feature::NestedCtorDiscrimination))
             );
-            // A borrowed slice binds the literal to a by-ref guard slot.
+            // A borrowed slice binds the literal to a borrowing guard slot.
             assert_eq!(
                 owned_slice_refusal(SliceOwnership::BorrowClone, prefix, span),
                 Ok(())

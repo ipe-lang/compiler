@@ -479,15 +479,28 @@ impl ArmSink {
     /// Bind a string-literal leaf to a fresh `__sgN` slot and test it in the arm guard.
     ///
     /// Rust cannot match a `String` place against a `&str` literal pattern.
-    /// The slot binds the `String` by value or by reference, as the enclosing
-    /// pattern's binding mode decides, and `as_str()` reads either. A false
-    /// guard falls through to the next arm, as the literal would.
-    fn str_guard_slot(&mut self, lit: &str) -> String {
+    /// The slot always borrows the `String`, so it never moves a part out of
+    /// the scrutinee; a false guard falls through to the next arm, as the
+    /// literal would.
+    fn str_guard_slot(&mut self, lit: &str, mode: DefaultBinding) -> String {
         let binder = format!("__sg{}", self.fresh());
         self.guards
             .push(format!("{binder}.as_str() == {}", rust_str_lit(lit)));
-        binder
+        match mode {
+            DefaultBinding::Move => format!("ref {binder}"),
+            DefaultBinding::Ref => binder,
+        }
     }
+}
+
+/// The binding mode Rust gives a binder at the position a pattern renders in.
+#[derive(Clone, Copy)]
+enum DefaultBinding {
+    /// Matching a value: a plain binder moves, so a borrowing one spells `ref`.
+    Move,
+    /// Matching through a reference: a plain binder already borrows, and an
+    /// explicit `ref` is rejected.
+    Ref,
 }
 
 /// How a constructor pattern's scrutinee is held, which decides how a boxed field is read.
@@ -1186,8 +1199,7 @@ fn borrow_elem(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -> DResult<String> 
                 borrow_elem(ctx, p, s)
             })
         }
-        // The slot borrows the element's `String`; it moves nothing.
-        Pat::Str(s) => Ok(sink.str_guard_slot(s)),
+        Pat::Str(s) => Ok(sink.str_guard_slot(s, DefaultBinding::Ref)),
         // A wildcard / literal element binds nothing. A nested slice element is
         // gated at lowering (it never reaches the backend), so it needs no rebind.
         Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Slice { .. } => {
@@ -1445,9 +1457,7 @@ pub fn render_arm_pat_alias_safe(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -
     // payload → the plain renderer. A `Pat::Str` in a by-value position would
     // render as a `&str` literal pattern against an owned `String` field
     // (E0308), so its presence forces the guard walk below even when there is
-    // no alias. `pat_has_str_guard_slot` is the one classifier the lowerer's
-    // move gate (`PartialMove::of_pattern`) shares, so a guard slot minted here
-    // is always counted there as a move of its part.
+    // no alias.
     if !pat_contains_alias_in_arm(pat) && !pat_has_str_guard_slot(pat) && !pat_has_ctor_payload(pat)
     {
         return render_pat(ctx, pat);
@@ -1459,7 +1469,7 @@ pub fn render_arm_pat_alias_safe(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -
         // caller ANDs the accumulated guards onto the arm — a false guard falls
         // through to the next arm, exactly matching the `case`'s literal-column
         // semantics.
-        Pat::Str(s) => Ok(sink.str_guard_slot(s)),
+        Pat::Str(s) => Ok(sink.str_guard_slot(s, DefaultBinding::Move)),
         Pat::Alias(inner, _name) => {
             // IPE-L0128 (`gate_by_value_dispatch_needing_aliases`) guarantees
             // `inner` is dispatch-free by the time lowering succeeds; fail

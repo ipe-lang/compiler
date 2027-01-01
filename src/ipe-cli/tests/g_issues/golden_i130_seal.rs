@@ -3,10 +3,10 @@
 //!
 //! Fixes:
 //!
-//! * **Fix 1** — `clone_class_named_composite`: floors `CopyLeaf` → `CloneOk`
-//!   for named composite types (`IrType::Record` / `IrType::Enum`).  Emitted
-//!   Rust structs and enums derive `Clone` but NOT `Copy`, so `CopyLeaf` here
-//!   is a wrong claim that produces E0525.
+//! * **Fix 1** — named composites (`IrType::Record` / `IrType::Enum`) are never
+//!   `CopyLeaf`: emitted structs and enums derive `Clone` but not `Copy`, so
+//!   `ipe_ir::ir_type_is_copy` is false for them and `clone_class` yields
+//!   `CloneOk`.
 //! * **Fix 2** — `rewrite_captured_clones` depth guard: the `NonClone`
 //!   callee-position exemption fires only at `depth == 0`.  At depth > 0 the
 //!   symbol is consumed by an inner `move` closure → outer `FnOnce` → E0525.
@@ -60,14 +60,11 @@ fn assert_ipec_gate(fixture: &str, out_suffix: &str, expected: ipe_diagnostics::
     );
 }
 
-// ── c01 — enum capture (Fix 1: CopyLeaf misclass for named types) ────────────
+// ── c01 — enum capture (Fix 1: a named type is never `CopyLeaf`) ─────────────
 
 /// `List.map (\_ -> colorName color) [1,2,3]` — `color : Color` is an enum
-/// with no payload fields.  Without the fix, `clone_class(Enum{args:[]})` returned
-/// `CopyLeaf` (composite over empty iterator); the bare capture made the
-/// lambda `FnOnce` → E0525 on the second element.
-/// Fix 1: `clone_class_named_composite` floors `CopyLeaf` → `CloneOk`;
-/// the lambda emits `CloneVar(color)` → re-callable.
+/// with no payload fields.  The emitted enum is not `Copy`, so the lambda clones
+/// `color`; a bare capture would make it `FnOnce` (E0525).
 /// Expected output: "green,green,green".
 #[test]
 fn c01_enum_capture_fix1() {
@@ -93,7 +90,7 @@ fn c01_enum_capture_fix1() {
     assert_eq!(
         outcome.exit_code,
         Some(0),
-        "must exit 0 (was E0525: enum CopyLeaf misclass)"
+        "a lambda capturing an enum must stay re-callable"
     );
     assert!(
         outcome.stdout.contains("green,green,green"),
@@ -102,13 +99,12 @@ fn c01_enum_capture_fix1() {
     );
 }
 
-// ── c02 — all-Int record capture (Fix 1: CopyLeaf misclass for named types) ──
+// ── c02 — all-Int record capture (Fix 1: a named type is never `CopyLeaf`) ───
 
 /// `List.map (\dx -> translate origin dx) [1,2,3]` — `origin : Point` is an
-/// all-Int record alias.  Without the fix, `clone_class(Record{fields:[Int,Int]})`
-/// returned `CopyLeaf` (all fields `CopyLeaf`); emitted Rust struct derives
-/// `Clone` but NOT `Copy` → bare capture → `FnOnce` → `E0525` on second element.
-/// Fix 1: `clone_class_named_composite` floors to `CloneOk` for named types.
+/// all-Int record alias.  The emitted struct is not `Copy` although every field
+/// is, so the lambda clones `origin`; a bare capture would make it `FnOnce`
+/// (E0525).
 /// Expected output: "1,5 2,5 3,5".
 #[test]
 fn c02_record_capture_fix1() {
@@ -134,7 +130,7 @@ fn c02_record_capture_fix1() {
     assert_eq!(
         outcome.exit_code,
         Some(0),
-        "must exit 0 (was E0525: all-Int record CopyLeaf misclass)"
+        "a lambda capturing an all-Int record must stay re-callable"
     );
     assert!(
         outcome.stdout.contains("1,5 2,5 3,5"),

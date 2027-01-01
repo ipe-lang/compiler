@@ -8,13 +8,49 @@ use super::{
     emit_process_run_with_call, emit_record, emit_server_call, emit_shared_lambda,
     emit_task_loop_call, emit_task_retry_call, emit_tea_call, emit_ui_call, emit_ui_template,
     emit_update, float_literal, free_vars, in_closure_body, indent_of, infix, inlined_let_body,
-    int_literal, ir_type_is_definitely_copy, nesting_refusal, once_closure_bug, render_type,
-    rust_str_lit, swapped_container_clone_rewrite,
+    int_literal, nesting_refusal, once_closure_bug, render_type, rust_str_lit,
+    swapped_container_clone_rewrite,
 };
 use crate::EmitCtx;
 use crate::runtime_items::RuntimeItem;
 use ipe_intern::rust_char_lit;
+use ipe_ir::ir_type_is_copy;
 use ipe_ir::once_closure::{ClosureSite, admitted_once_parts};
+
+/// The base of a field read that leaves the field in place: a place expression.
+///
+/// A cloned local is borrowed (`&x`) and an inner record read stays a place, so
+/// reaching a field clones neither its record nor an intermediate one. A read
+/// that moves the field out needs an owned base and does not come here. A
+/// row-generic receiver keeps its witness getter, and every other base is an
+/// ordinary expression.
+fn emit_place_base(
+    ctx: &EmitCtx,
+    record: &Expr,
+    indent: usize,
+    depth: u16,
+    generics: GenericScope,
+) -> DResult<String> {
+    if depth > MAX_EMIT_DEPTH {
+        return Err(nesting_refusal());
+    }
+    match record {
+        Expr::CloneVar(sym) => Ok(format!("&{}", ctx.emit_local_ident(*sym)?)),
+        Expr::Access {
+            record: inner,
+            field,
+            ..
+        } if !matches!(
+            inner.as_ref(),
+            Expr::Var(sym) | Expr::CloneVar(sym) if generics.is_row(*sym)
+        ) =>
+        {
+            let base = emit_place_base(ctx, inner, indent, depth + 1, generics)?;
+            Ok(format!("({base}).{}", ctx.emit_member_ident(*field)?))
+        }
+        _ => emit_expr_at(ctx, record, indent, depth, generics),
+    }
+}
 
 /// Depth-tracked recursion behind [`emit_expr`]. `depth` is the IR-nesting level
 /// of `expr` (0 at the function body); it gates the bounded-emit guard and is
@@ -703,8 +739,16 @@ pub fn emit_expr_at(
             // read too. The gates admit the move only where it is linear (no
             // later read of that field or of the whole base) and refuse it on a
             // row-generic base, whose witness getter only borrows.
+            //
+            // A read that leaves the field in place only borrows its base
+            // ([`emit_place_base`]): the field alone is cloned, never the
+            // record that holds it.
             let moves = ipe_ir::field_read_moves(field_ty, &ctx.enum_variants);
-            let base = emit_expr_at(ctx, record, indent, child, generics)?;
+            let base = if moves {
+                emit_expr_at(ctx, record, indent, child, generics)?
+            } else {
+                emit_place_base(ctx, record, indent, child, generics)?
+            };
             // A field read on a row-generic parameter cannot name a struct field
             // (the concrete struct is unknown at emit time): it routes through the
             // field's witness getter `ipe_<field>()`, which rustc resolves to the
@@ -723,14 +767,14 @@ pub fn emit_expr_at(
                     });
                 }
                 let getter = crate::naming::field_witness_getter_name(ctx.resolve_ident(*field)?);
-                if ir_type_is_definitely_copy(field_ty) {
+                if ir_type_is_copy(field_ty) {
                     // The getter borrows; a `Copy` field is copied out by deref.
                     return Ok(format!("*({base}).{getter}()"));
                 }
                 return Ok(format!("({base}).{getter}().clone()"));
             }
             let field = ctx.emit_member_ident(*field)?;
-            if moves || ir_type_is_definitely_copy(field_ty) {
+            if moves || ir_type_is_copy(field_ty) {
                 Ok(format!("({base}).{field}"))
             } else {
                 Ok(format!("({base}).{field}.clone()"))

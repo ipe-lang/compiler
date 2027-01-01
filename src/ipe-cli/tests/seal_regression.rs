@@ -473,6 +473,103 @@ fn single_use_destructure_param_moves_without_clone() {
     assert_accepted("single_use_destructure_param_run", src, "HI\n");
 }
 
+/// A field read that leaves the field in place borrows its record and clones
+/// the field alone, through a nested record too: neither the whole record nor
+/// an intermediate one is cloned to reach it.
+#[test]
+fn field_read_borrows_its_record_instead_of_cloning_it() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        type alias Inner =\n\
+        \x20   { name : String }\n\
+        type alias Outer =\n\
+        \x20   { inner : Inner, tag : String }\n\
+        describe : Outer -> String\n\
+        describe outer =\n\
+        \x20   outer.inner.name ++ outer.tag\n\
+        render : Outer -> String\n\
+        render outer =\n\
+        \x20   describe outer ++ outer.inner.name ++ describe outer\n\
+        main = Io.println (render { inner = { name = \"a\" }, tag = \"b\" })\n";
+    let emitted = emit_main_rs("field_read_borrows_record", src);
+    assert!(
+        emitted.contains("(&outer).inner"),
+        "a field read of a reused record must borrow it. Emitted:\n{emitted}"
+    );
+    assert!(
+        !emitted.contains("clone()).inner") && !emitted.contains(".inner.clone()"),
+        "a field read cloned the record or the intermediate record to reach the \
+         field. Emitted:\n{emitted}"
+    );
+    assert_accepted("field_read_borrows_record_run", src, "abaab\n");
+}
+
+/// A field whose tuple type is `Copy` is read without a clone, directly and
+/// through a row witness getter; a tuple holding a `String` still clones.
+#[test]
+fn copy_tuple_field_read_is_not_cloned() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        total : ( Int, Int ) -> Int\n\
+        total pair =\n\
+        \x20   case pair of\n\
+        \x20       ( a, b ) ->\n\
+        \x20           a + b\n\
+        second : ( Int, String ) -> String\n\
+        second pair =\n\
+        \x20   case pair of\n\
+        \x20       ( _, s ) ->\n\
+        \x20           s\n\
+        rowTotal : { r | at : ( Int, Int ) } -> Int\n\
+        rowTotal row =\n\
+        \x20   total row.at\n\
+        render : { at : ( Int, Int ), named : ( Int, String ) } -> String\n\
+        render pin =\n\
+        \x20   String.fromInt (total pin.at + rowTotal pin) ++ second pin.named ++ second pin.named\n\
+        main = Io.println (render { at = ( 1, 2 ), named = ( 0, \"x\" ) })\n";
+    let emitted = emit_main_rs("copy_tuple_field_read", src);
+    assert!(
+        !emitted.contains(".at.clone()") && !emitted.contains(".ipe_at().clone()"),
+        "a `Copy` tuple field must be copied, not cloned. Emitted:\n{emitted}"
+    );
+    assert!(
+        emitted.contains(".named.clone()"),
+        "a tuple field holding a `String` must still clone. Emitted:\n{emitted}"
+    );
+    assert_accepted("copy_tuple_field_read_run", src, "6xx\n");
+}
+
+/// A nested string-literal pattern is matched through a borrowing slot, so a
+/// scrutinee that cannot be cloned stays whole for the match that follows.
+#[test]
+fn string_literal_slot_borrows_so_scrutinee_stays_usable() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        import Ipe.Task\n\
+        run : ( String, Task Error Int ) -> Task Error ()\n\
+        run p =\n\
+        \x20   let\n\
+        \x20       bonus =\n\
+        \x20           case p of\n\
+        \x20               ( \"go\", _ ) ->\n\
+        \x20                   1\n\
+        \x20               _ ->\n\
+        \x20                   0\n\
+        \x20   in\n\
+        \x20   case p of\n\
+        \x20       ( _, job ) ->\n\
+        \x20           Task.andThen (\\n -> Io.println (String.fromInt (n + bonus))) job\n\
+        main = run ( \"go\", Task.succeed 41 )\n";
+    let emitted = emit_main_rs("string_literal_slot_borrows", src);
+    assert!(
+        emitted.contains("ref __sg"),
+        "a literal slot in by-value position must borrow. Emitted:\n{emitted}"
+    );
+    assert_accepted("string_literal_slot_borrows_run", src, "42\n");
+}
+
 // ===========================================================================
 // Signature wildcard `any` — a parameter wildcard lowers to a generic bounded
 // by exactly its solved obligations, or to the one ground type the body pinned

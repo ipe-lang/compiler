@@ -24,8 +24,8 @@ use ipe_intern::{Interner, Symbol};
 use crate::free_vars::pat_bound_symbols;
 use crate::once_closure::boundary_kind;
 use crate::{
-    Callee, EnumPayloadTable, Expr, Func, FuncId, IrType, MAX_IR_RENDER_DEPTH, Program, TypeDef,
-    enum_payload_table, field_read_moves,
+    Callee, EnumPayloadTable, Expr, Func, FuncId, IrType, MAX_IR_RENDER_DEPTH, Program,
+    field_read_moves, program_enum_payloads,
 };
 
 /// How a user function receives one parameter.
@@ -321,7 +321,7 @@ pub fn analyze(
         }
     }
     let rounds = table.borrowed_count().saturating_add(1);
-    fixpoint(&funcs, table, &program_payloads(program), rounds).map(|(plan, _)| plan)
+    fixpoint(&funcs, table, &program_enum_payloads(program), rounds).map(|(plan, _)| plan)
 }
 
 /// Iterate demotion rounds until none demotes, refusing past `max_rounds`;
@@ -422,7 +422,7 @@ pub fn verify_program(
     where_: &'static str,
 ) -> Result<(), Diagnostic> {
     let table = PassTable::of_program(program);
-    let payloads = program_payloads(program);
+    let payloads = program_enum_payloads(program);
     for func in program.modules.iter().flat_map(|m| m.funcs.iter()) {
         verify(func, &table, &payloads).map_err(|v| v.into_diagnostic(func, interner, where_))?;
     }
@@ -479,17 +479,6 @@ pub fn verify(
                 param: param.sym,
             })
         })
-}
-
-/// The enum payload table of every enum `program` declares.
-fn program_payloads(program: &Program) -> EnumPayloadTable {
-    enum_payload_table(
-        program
-            .modules
-            .iter()
-            .flat_map(|m| m.types.iter())
-            .map(|TypeDef::Enum(def)| def),
-    )
 }
 
 /// The syntactic position of a direct child, as the occurrence rules read it.
