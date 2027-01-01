@@ -1766,8 +1766,10 @@ fn stored_attr_key(child_ctx: ParseContext, key: &str) -> Cow<'_, str> {
 /// (semicolon-separated) are HTML's multi-valued attributes: a later regular
 /// value of either joins the one already held, so a computed `style` and a
 /// user `Ui.htmlAttribute "style" "z-index: 5"` become one `style`, not two
-/// attributes of which the browser keeps only the first. Every other repeated
-/// key, an empty held value, or a `BoolAttr` takes the later value.
+/// attributes of which the browser keeps only the first. A repeated runtime
+/// marker keeps every value, joined by [`MARKER_VALUE_SEP`], so an element
+/// with two pseudo-class rules paints both. Every other repeated key, an empty
+/// held value, or a `BoolAttr` takes the later value.
 pub(crate) fn attribute_pairs<'a, M>(
     child_ctx: ParseContext,
     tag: &str,
@@ -1775,6 +1777,21 @@ pub(crate) fn attribute_pairs<'a, M>(
     stamp: &RenderCtx<'_>,
 ) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {
     attribute_pairs_under(crate::frames::policy(), child_ctx, tag, attrs, stamp)
+}
+
+/// Separates the values of a runtime marker an element carries more than once.
+const MARKER_VALUE_SEP: &str = "||";
+
+/// How a repeated attribute key combines with the value already held.
+#[derive(Clone, Copy)]
+enum Joins {
+    /// A regular attribute: `class` and `style` join, every other key takes
+    /// the later value.
+    Multi,
+    /// A `BoolAttr`: the later value.
+    Never,
+    /// A runtime marker: every value is kept.
+    Marker,
 }
 
 /// [`attribute_pairs`] under the frame policy `policy`.
@@ -1814,9 +1831,9 @@ pub(crate) fn attribute_pairs_under<'a, M>(
     let page_href = false;
     for a in attrs {
         let (k, v, joins, program) = match a {
-            Attribute::Attr(k, v) => (k.as_str(), v.as_str(), true, true),
-            Attribute::BoolAttr(k, true) => (k.as_str(), "true", false, true),
-            Attribute::Marker(m, v) => (m.name(), v.as_str(), false, false),
+            Attribute::Attr(k, v) => (k.as_str(), v.as_str(), Joins::Multi, true),
+            Attribute::BoolAttr(k, true) => (k.as_str(), "true", Joins::Never, true),
+            Attribute::Marker(m, v) => (m.name(), v.as_str(), Joins::Marker, false),
             Attribute::BoolAttr(_, false) | Attribute::EventAttr(_) | Attribute::NoAttr => {
                 continue;
             }
@@ -1854,13 +1871,15 @@ pub(crate) fn attribute_pairs_under<'a, M>(
             pairs.push((k, Cow::Borrowed(v)));
             continue;
         };
-        let sep = match k.as_ref() {
-            "class" => Some(" "),
-            "style" if existing.ends_with(';') => Some(" "),
-            "style" => Some("; "),
-            _ => None,
+        let sep = match (joins, k.as_ref()) {
+            (Joins::Never, _) => None,
+            (Joins::Marker, _) => Some(MARKER_VALUE_SEP),
+            (Joins::Multi, "class") => Some(" "),
+            (Joins::Multi, "style") if existing.ends_with(';') => Some(" "),
+            (Joins::Multi, "style") => Some("; "),
+            (Joins::Multi, _) => None,
         };
-        match sep.filter(|_| joins && !existing.is_empty()) {
+        match sep.filter(|_| !existing.is_empty()) {
             Some(sep) => {
                 let joined = existing.to_mut();
                 joined.push_str(sep);
@@ -5099,6 +5118,27 @@ mod tests {
             vec![],
         );
         assert!(!render_html(&unstamped).contains("r_9_button"));
+    }
+
+    /// A marker an element carries more than once paints every value, in order,
+    /// never only the last.
+    #[test]
+    fn a_repeated_marker_paints_every_value() {
+        let t: Html<()> = Html::HElement(
+            "div".into(),
+            vec![
+                Attribute::Marker(RuntimeMarker::PcRules, "h|color:red".into()),
+                Attribute::Marker(RuntimeMarker::PcRules, "f|color:blue".into()),
+                Attribute::Marker(RuntimeMarker::PcRules, "d|color:gray".into()),
+            ],
+            vec![],
+        );
+        let out = render_html(&t);
+        assert!(
+            out.contains(r#"data-ipe-pc-rules="h|color:red||f|color:blue||d|color:gray""#),
+            "{out}"
+        );
+        assert_eq!(out.matches("data-ipe-pc-rules=").count(), 1, "{out}");
     }
 
     /// Prove the refusal: a tree attribute spelling a marker's name, built past
