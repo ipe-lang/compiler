@@ -195,7 +195,7 @@ pub const BUILD_CACHE: EnvKey = EnvKey::new(
         default: "on",
         purpose: "`1`, `on`, `true` keep the incremental build cache on (the default); \
                   `0`, `off`, `false` turn it off; any other value, the empty one included, \
-                  is refused.",
+                  is refused. Release builds never use the cache.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
     },

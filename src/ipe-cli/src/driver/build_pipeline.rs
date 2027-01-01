@@ -604,9 +604,9 @@ impl BuildOptions {
     /// The build-cache site of a build writing to `out_dir`, `None` when the
     /// build runs uncached.
     ///
-    /// A gate build never reads `IPE_BUILD_CACHE*`: its verdict comes from the
-    /// judged sources alone, never from a cached emit or an environment-named
-    /// directory.
+    /// A gate or release build never reads `IPE_BUILD_CACHE*`: its verdict and
+    /// its artifact come from the judged sources alone, never from a cached
+    /// emit or an environment-named directory.
     ///
     /// # Errors
     /// [`CliError::EnvSwitchNotRecognised`] or [`CliError::EnvDirNotAbsolute`]
@@ -622,10 +622,8 @@ impl BuildOptions {
         from_env: impl FnOnce(&Path) -> Result<Option<cache::CacheSite>, CliError>,
     ) -> Result<Option<cache::CacheSite>, CliError> {
         match self.runtime_origin {
-            runtime_embed::RuntimeOrigin::Gate => Ok(None),
-            runtime_embed::RuntimeOrigin::Developer | runtime_embed::RuntimeOrigin::Release => {
-                from_env(out_dir)
-            }
+            runtime_embed::RuntimeOrigin::Gate | runtime_embed::RuntimeOrigin::Release => Ok(None),
+            runtime_embed::RuntimeOrigin::Developer => from_env(out_dir),
         }
     }
 
@@ -869,18 +867,34 @@ fn compile_source_set_observed(
 
 /// Whether the on-disk build caches may serve a build.
 ///
-/// Their keys hold each module's path, text and injected flag only. A build
-/// that uses FFI bindings or the dependency-model runtime emits differently
-/// for the same sources, and a build holding dependency modules is judged by
-/// their scopes, which a library's manifest changes without changing a module
-/// text: a hit would skip the front end and accept an import its package
-/// boundary now refuses. None of these is served from the caches.
-fn source_keyed_caches_apply(
-    ffi_emit: bool,
-    runtime_dep: bool,
-    scopes: &ipe_db::PackageScopes,
+/// Their keys hold the emit settings and each module's path, text and injected
+/// flag. A build that uses FFI bindings emits from bindings outside those keys,
+/// and a build holding dependency modules is judged by their scopes, which a
+/// library's manifest changes without changing a module text: a hit would skip
+/// the front end and accept an import its package boundary now refuses. Neither
+/// is served from the caches.
+fn source_keyed_caches_apply(ffi_emit: bool, scopes: &ipe_db::PackageScopes) -> bool {
+    !ffi_emit && scopes.is_empty()
+}
+
+/// Whether the program just emitted may be stored under the cache keys.
+///
+/// A hit skips the front end, so a program with warnings would lose them, and a
+/// `CustomElement.fromFile` program would keep serving the file bytes of the
+/// build that stored it: neither is stored.
+fn emit_is_source_determined(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    entry_file: ipe_db::SourceFile,
 ) -> bool {
-    !ffi_emit && !runtime_dep && scopes.is_empty()
+    ipe_db::typecheck(db, source_root, entry_file)
+        .as_ref()
+        .is_ok_and(|types| types.warnings.is_empty())
+        && ipe_db::linked_program(db, source_root, entry_file)
+            .as_ref()
+            .is_ok_and(|linked| {
+                ipe_canon::custom_element_gate::collect_widget_files(&linked.module).is_empty()
+            })
 }
 
 /// [`compile_source_set_observed`] on the calling thread.
@@ -920,21 +934,14 @@ fn compile_source_set_here(
             Err(e) => return (Err(e), CacheOutcome::Miss),
         };
 
-    // The on-disk build caches key only the Ipê sources — the FFI bindings
-    // text and opaque map live OUTSIDE that key, so a cache hit could serve a
-    // stale emitted project after `ipe add`/`ipe remove`. Disable both cache
-    // tiers for FFI-using builds (correctness over warm-start speed).
-    // The dependency-model flag also changes emit shape without changing the
-    // Ipê sources, so a cache keyed only on sources must not serve a
-    // cross-model artifact: disable the caches when the dep model is active.
-    // A tree handed to its owner carries no build cache either: the default one
-    // sits inside the output directory.
+    // The FFI bindings text and opaque map live outside the cache keys, so a
+    // hit could serve a stale emitted project after `ipe add`/`ipe remove`.
+    // The runtime dependency is an emit setting the project key folds in. A
+    // tree handed to its owner carries no build cache: the default one sits
+    // inside the output directory.
     let cache_site = if !options.tree_shake_vendored
-        && source_keyed_caches_apply(
-            ffi_emit.is_some(),
-            runtime_dep.is_some(),
-            front.set.compiled_deps().scopes(),
-        ) {
+        && source_keyed_caches_apply(ffi_emit.is_some(), front.set.compiled_deps().scopes())
+    {
         cache_site
     } else {
         None
@@ -1067,6 +1074,8 @@ fn compile_source_set_here(
     // the target is proven ipe's.
     if let Ok(claimed) = &written
         && let (Some(site), Some(epoch)) = (cache_site, epoch.as_deref())
+        && let Some(entry_file) = source_root.files(db).get(entry_path).copied()
+        && emit_is_source_determined(db, source_root, entry_file)
         && let Some(root) = site.root(claimed.dir())
     {
         cache::store(&root, epoch, &cache_key, &emitted);
@@ -1074,13 +1083,11 @@ fn compile_source_set_here(
         // `ipe_db::lower_program` is a PURE MEMO HIT here — it already ran
         // (transitively, via `compile_prepared`'s `emit_project` demand
         // chain) inside the salsa database above, so this costs nothing
-        // beyond the lookup + relocation-pass serialize. Best-effort: an
-        // entry-file lookup failure or a serialize failure never turns a
-        // successful build into a reported failure (same advisory contract
-        // as the `EmittedProject` tier's own store).
-        if let Some(entry_file) = source_root.files(db).get(entry_path).copied()
-            && let Ok(program) = ipe_db::lower_program(db, source_root, entry_file)
-        {
+        // beyond the lookup + relocation-pass serialize. Best-effort: a
+        // serialize failure never turns a successful build into a reported
+        // failure (same advisory contract as the `EmittedProject` tier's own
+        // store).
+        if let Ok(program) = ipe_db::lower_program(db, source_root, entry_file) {
             let ir_key = cache::compute_ir_key(sources, injected, entry_path, ir_target);
             cache::store_ir(
                 &root,
@@ -4207,19 +4214,12 @@ mod tests {
                 imports: ipe_db::DepImports::none(),
             },
         )]));
-        assert!(!source_keyed_caches_apply(false, false, &scopes));
+        assert!(!source_keyed_caches_apply(false, &scopes));
         assert!(source_keyed_caches_apply(
             false,
-            false,
             &ipe_db::PackageScopes::none()
         ));
         assert!(!source_keyed_caches_apply(
-            true,
-            false,
-            &ipe_db::PackageScopes::none()
-        ));
-        assert!(!source_keyed_caches_apply(
-            false,
             true,
             &ipe_db::PackageScopes::none()
         ));
@@ -5472,6 +5472,11 @@ main =
             BuildOptions::gate().cache_site_from(out, env_asks),
             Ok(None)
         ));
+        let release = BuildOptions {
+            runtime_origin: runtime_embed::RuntimeOrigin::Release,
+            ..BuildOptions::default()
+        };
+        assert!(matches!(release.cache_site_from(out, env_asks), Ok(None)));
         assert!(matches!(
             BuildOptions::default().cache_site_from(out, env_asks),
             Ok(Some(_))

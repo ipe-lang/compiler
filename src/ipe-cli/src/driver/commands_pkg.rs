@@ -64,10 +64,14 @@ pub use crate::delivery_set::BundleHost;
 /// resolved (`--out`, else the default). A release bundle writes them under
 /// its own release member root (`release/<slug>/`), carried with the consent
 /// witness, so a release bundle without a member place has no representation.
-/// Neither place is created until a product is written.
+/// Neither place is created until a product is written. The posture also
+/// carries the one held build the bundle is made from, so a release cannot be
+/// packaged from a build other than the judged one.
 pub enum BundleFinish<'a> {
     /// `ipe dev build`: a debug bundle under `output`.
     Dev {
+        /// The held build being bundled.
+        held: &'a HeldBuild,
         /// The output root the build resolved.
         output: OutputRoot,
     },
@@ -83,6 +87,14 @@ pub enum BundleFinish<'a> {
 }
 
 impl<'a> BundleFinish<'a> {
+    /// The held build this bundle is made from.
+    const fn held(&self) -> &'a HeldBuild {
+        match self {
+            Self::Dev { held, .. } => held,
+            Self::Release { judged, .. } => judged.held(),
+        }
+    }
+
     /// The native build posture this bundle's binary is finished in.
     const fn native(&self) -> NativeFinish<'a> {
         match self {
@@ -106,7 +118,7 @@ impl<'a> BundleFinish<'a> {
     /// claimed when the crate is written.
     fn crate_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
             Self::Release { member, .. } => EmitTarget::Member(member.area(OutputArea::Rust)),
         }
     }
@@ -115,7 +127,7 @@ impl<'a> BundleFinish<'a> {
     /// or the member, claimed when the crate is written.
     fn shell_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
             Self::Release { member, .. } => {
                 EmitTarget::Member(member.area(OutputArea::ClientShell))
             }
@@ -126,7 +138,7 @@ impl<'a> BundleFinish<'a> {
     /// root or the member.
     fn dist_dir(&self) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Dist]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Dist]),
             Self::Release { member, .. } => member.area(OutputArea::Dist).claim(),
         }
     }
@@ -141,7 +153,7 @@ impl<'a> BundleFinish<'a> {
     /// As [`ReleaseMember::claim_parent`] and [`ReleaseMember::path`].
     fn wasm_root(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Dev { output } => Ok(output.path().to_path_buf()),
+            Self::Dev { output, .. } => Ok(output.path().to_path_buf()),
             Self::Release { member, .. } => {
                 member.claim_parent()?;
                 member.path()
@@ -156,7 +168,7 @@ impl<'a> BundleFinish<'a> {
     /// `release/<web client slug>/rust/www/` under the root it was handed.
     fn wasm_crate(&self, project: &ProjectPaths) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Rust]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Rust]),
             Self::Release { member, .. } => {
                 let slug =
                     crate::delivery_set::PlannedDelivery::release(MOBILE_BUNDLE_DELIVERY, None)
@@ -196,15 +208,11 @@ impl<'a> BundleFinish<'a> {
 /// A [`pack::desktop::DesktopRefusal`] / [`pack::mobile::MobileRefusal`] wrapped
 /// as [`CliError::Usage`] when the app's shape/target does not fit the host;
 /// the underlying build's errors; [`CliError::Io`] on any filesystem failure.
-pub fn bundle_delivery(
-    host: BundleHost,
-    finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<Packaged, CliError> {
+pub fn bundle_delivery(host: BundleHost, finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     match host {
-        BundleHost::Desktop => pack_desktop(finish, held),
-        BundleHost::ClientDesktop => pack_client_desktop(finish, held),
-        BundleHost::Mobile(os) => pack_mobile(os, finish, held),
+        BundleHost::Desktop => pack_desktop(finish),
+        BundleHost::ClientDesktop => pack_client_desktop(finish),
+        BundleHost::Mobile(os) => pack_mobile(os, finish),
     }
 }
 
@@ -547,11 +555,11 @@ impl GatedMobile<'_> {
 }
 
 impl<'a> BundleAssembler<'a> {
-    /// Construct an assembler for the held build `held` finished in `finish`.
+    /// Construct an assembler for the build `finish` holds.
     /// Private: a runnable assembler is reachable only through a gate witness.
-    const fn new(held: &'a HeldBuild, finish: BundleFinish<'a>) -> Self {
+    const fn new(finish: BundleFinish<'a>) -> Self {
         Self {
-            held,
+            held: finish.held(),
             profile: finish.profile(),
             finish,
         }
@@ -570,10 +578,8 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`] when
     /// the shape is not webview-capable.
-    pub fn gate_desktop(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedDesktop<'a>, CliError> {
+    pub fn gate_desktop(finish: BundleFinish<'a>) -> Result<GatedDesktop<'a>, CliError> {
+        let held = finish.held();
         validate_desktop_shape(held.shape())?;
         // The desktop packager ships the `web desktop` delivery, so the gate
         // that admitted the shape mints its webview proof.
@@ -589,7 +595,7 @@ impl<'a> BundleAssembler<'a> {
             )));
         };
         Ok(GatedDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             webview,
         })
     }
@@ -603,12 +609,10 @@ impl<'a> BundleAssembler<'a> {
     /// [`CliError::Usage`] wrapping a [`pack::mobile::MobileRefusal`] when
     /// the shape is not a wasm-enabled `Web` app, or when the project accepts
     /// push but names no `delivery.mobile.push`.
-    pub fn gate_mobile(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedMobile<'a>, CliError> {
+    pub fn gate_mobile(finish: BundleFinish<'a>) -> Result<GatedMobile<'a>, CliError> {
+        let held = finish.held();
         validate_mobile_pack(held.root().manifest(), held.shape())?;
-        Ok(GatedMobile(Self::new(held, finish)))
+        Ok(GatedMobile(Self::new(finish)))
     }
 
     /// Run the client-desktop gate ([`validate_client_desktop_pack`]) and,
@@ -618,12 +622,12 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// As [`validate_client_desktop_pack`].
     pub fn gate_client_desktop(
-        held: &'a HeldBuild,
         finish: BundleFinish<'a>,
     ) -> Result<GatedClientDesktop<'a>, CliError> {
+        let held = finish.held();
         let storage_key = validate_client_desktop_pack(held.root().manifest(), held.shape())?;
         Ok(GatedClientDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             storage_key,
         })
     }
@@ -1016,7 +1020,7 @@ fn mobile_release_note(os: pack::mobile::MobileOs) -> String {
 /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`];
 /// build/emit errors from the underlying compile; [`CliError::Io`] on any
 /// filesystem failure while materialising the bundle.
-pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packaged, CliError> {
+pub fn pack_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     // The desktop bundle is the host OS's webview-native app; the delivery
     // grammar carries no per-OS override (a cross-OS artifact is finished on that
     // OS's own runner), so the packager always targets this host's OS.
@@ -1032,7 +1036,7 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packag
     // naming its shape. The witness constructor runs the gate and is the only
     // way to obtain a runnable assembler — assembling an ungated shape has no
     // representation.
-    BundleAssembler::gate_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_desktop(finish)?.assemble(os)
 }
 
 /// `build|release web client <os> [<path>]` — build the client-wasm SPA and lay out
@@ -1057,7 +1061,6 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packag
 pub fn pack_mobile(
     os: pack::mobile::MobileOs,
     finish: BundleFinish<'_>,
-    held: &HeldBuild,
 ) -> Result<Packaged, CliError> {
     // Gate the app's web-delivery capability BEFORE any build: it must be a
     // wasm-enabled `Web` SPA. A declared non-`Web` shape, or a `Web` app with the
@@ -1069,7 +1072,7 @@ pub fn pack_mobile(
     // name rather than silently packaging a terminal or script app as an SPA.
     // The witness constructor runs the gate and is the only way to obtain a
     // runnable assembler — assembling an ungated shape has no representation.
-    BundleAssembler::gate_mobile(held, finish)?.assemble(os)
+    BundleAssembler::gate_mobile(finish)?.assemble(os)
 }
 
 /// `build|release web client desktop [<path>]` — build the client-wasm SPA
@@ -1084,13 +1087,10 @@ pub fn pack_mobile(
 /// [`CliError::ProjectRefused`] wrapping a [`pack::desktop::DesktopRefusal`] on
 /// a host that is not a desktop; the refusals of [`validate_client_desktop_pack`]
 /// and [`BundleAssembler::assemble_client_desktop`].
-pub fn pack_client_desktop(
-    finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<Packaged, CliError> {
+pub fn pack_client_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     let os = pack::desktop::resolve_os(None)
         .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
-    BundleAssembler::gate_client_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_client_desktop(finish)?.assemble(os)
 }
 
 /// The delivery the mobile bundle build is re-invoked with: the browser
@@ -4035,6 +4035,44 @@ pub struct PackageSourceSet {
     ffi_emit: Option<ipe_backend_rust::FfiEmit>,
     deps: project::CompiledDeps,
     looked_in: ipe_diagnostics::LookedIn,
+    program: Option<ProgramEntry>,
+}
+
+/// The module a build of the package emits `fn main` for.
+///
+/// Its identity comes from the manifest (or a test view's entry), never from a
+/// module's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramEntry {
+    module_path: Vec<String>,
+    exposed: bool,
+}
+
+impl ProgramEntry {
+    /// The program entry `manifest` names.
+    ///
+    /// # Errors
+    /// As [`project::ProjectManifest::resolved_entry`].
+    pub fn of(manifest: &project::ProjectManifest) -> Result<Self, CliError> {
+        let module_path = manifest.resolved_entry()?;
+        let exposed = manifest.exposed_modules.contains(&module_path.join("."));
+        Ok(Self {
+            module_path,
+            exposed,
+        })
+    }
+
+    /// Whether `module_path` is this program entry.
+    fn is(&self, module_path: &[String]) -> bool {
+        self.module_path == module_path
+    }
+
+    /// Whether `module_path` is lowered as the program a build compiles.
+    ///
+    /// An entry the package also exposes is public API, lowered whole.
+    fn lowers_as_program(&self, module_path: &[String]) -> bool {
+        !self.exposed && self.is(module_path)
+    }
 }
 
 /// The parts of a [`PackageSourceSet`] the compile core reads.
@@ -4088,8 +4126,9 @@ impl PackageSourceSet {
         let mut sources = snapshot.sources().clone();
         let mut entries = snapshot.modules().to_vec();
         let deps = closure.join(&mut sources, &mut entries);
+        let program = Some(ProgramEntry::of(snapshot.manifest())?);
         Ok(
-            Self::assemble_over(sources, entries, deps, |sources| {
+            Self::assemble_over(sources, entries, program, deps, |sources| {
                 ffi::prepare(sources, catalog)
             })?
             .searched_in(manifest_looked_in(snapshot.manifest())),
@@ -4144,8 +4183,13 @@ impl PackageSourceSet {
             entries.push(module);
         }
         let deps = closure.join(&mut sources, &mut entries);
+        // The test program's entry is its own `Main`, as in a test view.
+        let program = Some(ProgramEntry {
+            module_path: vec!["Main".to_owned()],
+            exposed: false,
+        });
         Ok(Some(
-            Self::assemble_over(sources, entries, deps, |sources| {
+            Self::assemble_over(sources, entries, program, deps, |sources| {
                 ffi::prepare(sources, catalog)
             })?
             .searched_in(TestView::DIR.looked_in()),
@@ -4185,6 +4229,10 @@ impl PackageSourceSet {
             ffi_emit: view.ffi().emit.clone(),
             deps: view.compiled_deps().clone(),
             looked_in: TestView::DIR.looked_in(),
+            program: Some(ProgramEntry {
+                module_path: view.entry().to_vec(),
+                exposed: false,
+            }),
         }
     }
 
@@ -4199,7 +4247,7 @@ impl PackageSourceSet {
     /// preparation are the ones the snapshot was read with, so the build and
     /// capability inference bind the one catalog the snapshot read.
     #[must_use]
-    pub fn from_build_snapshot(snapshot: &SourceSnapshot) -> Self {
+    pub fn from_build_snapshot(snapshot: &SourceSnapshot, program: ProgramEntry) -> Self {
         let mut sources = BTreeMap::new();
         let mut injected = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
@@ -4239,6 +4287,7 @@ impl PackageSourceSet {
             ffi_emit: snapshot.ffi().emit.clone(),
             deps: snapshot.compiled_deps().clone(),
             looked_in: SourceDir::Src.looked_in(),
+            program: Some(program),
         }
     }
 
@@ -4257,7 +4306,8 @@ impl PackageSourceSet {
         package: Option<&project::ProjectManifest>,
         deps: project::CompiledDeps,
     ) -> Result<Self, CliError> {
-        Self::assemble_over(sources, entries, deps, |sources| {
+        let program = package.map(ProgramEntry::of).transpose()?;
+        Self::assemble_over(sources, entries, program, deps, |sources| {
             ffi::prepare_ffi(sources, package)
         })
     }
@@ -4266,6 +4316,7 @@ impl PackageSourceSet {
     fn assemble_over(
         mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
         mut entries: Vec<project::DiscoveredModule>,
+        program: Option<ProgramEntry>,
         deps: project::CompiledDeps,
         prepare_ffi_seam: impl FnOnce(
             &mut BTreeMap<Vec<String>, (PathBuf, String)>,
@@ -4286,6 +4337,7 @@ impl PackageSourceSet {
             ffi_emit: ffi.emit,
             deps,
             looked_in: ipe_diagnostics::LookedIn::Unrecorded,
+            program,
         })
     }
 
@@ -4362,6 +4414,7 @@ impl PackageSourceSet {
             ffi_emit: self.ffi_emit.clone(),
             deps: self.deps.clone(),
             looked_in: self.looked_in.clone(),
+            program: self.program.clone(),
         }
     }
 }
@@ -4477,14 +4530,59 @@ pub fn infer_on(
     }
     ipe_db::Db::interner(db).lock().set_fresh_avoid(fresh_avoid);
 
-    // The fold consumes every entry (never short-circuits), so each entry is
+    // The fold consumes every selected entry (never short-circuits), so each is
     // lowered exactly once and the surfaced refusal is the most actionable one.
     aggregate_entry_inferences(
-        package
-            .entries
-            .iter()
-            .map(|m| (m.provenance(), infer_entry(db, source_root, package, m))),
+        entries_to_lower(db, source_root, package)
+            .into_iter()
+            .map(|(rank, m)| (rank, infer_entry(db, source_root, package, m))),
     )
+}
+
+/// The entries inference must lower, each with its rank, in entry order.
+///
+/// A whole-API lowering links every module of the root, so the entries that
+/// declare no `main` all lower the same program: the best-ranked one stands for
+/// them. The program entry, a module declaring `main` (its `main` pins another
+/// shape), an unparsable module and a module with no source file are each
+/// lowered on their own.
+fn entries_to_lower<'a>(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    package: &'a PackageSourceSet,
+) -> Vec<(EntryRank, &'a project::DiscoveredModule)> {
+    let program = package.program.as_ref();
+    let files = source_root.files(db);
+    let lowers_alone = |module: &project::DiscoveredModule| {
+        if program.is_some_and(|p| p.lowers_as_program(module.module_path())) {
+            return true;
+        }
+        let Some(file) = files.get(module.module_path()).copied() else {
+            return true;
+        };
+        let Ok(ast) = ipe_db::parse(db, file).clone() else {
+            return true;
+        };
+        let main = ipe_db::Db::interner(db).lock().lookup("main");
+        main.is_some_and(|main| ast.values.iter().any(|v| v.value.name.value == main))
+    };
+    let ranked: Vec<(EntryRank, bool, &project::DiscoveredModule)> = package
+        .entries
+        .iter()
+        .map(|m| (EntryRank::of(m, program), lowers_alone(m), m))
+        .collect();
+    let representative = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, alone, _))| !alone)
+        .min_by_key(|(_, (rank, _, _))| *rank)
+        .map(|(index, _)| index);
+    ranked
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (_, alone, _))| *alone || Some(*index) == representative)
+        .map(|(_, (rank, _, module))| (rank, module))
+        .collect()
 }
 
 /// The listener the built program entry `entry` serves, read from its lowered program.
@@ -4502,12 +4600,9 @@ pub fn served_on(
     package: &PackageSourceSet,
     entry: &[String],
 ) -> Result<ipe_ir::ServedListener, CliError> {
+    let is_program = package.program.as_ref().is_some_and(|p| p.is(entry));
     let Some(module) = package.entries.iter().find(|m| {
-        m.module_path() == entry
-            && matches!(
-                m.provenance(),
-                project::ModuleProvenance::User(project::EntryRole::Main)
-            )
+        is_program && m.module_path() == entry && m.provenance() == project::ModuleProvenance::User
     }) else {
         return Ok(ipe_ir::ServedListener::NotServed);
     };
@@ -4543,25 +4638,39 @@ type EntryInference = Result<std::collections::BTreeSet<ipe_ir::Capability>, Cli
 
 /// How early an entry's refusal is surfaced when several entries fail.
 ///
-/// The user's `Main` first, then other user modules, then a dependency module,
+/// The program entry first, then other user modules, then a dependency module,
 /// then an injected stdlib module. A stdlib module failing to lower on its own
 /// is a compiler defect the author cannot act on, so a user diagnostic outranks
 /// it; it still refuses the package, because the stdlib is trusted to lower,
 /// not exempt from disclosure.
-const fn refusal_rank(provenance: project::ModuleProvenance) -> u8 {
-    match provenance {
-        project::ModuleProvenance::User(project::EntryRole::Main) => 0,
-        project::ModuleProvenance::User(project::EntryRole::Library) => 1,
-        project::ModuleProvenance::Dependency => 2,
-        project::ModuleProvenance::EmbeddedStdlib => 3,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryRank {
+    ProgramEntry,
+    UserModule,
+    Dependency,
+    Stdlib,
+}
+
+impl EntryRank {
+    fn of(module: &project::DiscoveredModule, program: Option<&ProgramEntry>) -> Self {
+        match module.provenance() {
+            project::ModuleProvenance::User
+                if program.is_some_and(|p| p.is(module.module_path())) =>
+            {
+                Self::ProgramEntry
+            }
+            project::ModuleProvenance::User => Self::UserModule,
+            project::ModuleProvenance::Dependency => Self::Dependency,
+            project::ModuleProvenance::EmbeddedStdlib => Self::Stdlib,
+        }
     }
 }
 
 /// Lower one package module and infer its capabilities.
 ///
-/// The program entry (`Main`) is lowered as the program a build compiles
-/// ([`ipe_db::lower_program`], the memo the build's emit reads); every other
-/// module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
+/// The program entry ([`ProgramEntry`]) is lowered as the program a build
+/// compiles ([`ipe_db::lower_program`], the memo the build's emit reads); every
+/// other module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
 /// exposed function its own `main`, if any, never calls still discloses its
 /// capabilities. A lowering failure is a refusal framed against the module that owns it; an
 /// entry with no source file in the root is a refusal too, never a skip.
@@ -4588,15 +4697,14 @@ fn infer_entry(
             }),
         });
     };
-    let lowered = match module.provenance() {
-        project::ModuleProvenance::User(project::EntryRole::Main) => {
-            ipe_db::lower_program(db, source_root, entry_file)
-        }
-        project::ModuleProvenance::User(project::EntryRole::Library)
-        | project::ModuleProvenance::Dependency
-        | project::ModuleProvenance::EmbeddedStdlib => {
-            ipe_db::lower_package_api(db, source_root, entry_file)
-        }
+    let as_program = package
+        .program
+        .as_ref()
+        .is_some_and(|p| p.lowers_as_program(module.module_path()));
+    let lowered = if as_program {
+        ipe_db::lower_program(db, source_root, entry_file)
+    } else {
+        ipe_db::lower_package_api(db, source_root, entry_file)
     };
     match lowered {
         Ok(program) => Ok(package_reached_capabilities(
@@ -4703,24 +4811,23 @@ fn package_reached_capabilities(
 /// Fails closed: any refused entry refuses the whole package, since a union
 /// over only the entries that lowered would under-disclose the consumer's
 /// consent surface. An injected stdlib entry is folded under the same rule as
-/// a user entry; its provenance only lowers the precedence of its refusal (see
-/// [`refusal_rank`]), ties going to the first in entry order.
+/// a user entry; its [`EntryRank`] only sets the precedence of its refusal,
+/// ties going to the first in entry order.
 ///
 /// # Errors
 /// The selected entry refusal; [`CliError::Usage`] when there is no entry.
 fn aggregate_entry_inferences(
-    outcomes: impl IntoIterator<Item = (project::ModuleProvenance, EntryInference)>,
+    outcomes: impl IntoIterator<Item = (EntryRank, EntryInference)>,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
     let mut union: std::collections::BTreeSet<ipe_ir::Capability> =
         std::collections::BTreeSet::new();
-    let mut refusal: Option<(u8, CliError)> = None;
+    let mut refusal: Option<(EntryRank, CliError)> = None;
     let mut any_entry = false;
-    for (provenance, outcome) in outcomes {
+    for (rank, outcome) in outcomes {
         any_entry = true;
         match outcome {
             Ok(capabilities) => union.extend(capabilities),
             Err(err) => {
-                let rank = refusal_rank(provenance);
                 if refusal.as_ref().is_none_or(|(held, _)| rank < *held) {
                     refusal = Some((rank, err));
                 }
@@ -6681,12 +6788,10 @@ mod capability_fold_tests {
     use ipe_ir::Capability;
     use std::collections::BTreeSet;
 
-    const MAIN: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Main);
-    const SIBLING: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Library);
-    const STDLIB: project::ModuleProvenance = project::ModuleProvenance::EmbeddedStdlib;
-    const DEPENDENCY: project::ModuleProvenance = project::ModuleProvenance::Dependency;
+    const MAIN: EntryRank = EntryRank::ProgramEntry;
+    const SIBLING: EntryRank = EntryRank::UserModule;
+    const STDLIB: EntryRank = EntryRank::Stdlib;
+    const DEPENDENCY: EntryRank = EntryRank::Dependency;
 
     fn set(capabilities: &[Capability]) -> BTreeSet<Capability> {
         capabilities.iter().copied().collect()
@@ -6730,7 +6835,7 @@ mod capability_fold_tests {
         );
     }
 
-    /// When several entries fail, the `Main` entry's refusal is surfaced.
+    /// When several entries fail, the program entry's refusal is surfaced.
     #[test]
     fn the_main_entry_refusal_is_preferred() {
         let verdict = aggregate_entry_inferences([
@@ -7072,8 +7177,11 @@ main =
         let output =
             OutputRoot::resolve(None, &ProjectPaths::from_manifest(held.root().manifest()))
                 .expect("the default output root resolves");
-        let gated = BundleAssembler::gate_desktop(&held, BundleFinish::Dev { output })
-            .expect("a web app passes the desktop gate");
+        let gated = BundleAssembler::gate_desktop(BundleFinish::Dev {
+            held: &held,
+            output,
+        })
+        .expect("a web app passes the desktop gate");
         let out = ipe_test_temp::temp_root()
             .join(format!("ipe-desktop-packager-emit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
