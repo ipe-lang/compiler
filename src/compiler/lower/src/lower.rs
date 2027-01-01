@@ -29350,22 +29350,31 @@ impl<'a> Lowerer<'a> {
     /// The annotation gate judges the seal types' heads only; a user ADT is
     /// judged here through every variant payload
     /// ([`Self::port_seal_enum_oracle`]), so a payload with no serde encoding
-    /// never reaches the widget codec. A seal type that is missing or not
-    /// ground is refused.
+    /// never reaches the widget codec. A handle type that keeps a type
+    /// variable is refused as non-concrete; a seal type that is missing is
+    /// refused as not proven plain.
     fn reject_unsealed_widget(&self, kernel: KernelFn, span: Span) -> DResult<()> {
+        use ipe_diagnostics::SealRejection;
         if kernel != KernelFn::UiWidget {
             return Ok(());
         }
-        let refuse = |seal_type: &str| Diagnostic::Name {
+        let refuse_because = |seal_type: &str, reason: SealRejection| Diagnostic::Name {
             span,
             msg: NameError::BoundarySealIllegal {
                 seal_type: seal_type.into(),
-                reason: ipe_diagnostics::SealRejection::NotProvenPlain,
+                reason,
             },
         };
+        let refuse = |seal_type: &str| refuse_because(seal_type, SealRejection::NotProvenPlain);
         let solved = self.callee_ty(span);
         let handle = match solved.as_deref() {
             Some(Ty::Fun(handle, _)) if ty_is_ground(handle) => handle,
+            Some(Ty::Fun(..)) => {
+                return Err(refuse_because(
+                    "CustomElement down up",
+                    SealRejection::NonConcrete,
+                ));
+            }
             _ => return Err(refuse("CustomElement down up")),
         };
         let IrType::CustomElement { down, up } = self.ir_type_from_ty(handle, span)? else {
