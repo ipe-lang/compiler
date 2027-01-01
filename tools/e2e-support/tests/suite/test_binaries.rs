@@ -117,6 +117,7 @@ const SHARED_MODULES: &[&str] = &[
 const SYNTHETIC_PATHS: &[(&str, &str)] = &[
     (".github/ci/test_change_class.py", "src/a/tests/t.rs"),
     (".github/ci/test_local_gate.py", "src/cli/tests/ssot.rs"),
+    (".github/ci/test_local_gate.py", "src/core/tests/docs_scan.rs"),
     (".github/ci/test_local_gate.py", "src/core/tests/paths.rs"),
     (
         ".github/ci/test_trust_roots.py",

@@ -114,6 +114,7 @@ ISOLATED_TESTS: tuple[tuple[str, str], ...] = (
     ("build_no_arg", "build_flag_first_no_entry_resolves_default"),
     ("postgres_driver_reachability", "postgres_driver_project_cargo_builds"),
     ("emit_settings_paths", "eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime"),
+    ("emit_settings_paths", "ejected_served_web_builds"),
     ("wasm_target_gate", "hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm"),
     ("wasm_target_gate", "routed_web_app_compiles_for_wasm"),
     ("suite", "build_warnings::a_runtime_warning_under_an_emitted_feature_fails_the_build"),

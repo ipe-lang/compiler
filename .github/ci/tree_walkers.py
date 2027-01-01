@@ -300,7 +300,7 @@ WALKERS: dict[str, Declaration] = {
     # root: tests/golden/.
     "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
     # roots: the installers, the pin, README.md and the served docs dirs.
-    "src/ipe-cli/tests/toolchain_floor.rs": Bounded(
+    "src/ipe-cli/tests/source_scans/toolchain_floor.rs": Bounded(
         ("install.sh", "install.bat", "rust-toolchain.toml", "README.md",
          "docs/constructs/", "docs/idioms/", "docs/topics/", "docs/guide/")
     ),

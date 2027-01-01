@@ -114,8 +114,9 @@ ipe::diff_cli 1
 ipe::doc_subcommand 30
 ipe::e2e_scratch_dir_scan 1
 ipe::elm_coverage_additions 6
-ipe::emit_settings_paths 51
+ipe::emit_settings_paths 171
 ipe::emit_settings_paths eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime 1
+ipe::emit_settings_paths ejected_served_web_builds 120
 ipe::emit_settings_scan 1
 ipe::emitted_cargo_build_scan 2
 ipe::env_read_scan 21
