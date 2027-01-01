@@ -4521,6 +4521,14 @@ fn db_cargo_toml(base: &str, driver: crate::DbDriver) -> DResult<String> {
             detail: format!("Cargo.toml anchor {DEFAULT_LINE:?} not found — golden drifted"),
         });
     }
+    for feature in ["db", "secret"] {
+        require_declared(
+            base,
+            FEATURES_TABLE,
+            feature,
+            "ipe_backend_rust::project::db_cargo_toml",
+        )?;
+    }
     append_dependencies(
         &step1,
         &sqlx_line,
@@ -4563,33 +4571,8 @@ fn server_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::TOWER.name,
         crate_specs::TOWER.version,
     );
-    let promoted = promote_declared_feature(base, "server", WHERE)?;
+    let promoted = promote_default_feature(base, "server", WHERE)?;
     append_dependencies(&promoted, &server_deps, WHERE)
-}
-
-/// Promote `feature` into `default`, refusing a feature the base manifest does
-/// not declare.
-///
-/// Every gate name the emitted sources test is declared once, inert, by the
-/// base manifest; an augmenter only switches it on. A missing declaration is a
-/// drifted base template, surfaced as [`Diagnostic::CompilerBug`] rather than
-/// a `default` entry naming an unknown feature.
-///
-/// # Errors
-///
-/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the base
-/// does not declare `feature` or the `default` anchor is absent.
-fn promote_declared_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
-    let declaration = format!("\n{feature} = [");
-    if !base.contains(&declaration) {
-        return Err(Diagnostic::CompilerBug {
-            where_,
-            detail: format!(
-                "base Cargo.toml does not declare feature `{feature}` — golden drifted"
-            ),
-        });
-    }
-    promote_default_feature(base, feature, where_)
 }
 
 /// Promote every feature the runtime crate turns on for `features` that the
@@ -4610,7 +4593,7 @@ fn runtime_projection_cargo_toml(
         .vendored_features()
         .into_iter()
         .try_fold(base.to_owned(), |toml, feature| {
-            promote_declared_feature(&toml, feature, WHERE)
+            promote_default_feature(&toml, feature, WHERE)
         })
 }
 
@@ -4906,8 +4889,7 @@ fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
 /// Returns [`Diagnostic::CompilerBug`] if any anchor is absent — a
 /// golden-drift invariant violation.
 fn web_cargo_toml(base: &str) -> DResult<String> {
-    // All consts must precede the first `let` — `items_after_statements` (pedantic).
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::web_cargo_toml";
     // `async-trait` is pulled by the runtime's `live` feature gate; the emitted
     // project vendors the runtime source directly, so it must appear as an
     // explicit `[dependencies]` entry.
@@ -4928,32 +4910,10 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
     );
 
     // Step 1 — promote the `live` feature.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::web_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::web_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "web""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    let step1 = promote_default_feature(base, "web", WHERE)?;
 
     // Step 2 — inject live-specific deps to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &web_deps,
-        "ipe_backend_rust::project::web_cargo_toml",
-    )
+    append_dependencies(&step1, &web_deps, WHERE)
 }
 
 /// Build the tui-enabled `Cargo.toml` from the given base manifest by:
@@ -4973,8 +4933,7 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
 /// golden-drift invariant violation (fail-loud, never a silent no-op that
 /// ships a broken manifest).
 fn tui_cargo_toml(base: &str) -> DResult<String> {
-    // All anchor consts must precede the first `let` statement.
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::tui_cargo_toml";
     // Versions + names from the SSOT; `tui_deps` are bare `name = "ver"` lines.
     let tui_deps = format!(
         "{} = \"{}\"\n{} = \"{}\"\n\n",
@@ -4984,34 +4943,11 @@ fn tui_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::UNICODE_WIDTH.version,
     );
 
-    // Step 1 — promote the `tui` feature (generic closing-`]` anchor, same
-    // strategy as server_cargo_toml / web_cargo_toml).
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::tui_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::tui_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "tui""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    // Step 1 — promote the `tui` feature.
+    let step1 = promote_default_feature(base, "tui", WHERE)?;
 
     // Step 2 — append crossterm + unicode-width to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &tui_deps,
-        "ipe_backend_rust::project::tui_cargo_toml",
-    )
+    append_dependencies(&step1, &tui_deps, WHERE)
 }
 
 /// Build the webview-enabled `Cargo.toml` from the given base manifest by:
@@ -5037,7 +4973,6 @@ fn tui_cargo_toml(base: &str) -> DResult<String> {
 /// no-op that ships a broken manifest or links the wrong backend).
 fn webview_cargo_toml(base: &str) -> DResult<String> {
     const WHERE: &str = "ipe_backend_rust::project::webview_cargo_toml";
-    const DEFAULT_PREFIX: &str = "default = [";
     const WEBVIEW_INERT: &str = "webview = []";
     const WEBVIEW_ACTIVE: &str = r#"webview = ["webview-shell", "web-core"]"#;
     const SHELL_INERT: &str = r#"webview-shell = ["browser-open"]"#;
@@ -5059,30 +4994,12 @@ fn webview_cargo_toml(base: &str) -> DResult<String> {
         optional(crate_specs::TAO)
     );
 
-    // Step 1 — promote `webview` to the default feature list (generic
-    // closing-`]` anchor, same strategy as server/live/tui_cargo_toml).
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: WHERE,
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: WHERE,
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    // The server-free render core (`web-core`) rides alongside `webview`: the
-    // native backend renders through `crate::dom` + `style_inject` + `page_shell`
-    // over a local IPC bridge, with NO axum `server` and NO `web` surface.
-    step1.push_str(r#", "web-core", "webview""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    // Step 1 — promote `webview` to the default feature list. The server-free
+    // render core (`web-core`) rides alongside it: the native backend renders
+    // through `crate::dom` + `style_inject` + `page_shell` over a local IPC
+    // bridge, with NO axum `server` and NO `web` surface.
+    let step0 = promote_default_feature(base, "web-core", WHERE)?;
+    let step1 = promote_default_feature(&step0, "webview", WHERE)?;
 
     // Step 2 — wire the feature edges, each anchor matched as a whole line so a
     // comment naming it is never the one rewritten.
@@ -5181,7 +5098,7 @@ fn replace_feature_line(
 /// golden-drift invariant violation (fail-loud, never a silent no-op that ships
 /// a manifest where `ws_client` compiles without `tokio-tungstenite`).
 fn websocket_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::websocket_cargo_toml";
     let ws_dep: String = [
         crate_specs::TOKIO_TUNGSTENITE,
         crate_specs::TOKIO_RUSTLS,
@@ -5193,32 +5110,10 @@ fn websocket_cargo_toml(base: &str) -> DResult<String> {
     .collect();
 
     // Step 1 — promote `websocket_client` to the default feature list.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::websocket_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::websocket_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "websocket_client""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    let step1 = promote_default_feature(base, "websocket_client", WHERE)?;
 
     // Step 2 — append the socket and TLS crates to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &ws_dep,
-        "ipe_backend_rust::project::websocket_cargo_toml",
-    )
+    append_dependencies(&step1, &ws_dep, WHERE)
 }
 
 /// Build the HTTP-client-enabled `Cargo.toml` by adding the `reqwest`
@@ -5250,42 +5145,101 @@ fn http_client_cargo_toml(base: &str) -> DResult<String> {
     promote_default_feature(&result, "http_client", WHERE)
 }
 
-/// Add `feature` to the vendored manifest's `default = [...]` list.
+/// Add `feature` to the manifest's `default = [...]` list, refusing a feature
+/// its `[features]` table does not declare.
 ///
-/// Idempotent: a no-op when the list already names `feature`. Used by the
-/// augmenters whose runtime module the vendored source gates on a feature of
-/// the same name, so the emitted crate turns the gate on without a
-/// `--features` flag.
+/// Every gate name the emitted sources test is declared once, inert, by the
+/// base manifest; an augmenter only switches it on. Every augmenter promotes
+/// through here, so a drifted base template is refused at emit time rather than
+/// naming an unknown feature to cargo. Idempotent.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the
-/// `default = [` anchor or its closing `]` is absent — a golden-drift invariant
-/// violation, never a silent no-op.
-fn promote_default_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
+/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the base
+/// does not declare `feature`, or the `default` list is absent or unclosed.
+pub(crate) fn promote_default_feature(
+    base: &str,
+    feature: &str,
+    where_: &'static str,
+) -> DResult<String> {
+    require_declared(base, FEATURES_TABLE, feature, where_)?;
+    append_default_entry(base, feature, where_)
+}
+
+/// Switch on the optional dependency `key` with a `dep:` entry in `default`.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic::CompilerBug`] when `[dependencies]` has no `key` entry,
+/// or the `default` list is absent or unclosed.
+fn activate_optional_dependency(base: &str, key: &str, where_: &'static str) -> DResult<String> {
+    require_declared(base, "[dependencies]", key, where_)?;
+    append_default_entry(base, &format!("dep:{key}"), where_)
+}
+
+/// The header of a manifest's feature table.
+const FEATURES_TABLE: &str = "[features]";
+
+/// Refuse a name the `table` of `manifest` does not declare.
+///
+/// The match is a whole key of that one table, never a substring of the text.
+fn require_declared(manifest: &str, table: &str, name: &str, where_: &'static str) -> DResult<()> {
+    if dependency_keys(manifest, table).contains(name) {
+        return Ok(());
+    }
+    Err(Diagnostic::CompilerBug {
+        where_,
+        detail: format!("base Cargo.toml `{table}` does not declare `{name}` — golden drifted"),
+    })
+}
+
+/// The byte span between the brackets of the manifest's `default = [...]` list.
+///
+/// Anchored on the `default = [` that begins a line, so a comment naming the
+/// list is never the one rewritten.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic::CompilerBug`] when the list is absent or unclosed.
+pub(crate) fn default_list_span(
+    manifest: &str,
+    where_: &'static str,
+) -> DResult<std::ops::Range<usize>> {
     const DEFAULT_PREFIX: &str = "default = [";
-    let pfx = base
-        .find(DEFAULT_PREFIX)
+    let start = manifest
+        .match_indices(DEFAULT_PREFIX)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            manifest
+                .get(..at)
+                .is_some_and(|head| head.is_empty() || head.ends_with('\n'))
+        })
+        .map(|at| at + DEFAULT_PREFIX.len())
         .ok_or_else(|| Diagnostic::CompilerBug {
             where_,
             detail: format!("Cargo.toml anchor `{DEFAULT_PREFIX}` not found — golden drifted"),
         })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let close = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .map(|rel| search_from + rel)
+    let close = manifest
+        .get(start..)
+        .and_then(|rest| rest.find(']'))
+        .map(|rel| start + rel)
         .ok_or_else(|| Diagnostic::CompilerBug {
             where_,
             detail: "default feature list has no closing ']' — golden drifted".to_owned(),
         })?;
+    Ok(start..close)
+}
+
+/// Append `entry` to the `default` list; a no-op when the list already names it.
+fn append_default_entry(base: &str, entry: &str, where_: &'static str) -> DResult<String> {
+    let span = default_list_span(base, where_)?;
     let split = || Diagnostic::CompilerBug {
         where_,
         detail: "default feature list is not on a char boundary".to_owned(),
     };
-    let (head, tail) = base.split_at_checked(close).ok_or_else(split)?;
-    let list = head.get(search_from..).ok_or_else(split)?;
-    let quoted = format!("\"{feature}\"");
+    let (head, tail) = base.split_at_checked(span.end).ok_or_else(split)?;
+    let list = head.get(span.start..).ok_or_else(split)?;
+    let quoted = format!("\"{entry}\"");
     if list.contains(&quoted) {
         return Ok(base.to_owned());
     }
@@ -5369,7 +5323,7 @@ fn locale_cargo_toml(base: &str) -> DResult<String> {
         });
     }
     let upgraded = base.replacen(INERT, ACTIVE, 1);
-    let promoted = promote_declared_feature(&upgraded, "locale", WHERE)?;
+    let promoted = promote_default_feature(&upgraded, "locale", WHERE)?;
     append_dependencies(&promoted, &icu_deps, WHERE)
 }
 
@@ -5489,7 +5443,7 @@ fn csv_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::CSV.name,
         crate_specs::CSV.version,
     );
-    let promoted = promote_declared_feature(base, "csv", WHERE)?;
+    let promoted = promote_default_feature(base, "csv", WHERE)?;
     append_dependencies(&promoted, &deps, WHERE)
 }
 
@@ -5539,6 +5493,13 @@ fn crypto_core_heavy_cargo_toml(base: &str) -> DResult<String> {
     // its slot in `[dependencies]` is unchanged for a crypto-using program.
     const ZEROIZE_ANCHOR: &str = "zeroize = \"1\"\n";
     let rsa_dep = format!("{}\n", crate_specs::RSA.dependency_line(&[]));
+
+    require_declared(
+        base,
+        FEATURES_TABLE,
+        "crypto",
+        "ipe_backend_rust::project::crypto_core_heavy_cargo_toml",
+    )?;
 
     // Step 1 — insert `"crypto"` into the default feature list. Anchor on
     // `"tokio"` when present (keeping the `["tokio", "crypto", "json"]` order
@@ -5707,6 +5668,12 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
     if !base.contains(DEFAULT_ANCHOR) {
         return Err(bug(DEFAULT_ANCHOR));
     }
+    require_declared(
+        base,
+        FEATURES_TABLE,
+        "tokio",
+        "ipe_backend_rust::project::async_runtime_cargo_toml",
+    )?;
     let step1 = base.replacen(DEFAULT_ANCHOR, DEFAULT_RESTORED, 1);
 
     // Step 2 — insert the `tokio` dependency immediately before `dlmalloc`.
@@ -5783,7 +5750,7 @@ fn jwt_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::JSONWEBTOKEN.name,
         crate_specs::JSONWEBTOKEN.version,
     );
-    let promoted = promote_declared_feature(base, "jwt", WHERE)?;
+    let promoted = promote_default_feature(base, "jwt", WHERE)?;
     append_dependencies(&promoted, &deps, WHERE)
 }
 
@@ -5801,34 +5768,11 @@ fn jwt_cargo_toml(base: &str) -> DResult<String> {
 /// Idempotent: a no-op when `"secret"` is already in the default list (e.g. a
 /// db program, whose [`db_cargo_toml`] already added it).
 fn secret_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
-    // Already promoted (db path, or a prior call) — nothing to do.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::secret_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::secret_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    if base
-        .get(search_from..close)
-        .is_some_and(|list| list.contains("\"secret\""))
-    {
-        return Ok(base.to_owned());
-    }
-    let mut out = String::with_capacity(base.len() + 12);
-    out.push_str(base.get(..close).unwrap_or(""));
-    out.push_str(r#", "secret""#);
-    out.push_str(base.get(close..).unwrap_or(""));
-    Ok(out)
+    promote_default_feature(
+        base,
+        "secret",
+        "ipe_backend_rust::project::secret_cargo_toml",
+    )
 }
 
 /// Promote the `dev-posture` feature into the vendored manifest's default list.
@@ -5840,39 +5784,15 @@ fn secret_cargo_toml(base: &str) -> DResult<String> {
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when the `default = [` anchor or its
-/// closing `]` is absent — a golden-drift invariant violation. It never emits a
+/// Returns [`Diagnostic::CompilerBug`] when the base does not declare the
+/// feature or its `default` list is absent or unclosed. It never emits a
 /// development manifest without the feature.
 fn dev_posture_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
-    const FEATURE: &str = "\"dev-posture\"";
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::dev_posture_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let close = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .map(|rel| search_from + rel)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::dev_posture_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    if base
-        .get(search_from..close)
-        .is_some_and(|list| list.contains(FEATURE))
-    {
-        return Ok(base.to_owned());
-    }
-    let mut out = String::with_capacity(base.len() + FEATURE.len() + 2);
-    out.push_str(base.get(..close).unwrap_or(""));
-    out.push_str(", ");
-    out.push_str(FEATURE);
-    out.push_str(base.get(close..).unwrap_or(""));
-    Ok(out)
+    promote_default_feature(
+        base,
+        "dev-posture",
+        "ipe_backend_rust::project::dev_posture_cargo_toml",
+    )
 }
 
 /// Slice each compiler-generated FFI interface-forwarder module down to the
@@ -6263,7 +6183,7 @@ fn ffi_dependencies_cargo_toml(base: &str, dep_lines: &[String]) -> DResult<Stri
     }
     dep_block.push('\n');
     let manifest = turned_on.into_iter().try_fold(manifest, |toml, key| {
-        promote_default_feature(&toml, &format!("dep:{key}"), WHERE)
+        activate_optional_dependency(&toml, key, WHERE)
     })?;
     append_dependencies(&manifest, &dep_block, WHERE)
 }
@@ -6417,9 +6337,14 @@ mod tests {
         MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, named_ffi_dep_lines,
         vendored_dependencies,
     };
+    use super::{
+        activate_optional_dependency, csv_cargo_toml, locale_cargo_toml, secret_cargo_toml,
+        tui_cargo_toml, webview_cargo_toml,
+    };
     use crate::DbDriver;
     use crate::crate_specs;
     use ipe_backend::RelPath;
+    use ipe_diagnostics::{DResult, Diagnostic};
     use std::collections::BTreeMap;
 
     /// The browser entries replace `fn main` and run on the microtask queue: a
@@ -6791,15 +6716,17 @@ mod tests {
     /// is gone is a `CompilerBug`, never a manifest silently missing the feature.
     #[test]
     fn dev_posture_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(dev_posture_cargo_toml("[package]\nname = \"x\"\n").is_err());
-        assert!(dev_posture_cargo_toml("default = [\"json\"\n").is_err());
+        assert!(dev_posture_cargo_toml("[features]\ndev-posture = []\n").is_err());
+        assert!(
+            dev_posture_cargo_toml("[features]\ndev-posture = []\ndefault = [\"json\"\n").is_err()
+        );
     }
 
     /// Fail-closed: an augmenter run against a manifest whose `default` list is
     /// gone is a `CompilerBug`, never a silent no-op.
     #[test]
     fn crypto_core_heavy_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(crypto_core_heavy_cargo_toml("[package]\nname = \"x\"\n").is_err());
+        assert!(crypto_core_heavy_cargo_toml("[features]\ncrypto = []\n").is_err());
     }
 
     // ── wasm kernel-wrapper prelude allowlist ───────────────────────────
@@ -6948,7 +6875,7 @@ mod tests {
     /// Fail-closed: a manifest without `default = [` is a `CompilerBug`.
     #[test]
     fn jwt_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(jwt_cargo_toml("[package]\nname = \"x\"\n").is_err());
+        assert!(jwt_cargo_toml("[features]\njwt = []\n\n[dependencies]\n").is_err());
     }
 
     // ── seal tests: Db+Web closure ─────────────────────────────────────
@@ -7652,13 +7579,81 @@ mod tests {
         let twice = promote_default_feature(&once, "config", "test").expect("promote again");
         assert_eq!(once, twice);
         assert!(
-            promote_default_feature("[features]\njson = []\n", "config", "test").is_err(),
+            promote_default_feature("[features]\nconfig = []\n", "config", "test").is_err(),
             "a manifest with no default list must be refused"
         );
         assert!(
-            promote_default_feature("[features]\ndefault = [\"json\"\n", "config", "test").is_err(),
+            promote_default_feature(
+                "[features]\nconfig = []\ndefault = [\"json\"\n",
+                "config",
+                "test"
+            )
+            .is_err(),
             "an unclosed default list must be refused"
         );
+    }
+
+    /// Every augmenter refuses a base that does not declare the feature it
+    /// promotes, and names the drift.
+    #[test]
+    fn every_augmenter_refuses_an_undeclared_feature() {
+        type Augmenter = fn(&str) -> DResult<String>;
+        let cases: &[(&str, Augmenter)] = &[
+            ("server", server_cargo_toml),
+            ("web", web_cargo_toml),
+            ("tui", tui_cargo_toml),
+            ("web-core", webview_cargo_toml),
+            ("webview", webview_cargo_toml),
+            ("websocket_client", websocket_cargo_toml),
+            ("http_client", http_client_cargo_toml),
+            ("email", email_cargo_toml),
+            ("config", config_cargo_toml),
+            ("locale", locale_cargo_toml),
+            ("csv", csv_cargo_toml),
+            ("jwt", jwt_cargo_toml),
+            ("secret", secret_cargo_toml),
+            ("dev-posture", dev_posture_cargo_toml),
+            ("crypto", crypto_core_heavy_cargo_toml),
+        ];
+        let base = async_base();
+        for (feature, augment) in cases {
+            augment(&base).expect("the declaring base is accepted");
+            let head = format!("\n{feature} = [");
+            let renamed = format!("\nrenamed-{feature} = [");
+            let undeclaring = base.replacen(&head, &renamed, 1);
+            assert_ne!(undeclaring, base, "precondition: `{feature}` is declared");
+            let refused = augment(&undeclaring);
+            assert!(
+                matches!(&refused, Err(Diagnostic::CompilerBug { detail, .. })
+                    if detail.contains(&format!("does not declare `{feature}`"))),
+                "`{feature}` undeclared must be refused, got {refused:?}"
+            );
+        }
+    }
+
+    /// The augmenters that rewrite a whole `default` line refuse an undeclared
+    /// name too, and a `dep:` switch refuses an absent dependency.
+    #[test]
+    fn line_rewrites_and_dep_switches_refuse_the_undeclared() {
+        let without = |base: &str, feature: &str| {
+            base.replacen(
+                &format!("\n{feature} = ["),
+                &format!("\nrenamed-{feature} = ["),
+                1,
+            )
+        };
+        assert!(
+            async_runtime_cargo_toml(
+                &without(CARGO_TOML, "tokio"),
+                &crate_specs::tokio_base_features()
+            )
+            .is_err()
+        );
+        let base = async_base();
+        for feature in ["db", "secret"] {
+            assert!(db_cargo_toml(&without(&base, feature), crate::DbDriver::Sqlite).is_err());
+        }
+        assert!(activate_optional_dependency(CARGO_TOML, "no-such-crate", "test").is_err());
     }
 
     /// Promotion into an empty default list stays valid TOML.
@@ -7668,8 +7663,9 @@ mod tests {
             promote_default_feature("[features]\ndefault = []\nconfig = []\n", "config", "test")
                 .expect("promote into an empty list");
         assert_eq!(default_line(&out), r#"default = ["config"]"#);
-        let spaced = promote_default_feature("[features]\ndefault = [ ]\n", "config", "test")
-            .expect("promote into a blank list");
+        let spaced =
+            promote_default_feature("[features]\ndefault = [ ]\nconfig = []\n", "config", "test")
+                .expect("promote into a blank list");
         assert_eq!(default_line(&spaced), r#"default = [ "config"]"#);
     }
 

@@ -339,12 +339,6 @@ const DEBUG_SITES: &[DebugSite] = &[
     },
     DebugSite {
         file: "rust/src/project.rs",
-        func: "dev_posture_cargo_toml",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
-        file: "rust/src/project.rs",
         func: "drop_prelude_section",
         count: 2,
         why: DIAGNOSTIC,
@@ -399,12 +393,6 @@ const DEBUG_SITES: &[DebugSite] = &[
     },
     DebugSite {
         file: "rust/src/project.rs",
-        func: "secret_cargo_toml",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
-        file: "rust/src/project.rs",
         func: "substitute_dep_manifest_anchors",
         count: 2,
         why: DIAGNOSTIC,
@@ -412,12 +400,6 @@ const DEBUG_SITES: &[DebugSite] = &[
     DebugSite {
         file: "rust/src/project.rs",
         func: "switch_shape_app_entry",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
-        file: "rust/src/project.rs",
-        func: "tui_cargo_toml",
         count: 1,
         why: DIAGNOSTIC,
     },
@@ -440,24 +422,6 @@ const DEBUG_SITES: &[DebugSite] = &[
         why: DIAGNOSTIC,
     },
     DebugSite {
-        file: "rust/src/project.rs",
-        func: "web_cargo_toml",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
-        file: "rust/src/project.rs",
-        func: "websocket_cargo_toml",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
-        file: "rust/src/project.rs",
-        func: "webview_cargo_toml",
-        count: 1,
-        why: DIAGNOSTIC,
-    },
-    DebugSite {
         file: "rust/src/served_install.rs",
         func: NO_FUNC,
         count: 1,
@@ -466,7 +430,7 @@ const DEBUG_SITES: &[DebugSite] = &[
     DebugSite {
         file: "rust/src/static_build.rs",
         func: "staticize_manifest",
-        count: 2,
+        count: 1,
         why: DIAGNOSTIC,
     },
     DebugSite {

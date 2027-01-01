@@ -24,7 +24,7 @@ use super::{
     async_runtime_cargo_toml, compression_cargo_toml, config_cargo_toml, crypto_cargo_toml,
     crypto_core_heavy_cargo_toml, csv_cargo_toml, db_cargo_toml, dev_posture_cargo_toml,
     email_cargo_toml, http_client_cargo_toml, jwt_cargo_toml, locale_cargo_toml,
-    promote_declared_feature, secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml,
+    promote_default_feature, secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml,
     vendored_tokio_for, wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml,
     webview_cargo_toml,
 };
@@ -810,12 +810,12 @@ fn augmenter_declaring_a_feature_is_refused() {
     let declaring = BASE.replacen("json = []\n", "json = []\nserver = []\n", 1);
     assert_eq!(augmenter_introduced(BASE, &declaring), ["server"]);
     assert!(augmenter_introduced(BASE, BASE).is_empty());
-    let undeclared = promote_declared_feature(BASE, "server", "test");
+    let undeclared = promote_default_feature(BASE, "server", "test");
     assert!(
         matches!(undeclared, Err(Diagnostic::CompilerBug { .. })),
         "promoting an undeclared feature must refuse: {undeclared:?}"
     );
-    let promoted = promote_declared_feature(&declaring, "server", "test");
+    let promoted = promote_default_feature(&declaring, "server", "test");
     assert!(
         matches!(&promoted, Ok(m) if default_features(m) == ["server"]),
         "promoting a declared feature lists it in default: {promoted:?}"

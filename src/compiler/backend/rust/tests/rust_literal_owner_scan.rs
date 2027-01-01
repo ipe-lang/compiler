@@ -55,18 +55,13 @@ const ALLOWED: &[(&str, &str, Breach, usize)] = &[
         Breach::HandQuote,
         1,
     ),
+    ("project.rs", "append_default_entry", Breach::HandQuote, 1),
     ("project.rs", "apply_cargo_name", Breach::HandQuote, 1),
     ("project.rs", "compression_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "config_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "crypto_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "csv_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "json_string", Breach::LoneQuote, 2),
-    (
-        "project.rs",
-        "promote_default_feature",
-        Breach::HandQuote,
-        1,
-    ),
     ("project.rs", "jwt_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "locale_cargo_toml", Breach::HandQuote, 1),
     ("project.rs", "server_cargo_toml", Breach::HandQuote, 1),
@@ -82,12 +77,6 @@ const ALLOWED: &[(&str, &str, Breach, usize)] = &[
     ("project.rs", "webview_cargo_toml", Breach::HandQuote, 1),
     ("route_grammar.rs", "excerpt", Breach::EscapeMethod, 1),
     ("static_build.rs", "cargo_config", Breach::HandQuote, 1),
-    (
-        "static_build.rs",
-        "staticize_manifest",
-        Breach::LoneQuote,
-        1,
-    ),
 ];
 
 /// The value of a string literal token, `None` for any other token.
