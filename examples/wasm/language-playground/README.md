@@ -12,7 +12,9 @@ the real program output back.
 | Path | What it is |
 |---|---|
 | `index.html` | the three-pane UI (Ipê source \| emitted Rust \| program output) |
-| `pkg/` | git-ignored wasm-bindgen output the page loads |
+| `compile-worker.mjs` | the worker the compiler runs in |
+| `compile-client.mjs` | the page's side of that worker: a trapped compiler is discarded and replaced (test: `node --test compile-client.test.mjs`) |
+| `pkg/` | git-ignored wasm-bindgen output the worker loads |
 | `setup/` | one-command setup: wasm bundle + jail-runner + offline cache warm |
 | `build/` | Ipê program that rebuilds only the wasm bundle (`pkg/`) |
 | `server/` | an `Ipe.Http.Server` app (static files + `POST /run`) |

@@ -80,12 +80,32 @@ pub fn run_stdio(loader: &dyn ProjectLoader) -> Result<(), ServerError> {
 /// Serve LSP over an existing connection (tests use
 /// [`Connection::memory`]).
 ///
+/// The request loop runs on a thread of the declared compile stack, so a
+/// request that parses or formats a document has it whatever stack the caller
+/// runs on.
+///
 /// # Errors
-/// [`ServerError`] on a protocol-level failure.
+/// [`ServerError`] on a protocol-level failure, or when the OS refuses the
+/// request thread.
 pub fn run_with_connection(
     connection: &Connection,
     loader: &dyn ProjectLoader,
 ) -> Result<(), ServerError> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("ipe-lsp-main".to_owned())
+            .stack_size(ipe_diagnostics::nesting::COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, || serve(connection, loader))
+            .map_err(ServerError::new)?;
+        match handle.join() {
+            Ok(served) => served,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
+/// [`run_with_connection`] on the calling thread.
+fn serve(connection: &Connection, loader: &dyn ProjectLoader) -> Result<(), ServerError> {
     let (id, params_json) = connection.initialize_start().map_err(ServerError::new)?;
     let init: InitializeParams = serde_json::from_value(params_json).map_err(ServerError::new)?;
     let encoding = negotiate_encoding(&init);

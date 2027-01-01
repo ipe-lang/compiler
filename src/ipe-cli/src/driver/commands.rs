@@ -160,9 +160,18 @@ fn show_top_level_help() {
 
 /// Parse `argv` (excluding the program name) and run the requested command.
 ///
+/// The command runs on a [`crate::threads::ThreadRole::Compile`] thread, so
+/// every front-end pass it reaches has the declared compile stack.
+///
 /// # Errors
-/// Returns [`CliError`] on misuse, a compile failure, or a filesystem error.
+/// Returns [`CliError`] on misuse, a compile failure, or a filesystem error, and
+/// [`CliError::ThreadRefused`] when the OS refuses the command's thread.
 pub fn run_cli(args: &[String]) -> Result<(), CliError> {
+    crate::threads::run_compile(|| dispatch_argv(args))?
+}
+
+/// [`run_cli`] on the calling thread.
+fn dispatch_argv(args: &[String]) -> Result<(), CliError> {
     if intercept_help(args).is_some() {
         return Ok(());
     }

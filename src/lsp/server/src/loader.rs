@@ -173,7 +173,9 @@ impl fmt::Display for LoadError {
 }
 
 /// Resolves the project that contains an opened document.
-pub trait ProjectLoader {
+///
+/// `Sync`: the request loop, on its own thread, borrows the caller's loader.
+pub trait ProjectLoader: Sync {
     /// Resolve the project containing `open_file`.
     ///
     /// `workspace_roots` are the editor's workspace folders, in the order the

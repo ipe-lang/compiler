@@ -192,7 +192,7 @@
   <div id="status-bar">Initialising…</div>
 
   <script type="module">
-    import init, { compile } from './pkg/ipe_wasm.js';
+    import { createCompileClient } from './compile-client.mjs';
 
     const SAMPLE = `module Main exposing (main)
 
@@ -299,46 +299,55 @@ main = greeting
     setTheme(DEFAULT_THEME);
 
     // ---- Live, debounced compile ----
-    let wasmReady = false;
+    // The compiler runs in a worker, so a program that traps takes the worker
+    // with it and never the page.
+    const compiler = createCompileClient(
+      () => new Worker(new URL('./compile-worker.mjs', import.meta.url), { type: 'module' }));
     let timer = null;
     // Run is enabled only while the last compile succeeded: the server runs the
     // emitted Rust, so the button mirrors `compile()`'s ok state.
     let compileOk = false;
     let lastEmittedRust = '';
 
-    function runCompile() {
-      if (!wasmReady) return;
+    // Drop the last emitted program: Run has nothing to send.
+    function forgetEmitted() {
+      compileOk = false;
+      lastEmittedRust = '';
+      runBtn.disabled = true;
+    }
+
+    function showCompileFailure(title, body, status) {
+      output.className = 'err';
+      outputTitle.textContent = title;
+      output.textContent = body;
+      statusBar.className = 'error';
+      statusBar.textContent = status;
+    }
+
+    async function runCompile() {
       statusBar.className = 'compiling';
       statusBar.textContent = 'Compiling…';
-      // Yield so the status paints before the (synchronous) compile runs.
-      requestAnimationFrame(() => {
-        let res;
-        try {
-          res = compile(editor.getValue());
-        } catch (e) {
-          statusBar.className = 'error';
-          statusBar.textContent = 'Compiler error: ' + e;
-          return;
-        }
-        if (res.ok) {
-          compileOk = true;
-          lastEmittedRust = res.emitted_rust;
-          output.className = '';
-          outputTitle.textContent = 'Emitted Rust';
-          output.textContent = res.emitted_rust;
-          runBtn.disabled = false;
-          statusBar.className = 'ok';
-          statusBar.textContent = 'Compiled successfully — emitted Rust shown; Run is enabled.';
-        } else {
-          compileOk = false;
-          output.className = 'err';
-          outputTitle.textContent = 'Diagnostics';
-          output.textContent = res.diagnostics || '(no diagnostics)';
-          runBtn.disabled = true;
-          statusBar.className = 'error';
-          statusBar.textContent = 'Compile error — see diagnostics.';
-        }
-      });
+      forgetEmitted();
+      const res = await compiler.compile(editor.getValue());
+      if (res.state === 'superseded') return;
+      if (res.state === 'trapped') {
+        const trapped = 'The in-browser compiler ran out of stack on this program.';
+        showCompileFailure('Diagnostics', trapped, trapped);
+      } else if (res.state === 'failed') {
+        showCompileFailure('Diagnostics', res.error, 'Failed to load the WASM compiler: ' + res.error);
+      } else if (!res.ok) {
+        showCompileFailure(
+          'Diagnostics', res.diagnostics || '(no diagnostics)', 'Compile error — see diagnostics.');
+      } else {
+        compileOk = true;
+        lastEmittedRust = res.emittedRust;
+        output.className = '';
+        outputTitle.textContent = 'Emitted Rust';
+        output.textContent = res.emittedRust;
+        runBtn.disabled = false;
+        statusBar.className = 'ok';
+        statusBar.textContent = 'Compiled successfully — emitted Rust shown; Run is enabled.';
+      }
     }
 
     function scheduleCompile() {
@@ -427,22 +436,7 @@ main = greeting
     });
 
     // ---- Boot ----
-    runBtn.disabled = true;
-    (async () => {
-      try {
-        await init();
-        wasmReady = true;
-        statusBar.className = 'ok';
-        statusBar.textContent =
-          'Ready — emitted Rust shown live; press Run to build & run it (sandboxed) on the server.';
-        runCompile(); // enables Run iff the sample compiles
-      } catch (e) {
-        statusBar.className = 'error';
-        statusBar.textContent = 'Failed to load the WASM compiler: ' + e;
-        output.className = 'err';
-        output.textContent = String(e);
-      }
-    })();
+    runCompile(); // loads the compiler; enables Run iff the sample compiles
   </script>
 </body>
 </html>

@@ -164,6 +164,45 @@ fn at_ceiling_shapes_fit_declared_stack() {
     }
 }
 
+/// Every command runs on the compile door: a refused compile thread refuses
+/// even a command that compiles nothing.
+#[test]
+fn every_command_runs_on_the_compile_thread() {
+    crate::threads::refusal::refuse(crate::threads::ThreadRole::Compile);
+    let refused = crate::run_cli(&["version".to_owned()]);
+    assert!(
+        matches!(
+            refused,
+            Err(CliError::ThreadRefused {
+                role: crate::threads::ThreadRole::Compile,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// `ipe fmt` lays out every at-ceiling shape from a caller whose own stack the
+/// parse alone would overflow.
+#[test]
+fn fmt_runs_on_its_own_stack() {
+    let scratch =
+        ipe_test_temp::temp_root().join(format!("ipe_fmt_ceiling_{}", std::process::id()));
+    let made = std::fs::create_dir_all(&scratch);
+    assert!(made.is_ok(), "scratch dir: {made:?}");
+    for (name, shape, deepest, _) in shapes() {
+        let written = std::fs::write(scratch.join(format!("{name}.ipe")), shape(deepest).src);
+        assert!(written.is_ok(), "{name}: {written:?}");
+    }
+    let args = ["fmt".to_owned(), scratch.to_string_lossy().into_owned()];
+    let formatted = std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || crate::run_cli(&args))
+        .map(std::thread::JoinHandle::join);
+    assert!(matches!(formatted, Ok(Ok(Ok(())))), "{formatted:?}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// Build the project whose `Main` module is `src` into `out`.
 fn build_shape(src: &str, out: &Path, runtime: &Path) -> Result<(), CliError> {
     let fixture = crate::RootFixture::main(src)?;
