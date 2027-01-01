@@ -12,15 +12,16 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 ## Subcommands
 
-- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias); without `--plain` or `--json` it also names every guide, topic, idiom and language construct page
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 ## Notes
 
+- `ipe doc learn`, `ipe doc tutorial` and `ipe doc "getting started"` open the first guide, `guide:getting-started`.
 - Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
 - `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
-- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe dev build` fetches a locked package that is missing.
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe verify` does too, through its steps).
 
 ## Options
 

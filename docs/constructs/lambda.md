@@ -72,10 +72,11 @@ main =
         |> Task.andThen (\_ -> Io.println "third")
 ```
 
-## Lambdas cannot be stored in record fields
+## Lambdas in record fields
 
-A function value in a record field is not supported (IPE-L0107). Use a union
-type and `case` to model varying behaviour. See [`state`](state).
+A record may hold a function only while the record stays local to the code that
+builds it; otherwise the build refuses it (IPE-L0107). Use a union type and
+`case` to model varying behaviour. See [`state`](state).
 
 ## Glossary
 

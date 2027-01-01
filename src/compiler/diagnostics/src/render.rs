@@ -527,6 +527,7 @@ fn parse_prose(msg: &ParseError) -> String {
         ParseError::InvalidPathLiteral { .. } => {
             "I can't accept this path — it isn't safe to open.".to_string()
         }
+        ParseError::WhereClause => "Ipê has no `where` block.".to_string(),
         ParseError::SteplessDo => {
             "This `do` block has no Task step (`<-` bind or bare-run line) — it is \
              pure code dressed as a `do`. Use `let … in` for pure bindings instead."
@@ -864,6 +865,7 @@ fn lexical_prose(msg: &ParseError) -> String {
         | ParseError::MalformedIf(_)
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
+        | ParseError::WhereClause
         | ParseError::DocOnUnexported { .. }
         | ParseError::MissingDocString { .. }
         | ParseError::AnnotationWithoutBinding { .. }
@@ -2268,6 +2270,7 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         ParseError::QualifiedCtorInPattern { bare, .. } => Some(format!(
             "patterns match the bare name `{bare}`, not the qualified one"
         )),
+        ParseError::WhereClause => Some("use `let … in` instead of `where`".to_string()),
         ParseError::MalformedTripleString(defect) => Some(triple_string_label(*defect)),
         ParseError::MalformedInterpolation(defect) => Some(interpolation_label(*defect)),
         ParseError::HexLiteral(defect) => Some(hex_label(*defect)),
@@ -4111,6 +4114,7 @@ const fn case_defect_str(d: CaseDefect) -> &'static str {
     match d {
         CaseDefect::MissingOf => "expected `of` after the scrutinee",
         CaseDefect::MissingArrow => "expected `->` in this branch",
+        CaseDefect::Guard => "a `case` branch takes no guard: put the `if` after `->`",
         CaseDefect::NoBranches => "this `case` has no branches",
         CaseDefect::FirstBranchNotIndented => "the first branch must be indented past `case`",
     }
@@ -4816,6 +4820,26 @@ mod tests {
             "secondary:\n{out}"
         );
         let _ = IPE_P0050;
+    }
+
+    #[test]
+    fn a_foreign_spelling_names_the_ipe_one() {
+        for (name, expected) in [
+            ("print", "Io.println"),
+            ("println", "Io.println"),
+            ("where", "bind local names with"),
+        ] {
+            let d = Diagnostic::Name {
+                span: Span::new(0, 1),
+                msg: NameError::ValueNotFound {
+                    exporters: Box::default(),
+                    name: name.into(),
+                    suggestions: Candidates::default(),
+                },
+            };
+            let out = render(&d, "n.ipe", "x\n");
+            assert!(out.contains(expected), "{name}: {out}");
+        }
     }
 
     #[test]

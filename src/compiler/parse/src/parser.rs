@@ -538,10 +538,14 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let openers = self.where_openers();
         let mut decls = Vec::new();
         let mut first_doc = pending_doc.take();
         while self.peek().is_some() {
-            decls.push(self.parse_decl(first_doc.take())?);
+            let decl = self
+                .parse_decl(first_doc.take())
+                .map_err(|error| Self::blame_where(&openers, error))?;
+            decls.push(decl);
         }
 
         let (values, unions, aliases, foreigns) = self.assemble(decls)?;
@@ -555,6 +559,60 @@ impl<'a> Parser<'a> {
             aliases,
             foreigns,
         })
+    }
+
+    /// Each unread `where` that is written as a block opener (indented, and
+    /// first or last on its line), with the offset where its declaration ends.
+    fn where_openers(&self) -> Vec<(Span, u32)> {
+        let mut openers = Vec::new();
+        let mut open = None;
+        for (index, token) in self.toks.iter().enumerate().skip(self.pos) {
+            if token.col == 1 {
+                if let Some(at) = open.take() {
+                    openers.push((at, token.span.lo));
+                }
+            } else if open.is_none() && matches!(&token.kind, Tok::Ident(name) if name == "where") {
+                let first = index
+                    .checked_sub(1)
+                    .and_then(|before| self.toks.get(before))
+                    .is_none_or(|before| before.line < token.line);
+                let last = self
+                    .toks
+                    .get(index.saturating_add(1))
+                    .is_none_or(|after| after.line > token.line);
+                if first || last {
+                    open = Some(token.span);
+                }
+            }
+        }
+        openers.extend(open.map(|at| (at, u32::MAX)));
+        openers
+    }
+
+    /// Re-blame a stray `=` or `:` under a `where` on the `where` itself.
+    ///
+    /// Ipê has no `where` block, so the word reads as a plain argument and the
+    /// first line bound under it fails to parse.
+    fn blame_where(openers: &[(Span, u32)], error: Diagnostic) -> Diagnostic {
+        let Diagnostic::Parse {
+            span,
+            msg:
+                ParseError::UnexpectedToken {
+                    found: TokenKind::Equals | TokenKind::Colon,
+                    ..
+                },
+        } = &error
+        else {
+            return error;
+        };
+        let stray = span.lo;
+        openers
+            .iter()
+            .find(|(at, until)| at.lo < stray && stray < *until)
+            .map_or(error, |&(at, _)| Diagnostic::Parse {
+                span: at,
+                msg: ParseError::WhereClause,
+            })
     }
 
     /// Split decls into values (with annotations attached), unions, aliases,
@@ -2409,7 +2467,12 @@ impl<'a> Parser<'a> {
                     self.bump(Construct::CaseBranch)?;
                 }
                 Some(t) => {
-                    return Err(Self::malformed_case(t.span, CaseDefect::MissingArrow));
+                    let defect = if t.kind == Tok::If {
+                        CaseDefect::Guard
+                    } else {
+                        CaseDefect::MissingArrow
+                    };
+                    return Err(Self::malformed_case(t.span, defect));
                 }
                 None => {
                     return Err(Self::malformed_case(

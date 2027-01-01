@@ -1651,6 +1651,28 @@ mod tests {
     }
 
     #[test]
+    fn a_case_guard_is_refused_as_a_guard() {
+        let defect = |branch: &str| {
+            let src = format!("{HDR}main =\n    case main of\n        {branch}\n");
+            match parse_module(&src, &mut Interner::new()) {
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    msg: ipe_diagnostics::ParseError::MalformedCase(defect),
+                    ..
+                }) => Some(defect),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            defect("Foo n if n -> 1"),
+            Some(ipe_diagnostics::CaseDefect::Guard)
+        );
+        assert_eq!(
+            defect("Foo 5 = 1"),
+            Some(ipe_diagnostics::CaseDefect::MissingArrow)
+        );
+    }
+
+    #[test]
     fn inline_let_parses_into_a_let_node() {
         // `let x = 2 in x + x` is a single-binding `Let` whose body is a Binops.
         let mut i = Interner::new();
@@ -4875,5 +4897,43 @@ main = 1\n";
         assert!(lexer::lex(src).is_err(), "test fixture assumption drifted");
         let byte = u32::try_from(src.len()).unwrap();
         assert!(scan_qualifier_prefix(src, byte).is_some());
+    }
+
+    #[test]
+    fn a_where_block_is_refused_by_name() {
+        let header = "module Main exposing (main)\n\n";
+        for body in [
+            "main =\n    f greeting\n  where\n    greeting = \"x\"\n",
+            "main =\n    f greeting where\n    greeting = \"x\"\n",
+            "main =\n    f greeting\n  where\n    greeting : String\n    greeting = \"x\"\n",
+        ] {
+            let error = parse_module(&format!("{header}{body}"), &mut Interner::new());
+            assert!(
+                matches!(
+                    error,
+                    Err(ipe_diagnostics::Diagnostic::Parse {
+                        msg: ipe_diagnostics::ParseError::WhereClause,
+                        ..
+                    })
+                ),
+                "{body:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_as_an_ordinary_name_keeps_the_stray_token_error() {
+        let header = "module Main exposing (main)\n\n";
+        for body in [
+            "main =\n    f where x\n\n= 1\n",
+            "where cond q =\n    q\n    r = 1\n",
+        ] {
+            let error = parse_module(&format!("{header}{body}"), &mut Interner::new());
+            assert!(
+                matches!(&error, Err(ipe_diagnostics::Diagnostic::Parse { msg, .. })
+                    if *msg != ipe_diagnostics::ParseError::WhereClause),
+                "{body:?}: {error:?}"
+            );
+        }
     }
 }

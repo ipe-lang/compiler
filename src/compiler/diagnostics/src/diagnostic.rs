@@ -298,6 +298,8 @@ pub enum CaseDefect {
     MissingOf,
     /// A branch is missing its `->`.
     MissingArrow,
+    /// A branch pattern is followed by `if`, as a guard would be.
+    Guard,
     /// The case has zero branches.
     NoBranches,
     /// The first branch is not indented past `case`.
@@ -537,6 +539,9 @@ pub enum ParseError {
     /// Use `let … in` for pure bindings; lift with `Task.succeed` if a `Task`
     /// result is genuinely needed. [IPE-P0065]
     SteplessDo,
+    /// A `where` block under an expression; Ipê binds local names with
+    /// `let … in`. [IPE-P0001]
+    WhereClause,
     /// A doc-string (`{-| … -}`) is attached to a non-exported binding.
     ///
     /// Only exported symbols are reachable by doc-tooling; a doc-string on an
@@ -3906,7 +3911,9 @@ const fn bug_code_family() -> Code {
 
 const fn parse_code(msg: &ParseError) -> Code {
     in_parse(match msg {
-        ParseError::Unexpected | ParseError::UnexpectedToken { .. } => IPE_P0001,
+        ParseError::Unexpected | ParseError::UnexpectedToken { .. } | ParseError::WhereClause => {
+            IPE_P0001
+        }
         ParseError::UnexpectedEof { .. } => IPE_P0002,
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => IPE_P0003,
         ParseError::UnknownChar(_) => IPE_P0010,
@@ -4177,6 +4184,11 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
              `\"like this\"`"
                 .into(),
         )],
+        ParseError::WhereClause => vec![HelpLine::Note(
+            "bind the names before the expression that uses them: \
+             `let greeting = \"hi\" in Io.println greeting`"
+                .into(),
+        )],
         ParseError::Unexpected
         | ParseError::UnexpectedToken { .. }
         | ParseError::UnexpectedEof { .. }
@@ -4242,6 +4254,16 @@ fn unbound_value_help(
             "there is no `null`: a value that may be missing is a `Maybe`, written \
              `Nothing` or `Just x`"
                 .into(),
+        ));
+    }
+    if matches!(name, "print" | "println" | "printf" | "puts" | "putStrLn") {
+        lines.push(HelpLine::Note(
+            "to print a line, `import Ipe.Io as Io` and call `Io.println \"hi\"`".into(),
+        ));
+    }
+    if name == "where" {
+        lines.push(HelpLine::Note(
+            "there is no `where` block: bind local names with `let … in`".into(),
         ));
     }
     lines
@@ -4367,6 +4389,17 @@ fn builtin_head(ty: &TyDoc) -> Option<&str> {
     }
 }
 
+/// Whether `found` is a function of `()` whose result is what was `expected`,
+/// so only the call is missing.
+fn lacks_unit_call(expected: &TyDoc, found: &TyDoc) -> bool {
+    let TyDoc::Fun(argument, result) = found else {
+        return false;
+    };
+    let head = builtin_head(expected);
+    **argument == TyDoc::Unit
+        && (**result == *expected || (head.is_some() && head == builtin_head(result)))
+}
+
 /// The conversion that closes the gap between `expected` and `found`, when the
 /// pair names one.
 fn mismatch_fix(
@@ -4374,6 +4407,9 @@ fn mismatch_fix(
     found: &TyDoc,
     unmet_class: Option<TypeClass>,
 ) -> Option<&'static str> {
+    if lacks_unit_call(expected, found) {
+        return Some("this function takes `()`: call it by passing `()`, as in `Io.readLine ()`");
+    }
     let expected_var = matches!(expected, TyDoc::Var(_));
     let found_var = matches!(found, TyDoc::Var(_));
     match (builtin_head(expected), builtin_head(found)) {
@@ -4401,6 +4437,10 @@ fn mismatch_fix(
              `String.fromFloat`",
         ),
         (Some("Float"), Some("Int")) => Some("turn the `Int` into a `Float` with `toFloat`"),
+        (Some("Path"), Some("String")) => Some(
+            "build a `Path` with `Path.fromString` (`import Ipe.Path as Path`), which answers \
+             with a `Result`",
+        ),
         (head, Some("Maybe"))
             if head != Some("Maybe") && (!expected_var || unmet_class.is_some()) =>
         {
@@ -6093,6 +6133,7 @@ mod fix_note_tests {
             ("Int", "Float", "String.fromFloat"),
             ("Float", "Int", "toFloat"),
             ("Int", "Maybe", "Maybe.withDefault"),
+            ("Path", "String", "Path.fromString"),
         ];
         for (expected, found, fix) in cases {
             let note = mismatch_fix(&con("", expected), &con("", found), None);
@@ -6119,6 +6160,25 @@ mod fix_note_tests {
             mismatch_fix(&var, &con("", "Bool"), Some(TypeClass::Number)),
             None
         );
+    }
+
+    #[test]
+    fn an_uncalled_unit_function_is_told_to_pass_unit() {
+        let thunk = |result: TyDoc| TyDoc::Fun(Box::new(TyDoc::Unit), Box::new(result));
+        for name in ["Task", "String"] {
+            let note = mismatch_fix(&con("", name), &thunk(con("", name)), None);
+            assert!(note.is_some_and(|n| n.contains("`()`")), "{name}: {note:?}");
+        }
+        for (expected, found) in [
+            (con("", "Int"), thunk(con("", "String"))),
+            (
+                con("", "Int"),
+                TyDoc::Fun(Box::new(con("", "Int")), Box::new(con("", "Int"))),
+            ),
+            (TyDoc::Var("a".into()), thunk(con("", "String"))),
+        ] {
+            assert_eq!(mismatch_fix(&expected, &found, None), None);
+        }
     }
 
     #[test]

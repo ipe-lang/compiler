@@ -12,6 +12,7 @@
 ```sh
 ipe version --plain          # e.g. 0.7.3
 ipe doc list --plain         # every module
+ipe doc list                 # modules, then every guide, topic and construct
 ipe doc Ipe.List --plain     # signatures
 ipe doc List.map             # semantics + examples
 ipe type-check                # fastest truth
@@ -261,7 +262,7 @@ ipe health                     # toolchain diagnosis
 
 | Need | Command |
 |---|---|
-| all modules | `ipe doc list` (`--plain`, `--json`) |
+| all modules, guides, topics, constructs | `ipe doc list` (`--plain`, `--json` list modules only) |
 | one module's types + signatures | `ipe doc Ipe.List` (`--plain`, `--json`) |
 | one symbol's semantics + examples | `ipe doc List.map` |
 | a member | `ipe doc Ipe.Time.unixMillis` |

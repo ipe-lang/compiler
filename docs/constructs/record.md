@@ -84,11 +84,13 @@ greetFull { name, age } =
     name ++ " is " ++ String.fromInt age ++ " years old"
 ```
 
-## Functions in record fields are not supported
+## Functions in record fields
 
-A record field may not hold a function value (IPE-L0107). Model behaviour
-variation with a union type and `case` instead. See [`state`](state) for the
-reasoning.
+A record may hold a function only while the compiler can prove the record stays
+local to the code that builds it. Returning it, storing it elsewhere or passing
+it through a generic function is refused at build time (IPE-L0107; `ipe doc
+IPE-L0107` gives the exact rules). To vary behaviour across a program, use a
+union type and `case`. See [`state`](state) for the reasoning.
 
 ## Glossary
 
