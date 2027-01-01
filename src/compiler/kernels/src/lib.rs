@@ -6832,6 +6832,13 @@ impl StdlibKernel {
                 | Self::JsonDecMap2
                 | Self::JsonDecMap3
                 | Self::JsonDecMap4
+                | Self::JsonDecMap5
+                | Self::JsonDecMap6
+                | Self::JsonDecMap7
+                | Self::JsonDecMap8
+                | Self::JsonDecKeyValuePairs
+                | Self::JsonDecMaybe
+                | Self::JsonDecDict
                 | Self::JsonDecPOptional
                 | Self::UuidV4
                 | Self::UuidV7
@@ -7008,26 +7015,6 @@ impl StdlibKernel {
                 | Self::CacheSize
                 | Self::CacheStats
                 | Self::CacheDestroyRaw
-                | Self::ConfigNullable
-                | Self::ConfigField
-                | Self::ConfigAt
-                | Self::ConfigList
-                | Self::ConfigSucceed
-                | Self::ConfigFail
-                | Self::ConfigMap
-                | Self::ConfigAndThen
-                | Self::ConfigMap2
-                | Self::ConfigMap3
-                | Self::ConfigMap4
-                | Self::ConfigMap5
-                | Self::ConfigMap6
-                | Self::ConfigMap7
-                | Self::ConfigMap8
-                | Self::ConfigOneOf
-                | Self::ConfigIndex
-                | Self::ConfigKeyValuePairs
-                | Self::ConfigMaybe
-                | Self::ConfigDict
                 | Self::ConfigLoadFromFile
                 | Self::EmailSend
         )

@@ -35,8 +35,8 @@ use std::collections::BTreeMap;
 use ipe_kernels::{RuntimeBounds, StdlibKernel};
 
 use crate::runtime_agreement::{
-    REWRITTEN_CALLS, Scan, Signature, arity_disagreements, declared_on, spells_generic_fn,
-    stale_bounds, undeclared_bounds, unread_generics,
+    REWRITTEN_CALLS, Scan, Signature, arity_disagreements, declared_on, send_disagreements,
+    spells_generic_fn, stale_bounds, undeclared_bounds, unread_generics,
 };
 
 /// The runtime source as the checker reads it.
@@ -186,21 +186,7 @@ fn every_rewritten_row_is_listed_once() {
 #[test]
 fn every_wasm_send_bound_is_declared() {
     let scanned = runtime_signatures().expect("the runtime source must parse");
-    let mut failures = Vec::new();
-    for &kernel in StdlibKernel::ALL {
-        let sends = scanned
-            .get(kernel.def().runtime_fn)
-            .is_some_and(|signatures| {
-                signatures
-                    .iter()
-                    .filter(|signature| signature.wasm_visible)
-                    .flat_map(|signature| signature.generics.values())
-                    .any(|generic| generic.send && !generic.closure)
-            });
-        if sends != kernel.sends_instances() {
-            failures.push(format!("{kernel:?} {sends}"));
-        }
-    }
+    let failures = send_disagreements(&scanned);
     assert!(
         failures.is_empty(),
         "`StdlibKernel::sends_instances` disagrees with the runtime:\n{}",

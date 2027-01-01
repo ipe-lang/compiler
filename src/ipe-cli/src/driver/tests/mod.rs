@@ -2120,8 +2120,8 @@ fn on_disk_cache_hit_serves_a_tampered_entry_verbatim() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Build `source` as `Main` in `dir`, linked to the runtime, against the cache
-/// under `dir`.
+/// Build `source` as `Main` of a project rooted at `dir`, linked to the runtime,
+/// against the cache under `dir`.
 #[cfg(unix)] // a cache hit needs a file identity check
 fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, CacheOutcome) {
     let entry_path = vec!["Main".to_owned()];
@@ -2132,6 +2132,9 @@ fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, Cache
         path.clone(),
         entry_path.clone(),
     )];
+    let manifest_path = dir.join("package.ipe");
+    fs::write(&manifest_path, FIX_MANIFEST).expect("write package.ipe");
+    let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");
     let cache_site = crate::cache::CacheSite::Explicit(dir.join("cache"));
     let (result, outcome) = compile_modules_observed(
         sources,
@@ -2140,8 +2143,8 @@ fn linked_cached_build(dir: &Path, source: &str) -> (Result<(), CliError>, Cache
         &entry_path,
         &emit_target(&dir.join("out")),
         &RuntimeSource::Embedded,
-        &path,
-        &SettingsSource::Loose,
+        &manifest_path,
+        &served(&manifest, &manifest_path),
         Some(&cache_site),
         BuildOptions {
             runtime_emit: RuntimeEmit::Linked,

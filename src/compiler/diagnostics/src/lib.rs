@@ -384,9 +384,7 @@ mod tests {
         };
         assert_eq!(
             untyped.help(),
-            vec![HelpLine::Hint(Hint::FeatureRemedy(
-                Feature::Polymorphism
-            ))]
+            vec![HelpLine::Hint(Hint::FeatureRemedy(Feature::Polymorphism))]
         );
     }
 

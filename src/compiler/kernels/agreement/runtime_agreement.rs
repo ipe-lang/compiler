@@ -33,7 +33,32 @@ pub fn disagreements(root: &Path) -> Result<Vec<String>, String> {
     out.extend(arity_disagreements(&scan.signatures, |kernel| {
         usize::from(kernel.def().arity)
     }));
+    out.extend(send_disagreements(&scan.signatures));
     Ok(out)
+}
+
+/// Every kernel whose `sends_instances` differs from its runtime signatures.
+///
+/// `sends_instances` is exactly "a wasm-visible runtime signature bounds a value
+/// generic `Send`".
+pub fn send_disagreements(signatures: &BTreeMap<String, Vec<Signature>>) -> Vec<String> {
+    StdlibKernel::ALL
+        .iter()
+        .filter_map(|&kernel| {
+            let sends = signatures
+                .get(kernel.def().runtime_fn)
+                .is_some_and(|variants| {
+                    variants
+                        .iter()
+                        .filter(|signature| signature.wasm_visible)
+                        .flat_map(|signature| signature.generics.values())
+                        .any(|generic| generic.send && !generic.closure)
+                });
+            (sends != kernel.sends_instances()).then(|| {
+                format!("{kernel:?}: `sends_instances` is not {sends}, as its runtime signature is")
+            })
+        })
+        .collect()
 }
 
 /// The deepest runtime module directory the walk descends into.
@@ -127,6 +152,33 @@ fn native_only(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Whether `input` is the session codec a debugger build alone declares.
+///
+/// The emitter appends the codec to the call outside the kernel's own
+/// arguments, so no row counts it. Any other conditional parameter is counted,
+/// and a row that ignores it fails the comparison.
+fn debugger_only(input: &FnArg) -> bool {
+    const DEBUGGER: &str = "feature=\"debugger\"";
+    let FnArg::Typed(typed) = input else {
+        return false;
+    };
+    typed
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("cfg"))
+        .any(|a| {
+            a.meta.require_list().is_ok_and(|list| {
+                let cfg: String = list
+                    .tokens
+                    .to_string()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                cfg == DEBUGGER
+            })
+        })
+}
+
 /// The scan's reading of one function signature.
 fn signature(sig: &syn::Signature, wasm_visible: bool) -> Signature {
     let mut generics: BTreeMap<String, Generic> = BTreeMap::new();
@@ -149,6 +201,7 @@ fn signature(sig: &syn::Signature, wasm_visible: bool) -> Signature {
     let params = sig
         .inputs
         .iter()
+        .filter(|input| !debugger_only(input))
         .map(|input| match input {
             FnArg::Typed(typed) => bare_ident(&typed.ty).filter(|n| generics.contains_key(n)),
             FnArg::Receiver(_) => None,

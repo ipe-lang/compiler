@@ -76,7 +76,7 @@ impl StyleBlock {
     ];
 
     /// The marker attrs this kind's pass consumes.
-    const fn markers(self) -> &'static [&'static str] {
+    const fn markers(self) -> &'static [RuntimeMarker] {
         match self {
             Self::MediaQuery => &[RuntimeMarker::MqQuery, RuntimeMarker::MqRules],
             Self::PseudoClass => &[RuntimeMarker::PcRules],

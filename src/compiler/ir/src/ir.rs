@@ -2991,6 +2991,10 @@ pub fn ir_type_is_copy(ty: &IrType) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

@@ -688,10 +688,6 @@ fn audit_gate(
 
     let disclosure = derive_disclosure(manifest, prepared.snapshot.sources(), inferred)?;
 
-    let native_audit = |emitted_dir| crate::audit_native::NativeAudit {
-        declared: &manifest.capabilities,
-        has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
-        root: &manifest.root,
     let native_audit = |build: &Build| {
         crate::audit_native::native_tier2(&crate::audit_native::NativeAudit {
             declared: &manifest.capabilities,
@@ -1124,7 +1120,8 @@ fn prepare(snapshot: PackageSnapshot, closure: ClosureModules) -> Result<Prepare
     } else {
         None
     };
-    let bindings_of = |set: &crate::driver::PackageSourceSet| set.bindings_source().map(str::to_owned);
+    let bindings_of =
+        |set: &crate::driver::PackageSourceSet| set.bindings_source().map(str::to_owned);
     let mut harness = None;
     let mut bindings = None;
     if library {
@@ -1240,7 +1237,8 @@ fn certification_harness(
                 .to_owned(),
         ));
     }
-    let Some(harness) = crate::driver::PackageSourceSet::harness_from_snapshot(snapshot, closure, catalog)?
+    let Some(harness) =
+        crate::driver::PackageSourceSet::harness_from_snapshot(snapshot, closure, catalog)?
     else {
         return Err(missing_harness());
     };
@@ -1906,7 +1904,10 @@ pub(crate) fn disclose_package(path: &Path) -> Result<Disclosure, CliError> {
     let root = ProjectRoot::resolve(RootArg::at(path))?;
     let snapshot = SourceSnapshot::read(&root, Limits::DEFAULT)?;
     let inferred = crate::driver::infer_package_capabilities_of(
-        &crate::driver::PackageSourceSet::from_build_snapshot(&snapshot),
+        &crate::driver::PackageSourceSet::from_build_snapshot(
+            &snapshot,
+            crate::driver::ProgramEntry::of(root.manifest())?,
+        ),
     )?;
     // Only a `src/` module of the project itself can be a program's entry.
     let own: ModuleSources = snapshot
@@ -3378,7 +3379,7 @@ mod tests {
         let result = capture_package(&dir).and_then(prepare_captured);
         let emitted = result
             .as_ref()
-            .map(|prepared| prepared.emitted.path().join("Cargo.toml").exists());
+            .map(|prepared| prepared.emitted.dir.path().join("Cargo.toml").exists());
         let verdict = result
             .as_ref()
             .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources).is_ok());
@@ -3457,7 +3458,7 @@ mod tests {
         let result = capture_package(&dir).and_then(prepare_captured);
         let emitted = result
             .as_ref()
-            .map(|prepared| prepared.emitted.path().join("Cargo.toml").exists());
+            .map(|prepared| prepared.emitted.dir.path().join("Cargo.toml").exists());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(emitted, Ok(true)),

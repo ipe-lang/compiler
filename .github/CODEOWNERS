@@ -44,6 +44,7 @@ rustfmt.toml                                    @arthurmaciel
 /editors/tests/                                 @arthurmaciel
 /editors/tree-sitter-ipe/scripts/               @arthurmaciel
 /tests/fixtures/admission/                      @arthurmaciel
+/examples/wasm/language-playground/compile-client.test.mjs @arthurmaciel
 
 # Byte-exact goldens: the reference output every emit test compares against.
 /tests/golden/                                  @arthurmaciel

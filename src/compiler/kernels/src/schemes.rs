@@ -64,8 +64,6 @@ pub const STRING_TO_STRING_TO_STRING: TyShape = TyShape::Fun(&STRING, &STRING_TO
 pub const STRING_TO_STRING_TO_BOOL: TyShape = TyShape::Fun(&STRING, &STRING_TO_BOOL);
 pub const STRING_TO_STRING_TO_STRING_TO_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_STRING_TO_STRING);
-pub const STRING_TO_STRING_TO_STRING_TO_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_STRING_TO_BOOL);
 pub const BYTES_TO_INT: TyShape = TyShape::Fun(&BYTES, &INT);
 pub const BYTES_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &BOOL);
 pub const BYTES_TO_STRING: TyShape = TyShape::Fun(&BYTES, &STRING);

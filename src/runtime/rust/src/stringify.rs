@@ -1251,7 +1251,7 @@ mod tests {
         let req = crate::server::ServerRequest {
             method: "S3CR3T".to_owned(),
             path: "/S3CR3T".to_owned(),
-            body: "S3CR3T".to_owned(),
+            body: b"S3CR3T".to_vec(),
             headers: pair("Authorization", "Bearer S3CR3T"),
             params: pair("id", "S3CR3T"),
             query: pair("q", "S3CR3T"),

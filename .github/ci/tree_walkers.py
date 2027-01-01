@@ -117,6 +117,8 @@ WALKERS: dict[str, Declaration] = {
     "src/compiler/backend/rust/tests/template_exit_funnel_scan.rs": Bounded(("src/compiler/backend/rust/", "src/compiler/ffi/")),
     # root: the crate's src/.
     "src/compiler/backend/rust/tests/user_local_escape_scan.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: src/stdlib/Ipe/.
+    "src/compiler/canon/src/shape_runtime.rs": Bounded(("src/stdlib/",)),
     # root: docs/topics/ (each `SeeExplain` topic's page).
     "src/compiler/diagnostics/src/diagnostic.rs": Gated(reads=("docs/topics/",), skips=()),
     # roots: src/ (Rust sources, help, templates, stdlib) and docs/ minus the
@@ -128,8 +130,6 @@ WALKERS: dict[str, Declaration] = {
     "src/compiler/diagnostics/tests/render_goldens.rs": Bounded(("src/compiler/diagnostics/tests/render_goldens/",)),
     # root: the crate's src/.
     "src/compiler/fs_open/tests/regular_file_api_scan.rs": Bounded(("src/compiler/fs_open/",)),
-    # root: src/runtime/rust/src/.
-    "src/compiler/kernels/tests/kernel_row/runtime_bounds.rs": Bounded(("src/runtime/rust/",)),
     # root: src/runtime/rust/src/.
     "src/compiler/lower/src/lower.rs": Bounded(("src/runtime/rust/src/",)),
     # root: src/compiler/sandbox/src/.
@@ -260,6 +260,8 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/out_target_inventory.rs": Bounded(("src/ipe-cli/",)),
     # root: the crate's src/.
     "src/ipe-cli/tests/output_marker_scan.rs": Bounded(("src/ipe-cli/",)),
+    # no walk: D matches a needle list; reads src/ipe-cli/src/.
+    "src/ipe-cli/tests/package_single_read_scan.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/tests/per_module_typecheck_parity.rs": Bounded(("tests/golden/",)),
     # root: the crate's src/.
     "src/ipe-cli/tests/raw_print_ratchet.rs": Bounded(("src/ipe-cli/",)),

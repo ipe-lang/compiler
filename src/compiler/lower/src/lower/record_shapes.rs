@@ -23,6 +23,8 @@ pub(super) enum HttpFieldTy {
     StrPairList,
     /// `Dict String String`.
     StrStrDict,
+    /// `Bytes`, the binary body.
+    Bytes,
     /// The `HttpMethod` ADT (`Get | Post | Put | Delete | Patch | Head | Options`).
     /// Matched as a zero-argument `Ty::Con` whose name resolves to `"HttpMethod"` —
     /// analogous to `Bool`/`Int` builtins, with no module path (empty `module`).
@@ -195,9 +197,7 @@ pub(super) fn ty_matches_http_field(ty: &Ty, expected: HttpFieldTy, interner: &I
                             && ty_matches_http_field(v, HttpFieldTy::Str, interner)
                 )
         }
-        (HttpFieldTy::Bytes, Ty::Con { module, name, args }) => {
-            module.is_empty() && args.is_empty() && interner.resolve(*name) == Some("Bytes")
-        }
+        (HttpFieldTy::Bytes, ty) => ty_is_bytes(ty, interner),
         (HttpFieldTy::HttpMethodAdt, Ty::Con { module, name, args }) => {
             module.is_empty() && args.is_empty() && interner.resolve(*name) == Some("HttpMethod")
         }
@@ -251,9 +251,7 @@ pub(super) fn canon_ty_matches_http_field(
                             && canon_ty_matches_http_field(v, HttpFieldTy::Str, interner)
                 )
         }
-        (HttpFieldTy::Bytes, canon::Type::Con { home, name, args }) => {
-            home.is_empty() && args.is_empty() && interner.resolve(*name) == Some("Bytes")
-        }
+        (HttpFieldTy::Bytes, ty) => canon_ty_is_bytes(ty, interner),
         (HttpFieldTy::HttpMethodAdt, canon::Type::Con { home, name, args }) => {
             home.is_empty() && args.is_empty() && interner.resolve(*name) == Some("HttpMethod")
         }
