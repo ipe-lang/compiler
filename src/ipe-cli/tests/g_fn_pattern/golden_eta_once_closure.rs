@@ -34,8 +34,18 @@ fn golden_dir(fixture: &str) -> PathBuf {
     repo_root().join("tests").join("golden").join(fixture)
 }
 
+/// A scratch tree name owned by the calling test alone: tests sharing a fixture
+/// run concurrently, and each empties and removes the tree it claims.
+fn scratch_name(fixture: &str) -> String {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("main")
+        .replace("::", "-");
+    format!("{fixture}-{test}")
+}
+
 fn out_dir(fixture: &str) -> PathBuf {
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(fixture);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(scratch_name(fixture));
     e2e_support::scratch::fresh(&out);
     out
 }
@@ -292,7 +302,7 @@ const SOURCE_ADMITTED_STDOUT: &str = "partial=42\na\nx\nb\ny\nz\nz\nr\n";
 /// Returns the driver result and the out dir.
 fn build_source(name: &str, source: &str) -> (Result<(), CliError>, PathBuf) {
     let fixture = crate::root_fixture::main(source);
-    let out = crate::support::scratch_root().join(name);
+    let out = crate::support::scratch_root().join(scratch_name(name));
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
     (crate::root_fixture::build(&fixture, &out, &runtime), out)
