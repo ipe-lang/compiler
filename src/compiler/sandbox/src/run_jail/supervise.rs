@@ -170,10 +170,28 @@ impl Relay {
         // A failed wait leaves only the reap below, which waits on its own;
         // the relay is stopped first either way, so no signal can reach a pid
         // the child no longer holds.
-        let _ = wait_exited(pid);
+        let _ = wait_exited_off_thread(pid);
         self.stop();
         child.wait()
     }
+}
+
+/// [`wait_exited`] on a waiter thread, this thread blocked joining it.
+///
+/// A stop signal sent to this process is handed to this, its first, thread.
+/// Blocked in the C library's `pthread_join` it runs the handler at once; the
+/// raw `waitid` system call is invisible to a runtime that defers signal
+/// handlers to its next library call (the thread sanitizer), and `SA_RESTART`
+/// restarts it, so waiting there would hold the signal back from the relay
+/// while the child runs on. When no waiter thread starts or it ends without an
+/// outcome, the wait runs here.
+fn wait_exited_off_thread(pid: Pid) -> Result<(), rustix::io::Errno> {
+    std::thread::Builder::new()
+        .name("ipe-jail-wait".to_owned())
+        .spawn(move || wait_exited(pid))
+        .ok()
+        .and_then(|waiter| waiter.join().ok())
+        .unwrap_or_else(|| wait_exited(pid))
 }
 
 /// Wait for `pid` to exit without reaping it, so the pid stays the child's.

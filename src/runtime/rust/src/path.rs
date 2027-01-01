@@ -260,16 +260,36 @@ impl PathRefusal {
     }
 }
 
+/// Writes an OS text `"`-quoted the way a `String` field of a refusal is:
+/// each UTF-8 run as `str`'s `Debug` escapes it, each byte that is not UTF-8
+/// as `\xNN` in uppercase hex. Spelled here, never through `OsStr`'s `Debug`,
+/// whose escapes are the toolchain's to change, so the message is the same on
+/// every toolchain.
+fn write_os_text(f: &mut std::fmt::Formatter<'_>, text: &std::ffi::OsStr) -> std::fmt::Result {
+    f.write_str("\"")?;
+    for chunk in text.as_encoded_bytes().utf8_chunks() {
+        let quoted = format!("{:?}", chunk.valid());
+        let body = quoted
+            .strip_prefix('"')
+            .and_then(|q| q.strip_suffix('"'))
+            .unwrap_or(&quoted);
+        f.write_str(body)?;
+        for b in chunk.invalid() {
+            write!(f, "\\x{b:02X}")?;
+        }
+    }
+    f.write_str("\"")
+}
+
 impl std::fmt::Display for PathRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Seal { path, why } => write!(f, "{}", why.describe(path)),
-            Self::NotUtf8 { origin, text } => write!(
-                f,
-                "{}: the {} {text:?} is not valid UTF-8",
-                origin.op(),
-                origin.what()
-            ),
+            Self::NotUtf8 { origin, text } => {
+                write!(f, "{}: the {} ", origin.op(), origin.what())?;
+                write_os_text(f, text)?;
+                f.write_str(" is not valid UTF-8")
+            }
             Self::Child { op, child, why } => {
                 write!(f, "{}: child path {child:?} {}", op.name(), why.reason())
             }
@@ -1455,6 +1475,16 @@ mod tests {
             r,
             Err(
                 "Ipe.Path.absolute: the working directory \"\\xFF\" is not valid UTF-8".to_string()
+            )
+        );
+        let mixed = OsString::from_vec(b"/a\"\n\xfe\xffb".to_vec());
+        let r = absolute_from(&mixed, "a", Regime::Unix).map_err(|e| e.to_string());
+        assert_eq!(
+            r,
+            Err(
+                "Ipe.Path.absolute: the working directory \"/a\\\"\\n\\xFE\\xFFb\" is not \
+                 valid UTF-8"
+                    .to_string()
             )
         );
     }

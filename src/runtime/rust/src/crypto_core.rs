@@ -319,7 +319,7 @@ crate::stringify::show_row!(
     "CryptoAad",
     Redacted(Reveal),
     [] Aad,
-    shown: |a| format!("<{} bytes>", a.0.len()),
+    shown: |_| crate::stringify::REDACTED_SHOW.to_owned(),
     dev: |a, _| crate::stringify::dev_bytes(&a.0),
 );
 
@@ -327,7 +327,7 @@ crate::stringify::show_row!(
     "CryptoCiphertext",
     Redacted(Reveal),
     [] Ciphertext,
-    shown: |c| format!("<{} bytes>", c.0.len()),
+    shown: |_| crate::stringify::REDACTED_SHOW.to_owned(),
     dev: |c, _| crate::stringify::dev_bytes(&c.0),
 );
 
@@ -426,7 +426,7 @@ crate::stringify::show_row!(
     "CryptoSignature",
     Redacted(Reveal),
     [] Signature,
-    shown: |s| format!("<{} bytes>", s.0.len()),
+    shown: |_| crate::stringify::REDACTED_SHOW.to_owned(),
     dev: |s, _| crate::stringify::dev_bytes(&s.0),
 );
 

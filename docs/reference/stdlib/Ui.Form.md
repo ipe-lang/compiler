@@ -296,11 +296,17 @@ strength : SecretField -> Secret -> Result Problem Strength
 `TooLong`, `NeedsDigit` or `NeedsSymbol`. A `password` (login) field has no
 rules of its own, so it is rated against the `newPassword` defaults.
 
+The password comes from a submission, never from a literal in source:
+
 ```ipe
-strength (newPassword "password" []) (Secret.fromString "fifteen letters")
-    --> Ok Good
-strength (newPassword "password" []) (Secret.fromString "short")
-    --> Err (TooShort 15)
+run (secretField (password "password")) (Dict.fromList [ ( "password", "fifteen letters" ) ])
+    |> Result.toMaybe
+    |> Maybe.map (strength (newPassword "password" []))
+    --> Just (Ok Good)
+run (secretField (password "password")) (Dict.fromList [ ( "password", "short" ) ])
+    |> Result.toMaybe
+    |> Maybe.map (strength (newPassword "password" []))
+    --> Just (Err (TooShort 15))
 ```
 
 ## `input`
