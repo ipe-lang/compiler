@@ -4365,6 +4365,88 @@ fn type_check_of_a_directory_checks_that_project() {
     assert!(checked.is_ok(), "{checked:?}");
 }
 
+/// A served web app whose `update` reads `held`, defined by `defs`.
+fn web_app_holding(imports: &str, defs: &str) -> String {
+    format!(
+        "module Main exposing (main)\n\n\
+         import Ipe.String as String\n\
+         import Ipe.Task as Task\n\
+         import Ipe.Tea.Web exposing (tea)\n\
+         import Ipe.Tea.Web.Cmd as Cmd\n\
+         import Ipe.Tea.Web.Sub as Sub\n\
+         import Ipe.Ui as Ui\n\
+         {imports}\n\
+         type Page = Home\n\
+         type Msg = Go | Got (Result Error Int)\n\
+         type alias Model = {{ count : Int }}\n\n\
+         {defs}\n\
+         init : WebReq -> ( Model, Cmd Msg )\n\
+         init _req = ( {{ count = 0 }}, Cmd.none )\n\n\
+         update : Msg -> Model -> ( Model, Cmd Msg )\n\
+         update msg model =\n\
+         \x20   case msg of\n\
+         \x20       Go -> ( model, Task.attempt Got held )\n\
+         \x20       Got _ -> ( model, Cmd.none )\n\n\
+         subscriptions : Model -> Sub Msg\n\
+         subscriptions _model = Sub.none\n\n\
+         view : Model -> Element Msg\n\
+         view model =\n\
+         \x20   Ui.button [] {{ onPress = Just Go, label = Ui.text (String.fromInt model.count) }}\n\n\
+         main =\n\
+         \x20   tea\n\
+         \x20       {{ init = init\n\
+         \x20       , update = update\n\
+         \x20       , view = view\n\
+         \x20       , subscriptions = subscriptions\n\
+         \x20       , routes = []\n\
+         \x20       , notFound = Home\n\
+         \x20       }}\n"
+    )
+}
+
+/// What a project's configured target refuses, type-check refuses; the same
+/// program with no `wasm` block is judged natively and passes.
+#[test]
+fn type_check_judges_a_program_for_its_configured_target() {
+    let shapes = [
+        (
+            "AutoTraitUnmet",
+            web_app_holding(
+                "",
+                "park : Cmd Msg -> Task Error (Cmd Msg)\n\
+                 park c = Task.succeed c\n\n\
+                 held : Task Error Int\n\
+                 held = Task.map (\\_ -> 0) (park Cmd.none)\n",
+            ),
+        ),
+        (
+            "ServerOnlyKernelForWasm",
+            web_app_holding(
+                "import Ipe.File as File\nimport Ipe.Path as Path\n",
+                "held : Task Error Int\n\
+                 held =\n\
+                 \x20   case Path.fromString \"/etc/passwd\" of\n\
+                 \x20       Ok p -> Task.map String.length (File.readFile p)\n\
+                 \x20       Err e -> Task.fail e\n",
+            ),
+        ),
+    ];
+    for (refusal, app) in shapes {
+        let native = analysis_project(&SourceTree::main(&app));
+        let checked = typecheck_in(native.root().path(), None);
+        assert!(checked.is_ok(), "{refusal}: {checked:?}");
+
+        let wasm = analysis_project(&SourceTree::main(&app).field("wasm = On { mode = Render }"));
+        let checked = typecheck_in(wasm.root().path(), None);
+        assert!(
+            blamed_on(&checked, "src/Main.ipe"),
+            "{refusal}: {checked:?}"
+        );
+        let rendered = format!("{checked:?}");
+        assert!(rendered.contains(refusal), "{refusal}: {rendered}");
+    }
+}
+
 /// A `tests/` module that imports a plain `src/` module type-checks green over
 /// its test view.
 #[test]
