@@ -13870,7 +13870,7 @@ total =
         let index = AnchorIndex::build(&docs);
         let html = render_html_module(module, &index, &page_chrome(&docs, ""));
         assert!(!html.contains("<script>alert(1)"), "{html}");
-        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(html.contains(&ipe_docs::html::escape("<script>")), "{html}");
         assert!(!html.contains("href=\"javascript:"), "{html}");
 
         let markdown = render_markdown(module, &index);

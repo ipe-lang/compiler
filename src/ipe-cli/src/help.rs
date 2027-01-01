@@ -396,20 +396,17 @@ const COMMANDS: &[Command] = &[
         page: include_str!("../help/clean.md"),
         hidden: false,
     },
-    // `add`/`remove` edit the package.ipe `dependencies` list, but no
-    // compiling command builds a declared dependency, so they stay
-    // dispatchable (and documented) but withheld from the top-level screen.
     Command {
         name: "add",
         run: crate::pkg::run_add,
         page: include_str!("../help/add.md"),
-        hidden: true,
+        hidden: false,
     },
     Command {
         name: "remove",
         run: crate::pkg::run_remove,
         page: include_str!("../help/remove.md"),
-        hidden: true,
+        hidden: false,
     },
     Command {
         name: "rust",
