@@ -16,8 +16,10 @@
 -- one of these two, never through `fromString` alone. Compose paths with
 -- `under`, never by string concatenation. `absolute` resolves a relative
 -- path against the working directory through the same join (it needs the
--- `filesystem` capability); `absolute` then `under` names a file outside
--- the starting directory.
+-- `filesystem` capability). To name a file beside the working directory,
+-- resolve `"."` with `absolute`, take its parent with `dir` (then
+-- `fromString`), and join the child beneath that parent with `under`; a
+-- leading `..` stays refused.
 --
 -- Symlinks: `under` and `absolute` are lexical. They never touch the
 -- filesystem, so they neither follow nor forbid a symlink; a joined path

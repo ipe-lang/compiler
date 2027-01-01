@@ -6,10 +6,10 @@
 //! predicate). A view that spells one as a literal, at the call or through a
 //! `let` (a partial application's hoisted argument), is refused here
 //! (IPE-L0163). The runtime's program-facing attribute constructors drop a
-//! runtime-owned name computed at run time; the page renderer drops the
-//! `ipe-*` markers, `nonce`, `data-ipe-hid`, and `data-ipe-path` again at the
-//! sink, and the style sinks re-validate the `data-ipe-*` style markers they
-//! read.
+//! runtime-owned name computed at run time, and the page renderer drops `nonce`
+//! and every program-spelled `ipe-*` and `data-ipe-*` name again at the sink. The
+//! runtime's own markers are a separate attribute variant
+//! (`ipe_runtime_rust::html::RuntimeMarker`).
 
 use ipe_diagnostics::{DResult, Diagnostic, LowerError, Span};
 use ipe_ir::KernelFn;
@@ -57,9 +57,9 @@ pub fn refuse_reserved_attr_site(site: KernelSite<'_, '_>) -> DResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use ipe_diagnostics::{Diagnostic, LowerError};
+    use ipe_diagnostics::{DResult, Diagnostic, LowerError};
     use ipe_intern::Symbol;
-    use ipe_ir::{CallPin, Callee, Expr, IrType, KernelFn, OnFormKind};
+    use ipe_ir::{Arm, CallPin, Callee, Expr, IrType, KernelFn, Match, OnFormKind, Pat};
 
     use super::refuse_reserved_attr_site;
     use crate::kernel_walk::each_kernel_site_in;
@@ -203,6 +203,43 @@ mod tests {
             }),
         };
         assert_eq!(refused_name(&rebound), None);
+    }
+
+    /// Prove the refusal: a `case` arm or destructure whose pattern does not
+    /// rebind the captured name reads the outer literal through it, and one
+    /// that does rebind it hides it.
+    #[test]
+    fn a_pattern_scope_hides_only_the_names_it_binds() -> DResult<()> {
+        let cap = Symbol::from_raw(1);
+        let other = Symbol::from_raw(2);
+        let destructured: fn(Pat, Expr) -> DResult<Expr> = |binder, body| {
+            Ok(Expr::Destructure {
+                binder,
+                value: Box::new(Expr::Unit),
+                body: Box::new(body),
+            })
+        };
+        let matched: fn(Pat, Expr) -> DResult<Expr> =
+            |pat, body| Match::new_flat(Expr::Unit, vec![Arm::new(pat, body)]).map(Expr::Match);
+        for scope in [destructured, matched] {
+            let under = |binder: Symbol| -> DResult<Expr> {
+                let read = call(
+                    KernelFn::HtmlAttribute,
+                    vec![Expr::Var(cap), Expr::Str("/about".into())],
+                );
+                Ok(Expr::Let {
+                    name: cap,
+                    value: Box::new(Expr::Str("data-ipe-path".into())),
+                    body: Box::new(scope(Pat::Var(binder), read)?),
+                })
+            };
+            assert_eq!(
+                refused_name(&under(other)?).as_deref(),
+                Some("data-ipe-path")
+            );
+            assert_eq!(refused_name(&under(cap)?), None);
+        }
+        Ok(())
     }
 
     /// The control: names outside the reserved set, the exact `ipe-key`, and a

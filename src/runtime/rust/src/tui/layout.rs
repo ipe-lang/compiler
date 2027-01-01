@@ -794,7 +794,7 @@ fn walk_attrs<M>(attrs: &[Attribute<M>], inherited: Style) -> Walked {
             // via `collect_events`; silently ignored on non-input layout nodes.
             Attribute::AttrEvent(_) => {}
             // HTML arbitrary attribute escape hatch; no terminal surface.
-            Attribute::AttrAttribute(_, _) => {}
+            Attribute::AttrAttribute(_, _) | Attribute::AttrMarker(..) => {}
             // Read by `render_input` as the checkbox/radio state.
             Attribute::AttrChecked(_) => {}
             // CSS font-size in px — terminal cell size is fixed; ignored.
@@ -1105,6 +1105,7 @@ fn render_input<M: Clone>(
             | Attribute::AttrClass(_)
             | Attribute::AttrEvent(_)
             | Attribute::AttrAttribute(_, _)
+            | Attribute::AttrMarker(..)
             | Attribute::AttrChecked(_)
             | Attribute::AttrFontSize(_)
             | Attribute::AttrFontFamily(_)

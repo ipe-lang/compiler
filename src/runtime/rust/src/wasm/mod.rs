@@ -3004,8 +3004,8 @@ mod tests {
     fn a_stamped_view_carries_its_style_blocks() {
         let mut tree: Html<()> = Html::HElement(
             "button".to_owned(),
-            vec![crate::html::Attribute::Attr(
-                "data-ipe-pc-rules".to_owned(),
+            vec![crate::html::Attribute::Marker(
+                crate::html::RuntimeMarker::PcRules,
                 "h|color: red".to_owned(),
             )],
             Vec::new(),

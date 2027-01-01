@@ -631,7 +631,7 @@ fn substitute(expr: Expr, subst: &BTreeMap<Symbol, Expr>) -> Expr {
             body,
         } => {
             let value = go_box(value);
-            let bound = pat_binders(&binder);
+            let bound = binder.binders();
             let body = substitute_under_binders(*body, subst, &bound);
             Expr::Destructure {
                 binder,
@@ -647,7 +647,7 @@ fn substitute(expr: Expr, subst: &BTreeMap<Symbol, Expr>) -> Expr {
         Expr::Match(m) => Expr::Match(m.map_bodies(
             |scrut| substitute(scrut, subst),
             |pat, body, guard| {
-                let bound = pat_binders(pat);
+                let bound = pat.binders();
                 (
                     substitute_under_binders(body, subst, &bound),
                     guard.map(|g| substitute_under_binders(g, subst, &bound)),
@@ -786,44 +786,6 @@ fn substitute_under_binders(
         substitute(body, &inner)
     } else {
         substitute(body, subst)
-    }
-}
-
-/// Every variable symbol a pattern binds (recursively) — the names it shadows
-/// for the arm / destructure body.
-fn pat_binders(pat: &Pat) -> Vec<Symbol> {
-    let mut out = Vec::new();
-    collect_pat_binders(pat, &mut out);
-    out
-}
-
-fn collect_pat_binders(pat: &Pat, out: &mut Vec<Symbol>) {
-    match pat {
-        Pat::Var(s) => out.push(*s),
-        Pat::Alias(inner, s) => {
-            out.push(*s);
-            collect_pat_binders(inner, out);
-        }
-        Pat::Ctor { args, .. } | Pat::Tuple(args) => {
-            for a in args {
-                collect_pat_binders(a, out);
-            }
-        }
-        Pat::Record(entries) => {
-            for (_, sub) in entries {
-                collect_pat_binders(sub, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for p in prefix {
-                collect_pat_binders(p, out);
-            }
-            if let Some(r) = rest {
-                collect_pat_binders(r, out);
-            }
-        }
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
     }
 }
 

@@ -18,40 +18,7 @@ use crate::{Expr, IrType, Pat};
 /// Same traversal shape as [`crate::let_inline::pat_binds_target`], gathering
 /// the full bound set in one pass rather than testing one target.
 pub fn pat_bound_symbols(pat: &Pat, out: &mut BTreeSet<Symbol>) {
-    match pat {
-        Pat::Var(s) => {
-            out.insert(*s);
-        }
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
-        Pat::Alias(inner, s) => {
-            out.insert(*s);
-            pat_bound_symbols(inner, out);
-        }
-        Pat::Ctor { args, .. } => {
-            for p in args {
-                pat_bound_symbols(p, out);
-            }
-        }
-        Pat::Tuple(elems) => {
-            for p in elems {
-                pat_bound_symbols(p, out);
-            }
-        }
-        Pat::Record(fields) => {
-            for (_, p) in fields {
-                pat_bound_symbols(p, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for p in prefix {
-                pat_bound_symbols(p, out);
-            }
-            if let Some(p) = rest {
-                pat_bound_symbols(p, out);
-            }
-        }
-    }
+    out.extend(pat.binders());
 }
 
 /// Does the by-value arm pattern `pat` carry a string-literal leaf bound to a hidden guard slot?

@@ -7,9 +7,9 @@ use super::{
     emit_lambda_unboxed, emit_match_scrutinee, emit_process_run_in_pty_call,
     emit_process_run_with_call, emit_record, emit_server_call, emit_shared_lambda,
     emit_task_loop_call, emit_task_retry_call, emit_tea_call, emit_ui_call, emit_ui_template,
-    emit_update, float_literal, free_vars, indent_of, infix, inlined_let_body, int_literal,
-    ir_type_is_definitely_copy, nesting_refusal, once_closure_bug, render_type, rust_str_lit,
-    swapped_container_clone_rewrite,
+    emit_update, float_literal, free_vars, in_closure_body, indent_of, infix, inlined_let_body,
+    int_literal, ir_type_is_definitely_copy, nesting_refusal, once_closure_bug, render_type,
+    rust_str_lit, swapped_container_clone_rewrite,
 };
 use crate::EmitCtx;
 use crate::runtime_items::RuntimeItem;
@@ -813,7 +813,7 @@ pub fn emit_expr_at(
                     clone_targets_in_expr((**effect).clone(), &targets, &ctx.enum_variants);
                 emit_expr_at(ctx, &effect_rw, indent, child, generics)?
             };
-            let rest_s = emit_expr_at(ctx, rest, indent, child, generics)?;
+            let rest_s = in_closure_body(ctx, || emit_expr_at(ctx, rest, indent, child, generics))?;
             // Splice the two already-built child strings into one pre-sized buffer
             // in the same token order — byte-identical to the nested `format!`, but
             // it avoids re-copying `effect_s`/`rest_s` through a growing scratch. The

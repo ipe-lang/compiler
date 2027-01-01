@@ -27,9 +27,6 @@ pub enum Binding<'e> {
     Table(Symbol, FuncId),
     /// A binder naming the symbol with a value the walk does not know.
     Shadow(Symbol),
-    /// A pattern scope. Its binders are not listed, so no outer literal is
-    /// read through it.
-    Opaque,
 }
 
 /// One reference to a kernel in a lowered body.
@@ -77,7 +74,6 @@ impl<'e> KernelSite<'e, '_> {
                     Binding::Shadow(bound) | Binding::Table(bound, _) if bound == *name => {
                         Some(None)
                     }
-                    Binding::Opaque => Some(None),
                     Binding::Literal(..) | Binding::Shadow(_) | Binding::Table(..) => None,
                 })?
             }
@@ -105,7 +101,6 @@ impl<'e> KernelSite<'e, '_> {
                     Binding::Literal(bound, _) | Binding::Shadow(bound) if bound == *name => {
                         Some(None)
                     }
-                    Binding::Opaque => Some(None),
                     Binding::Literal(..) | Binding::Shadow(_) | Binding::Table(..) => None,
                 })?
             }
@@ -332,9 +327,14 @@ fn walk<'e>(
                 walk(body, scope, visit)
             })
         }
-        Expr::Destructure { value, body, .. } => {
+        Expr::Destructure {
+            binder,
+            value,
+            body,
+        } => {
             walk(value, scope, visit)?;
-            within(scope, [Binding::Opaque], |scope| walk(body, scope, visit))
+            let bound = binder.binders().into_iter().map(Binding::Shadow);
+            within(scope, bound, |scope| walk(body, scope, visit))
         }
         Expr::If { cond, then_, else_ } => {
             walk(cond, scope, visit)?;
@@ -344,7 +344,8 @@ fn walk<'e>(
         Expr::Match(m) => {
             walk(m.scrutinee(), scope, visit)?;
             m.arms().iter().try_for_each(|arm| {
-                within(scope, [Binding::Opaque], |scope| {
+                let bound = arm.pat.binders().into_iter().map(Binding::Shadow);
+                within(scope, bound, |scope| {
                     if let Some(guard) = &arm.guard {
                         walk(guard, scope, visit)?;
                     }

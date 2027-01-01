@@ -12,7 +12,7 @@
 //!     <respect>)` with the CORRECT respect flag (`true` for `attribute`,
 //!     `false` for `attributeUnsafe`);
 //!   * (`IPE_E2E`) the emitted Cargo project builds — the seal: ipe exit-0 ⟹
-//!     cargo exit-0 — and renders the CSS `transition:` shorthand.
+//!     cargo exit-0 — and renders the transition's style marker.
 
 use std::path::PathBuf;
 
@@ -119,7 +119,7 @@ fn transition_module_resolves_and_emits_kernel() {
 }
 
 /// The GREEN GATE: under `IPE_E2E=1` the emitted Cargo project builds and runs,
-/// rendering the CSS `transition:` shorthand — the seal, end to end.
+/// rendering the transition's style marker — the seal, end to end.
 #[test]
 fn transition_e2e_builds_and_renders_shorthand() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
@@ -138,11 +138,13 @@ fn transition_e2e_builds_and_renders_shorthand() {
         Some(0),
         "emitted transition binary must exit 0 (the seal)"
     );
+    // `Html.toString` runs no style-injection pass: the transition is its
+    // marker, never an inline declaration.
     assert!(
-        outcome
-            .stdout
-            .contains("transition:background-color 200ms ease-out"),
-        "rendered HTML must carry the built CSS transition shorthand:\n{}",
+        outcome.stdout.contains("data-ipe-tr-rules=")
+            && outcome.stdout.contains("background-color 200ms ease-out")
+            && !outcome.stdout.contains("transition:background-color"),
+        "rendered HTML must carry the built transition as its style marker:\n{}",
         outcome.stdout
     );
 }

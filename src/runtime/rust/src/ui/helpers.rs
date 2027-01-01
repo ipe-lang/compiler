@@ -895,10 +895,11 @@ pub fn ui_style_<M>(property: String, value: String) -> Attribute<M> {
 
 /// `Ui.transition : String -> Bool -> Attribute msg` — the CSS `transition`
 /// shorthand (built by `Ipe.Ui.Transition.buildShorthand`) plus a
-/// respect-`prefers-reduced-motion` flag. `respect = True` (via
-/// `Transition.attribute`) auto-gates the rule behind
-/// `@media (prefers-reduced-motion: no-preference)` in the live style-injection
-/// pass; `False` (via `attributeUnsafe`) fires unconditionally.
+/// respect-`prefers-reduced-motion` flag. It is never an inline declaration:
+/// the live style-injection pass writes the rule, and `respect = True` (via
+/// `Transition.attribute`) puts it behind
+/// `@media (prefers-reduced-motion: no-preference)`; `False` (via
+/// `attributeUnsafe`) fires unconditionally.
 #[must_use]
 pub fn ui_transition_raw_<M>(shorthand: String, respect: bool) -> Attribute<M> {
     Attribute::AttrTransition(shorthand, respect)
@@ -1696,12 +1697,13 @@ pub fn ui_media_query_<M: Clone>(
     child: Element<M>,
 ) -> Element<M> {
     use crate::css_safety::SafeCssMediaQuery;
+    use crate::html::RuntimeMarker;
 
     let rules = super::render::block_style_string(&attrs);
     let markers = match SafeCssMediaQuery::parse(&query) {
         Some(q) if !rules.is_empty() => vec![
-            Attribute::AttrAttribute("data-ipe-mq-q".to_owned(), q.as_str().to_owned()),
-            Attribute::AttrAttribute("data-ipe-mq-rules".to_owned(), rules),
+            Attribute::AttrMarker(RuntimeMarker::MqQuery, q.as_str().to_owned()),
+            Attribute::AttrMarker(RuntimeMarker::MqRules, rules),
         ],
         // Gate failure or nothing to style → no markers (fail-closed drop of
         // the styling only; the child still renders unchanged).

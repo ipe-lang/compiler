@@ -47,6 +47,55 @@ impl<M> Drop for Html<M> {
     }
 }
 
+/// A marker the runtime attaches to an element for one of its own passes.
+///
+/// Program-facing constructors build [`Attribute::Attr`] and
+/// [`Attribute::BoolAttr`] only, and the render sink drops a runtime-owned name
+/// from either, so a marker is the runtime's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeMarker {
+    /// A media-query block's query.
+    MqQuery,
+    /// A media-query block's declarations.
+    MqRules,
+    /// The pseudo-class rules of an element.
+    PcRules,
+    /// The transition of an element.
+    TrRules,
+    /// The animations of an element.
+    AnimRules,
+    /// The owner of a media-query style block.
+    MqOwner,
+    /// The owner of a pseudo-class style block.
+    PcOwner,
+    /// The owner of a transition style block.
+    TrOwner,
+    /// The owner of an animation style block.
+    AnimOwner,
+    /// A radio group's `<fieldset>`: the ipe-id stamping pass gives the group's
+    /// unnamed radios one shared `name`, then removes the marker.
+    RadioGroup,
+}
+
+impl RuntimeMarker {
+    /// The attribute name the marker paints as.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MqQuery => "data-ipe-mq-q",
+            Self::MqRules => "data-ipe-mq-rules",
+            Self::PcRules => "data-ipe-pc-rules",
+            Self::TrRules => "data-ipe-tr-rules",
+            Self::AnimRules => "data-ipe-anim-rules",
+            Self::MqOwner => "data-ipe-mq",
+            Self::PcOwner => "data-ipe-pc",
+            Self::TrOwner => "data-ipe-tr",
+            Self::AnimOwner => "data-ipe-anim",
+            Self::RadioGroup => "data-ipe-radio-group",
+        }
+    }
+}
+
 /// Variant names mirror the Ipê stdlib `Ipe.Html.Attributes.Attribute` ADT
 /// (`Attr | BoolAttr | EventAttr (Event msg) | NoAttr`) so the Rust codegen's
 /// bridge (`StdHtmlAttributesAttribute<msg> = ipe_runtime::Attribute<msg>`)
@@ -58,6 +107,8 @@ pub enum Attribute<M> {
     EventAttr(Event<M>),
     /// Sentinel for a conditionally-absent attribute; skipped during render.
     NoAttr,
+    /// A runtime-owned marker and its value; only the runtime builds one.
+    Marker(RuntimeMarker, String),
     /// A page link's target.
     ///
     /// Only `ui::helpers::web_page_link` builds one. The sink serializes it as
@@ -145,6 +196,7 @@ impl<M: PartialEq> PartialEq for Attribute<M> {
             (BoolAttr(a, b), BoolAttr(c, d)) => a == c && b == d,
             (EventAttr(a), EventAttr(b)) => a == b,
             (NoAttr, NoAttr) => true,
+            (Self::Marker(a, b), Self::Marker(c, d)) => a == c && b == d,
             #[cfg(feature = "web-core")]
             (Self::PageHref(a), Self::PageHref(b)) => a == b,
             _ => false,
@@ -162,6 +214,7 @@ impl<M> std::fmt::Debug for Attribute<M> {
             Attribute::BoolAttr(k, _) => write!(f, "BoolAttr({k:?},{hidden})"),
             Attribute::EventAttr(e) => write!(f, "{e:?}"),
             Attribute::NoAttr => write!(f, "NoAttr"),
+            Attribute::Marker(m, _) => write!(f, "Marker({m:?},{hidden})"),
             #[cfg(feature = "web-core")]
             Attribute::PageHref(_) => write!(f, "PageHref({hidden})"),
         }
@@ -440,13 +493,6 @@ pub fn render_stamped<M>(node: &Html<M>, marks: &SessionMarks) -> StampedHtml {
         nonce: marks.nonce.clone(),
     }
 }
-
-/// Marker attribute on a radio group's `<fieldset>`.
-///
-/// The ipe-id stamping pass reads it to give the group's unnamed radios one
-/// shared `name`, then removes it. Forging it only names the forger's own
-/// unnamed radios.
-pub(crate) const RADIO_GROUP_MARKER: &str = "data-ipe-radio-group";
 
 /// Maximum Html nesting depth the renderer and the ipe-id stamper descend.
 /// The Html tree is produced by the Ipê `view` from Model, and Model commonly
@@ -1320,6 +1366,7 @@ fn painted_pairs<M>(attrs: &[Attribute<M>]) -> impl Iterator<Item = (&str, &str)
     attrs.iter().filter_map(|a| match a {
         Attribute::Attr(k, v) => Some((k.as_str(), v.as_str())),
         Attribute::BoolAttr(k, true) => Some((k.as_str(), "true")),
+        Attribute::Marker(m, v) => Some((m.name(), v.as_str())),
         Attribute::BoolAttr(_, false) | Attribute::EventAttr(_) | Attribute::NoAttr => None,
         #[cfg(feature = "web-core")]
         Attribute::PageHref(_) => None,
@@ -1766,16 +1813,22 @@ pub(crate) fn attribute_pairs_under<'a, M>(
     #[cfg(not(feature = "web-core"))]
     let page_href = false;
     for a in attrs {
-        let (k, v, joins) = match a {
-            Attribute::Attr(k, v) => (k.as_str(), v.as_str(), true),
-            Attribute::BoolAttr(k, true) => (k.as_str(), "true", false),
+        let (k, v, joins, program) = match a {
+            Attribute::Attr(k, v) => (k.as_str(), v.as_str(), true, true),
+            Attribute::BoolAttr(k, true) => (k.as_str(), "true", false, true),
+            Attribute::Marker(m, v) => (m.name(), v.as_str(), false, false),
             Attribute::BoolAttr(_, false) | Attribute::EventAttr(_) | Attribute::NoAttr => {
                 continue;
             }
             #[cfg(feature = "web-core")]
             Attribute::PageHref(_) => continue,
         };
-        if k != STAMPED_ID_ATTR && is_reserved_attr_name(k) {
+        // A program spells no name in either runtime namespace; the exact
+        // `ipe-id` is the stamper's own.
+        if program
+            && k != STAMPED_ID_ATTR
+            && (is_reserved_attr_name(k) || has_ascii_prefix(k, RUNTIME_ATTR_NAMESPACE))
+        {
             continue;
         }
         // A page link's `href` and `aria-current` are its target's alone: no
@@ -1831,7 +1884,7 @@ fn names_owned_field_value<M>(tag: &str, attrs: &[Attribute<M>]) -> bool {
     Field::parse(tag).is_some()
         && attrs.iter().any(|a| match a {
             Attribute::Attr(k, _) | Attribute::BoolAttr(k, _) => is_authority_attr(k),
-            Attribute::EventAttr(_) | Attribute::NoAttr => false,
+            Attribute::EventAttr(_) | Attribute::NoAttr | Attribute::Marker(..) => false,
             #[cfg(feature = "web-core")]
             Attribute::PageHref(_) => false,
         })
@@ -2151,7 +2204,7 @@ pub(crate) fn patch_marker_attr<'a>(name: &'a str, value: &'a str) -> Option<(&'
 /// remaining `ipe-key`.
 ///
 /// The same descent names radio groups: a `<fieldset>` carrying
-/// [`RADIO_GROUP_MARKER`] loses it, and every unnamed `<input type="radio">`
+/// [`RuntimeMarker::RadioGroup`] loses it, and every unnamed `<input type="radio">`
 /// below it (up to a nested marked fieldset) gets `name="ipe-rg-{fieldset ipe-id}"`.
 /// The name is a pure function of the fieldset's path, so it is stable across
 /// renders and distinct per group within one document. A radio that already
@@ -2204,7 +2257,7 @@ fn is_unstamped_reserved_attr<M>(attr: &Attribute<M>) -> bool {
     match attr {
         Attribute::Attr(k, _) => k != KEY_ATTR && is_reserved_attr_name(k),
         Attribute::BoolAttr(k, _) => is_reserved_attr_name(k),
-        Attribute::EventAttr(_) | Attribute::NoAttr => false,
+        Attribute::EventAttr(_) | Attribute::NoAttr | Attribute::Marker(..) => false,
         #[cfg(feature = "web-core")]
         Attribute::PageHref(_) => false,
     }
@@ -2264,10 +2317,10 @@ fn assign_ipe_ids_depth<M>(
     }
 }
 
-/// Remove [`RADIO_GROUP_MARKER`] from `attrs`; true when it was present.
+/// Remove [`RuntimeMarker::RadioGroup`] from `attrs`; true when it was present.
 fn take_radio_group_marker<M>(attrs: &mut Vec<Attribute<M>>) -> bool {
     let before = attrs.len();
-    attrs.retain(|a| !matches!(a, Attribute::Attr(k, _) if k == RADIO_GROUP_MARKER));
+    attrs.retain(|a| !matches!(a, Attribute::Marker(RuntimeMarker::RadioGroup, _)));
     attrs.len() != before
 }
 
@@ -2548,7 +2601,9 @@ pub fn html_attr_to_string_<M>(attr: Attribute<M>) -> String {
         Attribute::Attr(..)
         | Attribute::BoolAttr(..)
         | Attribute::EventAttr(..)
-        | Attribute::NoAttr => String::new(),
+        | Attribute::NoAttr
+        // A marker paints at a render sink only.
+        | Attribute::Marker(..) => String::new(),
         // A page link's route serializes only at a render sink, which knows
         // the base; it is never a program attribute.
         #[cfg(feature = "web-core")]
@@ -2623,6 +2678,7 @@ impl<M: RetainedBytes> Attribute<M> {
             Self::BoolAttr(key, on) => inline.plus(key)?.plus(on),
             Self::EventAttr(e) => inline.checked_add(event(e)?),
             Self::NoAttr => Some(inline),
+            Self::Marker(_, value) => inline.plus(value),
             #[cfg(feature = "web-core")]
             Self::PageHref(target) => inline
                 .plus(target.route.as_str())?
@@ -4351,7 +4407,7 @@ mod tests {
     fn radio_fieldset(marked: bool, extra: Vec<Attribute<()>>, radios: Vec<Html<()>>) -> Html<()> {
         let mut attrs = extra;
         if marked {
-            attrs.push(Attribute::Attr(RADIO_GROUP_MARKER.into(), String::new()));
+            attrs.push(Attribute::Marker(RuntimeMarker::RadioGroup, String::new()));
         }
         let labels = radios
             .into_iter()
@@ -4402,7 +4458,7 @@ mod tests {
         assign_ipe_ids(&mut t, "r");
         let group = named("ipe-rg-r_0_fieldset");
         assert_eq!(radio_names(&t), vec![group.clone(), group]);
-        assert!(!render_html(&t).contains(RADIO_GROUP_MARKER));
+        assert!(!render_html(&t).contains(RuntimeMarker::RadioGroup.name()));
     }
 
     /// Two groups in one document never share a name, or the browser would merge
@@ -4455,7 +4511,7 @@ mod tests {
         let inner = radio_fieldset(true, vec![], vec![radio_input(None)]);
         let mut t = Html::HElement(
             "fieldset".into(),
-            vec![Attribute::Attr(RADIO_GROUP_MARKER.into(), String::new())],
+            vec![Attribute::Marker(RuntimeMarker::RadioGroup, String::new())],
             vec![radio_input(None), inner],
         );
         assign_ipe_ids(&mut t, "r");
@@ -5008,7 +5064,8 @@ mod tests {
                 Attribute::Attr(..)
                 | Attribute::BoolAttr(..)
                 | Attribute::EventAttr(_)
-                | Attribute::NoAttr => None,
+                | Attribute::NoAttr
+                | Attribute::Marker(..) => None,
                 #[cfg(feature = "web-core")]
                 Attribute::PageHref(_) => None,
             })
@@ -5042,6 +5099,37 @@ mod tests {
             vec![],
         );
         assert!(!render_html(&unstamped).contains("r_9_button"));
+    }
+
+    /// Prove the refusal: a tree attribute spelling a marker's name, built past
+    /// the program-facing constructors, paints nothing in any case spelling,
+    /// while the runtime's own marker paints under the same name.
+    #[test]
+    fn program_attribute_spelling_a_marker_name_paints_nothing() {
+        for marker in [
+            RuntimeMarker::MqRules,
+            RuntimeMarker::PcRules,
+            RuntimeMarker::RadioGroup,
+        ] {
+            for name in [marker.name().to_owned(), marker.name().to_ascii_uppercase()] {
+                let forged: Html<()> = Html::HElement(
+                    "div".into(),
+                    vec![
+                        Attribute::Attr(name.clone(), "forged".into()),
+                        Attribute::BoolAttr(name.clone(), true),
+                    ],
+                    vec![],
+                );
+                assert_eq!(render_html(&forged), "<div></div>", "{name}");
+            }
+            let owned: Html<()> = Html::HElement(
+                "div".into(),
+                vec![Attribute::Marker(marker, "mine".into())],
+                vec![],
+            );
+            let out = render_html(&owned);
+            assert!(out.contains(marker.name()), "{out}");
+        }
     }
 
     /// Prove the refusal: a program-built name in the runtime's namespace

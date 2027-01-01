@@ -16,11 +16,10 @@
 //! `bars_style`), the block is hoisted after the outermost such element.
 //!
 //! SECURITY: the `<style>` body is emitted as an `HRaw` node (CSS cannot be
-//! entity-escaped without breaking it). The marker attrs are raw Strings a
-//! caller can FORGE via `Ui.htmlAttribute` (bypassing every producer-side
-//! `SafeCss*` gate), so the PRIMARY gate lives at THIS sink: every builder
-//! below re-validates its marker payload through the shared `css_safety`
-//! policy (`SafeCssMediaQuery` / `sink_safe_declaration_list` / `SafeCssValue`
+//! entity-escaped without breaking it). A marker is its own attribute variant
+//! ([`RuntimeMarker`]), which no program-facing constructor builds, but its
+//! value is a plain string, so every builder below also re-validates its marker
+//! payload through the shared `css_safety` policy (`SafeCssMediaQuery` / `sink_safe_declaration_list` / `SafeCssValue`
 //! / `sink_safe_keyframes_body`) and drops the block fail-closed on any
 //! breakout. The close-tag strip applied to EVERY CSS fragment stays as
 //! belt-and-braces and must never be dropped. The selector uses the element's
@@ -32,7 +31,7 @@
 //! (matches  idempotency contract), a belt-and-braces against a missed
 //! call site.
 
-use crate::html::{Attribute, Html, RAW_OR_RCDATA_TAGS, is_void};
+use crate::html::{Attribute, Html, RAW_OR_RCDATA_TAGS, RuntimeMarker, is_void};
 
 /// True when no `<style>` element may be written in the subtree of a `tag`
 /// element, the element itself included.
@@ -79,20 +78,20 @@ impl StyleBlock {
     /// The marker attrs this kind's pass consumes.
     const fn markers(self) -> &'static [&'static str] {
         match self {
-            Self::MediaQuery => &["data-ipe-mq-q", "data-ipe-mq-rules"],
-            Self::PseudoClass => &["data-ipe-pc-rules"],
-            Self::Transition => &["data-ipe-tr-rules", "data-ipe-tr-respect"],
-            Self::Animation => &["data-ipe-anim-rules"],
+            Self::MediaQuery => &[RuntimeMarker::MqQuery, RuntimeMarker::MqRules],
+            Self::PseudoClass => &[RuntimeMarker::PcRules],
+            Self::Transition => &[RuntimeMarker::TrRules],
+            Self::Animation => &[RuntimeMarker::AnimRules],
         }
     }
 
     /// The attr naming the owner's `ipe-id` on this kind's block.
-    const fn owner_attr(self) -> &'static str {
+    const fn owner_attr(self) -> RuntimeMarker {
         match self {
-            Self::MediaQuery => "data-ipe-mq",
-            Self::PseudoClass => "data-ipe-pc",
-            Self::Transition => "data-ipe-tr",
-            Self::Animation => "data-ipe-anim",
+            Self::MediaQuery => RuntimeMarker::MqOwner,
+            Self::PseudoClass => RuntimeMarker::PcOwner,
+            Self::Transition => RuntimeMarker::TrOwner,
+            Self::Animation => RuntimeMarker::AnimOwner,
         }
     }
 
@@ -226,8 +225,8 @@ fn build_style_blocks<M>(attrs: &mut Vec<Attribute<M>>) -> StyleBlocks<M> {
 /// True when `attrs` holds any kind's marker key, empty-valued included.
 fn has_marker_key<M>(attrs: &[Attribute<M>]) -> bool {
     attrs.iter().any(|a| {
-        matches!(a, Attribute::Attr(k, _)
-            if StyleBlock::ALL.iter().any(|kind| kind.markers().contains(&k.as_str())))
+        matches!(a, Attribute::Marker(m, _)
+            if StyleBlock::ALL.iter().any(|kind| kind.markers().contains(m)))
     })
 }
 
@@ -246,7 +245,7 @@ fn build_style_node<M>(attrs: &mut Vec<Attribute<M>>, kind: StyleBlock) -> Optio
     };
     let has_any = markers
         .iter()
-        .any(|m| attr_get(attrs, m).is_some_and(|v| !v.is_empty()));
+        .any(|m| marker_get(attrs, *m).is_some_and(|v| !v.is_empty()));
     if !has_any {
         strip_markers(attrs, markers);
         return None;
@@ -260,7 +259,7 @@ fn build_style_node<M>(attrs: &mut Vec<Attribute<M>>, kind: StyleBlock) -> Optio
         "style".to_string(),
         vec![
             Attribute::Attr("ipe-id".to_string(), kind.block_id(&ipe_id)),
-            Attribute::Attr(kind.owner_attr().to_string(), ipe_id),
+            Attribute::Marker(kind.owner_attr(), ipe_id),
         ],
         vec![Html::HRaw(css)],
     ))
@@ -288,8 +287,28 @@ fn attr_get<M>(attrs: &[Attribute<M>], key: &str) -> Option<String> {
     })
 }
 
-fn strip_markers<M>(attrs: &mut Vec<Attribute<M>>, markers: &[&str]) {
-    attrs.retain(|a| !matches!(a, Attribute::Attr(k, _) if markers.contains(&k.as_str())));
+/// Read a runtime marker's value. A program attribute spelling the same name is
+/// not one.
+fn marker_get<M>(attrs: &[Attribute<M>], marker: RuntimeMarker) -> Option<String> {
+    attrs.iter().find_map(|a| match a {
+        Attribute::Marker(m, v) if *m == marker => Some(v.clone()),
+        _ => None,
+    })
+}
+
+/// Every value of a repeatable marker, in attribute order.
+fn marker_values<M>(attrs: &[Attribute<M>], marker: RuntimeMarker) -> Vec<String> {
+    attrs
+        .iter()
+        .filter_map(|a| match a {
+            Attribute::Marker(m, v) if *m == marker => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn strip_markers<M>(attrs: &mut Vec<Attribute<M>>, markers: &[RuntimeMarker]) {
+    attrs.retain(|a| !matches!(a, Attribute::Marker(m, _) if markers.contains(m)));
 }
 
 // `strip_style_close` moved to the shared `css_safety` module (design §Q5: one
@@ -297,38 +316,60 @@ fn strip_markers<M>(attrs: &mut Vec<Attribute<M>>, markers: &[&str]) {
 // `<style>` path and the Ipe.Css / styleNode `<style>` sink share the identical
 // close-tag stripper.
 use super::super::css_safety::{
-    SafeCssMediaQuery, SafeCssValue, css_ident, sink_safe_declaration_list,
-    sink_safe_keyframes_body, strip_style_close,
+    MotionRule, SafeCssMediaQuery, SafeCssValue, css_ident, sink_safe_declaration_list,
+    sink_safe_keyframes_body, split_rule_body, strip_style_close,
 };
 
 fn build_mq<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let query = attr_get(attrs, "data-ipe-mq-q").unwrap_or_default();
-    let rules = attr_get(attrs, "data-ipe-mq-rules").unwrap_or_default();
-    if query.is_empty() || rules.is_empty() {
+    let query = marker_get(attrs, RuntimeMarker::MqQuery).unwrap_or_default();
+    let body = marker_get(attrs, RuntimeMarker::MqRules).unwrap_or_default();
+    if query.is_empty() || body.is_empty() {
         return String::new();
     }
-    // Sink-side re-validation. The markers are raw String attributes a caller
-    // can FORGE via `Ui.htmlAttribute`, bypassing the producer's
-    // `SafeCssMediaQuery` / `SafeCssValue` gates — so validate at THIS boundary
-    // and drop the whole block fail-closed on any breakout. `strip_style_close`
-    // stays as sink-final belt-and-braces below.
-    let (safe_query, safe_rules) = match (
-        SafeCssMediaQuery::parse(&query),
-        sink_safe_declaration_list(&rules),
-    ) {
-        (Some(q), Some(r)) => (q.as_str().to_owned(), strip_style_close(r)),
-        _ => return String::new(),
+    // Sink-side re-validation. A marker value is a plain string, so it is
+    // validated at THIS boundary and a breakout drops the whole block
+    // fail-closed. `strip_style_close` stays as the final gate below.
+    let safe_query = match SafeCssMediaQuery::parse(&query) {
+        Some(q) => q.as_str().to_owned(),
+        None => return String::new(),
     };
-    // The layout renderer writes `display:flex` and its siblings as INLINE
-    // `style=""` declarations, which outrank a normal stylesheet rule. A
-    // breakpoint that re-lays-out an element (`display:none`, `align-items`, …)
-    // must therefore mark its declarations `!important` to beat that inline
-    // layout. This does not defeat a caller's own inline `!important`: an inline
-    // important declaration still wins over a stylesheet important one, so an
-    // author who deliberately pins a property inline keeps precedence.
-    let important_rules = mark_declarations_important(&safe_rules);
+    let (declarations, motion) = split_rule_body(&body);
     let selector = format!("[ipe-id=\"{ipe_id}\"]");
-    format!("@media {safe_query} {{ {selector} {{ {important_rules} }} }}")
+    let mut rules = String::new();
+    if !declarations.trim().is_empty() {
+        let safe_rules = match sink_safe_declaration_list(declarations) {
+            Some(r) => strip_style_close(r),
+            None => return String::new(),
+        };
+        // The layout renderer writes `display:flex` and its siblings as INLINE
+        // `style=""` declarations, which outrank a normal stylesheet rule. A
+        // breakpoint that re-lays-out an element (`display:none`,
+        // `align-items`, …) must therefore mark its declarations `!important`
+        // to beat that inline layout. This does not defeat a caller's own
+        // inline `!important`: an inline important declaration still wins over
+        // a stylesheet important one, so an author who deliberately pins a
+        // property inline keeps precedence.
+        let important_rules = mark_declarations_important(&safe_rules);
+        rules = format!("{selector} {{ {important_rules} }}");
+    }
+    let scope = format!("{}_mq", ipe_id_to_css_ident(ipe_id));
+    let moving = motion_css(&selector, &scope, " !important", &motion);
+    push_rule(&mut rules, &moving);
+    if rules.is_empty() {
+        return String::new();
+    }
+    format!("@media {safe_query} {{ {rules} }}")
+}
+
+/// Append `rule` to a space-separated rule list.
+fn push_rule(rules: &mut String, rule: &str) {
+    if rule.is_empty() {
+        return;
+    }
+    if !rules.is_empty() {
+        rules.push(' ');
+    }
+    rules.push_str(rule);
 }
 
 /// Append `!important` to each `;`-separated declaration in an already-safe
@@ -354,40 +395,43 @@ fn mark_declarations_important(rules: &str) -> String {
 }
 
 fn build_pc<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let encoded = attr_get(attrs, "data-ipe-pc-rules").unwrap_or_default();
-    if encoded.is_empty() {
-        return String::new();
-    }
     let selector = format!("[ipe-id=\"{ipe_id}\"]");
+    let ident = ipe_id_to_css_ident(ipe_id);
     let mut out = String::new();
-    for entry in encoded.split("||") {
-        let (tag, css) = match entry.split_once('|') {
+    for entry in marker_values(attrs, RuntimeMarker::PcRules) {
+        let (tag, body) = match entry.split_once('|') {
             Some(x) => x,
             None => continue,
         };
-        if css.is_empty() {
-            continue;
-        }
         let (pseudo, hover_gated) = match pseudo_selector_for_tag(tag) {
             Some(x) => x,
             None => continue,
         };
-        // Sink-side re-validation (forgeable marker — see `build_mq`). A
-        // declaration that fails drops THIS pseudo-rule only; sibling rules and
-        // the element still render.
-        let safe_css = match sink_safe_declaration_list(css) {
-            Some(c) => strip_style_close(c),
-            None => continue,
-        };
+        let (declarations, motion) = split_rule_body(body);
+        let scoped = format!("{selector}{pseudo}");
+        let mut rules = String::new();
+        if !declarations.trim().is_empty() {
+            // Sink-side re-validation (see `build_mq`). A declaration that
+            // fails drops THIS pseudo-rule only; sibling rules and the element
+            // still render.
+            let safe_css = match sink_safe_declaration_list(declarations) {
+                Some(c) => strip_style_close(c),
+                None => continue,
+            };
+            rules = format!("{scoped} {{ {safe_css} }}");
+        }
+        let moving = motion_css(&scoped, &format!("{ident}_{tag}"), "", &motion);
+        push_rule(&mut rules, &moving);
+        if rules.is_empty() {
+            continue;
+        }
         if hover_gated {
-            out.push_str(&format!(
-                "@media (hover: hover) {{ {selector}{pseudo} {{ {safe_css} }} }} "
-            ));
+            push_rule(&mut out, &format!("@media (hover: hover) {{ {rules} }}"));
         } else {
-            out.push_str(&format!("{selector}{pseudo} {{ {safe_css} }} "));
+            push_rule(&mut out, &rules);
         }
     }
-    out.trim().to_string()
+    out
 }
 
 /// Wire-format pseudo-class tag → (selector, hover-gated). Keep in lock-step
@@ -404,97 +448,111 @@ fn pseudo_selector_for_tag(tag: &str) -> Option<(&'static str, bool)> {
 }
 
 fn build_tr<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let rules = attr_get(attrs, "data-ipe-tr-rules").unwrap_or_default();
-    if rules.is_empty() {
-        return String::new();
-    }
-    let respect = attr_get(attrs, "data-ipe-tr-respect")
-        .unwrap_or_default()
-        .as_str()
-        != "0";
-    // Sink-side re-validation (forgeable marker — see `build_mq`). The
-    // transition value is a single declaration value; a breakout drops the
-    // whole block fail-closed.
-    let safe_rules = match SafeCssValue::parse(&rules) {
-        Some(v) => strip_style_close(v.as_str()),
-        None => return String::new(),
-    };
-    let selector = format!("[ipe-id=\"{ipe_id}\"]");
-    if respect {
-        format!(
-            "@media (prefers-reduced-motion: no-preference) {{ {selector} {{ transition: {safe_rules}; }} }}"
-        )
-    } else {
-        format!("{selector} {{ transition: {safe_rules}; }}")
-    }
+    element_motion_css(ipe_id, RuntimeMarker::TrRules, attrs)
 }
 
 fn build_anim<M>(ipe_id: &str, attrs: &[Attribute<M>]) -> String {
-    let encoded = attr_get(attrs, "data-ipe-anim-rules").unwrap_or_default();
-    if encoded.is_empty() {
-        return String::new();
-    }
-    let ident = ipe_id_to_css_ident(ipe_id);
+    element_motion_css(ipe_id, RuntimeMarker::AnimRules, attrs)
+}
+
+/// The motion rules an element's `marker` values add to the element itself.
+fn element_motion_css<M>(ipe_id: &str, marker: RuntimeMarker, attrs: &[Attribute<M>]) -> String {
+    let wires = marker_values(attrs, marker);
+    let motion: Vec<MotionRule<'_>> = wires.iter().filter_map(|w| MotionRule::decode(w)).collect();
     let selector = format!("[ipe-id=\"{ipe_id}\"]");
-    let mut keyframes = String::new();
-    let mut gated: Vec<String> = vec![];
-    let mut ungated: Vec<String> = vec![];
+    motion_css(&selector, &ipe_id_to_css_ident(ipe_id), "", &motion)
+}
 
-    for entry in encoded.split("@@") {
-        let mut it = entry.splitn(4, "||");
-        let (name, tail, body, respect) = match (it.next(), it.next(), it.next(), it.next()) {
-            (Some(n), Some(t), Some(b), Some(r)) => (n, t, b, r),
-            _ => continue,
-        };
-        if name.is_empty() || body.is_empty() {
-            continue;
-        }
-        // Sink-side re-validation (forgeable marker — see `build_mq`). The
-        // keyframes BODY legitimately contains `{ } ;`, so it goes through the
-        // keyframe-grammar validator instead of the flat declaration policy;
-        // the shorthand TAIL is a single declaration value. An entry that
-        // fails either gate drops fail-closed (`continue` — sibling animations
-        // and the element still render, same per-entry posture as `build_pc`).
-        // `strip_style_close` stays as sink-final belt-and-braces.
-        let safe_body = match sink_safe_keyframes_body(body) {
-            Some(b) => strip_style_close(b),
-            None => continue,
-        };
-        let safe_tail = match SafeCssValue::parse(tail) {
-            Some(t) => strip_style_close(t.as_str()),
-            None => continue,
-        };
-        let safe_name = sanitise_animation_name(name);
-        if safe_name.is_empty() {
-            continue;
-        }
-        let effective = format!("{safe_name}__{ident}");
-        keyframes.push_str(&format!("@keyframes {effective} {{ {safe_body} }} "));
-        let r = format!("{effective} {safe_tail}");
-        if respect == "0" {
-            ungated.push(r);
-        } else {
-            gated.push(r);
+/// The CSS `motion` adds to `selector`, the one renderer of motion.
+///
+/// Each animation's `@keyframes` comes first, under its name suffixed by
+/// `scope`, so two same-named animations with different keyframes do not
+/// collide. The ungated rule follows, then the rule under
+/// `prefers-reduced-motion: no-preference`, whose `animation` lists every
+/// animation so it does not replace the ungated ones. `priority` follows each
+/// declaration.
+///
+/// SECURITY: every field is re-validated here; one that fails drops its own
+/// motion rule fail-closed, and `strip_style_close` stays as the final gate.
+fn motion_css(selector: &str, scope: &str, priority: &str, motion: &[MotionRule<'_>]) -> String {
+    let mut keyframes_css = String::new();
+    let mut transition: Option<(String, bool)> = None;
+    let mut animations: Vec<(String, bool)> = Vec::new();
+    for rule in motion {
+        match *rule {
+            MotionRule::Transition { shorthand, respect } => {
+                if let Some(v) = SafeCssValue::parse(shorthand) {
+                    transition = Some((strip_style_close(v.as_str()), respect));
+                }
+            }
+            MotionRule::Animation {
+                name,
+                tail,
+                keyframes,
+                respect,
+            } => {
+                let safe_name = sanitise_animation_name(name);
+                let safe_tail = match SafeCssValue::parse(tail) {
+                    Some(t) => strip_style_close(t.as_str()),
+                    None => continue,
+                };
+                if safe_name.is_empty() {
+                    continue;
+                }
+                // No keyframes: the name is one the page defines itself.
+                let effective = if keyframes.is_empty() {
+                    safe_name
+                } else {
+                    // The keyframes BODY legitimately contains `{ } ;`, so it
+                    // goes through the keyframe-grammar validator.
+                    let safe_body = match sink_safe_keyframes_body(keyframes) {
+                        Some(b) => strip_style_close(b),
+                        None => continue,
+                    };
+                    let effective = format!("{safe_name}__{scope}");
+                    push_rule(
+                        &mut keyframes_css,
+                        &format!("@keyframes {effective} {{ {safe_body} }}"),
+                    );
+                    effective
+                };
+                animations.push((format!("{effective} {safe_tail}"), respect));
+            }
         }
     }
 
-    if keyframes.is_empty() {
-        return String::new();
+    let mut ungated = String::new();
+    let mut gated = String::new();
+    if let Some((value, respect)) = &transition {
+        let target = if *respect { &mut gated } else { &mut ungated };
+        target.push_str(&format!(" transition: {value}{priority};"));
     }
-    let mut sb = keyframes;
-    if !gated.is_empty() {
-        sb.push_str(&format!(
-            "@media (prefers-reduced-motion: no-preference) {{ {selector} {{ animation: {}; }} }} ",
-            gated.join(", ")
-        ));
+    let always: Vec<&str> = animations
+        .iter()
+        .filter(|(_, respect)| !respect)
+        .map(|(value, _)| value.as_str())
+        .collect();
+    if !always.is_empty() {
+        ungated.push_str(&format!(" animation: {}{priority};", always.join(", ")));
     }
+    if animations.iter().any(|(_, respect)| *respect) {
+        let all: Vec<&str> = animations.iter().map(|(value, _)| value.as_str()).collect();
+        gated.push_str(&format!(" animation: {}{priority};", all.join(", ")));
+    }
+
+    let mut out = keyframes_css;
     if !ungated.is_empty() {
-        sb.push_str(&format!(
-            "{selector} {{ animation: {}; }} ",
-            ungated.join(", ")
-        ));
+        push_rule(&mut out, &format!("{selector} {{{ungated} }}"));
     }
-    sb.trim().to_string()
+    if !gated.is_empty() {
+        push_rule(
+            &mut out,
+            &format!(
+                "@media (prefers-reduced-motion: no-preference) {{ {selector} {{{gated} }} }}"
+            ),
+        );
+    }
+    out
 }
 
 /// ipe-id (`r_0_li:k`) → CSS-safe ident suffix (`r_0_li_k`) for @keyframes
@@ -513,9 +571,60 @@ fn sanitise_animation_name(s: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+    use crate::css_safety::join_rule_body;
 
+    /// The runtime's marker under its painted name, or a program attribute.
     fn attr(k: &str, v: &str) -> Attribute<()> {
-        Attribute::Attr(k.to_string(), v.to_string())
+        [
+            RuntimeMarker::MqQuery,
+            RuntimeMarker::MqRules,
+            RuntimeMarker::PcRules,
+            RuntimeMarker::TrRules,
+            RuntimeMarker::AnimRules,
+        ]
+        .into_iter()
+        .find(|m| m.name() == k)
+        .map_or_else(
+            || Attribute::Attr(k.to_string(), v.to_string()),
+            |m| Attribute::Marker(m, v.to_string()),
+        )
+    }
+
+    /// Prove the refusal: a program attribute spelling a marker name is not the
+    /// marker, so it builds no `<style>` block.
+    #[test]
+    fn program_attribute_spelling_a_marker_name_builds_no_style_block() {
+        let mut tree: Html<()> = Html::HElement(
+            "button".to_string(),
+            vec![
+                attr("ipe-id", "r"),
+                Attribute::Attr("data-ipe-pc-rules".into(), "h|color: red".into()),
+                Attribute::Attr("data-ipe-mq-q".into(), "screen".into()),
+                Attribute::Attr("data-ipe-mq-rules".into(), "color:red".into()),
+                Attribute::Attr("data-ipe-tr-rules".into(), "color 200ms".into()),
+            ],
+            vec![],
+        );
+        apply_style_injections(&mut tree);
+        assert_eq!(count_styles(&tree), 0);
+    }
+
+    /// An animation marker attr that honours reduced motion unless `respect`
+    /// is false.
+    fn anim_attr(name: &str, tail: &str, keyframes: &str, respect: bool) -> Attribute<()> {
+        let rule = MotionRule::Animation {
+            name,
+            tail,
+            keyframes,
+            respect,
+        };
+        attr("data-ipe-anim-rules", &rule.encode().unwrap_or_default())
+    }
+
+    /// A transition marker attr.
+    fn tr_attr(shorthand: &str, respect: bool) -> Attribute<()> {
+        let rule = MotionRule::Transition { shorthand, respect };
+        attr("data-ipe-tr-rules", &rule.encode().unwrap_or_default())
     }
 
     fn count_styles(n: &Html<()>) -> usize {
@@ -642,9 +751,11 @@ mod tests {
 
     #[test]
     fn anim_strips_breakout_and_sanitises_name() {
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "9bad name!||300ms ease||0% { opacity: 0 } </style>||1",
+        let attrs = vec![anim_attr(
+            "9bad name!",
+            "300ms ease",
+            "0% { opacity: 0 } </style>",
+            true,
         )];
         let css = build_anim("r.0#div", &attrs);
         assert!(!css.contains("</style"), "{css}");
@@ -662,9 +773,11 @@ mod tests {
     fn anim_sanitises_name_on_legit_entry() {
         // Name sanitisation (leading digit prefixed, non-ident chars → `_`,
         // ipe-id-derived ident suffix) still applies on the legit path.
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "9bad name!||300ms ease||0% { opacity: 0 } 100% { opacity: 1 }||1",
+        let attrs = vec![anim_attr(
+            "9bad name!",
+            "300ms ease",
+            "0% { opacity: 0 } 100% { opacity: 1 }",
+            true,
         )];
         let css = build_anim("r.0#div", &attrs);
         assert!(css.contains("@keyframes _9bad_name___r_0_div"), "{css}");
@@ -679,9 +792,11 @@ mod tests {
     /// `-1x`-shaped ident the browser silently ignores.
     #[test]
     fn anim_name_leading_dash_digit_is_a_valid_css_ident() {
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "-1x||300ms||0% { opacity: 0 } 100% { opacity: 1 }||1",
+        let attrs = vec![anim_attr(
+            "-1x",
+            "300ms",
+            "0% { opacity: 0 } 100% { opacity: 1 }",
+            true,
         )];
         let css = build_anim("r.0", &attrs);
         assert!(css.contains("@keyframes _-1x__r_0"), "{css}");
@@ -692,9 +807,11 @@ mod tests {
     /// unkeyed tag `lik` no longer share one `@keyframes` name.
     #[test]
     fn keyed_ipe_id_colon_maps_to_underscore_instead_of_vanishing() {
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "a:b||300ms||0% { opacity: 0 } 100% { opacity: 1 }||1",
+        let attrs = vec![anim_attr(
+            "a:b",
+            "300ms",
+            "0% { opacity: 0 } 100% { opacity: 1 }",
+            true,
         )];
         let keyed = build_anim("r_0_li:k", &attrs);
         assert!(keyed.contains("@keyframes a_b__r_0_li_k "), "{keyed}");
@@ -704,9 +821,11 @@ mod tests {
 
     #[test]
     fn build_anim_sink_keeps_legit_entries_byte_identical() {
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "fadeIn||300ms ease-out 0ms 1 none||0% { opacity: 0; transform: translateY(10px) } 100% { opacity: 1; transform: translateY(0px) }||0",
+        let attrs = vec![anim_attr(
+            "fadeIn",
+            "300ms ease-out 0ms 1 none",
+            "0% { opacity: 0; transform: translateY(10px) } 100% { opacity: 1; transform: translateY(0px) }",
+            false,
         )];
         let css = build_anim("r.0", &attrs);
         assert!(
@@ -730,9 +849,11 @@ mod tests {
     fn build_anim_sink_drops_forged_body_breakout() {
         // Forged body: valid first block, then a close-and-inject page-wide
         // rule + at-rule — exactly what `strip_style_close` alone missed.
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "x||300ms||0% { opacity: 0 } } body { display:none } @import url(//evil/x.css) {||1",
+        let attrs = vec![anim_attr(
+            "x",
+            "300ms",
+            "0% { opacity: 0 } } body { display:none } @import url(//evil/x.css) {",
+            true,
         )];
         assert_eq!(
             build_anim("r.0", &attrs),
@@ -743,9 +864,11 @@ mod tests {
 
     #[test]
     fn build_anim_sink_drops_forged_tail_breakout() {
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "x||300ms; } [y] { color:red||0% { opacity: 0 }||1",
+        let attrs = vec![anim_attr(
+            "x",
+            "300ms; } [y] { color:red",
+            "0% { opacity: 0 }",
+            true,
         )];
         assert_eq!(
             build_anim("r.0", &attrs),
@@ -758,11 +881,20 @@ mod tests {
     fn build_anim_sink_drops_only_the_forged_entry() {
         // Per-entry fail-closed posture (same as build_pc): the forged entry
         // drops, the legit sibling animation still renders.
-        let attrs = vec![attr(
-            "data-ipe-anim-rules",
-            "evil||300ms||0% { opacity: 0 } </style><script>alert(1)</script>||1\
-             @@good||200ms linear||0% { opacity: 0 } 100% { opacity: 1 }||1",
-        )];
+        let attrs = vec![
+            anim_attr(
+                "evil",
+                "300ms",
+                "0% { opacity: 0 } </style><script>alert(1)</script>",
+                true,
+            ),
+            anim_attr(
+                "good",
+                "200ms linear",
+                "0% { opacity: 0 } 100% { opacity: 1 }",
+                true,
+            ),
+        ];
         let css = build_anim("r.0", &attrs);
         assert!(!css.contains("evil__"), "forged entry must drop: {css}");
         assert!(
@@ -803,7 +935,7 @@ mod tests {
                 Html::HElement(_, attrs, _) => assert!(
                     !attrs
                         .iter()
-                        .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                        .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                     "marker must be stripped for {forged:?}"
                 ),
                 _ => panic!("expected element"),
@@ -838,7 +970,7 @@ mod tests {
                 assert!(
                     !attrs
                         .iter()
-                        .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                        .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                     "marker must be stripped"
                 );
                 assert!(
@@ -1059,12 +1191,178 @@ mod tests {
             assert!(
                 !attrs
                     .iter()
-                    .any(|a| matches!(a, Attribute::Attr(k, _) if k == "data-ipe-pc-rules")),
+                    .any(|a| matches!(a, Attribute::Marker(RuntimeMarker::PcRules, _))),
                 "void-root marker must be stripped"
             );
         } else {
             panic!("expected element");
         }
+    }
+
+    /// `Ui` attributes through the whole live pipeline, without the runtime's
+    /// own sheet.
+    fn rendered(attrs: Vec<crate::ui::element::Attribute<()>>) -> String {
+        use crate::html::{assign_ipe_ids, render_html};
+        use crate::ui::element::Element;
+        use crate::ui::render::ui_layout;
+
+        let mut html = ui_layout(attrs, Element::Text("hi".to_owned()));
+        assign_ipe_ids(&mut html, "r");
+        apply_style_injections(&mut html);
+        render_html(&html).replace(crate::page_style::UI_CSS, "")
+    }
+
+    const FADE: &str = "0% { opacity: 0 } 100% { opacity: 1 }";
+    const GATE: &str = "@media (prefers-reduced-motion: no-preference) {";
+
+    fn animate(name: &str, keyframes: &str, respect: bool) -> crate::ui::element::Attribute<()> {
+        crate::ui::helpers::ui_animate_raw_(
+            name.to_owned(),
+            "300ms ease".to_owned(),
+            keyframes.to_owned(),
+            respect,
+        )
+    }
+
+    fn transition(shorthand: &str, respect: bool) -> crate::ui::element::Attribute<()> {
+        crate::ui::helpers::ui_transition_raw_(shorthand.to_owned(), respect)
+    }
+
+    #[test]
+    fn element_motion_is_a_gated_stylesheet_rule_with_its_keyframes() {
+        let out = rendered(vec![
+            transition("color 100ms", true),
+            transition("opacity 200ms", true),
+            animate("fadeIn", FADE, true),
+        ]);
+        assert!(out.contains("@keyframes fadeIn__r"), "{out}");
+        assert!(out.contains(GATE), "{out}");
+        assert!(out.contains("transition: opacity 200ms;"), "{out}");
+        assert!(!out.contains("color 100ms"), "last transition wins: {out}");
+        assert!(out.contains("animation: fadeIn__r"), "{out}");
+        assert!(
+            !out.contains("transition:opacity") && !out.contains("animation:fadeIn"),
+            "motion is never an inline declaration: {out}"
+        );
+        assert!(!out.contains("data-ipe-tr-rules"), "{out}");
+        assert!(!out.contains("data-ipe-anim-rules"), "{out}");
+    }
+
+    #[test]
+    fn motion_opting_out_of_the_reduced_motion_gate_is_ungated() {
+        let out = rendered(vec![
+            transition("opacity 200ms", false),
+            animate("spin", FADE, false),
+        ]);
+        assert!(out.contains("transition: opacity 200ms;"), "{out}");
+        assert!(out.contains("animation: spin__r"), "{out}");
+        assert!(!out.contains("prefers-reduced-motion"), "{out}");
+    }
+
+    /// The gated rule replaces the ungated `animation`, so it lists both.
+    #[test]
+    fn a_gated_animation_keeps_its_ungated_sibling() {
+        let out = rendered(vec![
+            animate("spin", FADE, false),
+            animate("fadeIn", FADE, true),
+        ]);
+        let gated = out.split(GATE).nth(1).unwrap_or_default();
+        assert!(
+            gated.contains("spin__r") && gated.contains("fadeIn__r"),
+            "{out}"
+        );
+    }
+
+    /// Empty keyframes name a `@keyframes` the page defines itself.
+    #[test]
+    fn an_animation_without_keyframes_names_the_page_keyframes_and_is_gated() {
+        let out = rendered(vec![animate("fadeIn", "", true)]);
+        assert!(!out.contains("@keyframes"), "{out}");
+        let gated = out.split(GATE).nth(1).unwrap_or_default();
+        assert!(gated.contains("animation: fadeIn 300ms ease;"), "{out}");
+    }
+
+    #[test]
+    fn pseudo_rule_motion_is_gated_and_carries_its_keyframes() {
+        use crate::ui::helpers::{ui_hover_, ui_on_pseudo_};
+
+        let out = rendered(vec![ui_on_pseudo_(
+            ui_hover_(),
+            vec![
+                transition("opacity 200ms", true),
+                animate("fadeIn", FADE, true),
+            ],
+        )]);
+        assert!(out.contains("@keyframes fadeIn__r"), "{out}");
+        assert!(out.contains("_h 300ms ease;"), "{out}");
+        let gated = out.split(GATE).nth(1).unwrap_or_default();
+        assert!(
+            gated.contains(":hover") && gated.contains("transition: opacity 200ms;"),
+            "{out}"
+        );
+        assert!(!out.contains("transition:opacity"), "{out}");
+    }
+
+    #[test]
+    fn media_rule_motion_is_gated_inside_its_query() {
+        use crate::ui::element::Element;
+        use crate::ui::helpers::ui_media_query_;
+        use crate::ui::render::ui_layout;
+
+        let elem = ui_media_query_(
+            "screen".to_owned(),
+            vec![
+                transition("opacity 200ms", true),
+                animate("fadeIn", FADE, true),
+            ],
+            Element::Text("hi".to_owned()),
+        );
+        let mut html = ui_layout(vec![], elem);
+        crate::html::assign_ipe_ids(&mut html, "r");
+        apply_style_injections(&mut html);
+        let out = crate::html::render_html(&html).replace(crate::page_style::UI_CSS, "");
+        let query = out.split("@media screen {").nth(1).unwrap_or_default();
+        assert!(query.contains("@keyframes fadeIn__r"), "{out}");
+        assert!(query.contains(GATE), "{out}");
+        assert!(
+            query.contains("transition: opacity 200ms !important;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn breakout_payloads_in_motion_reach_no_stylesheet_rule() {
+        let out = rendered(vec![
+            transition("all 1s } body{}", true),
+            animate("a } body {", FADE, true),
+            animate("ok", "0% { opacity: 0 } } body { display: none", true),
+            crate::ui::helpers::ui_animate_raw_(
+                "tail".to_owned(),
+                "1s } body{}".to_owned(),
+                FADE.to_owned(),
+                true,
+            ),
+        ]);
+        assert!(
+            !out.contains("body{") && !out.contains("body {") && !out.contains("display: none"),
+            "{out}"
+        );
+    }
+
+    /// A declaration value or a motion field holding a separator opens no
+    /// motion rule.
+    #[test]
+    fn a_separator_in_author_text_forges_no_motion_rule() {
+        let forged = "x\u{1e}t\u{1f}0\u{1f}all 9s";
+        let body = join_rule_body(&format!("color:{forged}"), &[]);
+        assert!(split_rule_body(&body).1.is_empty(), "{body:?}");
+        let rule = MotionRule::Transition {
+            shorthand: forged,
+            respect: true,
+        };
+        assert_eq!(rule.encode(), None);
+        let out = rendered(vec![transition(forged, true)]);
+        assert!(!out.contains("9s"), "{out}");
     }
 
     /// #113 spec §1.4 end-to-end: the FULL pipeline from a Rust
@@ -1374,11 +1672,9 @@ mod tests {
     }
 
     // ── Sink-side forgery gates ───────────────
-    // The style markers are raw String attributes. The program-facing
-    // attribute constructors drop a `data-ipe-*` name, but the marker string
-    // carries no proof it came from the producer's SafeCssValue /
-    // SafeCssMediaQuery gates, so the sink builders re-validate (parse, don't
-    // validate at the real boundary) and drop a forged block fail-closed. `strip_style_close` alone did NOT catch `{ } ; @import`.
+    // A marker value is a plain string that carries no proof it passed the
+    // producer's `SafeCssValue` / `SafeCssMediaQuery` gates, so the sink builders
+    // re-validate it and drop the block fail-closed on any breakout.
 
     #[test]
     fn build_mq_sink_drops_forged_rules_breakout() {
@@ -1449,10 +1745,7 @@ mod tests {
 
     #[test]
     fn build_tr_sink_drops_forged_breakout() {
-        let attrs = vec![attr(
-            "data-ipe-tr-rules",
-            "x } [y] { color:red } @import url(evil)",
-        )];
+        let attrs = vec![tr_attr("x } [y] { color:red } @import url(evil)", true)];
         assert_eq!(
             build_tr("r.0", &attrs),
             "",
@@ -1486,8 +1779,7 @@ mod tests {
     fn animate_dev_patched_body_is_neutralised_identically_to_baked() {
         use crate::web::LiteralTable;
 
-        // The marker the stdlib emits for `Ui.animate` is
-        // `name||tail||body||respect`; the body is the position-2 String this
+        // The keyframes body of the `Ui.animate` marker is the String this
         // slice hoists. Each vector is an adversarial BODY.
         let bodies = [
             "0% { opacity: 0 } } body { display:none } @import url(//evil/x.css) {",
@@ -1495,15 +1787,16 @@ mod tests {
             "0% { opacity: 0 }   }   [x]{color:red",
         ];
         for body in bodies {
-            let baked_marker = format!("anim||300ms ease||{body}||1");
-            let baked = build_anim("r.0#div", &[attr("data-ipe-anim-rules", &baked_marker)]);
+            let baked = build_anim("r.0#div", &[anim_attr("anim", "300ms ease", body, true)]);
 
             // Dev-patched path: the body is read back from a patched table slot,
             // the exact emitted read shape, then encoded into the same marker.
             let mut table = LiteralTable::from_defaults(&["0% { opacity: 0 } 100% { opacity: 1 }"]);
             table.apply_patch(&[(0, body.to_owned())]);
-            let patched_marker = format!("anim||300ms ease||{}||1", table.get(0));
-            let patched = build_anim("r.0#div", &[attr("data-ipe-anim-rules", &patched_marker)]);
+            let patched = build_anim(
+                "r.0#div",
+                &[anim_attr("anim", "300ms ease", &table.get(0), true)],
+            );
 
             assert_eq!(
                 baked, patched,
@@ -1522,10 +1815,7 @@ mod tests {
     fn idempotent_second_run_adds_no_duplicate_style() {
         let mut tree: Html<()> = Html::HElement(
             "div".to_string(),
-            vec![
-                attr("ipe-id", "r"),
-                attr("data-ipe-tr-rules", "color 200ms"),
-            ],
+            vec![attr("ipe-id", "r"), tr_attr("color 200ms", true)],
             vec![],
         );
         apply_style_injections(&mut tree);
@@ -1613,7 +1903,7 @@ mod tests {
                         attr("data-ipe-mq-q", "(min-width: 768px)"),
                         attr("data-ipe-mq-rules", "background-color:rgba(18,18,24,1)"),
                         attr("data-ipe-pc-rules", "h|color: red"),
-                        attr("data-ipe-tr-rules", "color 200ms"),
+                        tr_attr("color 200ms", true),
                     ],
                     vec![Html::HElement("pc".to_string(), vec![], vec![])],
                 ),
@@ -1727,14 +2017,14 @@ mod tests {
         ("data-ipe-mq-q", "(min-width: 768px)"),
         ("data-ipe-mq-rules", "color:red"),
     ];
-    const PC: Markers = &[("data-ipe-pc-rules", "h|color: blue||f|outline: none")];
-    const TR: Markers = &[
-        ("data-ipe-tr-rules", "color 200ms"),
-        ("data-ipe-tr-respect", "0"),
+    const PC: Markers = &[
+        ("data-ipe-pc-rules", "h|color: blue"),
+        ("data-ipe-pc-rules", "f|outline: none"),
     ];
+    const TR: Markers = &[("data-ipe-tr-rules", "t\u{1f}0\u{1f}color 200ms")];
     const ANIM: Markers = &[(
         "data-ipe-anim-rules",
-        "spin||300ms ease||0% { opacity: 0 } 100% { opacity: 1 }||1",
+        "a\u{1f}1\u{1f}spin\u{1f}300ms ease\u{1f}0% { opacity: 0 } 100% { opacity: 1 }",
     )];
     const ALL_KINDS: [Markers; 4] = [MQ, PC, TR, ANIM];
     const EMPTY_MQ_RULES: Markers = &[

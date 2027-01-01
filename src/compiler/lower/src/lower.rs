@@ -4807,7 +4807,7 @@ fn closure_captures_bare_generic(
         } => {
             recur(locally_bound, value) || {
                 let mut inner = locally_bound.clone();
-                collect_ir_pat_syms(binder, &mut inner);
+                inner.extend(binder.binders());
                 recur(&inner, body)
             }
         }
@@ -4815,7 +4815,7 @@ fn closure_captures_bare_generic(
             recur(locally_bound, m.scrutinee())
                 || m.arms().iter().any(|arm| {
                     let mut inner = locally_bound.clone();
-                    collect_ir_pat_syms(&arm.pat, &mut inner);
+                    inner.extend(arm.pat.binders());
                     arm.guard.as_ref().is_some_and(|g| recur(&inner, g)) || recur(&inner, &arm.body)
                 })
         }
@@ -4862,50 +4862,6 @@ fn closure_captures_bare_generic(
         | Expr::CustomElementRef { .. }
         | Expr::Char(_)
         | Expr::Unit => false,
-    }
-}
-
-/// Collect all variable-binding symbols from an IR [`Pat`] into `out`.
-///
-/// Only [`Pat::Var`] and [`Pat::Alias`] introduce new bindings; structural
-/// patterns ([`Pat::Ctor`], [`Pat::Tuple`], [`Pat::Record`]) recurse into their
-/// sub-patterns. Used by [`closure_captures_bare_generic`] to track which
-/// symbols a match-arm pattern binds, so the arm body's references to those
-/// symbols are not counted as free captures.
-fn collect_ir_pat_syms(pat: &Pat, out: &mut BTreeSet<Symbol>) {
-    match pat {
-        Pat::Var(s) => {
-            out.insert(*s);
-        }
-        Pat::Alias(inner, name) => {
-            out.insert(*name);
-            collect_ir_pat_syms(inner, out);
-        }
-        Pat::Ctor { args, .. } => {
-            for a in args {
-                collect_ir_pat_syms(a, out);
-            }
-        }
-        Pat::Tuple(items) => {
-            for item in items {
-                collect_ir_pat_syms(item, out);
-            }
-        }
-        Pat::Record(fields) => {
-            for (_, p) in fields {
-                collect_ir_pat_syms(p, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for h in prefix {
-                collect_ir_pat_syms(h, out);
-            }
-            if let Some(t) = rest {
-                collect_ir_pat_syms(t, out);
-            }
-        }
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
     }
 }
 
@@ -5482,39 +5438,6 @@ fn arg_forwarded_binders(arg: &Expr, out: &mut Vec<Symbol>) {
     }
 }
 
-/// Every [`Symbol`] a pattern binds, appended to `out`. Used to seed a local
-/// binder with the caller tvars its bound value data-flow-derives from (a
-/// `case … of Just q -> …` arm, an irrefutable `let (a, b) = …` destructure).
-fn pat_binder_syms(pat: &Pat, out: &mut Vec<Symbol>) {
-    match pat {
-        Pat::Var(s) => out.push(*s),
-        // A `SharedAlts` alternative is binder-free.
-        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Str(_) | Pat::Or(_) => {}
-        Pat::Alias(inner, s) => {
-            out.push(*s);
-            pat_binder_syms(inner, out);
-        }
-        Pat::Ctor { args, .. } | Pat::Tuple(args) => {
-            for p in args {
-                pat_binder_syms(p, out);
-            }
-        }
-        Pat::Record(fields) => {
-            for (_, p) in fields {
-                pat_binder_syms(p, out);
-            }
-        }
-        Pat::Slice { prefix, rest, .. } => {
-            for p in prefix {
-                pat_binder_syms(p, out);
-            }
-            if let Some(p) = rest.as_deref() {
-                pat_binder_syms(p, out);
-            }
-        }
-    }
-}
-
 /// Attribute each `let`/`case`-bound LOCAL binder in `body` back to the caller
 /// tvars its bound value data-flow-derives from, extending `derived` in place.
 ///
@@ -5588,7 +5511,7 @@ fn collect_local_derived_tvars(
             let tvars = value_tvars(value, derived);
             if !tvars.is_empty() {
                 let mut binders: Vec<Symbol> = Vec::new();
-                pat_binder_syms(binder, &mut binders);
+                binder.push_binders(&mut binders);
                 for b in binders {
                     derived.entry(b).or_default().extend(tvars.iter().copied());
                 }
@@ -5602,7 +5525,7 @@ fn collect_local_derived_tvars(
             for arm in m.arms() {
                 if !tvars.is_empty() {
                     let mut binders: Vec<Symbol> = Vec::new();
-                    pat_binder_syms(&arm.pat, &mut binders);
+                    arm.pat.push_binders(&mut binders);
                     for b in binders {
                         derived.entry(b).or_default().extend(tvars.iter().copied());
                     }
@@ -6293,7 +6216,7 @@ fn record_pat_site_types(
     site_types: &mut std::collections::HashMap<Symbol, Option<IrType>>,
 ) {
     let mut binders: Vec<Symbol> = Vec::new();
-    pat_binder_syms(pat, &mut binders);
+    pat.push_binders(&mut binders);
     for b in binders {
         record_site_type(site_types, b, None);
     }
