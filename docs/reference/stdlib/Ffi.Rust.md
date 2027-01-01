@@ -14,9 +14,9 @@ names the crate and the item beneath it:
 ```ipe
 import Ipe.Ffi.Rust as Rust
 
-sha256 : Bytes -> Bytes
-sha256 =
-    Rust.fn "sha2" "Sha256::digest"
+root : Float -> Result Error Float
+root =
+    Rust.fn "libm" "sqrt"
 ```
 
 The build driver inspects the linked crate, generates a typed forwarder plus
@@ -72,13 +72,14 @@ fn : String -> String -> a
 `fn "<crate>" "<item>"` — assert a call into a linked Rust function.
 
 `"<crate>"` is the installed crate (one Rust identifier); `"<item>"` is the
-item beneath it (`Sha256::digest`, `frobnicate`). Written point-free under a
-full annotation, which is the binding's whole type contract:
+item beneath it (`sqrt`, `Type::method`). Written point-free under a full
+annotation, which is the binding's whole type contract and always returns
+`Result Error T`:
 
 ```ipe
-shift : Int -> Int
-shift =
-    Rust.fn "tm" "shift"
+root : Float -> Result Error Float
+root =
+    Rust.fn "libm" "sqrt"
 ```
 
 The driver generates a typed forwarder for the item and the resolver rewrites
@@ -100,9 +101,9 @@ parameter, no arguments), so it is written under a scalar annotation and
 applied to nothing:
 
 ```ipe
-pi : Float
-pi =
-    Rust.const "std" "f64::consts::PI"
+gamma : Float
+gamma =
+    Rust.const "statrs" "consts::EULER_MASCHERONI"
 ```
 
 The two-literal `"<crate>" "<item>"` path spelling and the crate-installed /

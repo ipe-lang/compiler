@@ -4,12 +4,38 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Web.Head — typed `<head>` helpers for Ipe.Web per-page injection.
+`Ipe.Web.Head` — typed `<head>` tags for an `Ipe.Web` app.
+
+Give `Web.tea` a `head : Model -> List (Html msg)` field and build the list
+with these helpers. The tags are rendered on a full page load and on in-app
+navigation; a live view update patches `<body>` only.
+
+```ipe
+import Ipe.Web.Head as Head
+
+headFor : String -> List (Html msg)
+headFor pageTitle =
+    [ Head.title pageTitle
+    , Head.meta "description" "A small notes app"
+    , Head.metaProperty "og:title" pageTitle
+    , Head.themeColor "#1a1a2e"
+    ]
+```
+
+A tag these helpers do not cover is built with `Ipe.Html` and
+`Ipe.Html.Attributes`. The verbatim JSON-LD `<script>` helper is in
+`Ipe.Web.Head.Unsafe`, which discloses the `unsafe` capability.
 
 ## `title`
 
 ```ipe
 title : String -> Html msg
+```
+
+`title text` — the page's `<title>`. The text is HTML-escaped.
+
+```ipe
+title "Notes"
 ```
 
 ## `meta`
@@ -18,10 +44,24 @@ title : String -> Html msg
 meta : String -> String -> Html msg
 ```
 
+`meta name content` — a `<meta name="…" content="…">` tag, such as
+`description`, `author` or `robots`.
+
+```ipe
+meta "description" "A small notes app"
+```
+
 ## `metaProperty`
 
 ```ipe
 metaProperty : String -> String -> Html msg
+```
+
+`metaProperty property content` — a `<meta property="…" content="…">` tag,
+the form Open Graph uses (`og:title`, `og:image`, `og:type`).
+
+```ipe
+metaProperty "og:type" "website"
 ```
 
 ## `link`
@@ -30,10 +70,25 @@ metaProperty : String -> String -> Html msg
 link : List (String, String) -> Html msg
 ```
 
+`link attributes` — a `<link>` tag with the given name and value pairs, for
+favicons, stylesheets or preload hints. Values are HTML-escaped.
+
+```ipe
+link [ ( "rel", "icon" ), ( "href", "/favicon.svg" ) ]
+```
+
 ## `canonical`
 
 ```ipe
 canonical : Url -> Result Error (Html msg)
+```
+
+`canonical url` — `<link rel="canonical">`, naming the authoritative address
+of a page. Only an `http` or `https` `Url` is accepted; any other scheme (such
+as `javascript:`, `data:` or `file:`) is an `Err` and renders nothing.
+
+```ipe
+Result.andThen canonical (Url.fromString "https://example.com/notes")
 ```
 
 ## `themeColor`
@@ -42,9 +97,24 @@ canonical : Url -> Result Error (Html msg)
 themeColor : String -> Html msg
 ```
 
+`themeColor color` — `<meta name="theme-color">`, which browsers use to tint
+their own chrome. `color` is a CSS color.
+
+```ipe
+themeColor "#1a1a2e"
+```
+
 ## `rss`
 
 ```ipe
 rss : Url -> String -> Result Error (Html msg)
+```
+
+`rss feedUrl feedTitle` — the `<link rel="alternate">` that lets feed readers
+find a site's RSS feed. As with `canonical`, only an `http` or `https` `Url` is
+accepted; any other scheme is an `Err`.
+
+```ipe
+Result.andThen (\url -> rss url "Notes") (Url.fromString "https://example.com/rss.xml")
 ```
 

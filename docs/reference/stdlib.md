@@ -2639,12 +2639,11 @@ Ipe.Net — typed network primitives.
 |--------|----------|
 | `Package` | The whole manifest. Only `name` is strictly required; every other field |
 | `Capabilities` | The security capabilities a package declares and pre-accepts. |
-| `Program` | One named build target: an entry module file (relative to the source root) |
+| `Program` | One named build target: a name and an entry module file (relative to the |
 | `Dependency` | One Ipê dependency: its name and its source. Constructed with the `dep` / |
 | `RustDependency` | One crates.io crate bound as a foreign-function dependency, with its version |
 | `DependencySource` | The source of a `Dependency`: index by semver requirement, a git repository |
 | `Database` | The SQL driver the emitted project targets. Defaults to `Sqlite`. |
-| `Shape` | The declared shape of a program's entry: a `Web` server, a `WebView` |
 | `Allocator` | The static-link allocator. Defaults to `AutoAlloc` (resolve by target). |
 | `Target` | The build target: the host, or a cross-compile rustc triple. The triple is |
 | `WasmClient` | The wasm client target. `Off` (the default) builds no wasm bundle; `On` |
@@ -3181,7 +3180,7 @@ Ipe.Time -- clock + formatting + parsing.
 | `toMillis` | `toMillis t` — recover the raw millisecond value from a `Timestamp`. |
 | `addMillis` | `addMillis ms t` — shift instant `t` by `ms` raw milliseconds.  Prefer |
 | `diffMillis` | `diffMillis a b` — raw milliseconds from instant `b` to instant `a`. |
-| `every` | `every interval msg` -- Ipe.Web / Ipe.Tui subscription that emits `msg` once |
+| `every` | `every interval msg` -- Web / Tui subscription that emits `msg` once |
 | `isLeapYear` | `isLeapYear year` — True when `year` is a leap year of the proleptic |
 | `daysInMonth` | `daysInMonth year month` — number of days in `month` (1 to 12) of `year`, |
 
@@ -3740,17 +3739,17 @@ Ipe.Web.Console — types exposed for the optional `consoleAuth`
 
 [Full reference](stdlib/Web.Head.md)
 
-Ipe.Web.Head — typed `<head>` helpers for Ipe.Web per-page injection.
+`Ipe.Web.Head` — typed `<head>` tags for an `Ipe.Web` app.
 
 | Export | Summary |
 |--------|----------|
-| `title` | (no summary) |
-| `meta` | (no summary) |
-| `metaProperty` | (no summary) |
-| `link` | (no summary) |
-| `canonical` | (no summary) |
-| `themeColor` | (no summary) |
-| `rss` | (no summary) |
+| `title` | `title text` — the page's `<title>`. The text is HTML-escaped. |
+| `meta` | `meta name content` — a `<meta name="…" content="…">` tag, such as |
+| `metaProperty` | `metaProperty property content` — a `<meta property="…" content="…">` tag, |
+| `link` | `link attributes` — a `<link>` tag with the given name and value pairs, for |
+| `canonical` | `canonical url` — `<link rel="canonical">`, naming the authoritative address |
+| `themeColor` | `themeColor color` — `<meta name="theme-color">`, which browsers use to tint |
+| `rss` | `rss feedUrl feedTitle` — the `<link rel="alternate">` that lets feed readers |
 
 ## Web.Head.Unsafe
 

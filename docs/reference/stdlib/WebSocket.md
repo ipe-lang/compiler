@@ -33,7 +33,7 @@ Lifecycle:
 
  2. `subscriptions model = WebSocket.onMessage sock GotFrame` —
     subscribe to incoming frames.  Each `Text String` or
-    `Binary String` Msg flows through `update`.
+    `Binary Bytes` Msg flows through `update`.
 
  3. `WebSocket.send sock "hello"` — queue a text frame.  Never
     blocks: a full outbound queue fails the task at once.
@@ -67,7 +67,7 @@ behind skips the frames it missed, and a frame that arrives while
 no subscription is listening is dropped.  Skipped and dropped
 frames are not counted.
 
-See `examples/33-websocket-echo` for the canonical pattern.
+See `examples/wasm/websocket` for the canonical pattern.
 
 ## `WebSocket`
 

@@ -39,15 +39,12 @@ The security capabilities a package declares and pre-accepts.
 published package's set must equal the inferred one. `accepts` grants, ahead
 of `ipe release`, each `Unsafe` import and each `JsPort` axis the program and
 its dependencies use; native code is granted by `NativeFfi` in `declares`. A
-dependency's own grants never count. The record also reads `acceptsControl`, a
-list of `Tea` / `Direct` that limits the control model a program may run
-under; left out, it limits nothing.
+dependency's own grants never count.
 
 ## `Program`
 
-One named build target: an entry module file (relative to the source root)
-and a declared `Shape`. A declared shape is validated against the compiler's
-inferred shape, never used to override it.
+One named build target: a name and an entry module file (relative to the
+source root). The program's shape is the type of the entry's `main`.
 
 ## `Dependency`
 
@@ -74,11 +71,6 @@ The source of a `Dependency`: index by semver requirement, a git repository
 ## `Database`
 
 The SQL driver the emitted project targets. Defaults to `Sqlite`.
-
-## `Shape`
-
-The declared shape of a program's entry: a `Web` server, a `WebView`
-desktop app, a `Terminal` app, or a plain `Program`.
 
 ## `Allocator`
 
@@ -136,7 +128,8 @@ lowercase host of `a-z 0-9 -` labels (each 1 to 63 bytes, not starting or
 ending with `-`, at most 253 bytes in all) and an optional `:port` (1 to
 65535, no leading zero, never `:443`), with nothing after it. An IP address,
 a `user@` part, a `*` wildcard, uppercase and non-ASCII are refused. At most
-16 origins are listed, each once.
+16 origins are listed, each once. An `Ipe.Http` request from the bundle to
+any other origin is blocked.
 
 `frameOrigins` lists the origins a served web page trusts to frame: a frame
 of a listed origin keeps that origin, a frame of any other origin stays
@@ -147,7 +140,8 @@ Listing any origin makes `frame-src` and `object-src` exactly the list, adds
 `Permissions-Policy` features to the listed origins. At most 16 origins are
 listed, each once, within a 6144-byte header budget. An omitted or empty
 list trusts no frame. A non-empty list is refused when `ships` names a
-desktop, Android or iOS shell.
+desktop, Android or iOS shell. It applies to the `Html.iframe` frames of a
+`Web.tea` or `Web.embed` page.
 
 ## `Ship`
 
