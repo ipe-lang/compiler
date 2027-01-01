@@ -1010,6 +1010,44 @@ class CensusTest(unittest.TestCase):
             os.symlink(outside, os.path.join(root, "out"))
             self.assertEqual(_census([root], {})[0], 0)
 
+    def test_census_refuses_an_unreadable_directory_of_its_own(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads every directory")
+        with tempfile.TemporaryDirectory() as root:
+            locked = os.path.join(root, "locked")
+            os.makedirs(locked)
+            os.chmod(locked, 0)
+            try:
+                self.assertFalse(ed.foreign_sealed(locked))
+                rc, err = _census([root], {})
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertEqual(rc, 1)
+            self.assertIn(f"unproven: {locked}: unreadable", err)
+
+    def test_census_skips_only_an_unreadable_directory_proven_foreign(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads every directory")
+        with tempfile.TemporaryDirectory() as root:
+            locked = os.path.join(root, "system-private")
+            os.makedirs(locked)
+            os.chmod(locked, 0)
+            try:
+                found, unproven = ed.census_walk([root], [], sealed=lambda p: p == locked)
+                refused = ed.census_walk([root], [], sealed=lambda _p: False)
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertEqual((found, unproven), ([], []))
+            self.assertEqual(refused[1], [f"{locked}: unreadable (Permission denied)"])
+
+    def test_a_directory_of_another_user_without_write_access_is_foreign(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root may write every directory")
+        self.assertTrue(ed.foreign_sealed("/"))
+        with tempfile.TemporaryDirectory() as own:
+            self.assertFalse(ed.foreign_sealed(own))
+        self.assertFalse(ed.foreign_sealed(os.path.join(tempfile.gettempdir(), "missing-census-dir")))
+
     def test_census_depth_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             deep = os.path.join(*(["d"] * (ed.CENSUS_MAX_DEPTH + 2)))

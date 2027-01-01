@@ -130,13 +130,34 @@ def _excluded(path: str, excluded: set[str]) -> bool:
     return any(real == ex or real.startswith(ex + os.sep) for ex in excluded)
 
 
-def census_walk(roots: list[str], excluded: list[str]) -> tuple[list[str], list[str]]:
+def foreign_sealed(path: str) -> bool:
+    """Return whether nothing this user ran can have written under `path`: it is
+    owned by another user (so this user cannot change its mode) and this user
+    may not create an entry in it (no write or no search permission).
+
+    A system directory in a shared temp root (`systemd-private-*`, apt's
+    `partial`) is one; a directory this user owns is never one, whatever its
+    mode, since its owner could have written in it and then locked it.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if st.st_uid == os.geteuid():
+        return False
+    return not os.access(path, os.W_OK | os.X_OK, follow_symlinks=False)
+
+
+def census_walk(
+    roots: list[str], excluded: list[str], sealed=foreign_sealed
+) -> tuple[list[str], list[str]]:
     """Return every cargo target root (a directory holding `CACHEDIR.TAG`) under
     `roots` outside `excluded`, and every reason the walk is unproven.
 
     The walk never follows a symlink, reads names only, stops at
     `CENSUS_MAX_DEPTH` and `CENSUS_MAX_ENTRIES`, and reports a directory it
-    cannot read or descend as unproven, never as clean.
+    cannot read or descend as unproven, never as clean, unless `sealed`
+    (default `foreign_sealed`) proves nothing this user ran can be under it.
     """
     ex = {os.path.realpath(e) for e in excluded if e}
     found: list[str] = []
@@ -150,7 +171,10 @@ def census_walk(roots: list[str], excluded: list[str]) -> tuple[list[str], list[
         try:
             entries = list(os.scandir(path))
         except OSError as exc:
-            unproven.append(f"{path}: unreadable ({exc.strerror})")
+            if sealed(path):
+                print(f"e2e census: {path}: another user's directory this user cannot write in, skipped")
+            else:
+                unproven.append(f"{path}: unreadable ({exc.strerror})")
             continue
         seen += len(entries)
         if seen > CENSUS_MAX_ENTRIES:
