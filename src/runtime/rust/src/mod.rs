@@ -240,6 +240,9 @@ pub mod task;
 // the browser clock `wasm-client` already links, so each kernel module reaches it in any feature set; `pub` so a
 // feature set that calls none of its helpers still compiles it warning-free.
 pub mod narrow;
+// `instant` is the bounded instant and the day bounds: plain `i64` arithmetic,
+// so it carries no `chrono` and needs no feature.
+pub mod instant;
 // `time` is behind the `time-core` feature (base `chrono`). The whole module —
 // the reactor-free clock reads (`Time.now`/`unixMillis`), the `Time.sleep`
 // timer, and the UTC calendar rules and formatters — lives behind `time-core`;

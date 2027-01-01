@@ -18,16 +18,14 @@ use std::fmt::{self, Write as _};
 use chrono::{Datelike, Months, NaiveDate};
 
 use crate::error::IpeError;
+use crate::instant::Instant;
 use crate::time::{LayoutPiece, LayoutToken, parse_layout};
+
+/// The day bounds, owned by the instant range so both have one source.
+pub use crate::instant::{MAX_DAY, MIN_DAY, MS_PER_DAY};
 
 /// The chrono day-from-CE number of 1970-01-01.
 const EPOCH_CE_DAY: i64 = 719_163;
-
-/// The day number of 0001-01-01, the first representable day.
-pub const MIN_DAY: i64 = -719_162;
-
-/// The day number of 9999-12-31, the last representable day.
-pub const MAX_DAY: i64 = 2_932_896;
 
 /// The first representable year.
 const MIN_YEAR: i32 = 1;
@@ -40,9 +38,6 @@ pub const MAX_LAYOUT_BYTES: usize = 32;
 
 /// The longest text `DateLayout::parse_day` and `parse_rfc3339` read, in bytes.
 pub const MAX_INPUT_BYTES: usize = 64;
-
-/// Milliseconds in one day.
-pub const MS_PER_DAY: i64 = 86_400_000;
 
 /// A civil field of a date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +456,22 @@ impl DateLayout {
         DateRefusal::LayoutFieldMissing(field)
     }
 
+    /// The layout text `DateLayout::parse` reads back as `self`.
+    #[must_use]
+    pub fn source(&self) -> String {
+        let mut out = String::with_capacity(self.width());
+        out.push_str(&self.lead);
+        for (field, trail) in self.order.fields().into_iter().zip(&self.trails) {
+            out.push_str(match field {
+                DateField::Year => "2006",
+                DateField::Month => "01",
+                DateField::Day => "02",
+            });
+            out.push_str(trail);
+        }
+        out
+    }
+
     /// The byte length of every text in this layout.
     fn width(&self) -> usize {
         self.trails
@@ -537,6 +548,40 @@ fn ascii_number(digits: &[u8]) -> Option<i64> {
     })
 }
 
+/// A day travels as its ISO 8601 text.
+#[cfg(feature = "json")]
+impl serde::Serialize for Day {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_iso())
+    }
+}
+
+/// Read back only through [`Day::from_iso`].
+#[cfg(feature = "json")]
+impl<'de> serde::Deserialize<'de> for Day {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_iso(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A layout travels as its source text.
+#[cfg(feature = "json")]
+impl serde::Serialize for DateLayout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.source())
+    }
+}
+
+/// Read back only through [`DateLayout::parse`].
+#[cfg(feature = "json")]
+impl<'de> serde::Deserialize<'de> for DateLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Why an RFC 3339 instant was refused.
 ///
 /// No variant carries the refused text, so a message never echoes input.
@@ -558,6 +603,8 @@ pub enum Rfc3339Refusal {
     SubMillisecond,
     /// The date does not exist or its year is outside 1 to 9999.
     Date(DateRefusal),
+    /// The instant lies outside the [`Instant`] range.
+    OutsideInstantRange,
 }
 
 impl Rfc3339Refusal {
@@ -588,6 +635,9 @@ impl fmt::Display for Rfc3339Refusal {
             }
             Self::LeapSecond => f.write_str(
                 "the RFC 3339 second is 60; a leap second has no timestamp",
+            ),
+            Self::OutsideInstantRange => f.write_str(
+                "the instant lies outside the range a timestamp holds (years 1 to 9999 in every zone)",
             ),
             Self::SubMillisecond => f.write_str(
                 "the RFC 3339 fraction has a non-zero digit below the millisecond",
@@ -704,6 +754,16 @@ pub fn parse_rfc3339(text: &str) -> Result<i64, Rfc3339Refusal> {
     let local =
         day.number() * MS_PER_DAY + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis;
     Ok(local - offset_minutes * 60_000)
+}
+
+/// [`parse_rfc3339`] into a bounded [`Instant`].
+///
+/// # Errors
+///
+/// Refuses what [`parse_rfc3339`] refuses, and an instant outside the
+/// [`Instant`] range.
+pub fn parse_rfc3339_instant(text: &str) -> Result<Instant, Rfc3339Refusal> {
+    Instant::from_unix_millis(parse_rfc3339(text)?).ok_or(Rfc3339Refusal::OutsideInstantRange)
 }
 
 /// Reads the digits after a fraction's `.`: at least one, the first three as
@@ -1344,5 +1404,64 @@ mod tests {
         let last = day(9999, 12, 31);
         assert_eq!((last.year(), last.month(), last.day()), (9999, 12, 31));
         assert_eq!(last.0.year(), 9999);
+    }
+
+    #[test]
+    fn layout_source_round_trips() {
+        for text in [
+            "2006-01-02",
+            "2006/02/01",
+            "01.2006.02",
+            "01/02/2006",
+            "02 2006 01",
+            "[02/01/2006]",
+        ] {
+            let layout = super::DateLayout::parse(text);
+            assert_eq!(
+                layout.as_ref().ok().map(super::DateLayout::source),
+                Some(text.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rfc3339_refuses_outside_the_instant_bound() {
+        for text in ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59Z"] {
+            assert_eq!(
+                super::parse_rfc3339_instant(text),
+                Err(super::Rfc3339Refusal::OutsideInstantRange),
+                "{text}"
+            );
+        }
+        assert!(super::parse_rfc3339_instant("2026-11-28T10:15:00Z").is_ok());
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn day_serde_round_trips_through_iso() {
+        let day = super::Day::from_calendar(2028, 2, 29).ok();
+        let text = serde_json::to_string(&day).unwrap_or_default();
+        assert_eq!(text, "\"2028-02-29\"");
+        assert_eq!(
+            serde_json::from_str::<Option<super::Day>>(&text).ok(),
+            Some(day)
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn day_and_layout_deserialize_refuse_bad_values() {
+        for refused in ["\"0000-01-01\"", "\"2026-02-30\"", "\"20785\"", "20785"] {
+            assert!(
+                serde_json::from_str::<super::Day>(refused).is_err(),
+                "{refused}"
+            );
+        }
+        for refused in ["\"15:04\"", "\"2006-01\""] {
+            assert!(
+                serde_json::from_str::<super::DateLayout>(refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 }
