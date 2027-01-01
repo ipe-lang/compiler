@@ -2513,21 +2513,18 @@ impl From<Box<str>> for UnmetLeaf {
 /// renders is one that type-checks in the user's family.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DecodeFamily {
-    /// `Ipe.Json.Decode`, stepped by `Json.Decode.Pipeline.required`.
+    /// `Ipe.Json.Decode`, and `Ipe.Config`, which names the same kernels; stepped by `Json.Decode.Pipeline.required`.
     JsonDecode,
-    /// `Ipe.Config`, stepped by `Json.Decode.Pipeline.required` (one carrier with `Json.Decode`).
-    Config,
     /// `Ipe.Db.Decode`, stepped by `Db.Decode.required`.
     DbDecode,
 }
 
 impl DecodeFamily {
-    /// The family's module as user code names it: `Json.Decode`, `Config`, `Db.Decode`.
+    /// The family's module as user code names it: `Json.Decode`, `Db.Decode`.
     #[must_use]
     pub const fn module(self) -> &'static str {
         match self {
             Self::JsonDecode => "Json.Decode",
-            Self::Config => "Config",
             Self::DbDecode => "Db.Decode",
         }
     }
@@ -2536,7 +2533,7 @@ impl DecodeFamily {
     #[must_use]
     pub const fn pipeline_step(self) -> &'static str {
         match self {
-            Self::JsonDecode | Self::Config => "Json.Decode.Pipeline.required",
+            Self::JsonDecode => "Json.Decode.Pipeline.required",
             Self::DbDecode => "Db.Decode.required",
         }
     }
@@ -2602,7 +2599,7 @@ pub enum LowerError {
     /// `site.home` routes it to the defining module's file and the definition
     /// frames it.
     InDefinition { site: EmitSite, refusal: Box<Self> },
-    /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
+    /// A `Json.Decode` (or `Config`) or `Db.Decode` `succeed` is given a constructor
     /// of more parameters than a decoder pipeline takes. The span is the
     /// `succeed` call. [IPE-L0121]
     DecodeSucceedArityTooHigh {

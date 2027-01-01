@@ -1379,16 +1379,13 @@ const STD_COMPRESSION: &str = include_str!("../Ipe/Compression.ipe");
 ///
 /// Defines `type Decoder a` — the SHARED opaque decoder carrier
 /// (`IrType::Decoder`, runtime `ipe_runtime::json::Decoder<E, T>`), the same one
-/// `Ipe.Json.Decode` names as a bare reserved builtin. RESOLVES (ipe-0
-/// AND cargo-0): (a) `Ipe.Config`'s `Decoder` re-declaration is exempted
-/// from IPE-N0026 via `ipe_canon`'s `STDLIB_DEFINABLE_CARRIER_TYPES` (trusted
-/// `EmbeddedStdlib` origin only — user shadowing stays rejected); the ABOVE-guard
-/// `Decoder` lowerer arm + `is_opaque_boxed_wrapper` make the re-declaration
-/// lower to the shared carrier with no competing enum. (b) The 16 `Config_*`
-/// kernels are registered across every anti-drift site; the 11 combinator/
-/// primitive kernels emit the shared JSON `decode_*` runtime fns, the 5 format/
-/// nullable/load kernels emit `ipe_runtime::config_decode::*` (vendored
-/// unconditionally, same posture as Csv/Cache/Compression).
+/// `Ipe.Json.Decode` names as a bare reserved builtin. `Ipe.Config`'s
+/// re-declaration of `Decoder` is exempted from IPE-N0026 via `ipe_canon`'s
+/// `STDLIB_DEFINABLE_CARRIER_TYPES` (trusted `EmbeddedStdlib` origin only, so
+/// user shadowing stays rejected) and lowers to the shared carrier with no
+/// competing enum. Every format-independent combinator aliases a `JsonDec_*`
+/// kernel; only the format front-ends and `loadFromFile` are `Config_*` kernels
+/// (`ipe_runtime::config_decode::*`).
 /// Not in `STDLIB_MODULE_QUALIFIERS`.
 const STD_CONFIG: &str = include_str!("../Ipe/Config.ipe");
 

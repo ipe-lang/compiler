@@ -3,69 +3,13 @@
 //
 // Config reuses the JSON Decoder representation (`Decoder<E, T>` over a
 // `JsonVal`): TOML and YAML are parsed into the same `JsonVal`, then the
-// decoder runs unchanged. The combinators (string / int / float / bool / field /
-// at / list / map / andThen / succeed / fail) ARE the shared `decode_*` kernels — the
-// Ipê codegen maps `Config.*` straight onto them. Only the format front-ends,
-// `nullable`, and `loadFromFile` live here, because Config's signatures put the
-// source `String` FIRST (`decodeToml : String -> Decoder a -> Result Error a`),
-// the opposite of `decode_from_json_string`'s decoder-first argument order.
+// decoder runs unchanged. The combinators `Ipe.Config` exposes are the
+// `Json.Decode` kernels in `json`. Only the format front-ends and
+// `loadFromFile` live here, because Config's signatures put the source
+// `String` FIRST (`decodeToml : String -> Decoder a -> Result Error a`), the
+// opposite of `decode_from_json_string`'s decoder-first argument order.
 use super::json::{Decoder, JsonVal};
 use super::*;
-
-// Config.nullable : Decoder a -> Decoder (Maybe a)
-// The Config surface reuses the one shared nullable builder in `json` — the
-// combinator is JSON-shaped (null => Nothing, else Just, inner error
-// propagated) and lives once, in the always-available `json` module, so
-// JsonDec / Config / Db.Decode share a single implementation.
-pub fn config_nullable<E: DecodeErrorSink + 'static, T: 'static + Send>(
-    decoder: Decoder<E, T>,
-) -> Decoder<E, IpeMaybe<T>> {
-    super::json::decode_nullable(decoder)
-}
-
-// Config.maybe : Decoder a -> Decoder (Maybe a)
-// Unlike `nullable` (which only tolerates null/missing), `maybe` catches ANY
-// decode failure: `Just` on success, `Nothing` on any error. Never fails.
-pub fn config_maybe<E: DecodeErrorSink + 'static, T: 'static + Send>(
-    decoder: Decoder<E, T>,
-) -> Decoder<E, IpeMaybe<T>> {
-    let inner_fields = decoder.fields.clone();
-    Decoder::new(
-        Box::new(move |v| match (decoder.run)(v) {
-            IpeResult::Ok(t) => IpeResult::Ok(IpeMaybe::Just(t)),
-            IpeResult::Err(_) => IpeResult::Ok(IpeMaybe::Nothing),
-        }),
-        inner_fields,
-    )
-}
-
-// Config.dict : Decoder a -> Decoder (Dict String a)
-// Decode every object entry into a `Dict String a` (runtime `IpeDict<T>`),
-// applying `decoder` to each value. Non-object input is `Err`; the first entry
-// whose value fails short-circuits with its real error.
-pub fn config_dict<E: DecodeErrorSink + 'static, T: 'static + Send>(
-    decoder: Decoder<E, T>,
-) -> Decoder<E, IpeDict<T>> {
-    Decoder::new(
-        Box::new(move |v| match v.as_object() {
-            Some(obj) => {
-                let d = &decoder;
-                let mut out: IpeDict<T> = IpeDict::new();
-                for (key, val) in obj {
-                    match (d.run)(val) {
-                        IpeResult::Ok(t) => {
-                            out.insert(key.clone(), t);
-                        }
-                        IpeResult::Err(e) => return IpeResult::Err(e),
-                    }
-                }
-                IpeResult::Ok(out)
-            }
-            None => IpeResult::Err(E::from_decode_failure("expected object".to_owned())),
-        }),
-        vec![],
-    )
-}
 
 fn run_decoder<E: DecodeErrorSink + 'static, T>(
     parsed: Result<JsonVal, String>,
@@ -1497,5 +1441,32 @@ mod yaml_tests {
         let budget = options.budget.as_ref();
         assert_eq!(budget.map(|b| b.max_depth), Some(YAML_MAX_DEPTH));
         assert_eq!(budget.map(|b| b.max_documents), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod object_order_tests {
+    use super::*;
+    use crate::json::{decode_key_value_pairs, json_decode_int};
+
+    fn keys(decoded: IpeResult<crate::IpeError, Vec<(String, i64)>>) -> Vec<String> {
+        match decoded {
+            IpeResult::Ok(pairs) => pairs.into_iter().map(|(key, _)| key).collect(),
+            IpeResult::Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn toml_and_yaml_key_value_pairs_keep_document_order() {
+        let toml = config_decode_toml(
+            "b = 1\na = 2\n10 = 3\n2 = 4\n".to_owned(),
+            decode_key_value_pairs::<crate::IpeError, i64>(json_decode_int()),
+        );
+        assert_eq!(keys(toml), vec!["b", "a", "10", "2"]);
+        let yaml = config_decode_yaml(
+            "b: 1\na: 2\n\"10\": 3\n\"2\": 4\n".to_owned(),
+            decode_key_value_pairs::<crate::IpeError, i64>(json_decode_int()),
+        );
+        assert_eq!(keys(yaml), vec!["b", "a", "10", "2"]);
     }
 }

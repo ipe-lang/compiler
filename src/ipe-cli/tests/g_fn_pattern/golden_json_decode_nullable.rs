@@ -5,9 +5,8 @@
 //! PROPAGATES rather than being swallowed, so a required-but-malformed field can
 //! never silently become `Nothing`.
 //!
-//! The kernel reuses the shared `config_nullable` runtime builder over the
-//! unified `Decoder` carrier, so there is one runtime impl behind `JsonDec`,
-//! `Config`, and `Db.Decode`.
+//! `Ipe.Config.nullable` names the same kernel, so there is one runtime
+//! builder over the unified `Decoder` carrier.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +22,7 @@ fn golden_dir(root: &Path) -> PathBuf {
 }
 
 /// ipe-0: the compiler accepts `Json.Decode.nullable` and emits it as the shared
-/// `config_nullable` runtime call. Checked unconditionally (no `cargo`), so the
+/// `decode_nullable` runtime call. Checked unconditionally (no `cargo`), so the
 /// acceptance-and-emit path stands even without the E2E gate.
 #[test]
 fn json_decode_nullable_ipec_accepts_and_emits_shared_builder() {

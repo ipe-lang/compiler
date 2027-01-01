@@ -64,9 +64,9 @@ fn header_json(alg: &str) -> String {
 /// caller-supplied claims text (which may hold secrets the token encodes); a
 /// claim named twice is refused, so no claims set is signed that two readers
 /// would read differently.
-fn payload_json(claims_json: &str) -> Result<String, String> {
-    let value = crate::json_text::parse_str(claims_json).map_err(|e| e.render())?;
-    Ok(super::json_enc_canonical(&value))
+fn payload_json(claims_json: &str) -> Result<String, crate::json_text::JsonTextError> {
+    let value = crate::json_text::parse_str(claims_json)?;
+    Ok(super::json_enc_sorted(&value))
 }
 
 /// Why a token's claims set was refused before any claim in it was trusted.
@@ -232,7 +232,12 @@ pub fn jwt_encode_hs256<E: crate::DecodeErrorSink>(
     }
     let payload = match payload_json(&claims_json) {
         Ok(p) => p,
-        Err(e) => return IpeResult::Err(E::from_decode_failure(format!("jwt-encode: {}", e))),
+        Err(e) => {
+            return IpeResult::Err(E::from_decode_failure(format!(
+                "jwt-encode: {}",
+                e.render()
+            )));
+        }
     };
     let signing_input = format!(
         "{}.{}",
@@ -359,7 +364,12 @@ pub fn jwt_encode_rs256<E: crate::DecodeErrorSink>(
 ) -> IpeResult<E, String> {
     let payload = match payload_json(&claims_json) {
         Ok(p) => p,
-        Err(e) => return IpeResult::Err(E::from_decode_failure(format!("jwt-encode-rs: {}", e))),
+        Err(e) => {
+            return IpeResult::Err(E::from_decode_failure(format!(
+                "jwt-encode-rs: {}",
+                e.render()
+            )));
+        }
     };
     let signing_input = format!(
         "{}.{}",

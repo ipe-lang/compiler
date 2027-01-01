@@ -101,6 +101,9 @@ libraryDecoder =
 `Decode.nullable` is different: it accepts `null` as `Nothing`, but the field
 around it must still be present.
 
+An object whose keys are not known in advance decodes with `Decode.dict`, or
+with `Decode.keyValuePairs` when the order of the document matters.
+
 ### Encoding
 
 Build a `Value` from the bottom up, then write it with `Encode.encode`. The
@@ -140,6 +143,10 @@ bookJson : Book -> String
 bookJson book =
     Encode.encode 0 (encodeBook book)
 ```
+
+To hash or sign JSON, write it with `Encode.canonical` instead. It gives the
+RFC 8785 form (sorted keys, no spaces, one spelling per number) and returns
+`Err` for an `Int` beyond 2^53, which that form cannot hold exactly.
 
 ## The why
 

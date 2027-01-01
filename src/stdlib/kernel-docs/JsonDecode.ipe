@@ -47,6 +47,9 @@ module JsonDec exposing
     , index
     , list
     , nullable
+    , maybe
+    , keyValuePairs
+    , dict
     , map
     , andThen
     , succeed
@@ -55,6 +58,10 @@ module JsonDec exposing
     , map2
     , map3
     , map4
+    , map5
+    , map6
+    , map7
+    , map8
     )
 
 
@@ -145,6 +152,34 @@ nullable =
     Kernel.kernel "JsonDec_nullable"
 
 
+-- | Run a decoder and get `Just` its result, or `Nothing` when it fails.
+--
+-- It never fails, whatever the reason the decoder did. Unlike `nullable`, which
+-- accepts only `null` as `Nothing`, a value of the wrong type is also
+-- `Nothing`.
+maybe =
+    Kernel.kernel "JsonDec_maybe"
+
+
+-- | Decode every entry of an object into a list of `( key, value )` pairs.
+--
+-- The pairs are in the order the keys appear in the document. Elm differs for
+-- keys that look like integers, which it moves to the front.
+--
+-- A value that is not an object is an error, and the first entry that fails
+-- stops the whole list. `decodeString` refuses a document that repeats a key.
+keyValuePairs =
+    Kernel.kernel "JsonDec_keyValuePairs"
+
+
+-- | Decode an object into a `Dict String a`, running the decoder on every value.
+--
+-- A `Dict` is walked in sorted key order, so use `keyValuePairs` when the
+-- order of the document matters. It refuses what `keyValuePairs` refuses.
+dict =
+    Kernel.kernel "JsonDec_dict"
+
+
 -- | Apply a function to the result of a decoder.
 --
 -- `Decode.map String.length Decode.string` decodes a string into its length.
@@ -192,7 +227,27 @@ map3 =
 
 
 -- | Like `map2`, with four decoders.
---
--- For wider records use the steps in `Ipe.Json.Decode.Pipeline`.
 map4 =
     Kernel.kernel "JsonDec_map4"
+
+
+-- | Like `map2`, with five decoders.
+map5 =
+    Kernel.kernel "JsonDec_map5"
+
+
+-- | Like `map2`, with six decoders.
+map6 =
+    Kernel.kernel "JsonDec_map6"
+
+
+-- | Like `map2`, with seven decoders.
+map7 =
+    Kernel.kernel "JsonDec_map7"
+
+
+-- | Like `map2`, with eight decoders.
+--
+-- For wider records use the steps in `Ipe.Json.Decode.Pipeline`.
+map8 =
+    Kernel.kernel "JsonDec_map8"

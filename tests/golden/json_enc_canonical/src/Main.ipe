@@ -1,0 +1,27 @@
+module Main exposing (main)
+
+-- `canonical` writes RFC 8785 text: keys in UTF-16 order, `&` left raw, and an
+-- `Int` a double cannot hold is refused.
+import Ipe.Io as Io
+import Ipe.Json.Encode as Encode
+import Ipe.String as String
+
+
+render : Value -> String
+render value =
+    case Encode.canonical value of
+        Ok text ->
+            text
+
+        Err _ ->
+            "refused"
+
+
+main =
+    Io.println
+        (String.join " | "
+            [ render (Encode.object [ ( "b", Encode.int 1 ), ( "a", Encode.string "x&y" ) ])
+            , render (Encode.float 2.5)
+            , render (Encode.int 9007199254740993)
+            ]
+        )

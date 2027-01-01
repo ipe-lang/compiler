@@ -4460,23 +4460,16 @@ pub fn emit_json_decoder_call(
                     // `Json.Decode.value` — the identity decoder carries the
                     // same free `E: From<String>` and needs the turbofish.
                     | ipe_ir::KernelFn::JsonDecValue
-                    // `Config.{string,int,float,bool}` share the JSON primitive
-                    // decoder fns — same arity-0 turbofish treatment.
-                    | ipe_ir::KernelFn::ConfigString
-                    | ipe_ir::KernelFn::ConfigInt
-                    | ipe_ir::KernelFn::ConfigFloat
-                    | ipe_ir::KernelFn::ConfigBool
             )
         )
     {
         let name = callee_name(ctx, callee)?;
         return Ok(Some(format!("{name}::<IpeError>()")));
     }
-    // ── succeed(arg) — JsonDecSucceed / DbDecSucceed / ConfigSucceed share
-    //    decode_succeed (Config over the same carrier).
+    // ── succeed(arg) — JsonDecSucceed / DbDecSucceed share decode_succeed.
     if matches!(
         callee,
-        Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed)
+        Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
     ) && let Some(arg) = args.first()
     {
         match arg {
@@ -4539,29 +4532,27 @@ pub fn emit_json_decoder_call(
             }
         }
     }
-    // ── JsonDecList / ConfigList — forward the element decoder by value ───────
+    // ── JsonDecList — forward the element decoder by value ───────
     // `decode_list` takes `Decoder<E, T>` by value and borrows it across every
     // element of every document it runs (`Decoder::run` is `Fn`), so a stored
     // bare decoder (`Codec a`'s `dec`) is passed straight through — no reuse
     // factory closure that would have to move a non-`Copy` `Decoder` out of an
-    // `Fn` capture. Config shares the runtime fn.
-    if matches!(
-        callee,
-        Callee::Kernel(ipe_ir::KernelFn::JsonDecList | ipe_ir::KernelFn::ConfigList)
-    ) && let Some(inner) = args.first()
+    // `Fn` capture.
+    if matches!(callee, Callee::Kernel(ipe_ir::KernelFn::JsonDecList))
+        && let Some(inner) = args.first()
     {
         let inner_s = emit_expr_at(ctx, inner, indent, child, generics)?;
         return Ok(Some(format!("decode_list({inner_s})")));
     }
-    // ── ConfigKeyValuePairs / ConfigDict — same by-value element decoder as
+    // ── JsonDecKeyValuePairs / JsonDecDict — same by-value element decoder as
     // `decode_list`; both take `Decoder<E, T>` by value.
     if let Callee::Kernel(
-        k @ (ipe_ir::KernelFn::ConfigKeyValuePairs | ipe_ir::KernelFn::ConfigDict),
+        k @ (ipe_ir::KernelFn::JsonDecKeyValuePairs | ipe_ir::KernelFn::JsonDecDict),
     ) = callee
         && let Some(inner) = args.first()
     {
         let inner_s = emit_expr_at(ctx, inner, indent, child, generics)?;
-        let name = kernel_name(*k); // "decode_key_value_pairs" / "config_dict"
+        let name = kernel_name(*k); // "decode_key_value_pairs" / "decode_dict"
         return Ok(Some(format!("{name}({inner_s})")));
     }
     Ok(None)
@@ -4585,14 +4576,8 @@ mod tests {
         KernelFn::JsonDecList,
         KernelFn::JsonDecSucceed,
         KernelFn::DbDecSucceed,
-        KernelFn::ConfigString,
-        KernelFn::ConfigInt,
-        KernelFn::ConfigFloat,
-        KernelFn::ConfigBool,
-        KernelFn::ConfigList,
-        KernelFn::ConfigSucceed,
-        KernelFn::ConfigKeyValuePairs,
-        KernelFn::ConfigDict,
+        KernelFn::JsonDecKeyValuePairs,
+        KernelFn::JsonDecDict,
     ];
 
     /// Every kernel `emit_json_decoder_call` special-cases is reached by the

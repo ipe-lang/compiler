@@ -384,12 +384,7 @@ fn no_kernel_is_curried_as_a_bare_succeed_payload() -> DResult<()> {
         .iter()
         .copied()
         .flat_map(|k| {
-            [
-                KernelFn::JsonDecSucceed,
-                KernelFn::DbDecSucceed,
-                KernelFn::ConfigSucceed,
-            ]
-            .map(|succeed| (succeed, k))
+            [KernelFn::JsonDecSucceed, KernelFn::DbDecSucceed].map(|succeed| (succeed, k))
         })
         .filter(|&(succeed, k)| {
             let call = Expr::Call {

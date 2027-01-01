@@ -3043,6 +3043,8 @@ pub enum StdlibKernel {
     JsonEncList,
     JsonEncObject,
     JsonEncEncode,
+    /// `Json.Encode.canonical : Value -> Result Error String` — RFC 8785 text.
+    JsonEncCanonical,
     // ── Json.Decode ─────────────────────────────────────────────────────────
     JsonDecString,
     JsonDecInt,
@@ -3064,6 +3066,16 @@ pub enum StdlibKernel {
     JsonDecMap2,
     JsonDecMap3,
     JsonDecMap4,
+    JsonDecMap5,
+    JsonDecMap6,
+    JsonDecMap7,
+    JsonDecMap8,
+    /// `Json.Decode.keyValuePairs : Decoder a -> Decoder (List (String, a))`.
+    JsonDecKeyValuePairs,
+    /// `Json.Decode.maybe : Decoder a -> Decoder (Maybe a)` — `Nothing` on any failure.
+    JsonDecMaybe,
+    /// `Json.Decode.dict : Decoder a -> Decoder (Dict String a)`.
+    JsonDecDict,
     // ── Json.Decode.Pipeline ────────────────────────────────────────────────
     JsonDecPRequired,
     JsonDecPOptional,
@@ -4819,64 +4831,11 @@ pub enum StdlibKernel {
     CacheDestroyRaw,
 
     // ── Ipe.Config — typed TOML/YAML/JSON decoders ────────────────────
-    // Config shares the JSON `Decoder<E, T>` carrier and its `decode_*`
-    // combinator runtime fns: `string`/`int`/`float`/`bool`/`field`/`at`/
-    // `list`/`map`/`andThen`/`succeed`/`fail` route to the SAME runtime fns
-    // as the corresponding `JsonDec*` kernels (see `naming.rs`). Only the
-    // format front-ends (`decodeToml`/`decodeYaml`/`decodeJson`), `nullable`,
-    // and `loadFromFile` have Config-specific runtime fns
-    // (`ipe_runtime::config_decode::*`). Distinct variants keep
-    // `Config.<member>` resolution clean while reusing the shared decoder
-    // runtime. Class `Pure` (Task effect lives in the scheme, same as
-    // File/Io/Http).
-    /// `Config.string : Decoder String` — shares `json_decode_string`.
-    ConfigString,
-    /// `Config.int : Decoder Int` — shares `json_decode_int`.
-    ConfigInt,
-    /// `Config.float : Decoder Float` — shares `json_decode_float`.
-    ConfigFloat,
-    /// `Config.bool : Decoder Bool` — shares `json_decode_bool`.
-    ConfigBool,
-    /// `Config.nullable : Decoder a -> Decoder (Maybe a)`.
-    ConfigNullable,
-    /// `Config.field : String -> Decoder a -> Decoder a` — shares `decode_field`.
-    ConfigField,
-    /// `Config.at : List String -> Decoder a -> Decoder a` — shares `decode_at`.
-    ConfigAt,
-    /// `Config.list : Decoder a -> Decoder (List a)` — shares `decode_list`.
-    ConfigList,
-    /// `Config.succeed : a -> Decoder a` — shares `decode_succeed`.
-    ConfigSucceed,
-    /// `Config.fail : String -> Decoder a` — shares `decode_fail`.
-    ConfigFail,
-    /// `Config.map : (a -> b) -> Decoder a -> Decoder b` — shares `decode_map`.
-    ConfigMap,
-    /// `Config.andThen : (a -> Decoder b) -> Decoder a -> Decoder b` — shares `decode_and_then`.
-    ConfigAndThen,
-    /// `Config.map2`..`Config.map8` — combine 2..8 decoders with an N-ary
-    /// function; share the runtime `decode_map2`..`decode_map8`.
-    ConfigMap2,
-    ConfigMap3,
-    ConfigMap4,
-    ConfigMap5,
-    ConfigMap6,
-    ConfigMap7,
-    ConfigMap8,
-    /// `Config.oneOf : List (Decoder a) -> Decoder a` — first succeeding branch;
-    /// shares `decode_one_of`.
-    ConfigOneOf,
-    /// `Config.index : Int -> Decoder a -> Decoder a` — decode the n-th array
-    /// element; shares `decode_index`.
-    ConfigIndex,
-    /// `Config.keyValuePairs : Decoder a -> Decoder (List (String, a))` — decode
-    /// every object entry; shares `decode_key_value_pairs`.
-    ConfigKeyValuePairs,
-    /// `Config.maybe : Decoder a -> Decoder (Maybe a)` — `Just` on success,
-    /// `Nothing` on ANY failure (`config_maybe`).
-    ConfigMaybe,
-    /// `Config.dict : Decoder a -> Decoder (Dict String a)` — decode an object
-    /// into a `Dict String a` (`config_dict`).
-    ConfigDict,
+    // Only the format front-ends (`decodeToml`/`decodeYaml`/`decodeJson`) and
+    // `loadFromFile` are Config kernels (`ipe_runtime::config_decode::*`); the
+    // combinators `Ipe.Config` exposes are the `JsonDec` kernels, which it
+    // names with `Kernel.kernel "JsonDec_*"`. Class `Pure` (the Task effect
+    // lives in the scheme, as for File/Io/Http).
     /// `Config.decodeToml : String -> Decoder a -> Result Error a`.
     ConfigDecodeToml,
     /// `Config.decodeYaml : String -> Decoder a -> Result Error a`.
@@ -5428,6 +5387,7 @@ impl StdlibKernel {
         Self::JsonEncList,
         Self::JsonEncObject,
         Self::JsonEncEncode,
+        Self::JsonEncCanonical,
         // Json.Decode
         Self::JsonDecString,
         Self::JsonDecInt,
@@ -5449,6 +5409,13 @@ impl StdlibKernel {
         Self::JsonDecMap2,
         Self::JsonDecMap3,
         Self::JsonDecMap4,
+        Self::JsonDecMap5,
+        Self::JsonDecMap6,
+        Self::JsonDecMap7,
+        Self::JsonDecMap8,
+        Self::JsonDecKeyValuePairs,
+        Self::JsonDecMaybe,
+        Self::JsonDecDict,
         // Json.Decode.Pipeline
         Self::JsonDecPRequired,
         Self::JsonDecPOptional,
@@ -6340,30 +6307,6 @@ impl StdlibKernel {
         Self::CacheSize,
         Self::CacheStats,
         Self::CacheDestroyRaw,
-        Self::ConfigString,
-        Self::ConfigInt,
-        Self::ConfigFloat,
-        Self::ConfigBool,
-        Self::ConfigNullable,
-        Self::ConfigField,
-        Self::ConfigAt,
-        Self::ConfigList,
-        Self::ConfigSucceed,
-        Self::ConfigFail,
-        Self::ConfigMap,
-        Self::ConfigAndThen,
-        Self::ConfigMap2,
-        Self::ConfigMap3,
-        Self::ConfigMap4,
-        Self::ConfigMap5,
-        Self::ConfigMap6,
-        Self::ConfigMap7,
-        Self::ConfigMap8,
-        Self::ConfigOneOf,
-        Self::ConfigIndex,
-        Self::ConfigKeyValuePairs,
-        Self::ConfigMaybe,
-        Self::ConfigDict,
         Self::ConfigDecodeToml,
         Self::ConfigDecodeYaml,
         Self::ConfigDecodeJson,
@@ -6803,11 +6746,9 @@ impl StdlibKernel {
     #[must_use]
     pub const fn sync_captured_args(self) -> &'static [usize] {
         match self {
-            Self::JsonDecSucceed
-            | Self::ConfigSucceed
-            | Self::DbDecSucceed
-            | Self::UiOnSubmit
-            | Self::HtmlOnSubmit => &[0],
+            Self::JsonDecSucceed | Self::DbDecSucceed | Self::UiOnSubmit | Self::HtmlOnSubmit => {
+                &[0]
+            }
             Self::JsonDecPOptional | Self::DbDecOptional => &[2],
             _ => &[],
         }
@@ -7487,19 +7428,14 @@ impl StdlibKernel {
     /// `ipe_runtime/mod.rs` and add `toml` + `serde_yaml` to the emitted
     /// manifest.
     ///
-    /// The rest of the `Ipe.Config` surface (`string` / `int` / `field` / `map`
-    /// / `oneOf` / …) is NOT here: those combinators emit the shared
-    /// `json_decode_*` / `decode_*` symbols that live in the `json`
-    /// module, so a program using only them pulls neither `config_decode` nor
-    /// the `toml` / `serde_yaml` crates.
+    /// The `Ipe.Config` combinators are the `JsonDec` kernels and live in the
+    /// `json` module, so a program using only them pulls neither `config_decode`
+    /// nor the `toml` / `serde_yaml` crates.
     #[must_use]
     pub const fn is_config(self) -> bool {
         matches!(
             self,
-            Self::ConfigNullable
-                | Self::ConfigMaybe
-                | Self::ConfigDict
-                | Self::ConfigDecodeToml
+            Self::ConfigDecodeToml
                 | Self::ConfigDecodeYaml
                 | Self::ConfigDecodeJson
                 | Self::ConfigLoadFromFile
@@ -7539,6 +7475,7 @@ impl StdlibKernel {
                 | Self::JsonEncList
                 | Self::JsonEncObject
                 | Self::JsonEncEncode
+                | Self::JsonEncCanonical
                 | Self::JsonDecString
                 | Self::JsonDecInt
                 | Self::JsonDecFloat
@@ -7559,34 +7496,17 @@ impl StdlibKernel {
                 | Self::JsonDecMap2
                 | Self::JsonDecMap3
                 | Self::JsonDecMap4
+                | Self::JsonDecMap5
+                | Self::JsonDecMap6
+                | Self::JsonDecMap7
+                | Self::JsonDecMap8
+                | Self::JsonDecKeyValuePairs
+                | Self::JsonDecMaybe
+                | Self::JsonDecDict
                 | Self::JsonDecPRequired
                 | Self::JsonDecPOptional
                 | Self::JsonDecPCustom
                 | Self::JsonDecPRequiredAt
-                | Self::ConfigString
-                | Self::ConfigInt
-                | Self::ConfigFloat
-                | Self::ConfigBool
-                | Self::ConfigNullable
-                | Self::ConfigField
-                | Self::ConfigAt
-                | Self::ConfigList
-                | Self::ConfigSucceed
-                | Self::ConfigFail
-                | Self::ConfigMap
-                | Self::ConfigAndThen
-                | Self::ConfigMap2
-                | Self::ConfigMap3
-                | Self::ConfigMap4
-                | Self::ConfigMap5
-                | Self::ConfigMap6
-                | Self::ConfigMap7
-                | Self::ConfigMap8
-                | Self::ConfigOneOf
-                | Self::ConfigIndex
-                | Self::ConfigKeyValuePairs
-                | Self::ConfigMaybe
-                | Self::ConfigDict
                 | Self::ConfigDecodeToml
                 | Self::ConfigDecodeYaml
                 | Self::ConfigDecodeJson
@@ -10099,17 +10019,11 @@ mod tests {
     }
 
     /// Every `Ipe.Config` kernel whose emitted symbol lives in the
-    /// `config_decode` runtime module MUST be reported by `is_config()` — that
-    /// predicate gates declaring `config_decode` and linking `toml` +
-    /// `serde_yaml`. The residency test is content-addressed: a `config_decode`
-    /// symbol is exactly one whose emit name starts with `config_`
-    /// (`config_nullable` / `config_maybe` / `config_dict` / `config_decode_*` /
-    /// `config_load_from_file`). The remaining `Config.*` combinators emit the
-    /// shared `json_decode_*` / `decode_*` symbols in the `json`
-    /// module and must NOT be `is_config()` — gating on them would pull `toml` /
-    /// `serde_yaml` into a program that only decodes JSON. Both directions are
-    /// asserted, so a new `Config.*` kernel added on either side of the split
-    /// fails this test the instant its emit symbol and predicate disagree.
+    /// `config_decode` runtime module MUST be reported by `is_config()`, which
+    /// gates declaring `config_decode` and linking `toml` + `serde_yaml`. A
+    /// `config_decode` symbol is exactly one whose emit name starts with
+    /// `config_`. Both directions are asserted, so a `Config` kernel whose emit
+    /// symbol and predicate disagree fails this test.
     #[test]
     fn config_predicate_tracks_config_decode_residency() {
         for k in StdlibKernel::ALL {
@@ -10128,6 +10042,25 @@ mod tests {
                 k.is_config(),
                 lives_in_config_decode,
             );
+        }
+    }
+
+    /// A format-independent decoder combinator has one registry row, under `JsonDec`: `Config` owns only the format front-ends.
+    #[test]
+    fn faces_share_one_decoder_row() {
+        for k in StdlibKernel::ALL {
+            if k.decl().qualifier == "Config" {
+                assert!(
+                    matches!(
+                        k,
+                        StdlibKernel::ConfigDecodeToml
+                            | StdlibKernel::ConfigDecodeYaml
+                            | StdlibKernel::ConfigDecodeJson
+                            | StdlibKernel::ConfigLoadFromFile
+                    ),
+                    "{k:?} is a decoder combinator: give it a `JsonDec` row and alias it from `Ipe.Config`"
+                );
+            }
         }
     }
 
@@ -11375,7 +11308,7 @@ mod tests {
         assert_eq!(StdlibKernel::MaybeAndMap.hof_result_vars(), only(1));
         assert!(!StdlibKernel::TaskMap.hof_result_vars().is_empty());
         assert!(!StdlibKernel::JsonDecMap.hof_result_vars().is_empty());
-        assert!(!StdlibKernel::ConfigMap3.hof_result_vars().is_empty());
+        assert!(!StdlibKernel::JsonDecMap3.hof_result_vars().is_empty());
         assert!(!StdlibKernel::UiOnInput.hof_result_vars().is_empty());
         assert!(StdlibKernel::MaybeAndThen.hof_result_vars().is_empty());
         for k in StdlibKernel::ALL {
@@ -11393,7 +11326,7 @@ mod tests {
             StdlibKernel::ListMap,
             StdlibKernel::MaybeMap2,
             StdlibKernel::TaskMap,
-            StdlibKernel::ConfigMap3,
+            StdlibKernel::JsonDecMap3,
             StdlibKernel::JsonDecMap2,
             StdlibKernel::DbDecMap3,
             StdlibKernel::CmdMap,

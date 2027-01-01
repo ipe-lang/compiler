@@ -569,12 +569,9 @@ enum DecoderEntry {
     Value,
 }
 
-/// Whether `kernel` is one of the three `succeed` decoder kernels.
+/// Whether `kernel` is one of the two `succeed` decoder kernels.
 const fn is_decoder_succeed(kernel: KernelFn) -> bool {
-    matches!(
-        kernel,
-        KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed
-    )
+    matches!(kernel, KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
 }
 
 /// The decoder family of a `succeed` kernel; `None` for every other kernel.
@@ -582,7 +579,6 @@ const fn succeed_family(kernel: KernelFn) -> Option<ipe_diagnostics::DecodeFamil
     use ipe_diagnostics::DecodeFamily;
     match kernel {
         KernelFn::JsonDecSucceed => Some(DecodeFamily::JsonDecode),
-        KernelFn::ConfigSucceed => Some(DecodeFamily::Config),
         KernelFn::DbDecSucceed => Some(DecodeFamily::DbDecode),
         _ => None,
     }
@@ -4448,9 +4444,7 @@ fn body_succeeds_on_bare_var(expr: &Expr) -> bool {
         Expr::Call { callee, args, .. } => {
             let hit_here = matches!(
                 callee,
-                Callee::Kernel(
-                    KernelFn::ConfigSucceed | KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed
-                )
+                Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
             ) && matches!(args.first(), Some(Expr::Var(_) | Expr::CloneVar(_)));
             hit_here || args.iter().any(body_succeeds_on_bare_var)
         }
@@ -25376,9 +25370,9 @@ impl<'a> Lowerer<'a> {
                 // params/ret — the `Arc` closure is built once (the boxed leaf
                 // is MOVED in, never cloned) and is itself `Clone`, so the emit
                 // `succeed` path can wrap it in the `curry{n}` factory soundly.
-                Callee::Kernel(
-                    KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed,
-                ) if args.len() == 1 => {
+                Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed)
+                    if args.len() == 1 =>
+                {
                     if let Some(arg0) = args.first() {
                         let lowered_arg = self.lower_expr(arg0)?;
                         let normalized = self.eta_expand_succeed_fn_value(arg0, lowered_arg)?;
@@ -28121,12 +28115,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> DResult<()> {
         match (callee, payload) {
-            (
-                Callee::Kernel(
-                    KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed,
-                ),
-                Some(payload),
-            ) => self.refuse_nonclone_succeed_payload(payload, span),
+            (Callee::Kernel(KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed), Some(payload)) => {
+                self.refuse_nonclone_succeed_payload(payload, span)
+            }
             (Callee::Kernel(_) | Callee::Func(_) | Callee::Ffi { .. }, _) => Ok(()),
         }
     }
@@ -37245,7 +37236,7 @@ mod tests {
 
         // `custom fallback = Config.succeed fallback` — arg-0 is the tracked value.
         let succeed_call = Expr::Call {
-            callee: Callee::Kernel(KernelFn::ConfigSucceed),
+            callee: Callee::Kernel(KernelFn::JsonDecSucceed),
             args: vec![Expr::Var(fallback)],
             pin: CallPin::None,
             on_form: OnFormKind::NotForm,

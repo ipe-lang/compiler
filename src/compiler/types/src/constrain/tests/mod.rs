@@ -664,7 +664,7 @@ mod registry_phase_c_tests {
             StdlibKernel::SubMap,
             StdlibKernel::JsonDecMap,
             StdlibKernel::JsonDecMap2,
-            StdlibKernel::ConfigMap3,
+            StdlibKernel::JsonDecMap3,
             StdlibKernel::DbDecMap3,
             StdlibKernel::UiOnInput,
         ] {

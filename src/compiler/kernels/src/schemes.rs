@@ -1148,16 +1148,16 @@ pub const CONFIG_DECODE: TyShape = TyShape::Fun(&STRING, &DEC_A_TO_RESULT_ERR_A)
 // Config `loadFromFile : String -> Decoder a -> Task a`.
 pub const DEC_A_TO_TASK_A: TyShape = TyShape::Fun(&DEC_A, &TASK_A);
 pub const CONFIG_LOAD: TyShape = TyShape::Fun(&PATH, &DEC_A_TO_TASK_A);
-// Config `keyValuePairs : Decoder a -> Decoder (List (String, a))`.
+// `keyValuePairs : Decoder a -> Decoder (List (String, a))`.
 pub const TUPLE_STRING_A: TyShape = TyShape::Tuple(&[STRING, A]);
 pub const LIST_TUPLE_STRING_A: TyShape = TyShape::Con(BuiltinTag::List, &[TUPLE_STRING_A]);
 pub const DEC_LIST_TUPLE_STRING_A: TyShape =
     TyShape::Con(BuiltinTag::Decoder, &[LIST_TUPLE_STRING_A]);
-pub const CONFIG_KVP: TyShape = TyShape::Fun(&DEC_A, &DEC_LIST_TUPLE_STRING_A);
-// Config `dict : Decoder a -> Decoder (Dict String a)`.
+pub const DEC_KVP: TyShape = TyShape::Fun(&DEC_A, &DEC_LIST_TUPLE_STRING_A);
+// `dict : Decoder a -> Decoder (Dict String a)`.
 pub const DICT_STRING_A: TyShape = TyShape::Con(BuiltinTag::Dict, &[STRING, A]);
 pub const DEC_DICT_STRING_A: TyShape = TyShape::Con(BuiltinTag::Decoder, &[DICT_STRING_A]);
-pub const CONFIG_DICT: TyShape = TyShape::Fun(&DEC_A, &DEC_DICT_STRING_A);
+pub const DEC_DICT: TyShape = TyShape::Fun(&DEC_A, &DEC_DICT_STRING_A);
 // Db.Decode extras.
 // `Db.Decode.money : String -> Decoder (Decimal, String)`.
 pub const TUPLE_DECIMAL_STRING: TyShape = TyShape::Tuple(&[DECIMAL, STRING]);
@@ -1189,6 +1189,7 @@ pub const LIST_TUPLE_STRING_VALUE: TyShape = TyShape::Con(BuiltinTag::List, &[TU
 pub const JSON_ENC_OBJECT: TyShape = TyShape::Fun(&LIST_TUPLE_STRING_VALUE, &JSON_VALUE);
 pub const VALUE_TO_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &STRING);
 pub const JSON_ENC_ENCODE: TyShape = TyShape::Fun(&INT, &VALUE_TO_STRING);
+pub const VALUE_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &RESULT_ERR_STRING);
 
 // ── Error ADT family. ──
 pub const STRING_TO_ERROR: TyShape = TyShape::Fun(&STRING, &ERROR);
