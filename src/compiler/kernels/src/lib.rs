@@ -2992,6 +2992,8 @@ pub enum StdlibKernel {
     BytesToBase64,
     BytesFromBase32,
     BytesToBase32,
+    BytesFromBase64Url,
+    BytesToBase64Url,
     BytesAppend,
     BytesFromList,
     BytesToList,
@@ -3669,6 +3671,7 @@ pub enum StdlibKernel {
     ServerHeader,
     ServerGetCookie,
     ServerBody,
+    ServerBodyBytes,
     ServerPath,
     ServerMethod,
     ServerCookieNew,
@@ -5370,6 +5373,8 @@ impl StdlibKernel {
         Self::BytesToBase64,
         Self::BytesFromBase32,
         Self::BytesToBase32,
+        Self::BytesFromBase64Url,
+        Self::BytesToBase64Url,
         Self::BytesAppend,
         Self::BytesFromList,
         Self::BytesToList,
@@ -5724,6 +5729,7 @@ impl StdlibKernel {
         Self::ServerHeader,
         Self::ServerGetCookie,
         Self::ServerBody,
+        Self::ServerBodyBytes,
         Self::ServerPath,
         Self::ServerMethod,
         Self::ServerCookieNew,
@@ -7649,6 +7655,8 @@ impl StdlibKernel {
                 | Self::BytesToBase64
                 | Self::BytesFromBase32
                 | Self::BytesToBase32
+                | Self::BytesFromBase64Url
+                | Self::BytesToBase64Url
                 | Self::BytesAppend
                 | Self::BytesFromList
                 | Self::BytesToList

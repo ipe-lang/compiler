@@ -303,12 +303,17 @@ fn browser_target_refuses_native_only_digest() {
     );
 }
 
-/// `Bytes.fromBase32` / `Bytes.toBase32` live in `bytes.rs`, which compiles on every target.
+/// The base-32 and base64url codecs live in `bytes.rs`, which compiles on every target.
 #[test]
-fn base32_kernels_are_available_on_every_target() {
+fn bytes_codec_kernels_are_available_on_every_target() {
     use ipe_kernels::Target;
 
-    for kernel in [StdlibKernel::BytesFromBase32, StdlibKernel::BytesToBase32] {
+    for kernel in [
+        StdlibKernel::BytesFromBase32,
+        StdlibKernel::BytesToBase32,
+        StdlibKernel::BytesFromBase64Url,
+        StdlibKernel::BytesToBase64Url,
+    ] {
         for target in [Target::Native, Target::WasmClient, Target::WasmWasi] {
             assert!(kernel.available_on(target), "{kernel:?} on {target:?}");
         }

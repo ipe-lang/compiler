@@ -189,10 +189,11 @@ chachaKeyFromPassword = Kernel.kernel "Crypto_chachaKeyFromPassword"
 
 -- ── Random ───────────────────────────────────────────────────────────────────
 
--- | `randomBytes n` draws `n` bytes from the system's secure random source and
--- gives them as `2 * n` lowercase hex characters. `n` must be between 1 and
--- 1024.
-randomBytes : Int -> Task Error String
+-- | `randomBytes n` draws `n` bytes from the system's secure random source.
+-- The task fails with `InvalidInput` when `n` is not between 1 and 1024, and
+-- with `Unavailable` when the random source cannot be read. `Bytes.toHex` or
+-- `Bytes.toBase64Url` gives a text form.
+randomBytes : Int -> Task Error Bytes
 randomBytes = Kernel.kernel "Crypto_randomBytes"
 
 -- | `randomToken n` draws `n` secure random bytes and gives them as URL-safe

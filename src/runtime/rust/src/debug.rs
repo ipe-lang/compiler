@@ -232,7 +232,7 @@ mod tests {
                 &crate::server::ServerRequest {
                     method: "GET".to_owned(),
                     path: "/a".to_owned(),
-                    body: String::new(),
+                    body: Vec::new(),
                     headers: headers.clone(),
                     params: HashMap::new(),
                     query: HashMap::new(),
@@ -404,7 +404,7 @@ mod tests {
         let request = crate::server::ServerRequest {
             method: "GET".to_owned(),
             path: "/".to_owned(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [
                 header("Authorization"),
                 header("cookie"),
@@ -541,7 +541,7 @@ mod tests {
             crate::server::ServerRequest {
                 method: "GET".to_owned(),
                 path: "/".to_owned(),
-                body: String::new(),
+                body: Vec::new(),
                 headers: headers.clone(),
                 params: headers.clone(),
                 query: headers.clone(),
@@ -573,7 +573,7 @@ mod tests {
         let request = crate::server::ServerRequest {
             method: "GET".to_owned(),
             path: "/whoami".to_owned(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [
                 ("Authorization".to_owned(), "Bearer S3CR3T".to_owned()),
                 ("Cookie".to_owned(), "sid=T0K3N".to_owned()),

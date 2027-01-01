@@ -1,7 +1,8 @@
 module Main exposing (main)
 
 -- Exercises all seven request-accessor kernels that take ServerRequest by value:
--- Server.body / Server.path / Server.method (Request -> String) and
+-- Server.body (Request -> Result Error String), Server.bodyBytes (Request ->
+-- Bytes), Server.path / Server.method (Request -> String) and
 -- Server.param / Server.queryParam / Server.header / Server.getCookie
 -- (String -> Request -> Maybe String).
 --
@@ -13,8 +14,10 @@ module Main exposing (main)
 -- type-correctly a Ipe.Http.Server app and is used purely to pin that the
 -- emitted Rust code contains `server_body(req.clone())` etc.
 
+import Ipe.Bytes as Bytes
 import Ipe.Http.Server as Server
 import Ipe.Maybe
+import Ipe.Result
 import Ipe.String
 import Ipe.System
 import Ipe.Task
@@ -25,7 +28,8 @@ main =
     Server.listen port
         [ Server.post "/introspect/:tag" (\req ->
             Task.succeed (Server.text
-                (Server.body req
+                (Result.withDefault "?" (Server.body req)
+                 ++ "|" ++ Bytes.toHex (Server.bodyBytes req)
                  ++ "|" ++ Server.path req
                  ++ "|" ++ Server.method req
                  ++ "|" ++ Maybe.withDefault "?" (Server.header "x-probe" req)

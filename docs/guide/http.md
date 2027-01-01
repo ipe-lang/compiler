@@ -123,9 +123,10 @@ summarise response =
 
 ## When the program is the server
 
-A server built with `Ipe.Http.Server` holds incoming requests to the same
-rules, before any handler runs: a request body that is not UTF-8 is answered
-`415`, and one over `IPE_WEB_MAX_BODY_BYTES` (32 MiB by default) `413`.
+A server built with `Ipe.Http.Server` answers a request body over
+`IPE_WEB_MAX_BODY_BYTES` (32 MiB by default) with `413` before any handler
+runs. A handler reads the body as the bytes received with `Server.bodyBytes`, or
+as text with `Server.body`, which is an `Err` when the bytes are not UTF-8.
 
 ## The why
 

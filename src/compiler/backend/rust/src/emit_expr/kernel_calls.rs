@@ -2075,7 +2075,10 @@ pub fn emit_server_call(
         // Server.body   : Request -> String   — req is the only arg (index 0)
         // Server.path   : Request -> String   — req is the only arg (index 0)
         // Server.method : Request -> String   — req is the only arg (index 0)
-        KernelFn::ServerBody | KernelFn::ServerPath | KernelFn::ServerMethod => {
+        KernelFn::ServerBody
+        | KernelFn::ServerBodyBytes
+        | KernelFn::ServerPath
+        | KernelFn::ServerMethod => {
             let [req_e] = args else {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::emit_server_call",

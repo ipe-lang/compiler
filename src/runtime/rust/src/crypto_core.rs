@@ -303,23 +303,21 @@ pub(crate) fn crypto_key_reveal(key: &Key) -> &[u8] {
     key.as_bytes()
 }
 
-// `Crypto.randomBytes : Int -> Task Error String`. Returns entropy as a
-// LOWERCASE HEX string — the Ipê signature is `String`, so the Rust side
-// must return a hex `String` (not a byte list).
+/// `Crypto.randomBytes : Int -> Task Error Bytes`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_random_bytes<E: From<String> + FromUnavailable + Send + 'static>(
+pub fn crypto_random_bytes<E: FromIpeError + FromUnavailable + Send + 'static>(
     n: i64,
-) -> IpeTask<E, String> {
+) -> IpeTask<E, Vec<u8>> {
     Box::pin(async move { random_bytes_with(crate::entropy::fill_entropy, n) })
 }
 
 /// Browser arm of `Crypto.randomBytes`: the same draw through
-/// [`crate::entropy::fill_entropy`] (`crypto.getRandomValues` in a browser),
-/// the same size guard and hex encoding, with no `Send` bound.
+/// [`crate::entropy::fill_entropy`] (`crypto.getRandomValues` in a browser)
+/// and the same size guard, with no `Send` bound.
 #[cfg(target_arch = "wasm32")]
-pub fn crypto_random_bytes<E: From<String> + FromUnavailable + 'static>(
+pub fn crypto_random_bytes<E: FromIpeError + FromUnavailable + 'static>(
     n: i64,
-) -> IpeTask<E, String> {
+) -> IpeTask<E, Vec<u8>> {
     Box::pin(async move { random_bytes_with(crate::entropy::fill_entropy, n) })
 }
 
@@ -328,10 +326,10 @@ const MAX_RANDOM_BYTES: usize = 1024;
 
 /// `n` bytes `fill` draws for the kernel `name`, or the kernel's refusal.
 ///
-/// SECURITY: a size outside `1..=1024` is refused before any allocation, so a
-/// caller cannot request an unbounded buffer. A refused draw fails with kind
-/// `Unavailable`; no bytes are produced from a weaker source.
-fn random_draw<E: From<String> + FromUnavailable>(
+/// SECURITY: a size outside `1..=1024` is refused (`InvalidInput`) before any
+/// allocation, so a caller cannot request an unbounded buffer. A refused draw
+/// fails with kind `Unavailable`; no bytes are produced from a weaker source.
+fn random_draw<E: FromIpeError + FromUnavailable>(
     name: &str,
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
@@ -340,7 +338,9 @@ fn random_draw<E: From<String> + FromUnavailable>(
         .ok()
         .filter(|c| (1..=MAX_RANDOM_BYTES).contains(c))
     else {
-        return Err(format!("{name}: size must be 1..{MAX_RANDOM_BYTES}").into());
+        return Err(E::from_ipe_error(crate::error::IpeError::invalid_input(
+            format!("{name}: size must be 1..{MAX_RANDOM_BYTES}"),
+        )));
     };
     let mut buf = vec![0_u8; count];
     match fill(&mut buf) {
@@ -352,27 +352,14 @@ fn random_draw<E: From<String> + FromUnavailable>(
 }
 
 /// `Crypto.randomBytes` over the draw `fill` makes.
-fn random_bytes_with<E: From<String> + FromUnavailable>(
+fn random_bytes_with<E: FromIpeError + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
-) -> IpeResult<E, String> {
+) -> IpeResult<E, Vec<u8>> {
     match random_draw("Crypto.randomBytes", fill, n) {
-        Ok(buf) => ok_res(hex_lower(&buf)),
+        Ok(buf) => ok_res(buf),
         Err(e) => IpeResult::Err(e),
     }
-}
-
-/// Lowercase hex encoding, byte-order + nibble-order identical to
-/// `hex.EncodeToString` (high nibble first, then low). Total: the `& 0x0f` index
-/// is always < 16 so `.get` never falls back.
-fn hex_lower(buf: &[u8]) -> String {
-    let hex = b"0123456789abcdef";
-    let mut out = String::with_capacity(buf.len() * 2);
-    for &b in buf {
-        out.push(hex.get(((b >> 4) & 0x0f) as usize).copied().unwrap_or(b'0') as char);
-        out.push(hex.get((b & 0x0f) as usize).copied().unwrap_or(b'0') as char);
-    }
-    out
 }
 
 /// URL-safe base64 WITHOUT padding, byte-identical to
@@ -417,7 +404,7 @@ fn base64url_no_pad(buf: &[u8]) -> String {
 // WITHOUT padding — the `-_` alphabet, no `=` pad. Width `n` is bytes of
 // ENTROPY; the returned string is longer (ceil(n*4/3) chars).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_random_token<E: From<String> + FromUnavailable + Send + 'static>(
+pub fn crypto_random_token<E: FromIpeError + FromUnavailable + Send + 'static>(
     n: i64,
 ) -> IpeTask<E, String> {
     Box::pin(async move { random_token_with(crate::entropy::fill_entropy, n) })
@@ -426,14 +413,14 @@ pub fn crypto_random_token<E: From<String> + FromUnavailable + Send + 'static>(
 /// Browser arm of `Crypto.randomToken`: the same draw as
 /// `crypto_random_bytes`, URL-safe-no-pad base64 encoded, with no `Send` bound.
 #[cfg(target_arch = "wasm32")]
-pub fn crypto_random_token<E: From<String> + FromUnavailable + 'static>(
+pub fn crypto_random_token<E: FromIpeError + FromUnavailable + 'static>(
     n: i64,
 ) -> IpeTask<E, String> {
     Box::pin(async move { random_token_with(crate::entropy::fill_entropy, n) })
 }
 
 /// `Crypto.randomToken` over the draw `fill` makes.
-fn random_token_with<E: From<String> + FromUnavailable>(
+fn random_token_with<E: FromIpeError + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
     n: i64,
 ) -> IpeResult<E, String> {
@@ -656,7 +643,7 @@ mod tests_core {
     fn random_bytes_refuse_unavailable() {
         use crate::entropy::EntropyError;
         use crate::{IpeError, IpeErrorKind};
-        let refused: IpeResult<IpeError, String> = random_bytes_with(|_| Err(EntropyError), 16);
+        let refused: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Err(EntropyError), 16);
         assert!(
             matches!(
                 &refused,
@@ -664,19 +651,36 @@ mod tests_core {
             ),
             "{refused:?}"
         );
-        let drawn: IpeResult<IpeError, String> = random_bytes_with(|_| Ok(()), 2);
+        let drawn: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Ok(()), 2);
         assert!(
-            matches!(&drawn, IpeResult::Ok(hex) if hex == "0000"),
+            matches!(&drawn, IpeResult::Ok(b) if *b == vec![0_u8, 0]),
             "{drawn:?}"
         );
-        let oversized: IpeResult<IpeError, String> = random_bytes_with(|_| Ok(()), 1025);
-        assert!(
-            matches!(
-                &oversized,
-                IpeResult::Err(IpeError::Error(kind, _)) if *kind != IpeErrorKind::Unavailable
-            ),
-            "{oversized:?}"
-        );
+        for size in [-1, 0, 1025, i64::MAX] {
+            let refused: IpeResult<IpeError, Vec<u8>> = random_bytes_with(|_| Ok(()), size);
+            assert!(
+                matches!(
+                    &refused,
+                    IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, _))
+                ),
+                "{size}: {refused:?}"
+            );
+        }
+    }
+
+    /// The floor's dependency-free token encoder agrees with the
+    /// `Bytes.toBase64Url` codec on every length class and symbol.
+    #[cfg(feature = "encoding")]
+    #[test]
+    fn token_encoder_matches_the_bytes_codec() {
+        let all: Vec<u8> = (0..=255).collect();
+        for len in [0, 1, 2, 3, 4, 255, 256] {
+            let input: Vec<u8> = all.iter().copied().take(len).collect();
+            assert_eq!(
+                base64url_no_pad(&input),
+                crate::bytes::bytes_to_base64_url(input.clone())
+            );
+        }
     }
 
     /// A token mint without entropy fails with kind `Unavailable`.

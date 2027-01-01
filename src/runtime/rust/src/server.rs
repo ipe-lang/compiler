@@ -9,7 +9,7 @@
 //! `Request` and `Response` are OPAQUE `Ty::Con` types in the compiler IR
 //! (`ipe_ir::IrType::ServerRequest` / `ServerResponse`). Ipê code cannot
 //! construct or mutate them directly — it reads a request via ACCESSOR KERNELS
-//! (`Server.body` / `Server.path` / `Server.method` / `Server.header` /
+//! (`Server.body` / `Server.bodyBytes` / `Server.path` / `Server.method` / `Server.header` /
 //! `Server.queryParam` / `Server.getCookie` / `Server.param`) and builds a
 //! response via typed builder kernels (`Server.text` / `Server.json` /
 //! `Server.html` / `Server.withStatus` / `Server.withHeader` /
@@ -28,13 +28,16 @@ use crate::encoding::{EndpointMethod, EndpointMethodRefusal, WireMethod};
 use crate::entropy::EntropyError;
 use crate::http_method::HttpMethod;
 use crate::redact::{Redacted, redacting_debug};
+use crate::string::{ForeignText, foreign_text};
 use crate::system::RefusedText;
 
 /// Ipe.Http.Server.Request — opaque parsed request handle.
 // camelCase field names are required because accessor kernels (server_body,
 // server_path, server_method, …) read these fields directly by name, and Ipê
 // `req.<field>` access lowers to `(req).<field>.clone()` against the field
-// types of `RequestFields` in `ipe_types` — so every field keeps its plain type.
+// types of `RequestFields` in `ipe_types` — so every field it names keeps its plain
+// type. `body` is not one of them: it holds the bytes exactly as received and is
+// read only through `server_body` / `server_body_bytes`.
 // `build_request` populates every field exactly once at the axum boundary.
 // Every field but the method is client-supplied data that can carry a credential
 // (an `Authorization` header, a session cookie, a token in the path, query or
@@ -44,7 +47,7 @@ use crate::system::RefusedText;
 pub struct ServerRequest {
     pub method: String,
     pub path: String,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: HashMap<String, String>,
     pub params: HashMap<String, String>,
     pub query: HashMap<String, String>,
@@ -76,7 +79,13 @@ impl ServerRequest {
             &[
                 ("method", self.method.clone()),
                 ("path", self.path.clone()),
-                ("body", self.body.clone()),
+                (
+                    "body",
+                    std::str::from_utf8(&self.body).map_or_else(
+                        |_| format!("<{} bytes, not UTF-8>", self.body.len()),
+                        str::to_owned,
+                    ),
+                ),
                 ("headers", dev_header_map(&self.headers)),
                 ("params", self.params.ipe_render(view)),
                 ("query", self.query.ipe_render(view)),
@@ -106,7 +115,6 @@ const _: fn(
     String,
     String,
     String,
-    String,
     HashMap<String, String>,
     HashMap<String, String>,
     HashMap<String, String>,
@@ -115,7 +123,6 @@ const _: fn(
     (
         r.method,
         r.path,
-        r.body,
         r.remoteAddr,
         r.headers,
         r.params,
@@ -1381,13 +1388,26 @@ pub fn server_get_cookie(name: String, req: ServerRequest) -> IpeMaybe<String> {
     }
 }
 
-// These three are total (every well-formed request has a body, path, and
-// method — they are populated unconditionally by `build_request`), so they
-// return plain `String`, NOT `IpeMaybe<String>`.  analogous
-// accessors return the raw parsed string values with no Maybe wrapper.
-pub fn server_body(req: ServerRequest) -> String {
+/// `Server.body : Request -> Result Error String` — the request body as text.
+///
+/// The strict UTF-8 reading of the bytes received; a body with no such reading
+/// is refused (`Decode`, naming the offset), never rewritten.
+pub fn server_body(req: ServerRequest) -> IpeResult<IpeError, String> {
+    match foreign_text(ForeignText::RequestBody, req.body) {
+        Ok(text) => IpeResult::Ok(text),
+        Err(refused) => IpeResult::Err(refused.into_error()),
+    }
+}
+
+/// `Server.bodyBytes : Request -> Bytes` — the request body exactly as received.
+#[must_use]
+pub fn server_body_bytes(req: ServerRequest) -> Vec<u8> {
     req.body
 }
+
+// These two are total (every well-formed request has a path and a method —
+// they are populated unconditionally by `build_request`), so they return plain
+// `String`, not `IpeMaybe<String>`.
 pub fn server_path(req: ServerRequest) -> String {
     req.path
 }
@@ -1646,9 +1666,6 @@ fn listen_ceilings() -> Result<ListenCeilings, crate::system::EnvCeilingRefusal>
 pub(crate) enum RequestRejection {
     /// The body exceeds the request-body ceiling.
     PayloadTooLarge,
-    /// The body is not UTF-8 text: a request body reaches its handler as
-    /// `String`, so bytes with no text reading are refused, never replaced.
-    BodyNotText,
     /// The path or query is not a well-formed URL (a malformed escape, decoded
     /// bytes that are not UTF-8, an over-cap component or too many query
     /// pairs), or the headers have no one reading (a repeated singleton, a
@@ -1675,10 +1692,6 @@ impl RequestRejection {
             Self::PayloadTooLarge => (
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 "Payload Too Large",
-            ),
-            Self::BodyNotText => (
-                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Unsupported Media Type",
             ),
             Self::BadRequest => (axum::http::StatusCode::BAD_REQUEST, "Bad Request"),
             Self::Unavailable => (
@@ -2928,9 +2941,9 @@ fn remote_address(
 /// Returns the `RequestRejection` when the request must be turned away before
 /// the handler runs: a request without the listener's parse is `Unparsed`, one
 /// `pattern` does not match is `Unrouted`, an oversize body is
-/// `PayloadTooLarge`, a body that is not UTF-8 is `BodyNotText`. Rejecting
-/// here ensures a handler never sees a lossily decoded URL or body, an empty
-/// parameter table or a silently-truncated body.
+/// `PayloadTooLarge`. Rejecting here ensures a handler never sees a lossily
+/// decoded URL, an empty parameter table or a silently-truncated body. The body
+/// is handed over as the bytes received.
 async fn build_request(
     req: axum::extract::Request,
     pattern: &crate::encoding::ServerPattern,
@@ -2997,7 +3010,7 @@ async fn build_request(
         return Err(RequestRejection::PayloadTooLarge);
     }
     let body = match axum::body::to_bytes(body, cap).await {
-        Ok(b) => request_body_text(b)?,
+        Ok(b) => Vec::from(b),
         // to_bytes-with-limit fails almost exclusively on cap-exceeded; a
         // transport read error means the client is already gone so the status
         // is moot. Either way never hand the handler a silently-truncated body.
@@ -3017,13 +3030,6 @@ async fn build_request(
         },
         handshake,
     ))
-}
-
-/// The request body as the handler's `String`: the strict UTF-8 reading of
-/// its bytes, or `BodyNotText`. Never a replacement character standing in for
-/// a byte.
-fn request_body_text(bytes: axum::body::Bytes) -> Result<String, RequestRejection> {
-    String::from_utf8(Vec::from(bytes)).map_err(|_| RequestRejection::BodyNotText)
 }
 
 /// What a WebSocket upgrade of the request needs from its head, scoped as one
@@ -6788,7 +6794,7 @@ mod revocation_env_tests {
         let req = ServerRequest {
             method: "GET".to_string(),
             path: "/me".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [(
                 "authorization".to_string(),
                 format!("Bearer {}", token_for(jti)),
@@ -7861,60 +7867,59 @@ mod tests {
         })
     }
 
-    /// A `POST /echo` route answering its request body, counting its runs.
+    /// A `POST /echo` route answering its request body's bytes (as hex) and its
+    /// text reading, counting its runs.
     fn echo_body_route(runs: Arc<std::sync::atomic::AtomicUsize>) -> ServerRoute {
         server_post::<IpeError, _>("/echo".to_owned(), move |req: ServerRequest| {
             runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move { IpeResult::Ok(server_text(req.body)) })
+            let hex = crate::bytes::bytes_to_hex(server_body_bytes(req.clone()));
+            let text = match server_body(req) {
+                IpeResult::Ok(text) => format!("ok {text}"),
+                IpeResult::Err(IpeError::Error(kind, _)) => format!("refused {kind:?}"),
+            };
+            Box::pin(async move { IpeResult::Ok(server_text(format!("{hex} {text}"))) })
                 as IpeTask<IpeError, ServerResponse>
         })
     }
 
-    /// A body with no UTF-8 reading is refused with `415` before its handler
-    /// runs, and nothing of it is echoed; a UTF-8 body reaches the handler
-    /// byte for byte.
+    /// A body with no UTF-8 reading reaches its handler byte for byte, and only
+    /// its text reading is refused; a body past the ceiling is `413` before the
+    /// handler runs.
     #[tokio::test]
     #[allow(clippy::expect_used)] // test: the fixed requests build and their bodies read
-    async fn a_body_that_is_not_utf8_is_refused_before_its_handler() {
+    async fn a_body_reaches_its_handler_as_the_bytes_received() {
         use tower::ServiceExt;
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app = served(vec![echo_body_route(Arc::clone(&runs))]).await;
-        let post = |body: &'static [u8]| {
+        let post = |body: Vec<u8>| {
             axum::http::Request::builder()
                 .method("POST")
                 .uri("/echo")
                 .body(axum::body::Body::from(body))
                 .expect("test request builds")
         };
-        let refused = match app.clone().oneshot(post(b"ok\xFFtail")).await {
-            Ok(r) => r,
-            Err(e) => match e {},
-        };
-        assert_eq!(
-            refused.status(),
-            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
-        let echoed = axum::body::to_bytes(refused.into_body(), 1 << 16)
-            .await
-            .expect("the refusal reads");
-        assert!(
-            !echoed.windows(4).any(|w| w == b"tail")
-                && !echoed.windows(3).any(|w| w == "\u{FFFD}".as_bytes()),
-            "the refusal echoes nothing of the body"
-        );
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        for (sent, answered) in [
+            (vec![0xFF, 0xFE, 0x00], "fffe00 refused Decode"),
+            (b"a\xC3\xA9".to_vec(), "61c3a9 ok a\u{e9}"),
+        ] {
+            let response = match app.clone().oneshot(post(sent)).await {
+                Ok(r) => r,
+                Err(e) => match e {},
+            };
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .expect("the answer reads");
+            assert_eq!(body.as_ref(), answered.as_bytes());
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        let text = "a\u{e9}\u{20ac}\u{1F600}";
-        let accepted = match app.oneshot(post(text.as_bytes())).await {
+        let oversize = match app.oneshot(post(vec![0; 32 * 1024 * 1024 + 1])).await {
             Ok(r) => r,
             Err(e) => match e {},
         };
-        assert_eq!(accepted.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(accepted.into_body(), 1 << 16)
-            .await
-            .expect("the answer reads");
-        assert_eq!(body.as_ref(), text.as_bytes());
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(oversize.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A binary WebSocket frame reaches `onMessage` only as its exact UTF-8
@@ -9222,7 +9227,7 @@ mod tests {
         let req = ServerRequest {
             method: "GET".to_string(),
             path: "/".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -9251,7 +9256,7 @@ mod tests {
         ServerRequest {
             method: "POST".to_owned(),
             path: "/reset/P4THT0K".to_owned(),
-            body: "password=PW0RD".to_owned(),
+            body: b"password=PW0RD".to_vec(),
             headers: pair("Authorization", "Bearer S3CR3T"),
             params: pair("id", "P4R4M"),
             query: pair("token", "QT0K3N"),
@@ -10428,7 +10433,7 @@ mod tests {
         ServerRequest {
             method: "GET".to_string(),
             path: "/ws".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers: h,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -12515,7 +12520,7 @@ mod tests {
         ServerRequest {
             method: method.to_string(),
             path: "/".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -13443,7 +13448,7 @@ mod tests {
             ServerRequest {
                 method: "GET".to_string(),
                 path: "/me".to_string(),
-                body: String::new(),
+                body: Vec::new(),
                 headers: headers
                     .iter()
                     .map(|(k, v)| ((*k).to_string(), (*v).to_string()))

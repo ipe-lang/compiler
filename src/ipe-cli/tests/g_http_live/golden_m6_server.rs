@@ -1,7 +1,7 @@
 //! `Ipe.Http.Server` request-accessor clone-emit golden.
 //!
 //! This test pins the `.clone()` insertion behaviour for request accessor
-//! kernels (`Server.body` / `Server.path` / `Server.method` /
+//! kernels (`Server.body` / `Server.bodyBytes` / `Server.path` / `Server.method` /
 //! `Server.header` / `Server.queryParam` / `Server.getCookie` /
 //! `Server.param`).
 //!

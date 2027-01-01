@@ -62,6 +62,7 @@ module Server exposing
     , header
     , getCookie
     , body
+    , bodyBytes
     , path
     , method
     , cookie
@@ -203,9 +204,16 @@ getCookie =
     Kernel.kernel "Server_getCookie"
 
 
--- | The request body as text.
+-- | The request body as text: `Result Error String`. It is an `Err` of kind
+-- `Decode` when the bytes received are not UTF-8; nothing is replaced.
 body =
     Kernel.kernel "Server_body"
+
+
+-- | The request body exactly as received: `Bytes`. A body over the server's
+-- ceiling never reaches a handler.
+bodyBytes =
+    Kernel.kernel "Server_bodyBytes"
 
 
 -- | The request path, without the query string.

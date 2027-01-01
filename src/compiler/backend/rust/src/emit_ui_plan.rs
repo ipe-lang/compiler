@@ -728,6 +728,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::BytesToBase64
         | KernelFn::BytesFromBase32
         | KernelFn::BytesToBase32
+        | KernelFn::BytesFromBase64Url
+        | KernelFn::BytesToBase64Url
         | KernelFn::BytesFromList
         | KernelFn::BytesToList
         | KernelFn::BytesGet
@@ -1051,6 +1053,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::ServerHeader
         | KernelFn::ServerGetCookie
         | KernelFn::ServerBody
+        | KernelFn::ServerBodyBytes
         | KernelFn::ServerPath
         | KernelFn::ServerMethod
         | KernelFn::ServerCookieNew
