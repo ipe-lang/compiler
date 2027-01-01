@@ -125,6 +125,7 @@ ipe lint [<path>]
 - `no-redundant-concat` — `List.concat` / `String.concat` of a single-element list, which restates that element
 - `no-missing-type-annotation` — a top-level declaration with no `: T` signature
 - a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` (optionally followed by ` -- <reason>`) in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
+- a module that does not parse is reported with its parse diagnostic, and the run fails with nothing linted or rewritten
 
 **Flags:**
 
@@ -187,7 +188,7 @@ ipe add <package>
 
 - resolves the package and everything it depends on, fetches each at its pinned revision, verifies its content hash, then writes `package.ipe` and `ipe.lock`
 - prints the capabilities each added package reaches; `ipe release` asks your `package.ipe` to grant `Unsafe`, `JsPort` and `NativeFfi` ones
-- running it again for a dependency you already have replaces its requirement and locks a matching version
+- running it again for a dependency you already have replaces its requirement; the locked version stays while the new requirement allows it, so to move to a newer one give a requirement that excludes it, or `ipe remove` the package and add it again
 - the package index is the public registry at `ipe-lang/registry`
 - a library in a local directory is declared by hand with `depPath`; see `ipe doc guide:getting-started-packages`
 
@@ -237,21 +238,21 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 
 **Subcommands:**
 
-- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and runs `cargo-deny` (0.19.0 or newer, installed separately; a missing or older one is refused) with the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
+- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and runs `cargo-deny` (0.19.0 or newer, installed separately; a missing or older one is refused) with the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored. A native-bearing library is audited through its `tests/Main.ipe`, which must use every exposed value that reaches native code
 - `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for the one new version
 - `publish` — takes the project directory or `package.ipe` (default: the current project); runs the same gate as `audit` over a checkout of the committed `HEAD`, so untracked and ignored files are never judged or published. The source it pins must be a GitHub repository
 - `validate-entry` — takes a `packages/<name>.toml` entry file (schema check only)
 
 **Flags:**
 
-- `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
+- `[--index <dir|repo>]` — audit and audit-entry: a local index checkout to read published versions from; publish: the `<owner>/<name>` GitHub repository the PR targets (default: `ipe-lang/registry`)
 - `[--advisory-db <dir>]` — audit: check locked dependencies against this advisory database (default: the registry's)
 - `[--no-advisory-db]` — audit: skip the advisory check, with a warning
 - `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
-- `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
+- `[--dry-run]` — publish: print the computed entry and intended PR without pushing or opening anything; needs no login or signing key, but still runs the audit and reads the index over the network; a reserved package name is refused
 - `[--source <url>]` — publish: the GitHub source URL to pin (overrides the git remote)
 - `[--rev <sha>]` — publish: the revision to pin (overrides the committed HEAD)
-- `[--fork <owner>]` — publish: the owner of your index fork to push to (defaults to the source owner)
+- `[--fork <owner>]` — publish: the GitHub login owning your index fork (default: the source repository's owner)
 
 ## Foreign-function interface (FFI)
 
@@ -298,21 +299,23 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Subcommands:**
 
-- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias); without `--plain` or `--json` it also names every guide, topic, idiom and language construct page
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 **Notes:**
 
+- `ipe doc learn`, `ipe doc tutorial` and `ipe doc "getting started"` open the first guide, `guide:getting-started`.
 - Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
 - `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
-- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe dev build` fetches a locked package that is missing.
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe verify` does too, through its steps).
 
 **Flags:**
 
 - `[--out <dir>]` — write the documentation to <dir> (default: doc/); generate only
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
+- `[--type <type>]` — search by type signature instead of by name, as in `ipe doc --type "String -> Int"`; takes only `--plain` or `--json` beside it
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
 - `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched, its `kind` `doc-ambiguous` for a shared key and `doc-not-found` otherwise; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`, `contract` the prose of its doc comment and `examples` one `{input, expected, error}` per `-->` claim of its code
 
@@ -393,11 +396,12 @@ ipe capabilities [<path>]
 **Notes:**
 
 - A built program that serves also reports the one inbound port it listens on.
+- When `package.ipe` sets `delivery.frameOrigins`, the report names the built program the list applies to and every other analysed program. A program the list applies to also lists each trusted origin, with a notice of what a trusted frame reaches that the capability list cannot show.
 
 **Flags:**
 
-- `[--plain]` — print the bare capability names, one per line, flush-left
-- `[--json]` — print the capability set as one JSON envelope for jq
+- `[--plain]` — print the bare capability names, one per line, flush-left, then these lines where they apply: `frame:<origin>` per trusted origin, `frame-program:<file>`, `frame-not-applicable:<file>` per other program, and `serves:<web|server>:<port|dynamic>` (`serves:several` for two listener hosts)
+- `[--json]` — print one JSON envelope for jq; the payload holds `capabilities` and `serves` (`null` when nothing is served), then `frameProgram` and `frameNotApplicable` when `delivery.frameOrigins` is set, and `frameOrigins` and `undisclosedThroughFrames` when the list applies
 
 ### `ipe diff`
 
@@ -433,6 +437,10 @@ ipe fix <path>
 
 - `<path>` — the module file to fix, under `src/` or `tests/` of the current directory's project
 
+**Notes:**
+
+- Exits non-zero while the file still has an error: no edit to offer, an edit declined or refused, an error in another file, or a further error after the applied edits.
+
 **Flags:**
 
 - `[--yes|-y]` — apply every fix without per-edit confirmation
@@ -449,7 +457,7 @@ ipe upgrade
 
 - `[--check]` — report whether an upgrade is available, never install
 - `[--check --exit-code]` — exit 10 = available, 0 = up-to-date, 2 = feed unreachable
-- `[--yes|-y]` — skip the confirmation prompt (implied by non-TTY stdout)
+- `[--yes|-y]` — skip the confirmation prompt; without a terminal to ask on, `ipe upgrade` installs only with `--yes` and otherwise refuses
 - `[--dry-run]` — print the installer command without running it
 - `[--agents]` — `ipe upgrade --agents` upgrades this project's AGENTS.md to this ipe's guide and never ipe itself; for a hand-edited file it asks on a terminal before backing the file up to `.ipe-backup/` and replacing it, and refuses without a terminal; combines only with `[--plain]` / `[--json]`, which never ask
 - `[--plain]` — print one terse status line, flush-left (never prompts)

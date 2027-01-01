@@ -79,7 +79,9 @@ encode : Csv -> String
 
 `encode csv` — encode `csv` back to a comma-delimited string.
 Cells containing the delimiter, double quotes, or newlines are
-quoted per RFC 4180.
+quoted per RFC 4180. A cell starting with `=`, `+`, `-`, `@`, a tab or a
+carriage return gets a leading `'` so a spreadsheet does not run it as a
+formula, unless `IPE_CSV_SANITIZE_FORMULAS` is off.
 
 ## `encodeWithDelimiter`
 

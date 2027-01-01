@@ -285,7 +285,7 @@ pub fn ipe_main() -> IpeTask<()> {
     ({
         let p = RecXY { x: 2i64, y: 40i64 };
         io_println(string_from_int(ipe_runtime::math::ipe_int_add(
-            (p.clone()).x,
+            (&p).x,
             (p).y,
         )))
     })

@@ -290,62 +290,6 @@ pub fn file_rename(src: ipe_runtime::path::Path, dst: ipe_runtime::path::Path) -
     ipe_runtime::file::file_rename(src, dst)
 }
 
-pub fn main_apply_f<T1: Clone>(
-    r: RecFX<::std::sync::Arc<dyn Fn(i64) -> i64 + Send + Sync + 'static>, T1>,
-) -> i64 {
-    let _ipe_recursion_guard = crate::recursion_guard();
-    (r).f.clone()(41i64)
-}
-
-pub fn main_label<T1: Clone>(r: RecFX<T1, i64>) -> i64 {
-    let _ipe_recursion_guard = crate::recursion_guard();
-    (r).x
-}
-
-pub fn main_read_x<R1: IpeHasX<X = i64> + Clone>(rec: R1) -> i64 {
-    let _ipe_recursion_guard = crate::recursion_guard();
-    *(rec).ipe_x()
-}
-
-pub fn ipe_main() -> IpeTask<()> {
-    let _ipe_recursion_guard = crate::recursion_guard();
-    io_println(format!(
-        "{}{}",
-        basics_error_to_string(RecFX { f: 1i64, x: 2i64 }),
-        format!(
-            "{}{}",
-            " ".to_string(),
-            format!(
-                "{}{}",
-                string_from_int(crate::main_apply_f(RecFX {
-                    f: {
-                        let __ipe_fn: ::std::sync::Arc<
-                            dyn Fn(i64) -> i64 + Send + Sync + 'static,
-                        > = ::std::sync::Arc::new(move |n: i64| -> i64 {
-                            ipe_runtime::math::ipe_int_add(n, 1i64)
-                        });
-                        __ipe_fn
-                    },
-                    x: "s".to_string(),
-                })),
-                format!(
-                    "{}{}",
-                    " ".to_string(),
-                    format!(
-                        "{}{}",
-                        string_from_int(crate::main_label(RecFX { f: 3.5, x: 7i64 })),
-                        format!(
-                            "{}{}",
-                            " ".to_string(),
-                            string_from_int(crate::main_read_x(RecFX { f: true, x: 9i64 }))
-                        )
-                    )
-                )
-            )
-        )
-    ))
-}
-
 // List helpers
 pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> {
     list.into_iter().map(f).collect()
@@ -371,3 +315,11 @@ fn main() {
         }
     }
 }
+
+#[path = "ipe_mods/ipe_mod_ipe_test.rs"]
+mod ipe_mod_ipe_test;
+pub(crate) use ipe_mod_ipe_test::*;
+
+#[path = "ipe_mods/ipe_mod_main.rs"]
+mod ipe_mod_main;
+pub(crate) use ipe_mod_main::*;

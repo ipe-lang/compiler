@@ -106,6 +106,9 @@ A local Rust-crate wrapper binding. `NoWrapper` (the default) declares none.
 A wrapper's package-jailed local path, the functions it exposes, and the
 capabilities the wrapper is granted.
 
+`path` is relative to the package root and names a directory inside it, with
+no `..` segment and no control character.
+
 ## `Build`
 
 The build settings. Every field defaults to its unset value when omitted:

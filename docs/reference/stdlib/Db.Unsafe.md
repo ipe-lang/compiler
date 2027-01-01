@@ -81,7 +81,10 @@ unsafeGetBool : String -> Dict String String -> Bool
 
 `unsafeGetBool key payload` — read field `key` of a payload map as a
 `Bool`, with no decode proof. The caller asserts the field holds a boolean.
-An absent key reads as `False` and writes a line to stderr.
+`"true"`, `"True"`, `"TRUE"`, `"t"`, `"T"` and `"1"` read as `True`; the
+matching spellings of false (and `"0"`) as `False`. Any other text stops the
+computation with an `InvalidInput` error, never a default. An empty field
+reads as `False`. An absent key reads as `False` and writes a line to stderr.
 
 ## `unsafeGetField`
 

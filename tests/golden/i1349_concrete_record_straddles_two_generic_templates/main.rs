@@ -315,7 +315,7 @@ pub fn main_concrete_pair() -> i64 {
         ({
             let r = RecQ { q: (40i64, 2i64) };
             ({
-                let (x, y) = (r).q.clone();
+                let (x, y) = (r).q;
                 ipe_runtime::math::ipe_int_add(x, y)
             })
         })

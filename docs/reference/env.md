@@ -38,13 +38,12 @@ Every `IPE_*` variable the runtime, CLI, and compiler read. The table is grouped
 | `IPE_ALLOC` | unset (system allocator) | Select the memory allocator: `mimalloc`, `jemalloc`, or `system`. Mirrors `--allocator`; env wins over `package.ipe [rust] allocator`. | `Tunable` |
 | `IPE_BIN` | unset | Path to the `ipe` binary used by the build driver when invoking itself recursively. Set automatically by the wrapper; operator override is rarely needed. | `Tunable` |
 | `IPE_BUILD_AT` | unknown | Build timestamp baked in by CI (`option_env!`). Surfaced at `GET /_ipe/buildinfo`. Not read at runtime via `env::var`. | `Tunable` |
-| `IPE_BUILD_CACHE` | on | `1`, `on`, `true` keep the incremental build cache on (the default); `0`, `off`, `false` turn it off; any other value, the empty one included, is refused. | `Tunable` |
+| `IPE_BUILD_CACHE` | on | `1`, `on`, `true` keep the incremental build cache on (the default); `0`, `off`, `false` turn it off; any other value, the empty one included, is refused. Release builds never use the cache. | `Tunable` |
 | `IPE_BUILD_CACHE_DIR` | unset (<out>/.ipe-cache/<per-user salt>) | Absolute path of the incremental build cache directory, used while the cache is on; a relative or empty value is refused, the cache on or off. | `Tunable` |
 | `IPE_BUILD_COMMIT` | dev | Git commit SHA baked in by CI (`option_env!`). Surfaced at `GET /_ipe/buildinfo`. Not read at runtime via `env::var`. | `Tunable` |
 | `IPE_CFREE` | unset (false) | Set to `1` or `true` to build without linking any C code. Mirrors `--cfree`; incompatible with allocators that require C (e.g. mimalloc). | `Tunable` |
 | `IPE_EMBED_APP` | unset | Path to the compiled app binary embedded into a wrapper binary. Set by the build driver; not intended for operator use. | `Tunable` |
 | `IPE_EMBED_PROFILE` | unset | Build profile string embedded into a wrapper binary alongside `IPE_EMBED_APP`. Set by the build driver. | `Tunable` |
-| `IPE_EMIT_PACKAGE_NAME` | unset (`ipe-app`) | Overrides the emitted crate's package name for a single-file build (validated through the package-name sanitizer), so single-file builds sharing one cargo target keep distinct crate identities; not intended for operator use. | `Tunable` |
 | `IPE_INDEX_DIR` | unset ($XDG_CACHE_HOME/ipe/index, then $HOME/.cache/ipe/index) | Override the root directory of the package-index checkout used by `ipe add` / `ipe rust install`. Points to a local mirror of the registry index. Useful for air-gapped environments. Must be an absolute path. | `Tunable` |
 | `IPE_INSTALL_DIR` | $HOME/.local/bin | Directory `install.sh` installs the `ipe` binary into. | `Tunable` |
 | `IPE_PUBLISH_SIGNING_KEY` | unset | Path to the SSH private-key file `ipe package publish` signs the index commit with (its public half must be registered as a signing key on your GitHub account). Overrides the key `ipe login --signing-key` stored; when set but not a readable file, publish refuses rather than fall back. Unset with no stored key, publish refuses. | `Secret` |
@@ -105,7 +104,7 @@ Every `IPE_*` variable the runtime, CLI, and compiler read. The table is grouped
 |----------|---------|--------|-------|
 | `IPE_CSV_MAX_BYTES` | 536870912 | Maximum total decoded field bytes parsed from a single CSV input. Bounds heap use when rows fit the row cap but carry oversized fields. | `Tunable` |
 | `IPE_CSV_MAX_ROWS` | 10000000 | Maximum rows parsed from a single CSV input. Prevents OOM from unbounded CSV streams. | `Tunable` |
-| `IPE_CSV_SANITIZE_FORMULAS` | off | Prefix a CSV output cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return with a single quote, so a spreadsheet does not run it as a formula. Off by default, because the prefix changes the data (`-5` becomes `'-5`) and breaks the parse/encode round trip; turn it on when serving CSV to spreadsheet users. `1`, `true`, `on`, `0`, `false` or `off`, ASCII case-insensitive; any other value, an empty one included, refuses startup. Read once at process start. | `SecurityTunable` |
+| `IPE_CSV_SANITIZE_FORMULAS` | on | Prefix a CSV output cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return with a single quote, so a spreadsheet does not run it as a formula. On by default, so attacker-supplied cell text never reaches a spreadsheet as a formula; the prefix changes the data (`-5` becomes `'-5`), so turn it off when the output must round-trip through `Csv.parse` and never reaches a spreadsheet. `1`, `true`, `on`, `0`, `false` or `off`, ASCII case-insensitive; any other value, an empty one included, refuses startup. Read once at process start. | `SecurityTunable` |
 
 ## Regex
 

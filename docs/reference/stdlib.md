@@ -1077,6 +1077,8 @@ Ipe.Bytes — raw byte buffers for binary data.
 | `toBase64` | Standard (RFC 4648) base-64 encode. |
 | `fromBase32` | Strict RFC 4648 base-32 decode — the encoding of `otpauth://` secrets. |
 | `toBase32` | RFC 4648 base-32 encode: upper-case and unpadded. |
+| `fromBase64Url` | Strict unpadded base64url decode (RFC 4648 §5) — the encoding of JWT |
+| `toBase64Url` | Base64url encode (RFC 4648 §5): the `-_` alphabet, unpadded. |
 | `fromList` | Build a buffer from a list of byte values, in order. |
 | `toList` | Every byte of the buffer as an `Int` in `0..255`, in order. |
 | `get` | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`. |
@@ -1271,6 +1273,7 @@ Ipe.Config — typed TOML/YAML/JSON decoders.
 | `int` | `int` decodes a whole number in the 64-bit `Int` range.  A number written |
 | `float` | (no summary) |
 | `bool` | (no summary) |
+| `value` | Take the value at this position as it is, as a `Value`. |
 | `nullable` | `nullable decoder` — like `decoder`, but `Nothing` on null / |
 | `field` | `field name decoder` — decode the named field at the current |
 | `at` | `at path decoder` — drill into nested fields.  `at ["db", |
@@ -1313,15 +1316,27 @@ Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 | `sha1` | The SHA-1 digest of the bytes. |
 | `md5` | The MD5 digest of the bytes. |
 | `rsaSha256Sign` | `rsaSha256Sign privateKey message` — sign a message with RSA (PKCS#1 v1.5, |
-| `rsaSha256Verify` | `rsaSha256Verify publicKey message signature` — `True` exactly when the |
+| `PublicKey` | A public key that verifies signatures. Build one with `publicKeyFromPem`, |
+| `publicKeyFromPem` | A public key from PEM text: `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY`, or |
+| `publicKeyFromDer` | A public key from the DER bytes of a `SubjectPublicKeyInfo`. |
+| `publicKeyFromCertificate` | The subject public key of a DER X.509 certificate. This reads the key and |
+| `Signature` | The raw bytes of a signature. They prove nothing until a verify function |
+| `signatureFromBytes` | A signature from its raw bytes. A base64 or hex signature is decoded to |
+| `verifyRsaSha256` | `verifyRsaSha256 key message signature` — `True` exactly when `signature` |
+| `verifyRsaPkcs1Digest` | `verifyRsaPkcs1Digest key digest signature` — `verifyRsaSha256` for a |
 | `constantTimeEqual` | Compare two strings without leaking, through timing, where they differ. Use |
-| `aesGcmEncrypt` | `aesGcmEncrypt key plaintext` — AES-256-GCM encrypt with a typed `Key`. |
-| `aesGcmDecrypt` | `aesGcmDecrypt key ciphertext` — AES-256-GCM decrypt with a typed `Key`. |
-| `chacha20Encrypt` | `chacha20Encrypt key plaintext` — ChaCha20-Poly1305 encrypt with a typed `Key`. |
-| `chacha20Decrypt` | `chacha20Decrypt key ciphertext` — ChaCha20-Poly1305 decrypt with a typed `Key`. |
+| `Aad` | The associated data an encryption authenticates without storing: the |
+| `aadFromBytes` | The bytes as associated data. Encode the context so that two different |
+| `Ciphertext` | A sealed value: the nonce, the encrypted bytes and the authentication tag, |
+| `ciphertextFromBytes` | Read a stored sealed value. `Nothing` when the bytes are shorter than a |
+| `ciphertextToBytes` | The bytes of a sealed value, for storage or transport. |
+| `aesGcmEncrypt` | `aesGcmEncrypt key aad plaintext` — AES-256-GCM under a fresh random nonce. |
+| `aesGcmDecrypt` | `aesGcmDecrypt key aad ciphertext` — open an AES-256-GCM value. A wrong |
+| `chacha20Encrypt` | `chacha20Encrypt key aad plaintext` — ChaCha20-Poly1305 under a fresh |
+| `chacha20Decrypt` | `chacha20Decrypt key aad ciphertext` — open a ChaCha20-Poly1305 value, with |
 | `aesKeyFromPassword` | Derive an AES-256 `Key` from a password + salt string. |
 | `chachaKeyFromPassword` | Derive a ChaCha20 `Key` from a password + salt string. |
-| `randomBytes` | `randomBytes n` draws `n` bytes from the system's secure random source and |
+| `randomBytes` | `randomBytes n` draws `n` bytes from the system's secure random source. |
 | `randomToken` | `randomToken n` draws `n` secure random bytes and gives them as URL-safe |
 | `Digest` | An opaque hash output, tagged with the algorithm that produced it. |
 | `digestToBytes` | The raw output bytes of a digest (32 for `sha256`, 64 for `sha512`, 20 |
@@ -1331,9 +1346,11 @@ Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 | `keyFromString` | Wrap a string as a `Key`: the string's UTF-8 bytes are the key material |
 | `keyFromBytes` | Wrap raw bytes as a `Key`, any byte values.  Returns `Nothing` when |
 | `macToHex` | Render a `Mac` as a lowercase hex string for storage or display. |
+| `macToBytes` | The raw bytes of a tag (20 for `hmacSha1`, 32 for `hmacSha256`, 64 for |
 | `macFromHex` | Parse a stored hex tag back into a `Mac`: exactly 64 hex digits (an |
 | `hmacSha256` | `hmacSha256 key message` — HMAC-SHA-256.  Returns a typed `Mac`. |
 | `hmacSha512` | `hmacSha512 key message` — HMAC-SHA-512.  Returns a typed `Mac`. |
+| `hmacSha1` | `hmacSha1 key message` — HMAC-SHA-1 (RFC 2104). For HOTP/TOTP |
 | `verifyHmacSha256` | `verifyHmacSha256 key message mac` — `True` exactly when `mac` is the |
 
 ## Css
@@ -2287,7 +2304,8 @@ Ipe.Html.Unsafe — the raw-HTML and inline-script escape hatch.
 | Export | Summary |
 |--------|----------|
 | `HttpMethod` | The HTTP method of a request. Write the constructor directly; use |
-| `HttpRequest` | A request ready to send with `request`. Build one with `defaultRequest`; |
+| `HttpBytesResponse` | `HttpResponse` with the body as the bytes the server sent. |
+| `HttpRequest` | A request ready to send with `request` or `requestBytes`. Build one with |
 | `HttpResponse` | What the server answered: the status code, the body text and the headers. |
 | `RedirectPolicy` | Whether a request follows redirects. `NoRedirects` follows none; |
 | `defaultRequest` | A GET request to `url`: no body, no headers, a 30-second timeout and up to |
@@ -2298,7 +2316,9 @@ Ipe.Html.Unsafe — the raw-HTML and inline-script escape hatch.
 | `parseQuery` | Decode a form-encoded query string into its key/value pairs. A leading `?` |
 | `post` | `post url body` sends a POST request with `body`. |
 | `request` | `request req` sends a request built with `defaultRequest` and the `with*` |
-| `withBody` | Set the request body. |
+| `requestBytes` | `requestBytes req` sends a request like `request` and returns the response |
+| `withBody` | Set the request body to a text, sent as its UTF-8 bytes. |
+| `withBodyBytes` | Set the request body to bytes, sent unchanged. |
 | `withHeader` | `withHeader name value req` adds a header. A name may repeat, and every |
 | `withMethod` | Set the request method. |
 | `withRedirects` | Set the redirect policy. One redirect past the `FollowRedirects` count |

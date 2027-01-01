@@ -288,11 +288,11 @@ pub fn main_render<T1: 'static + Send + Clone>(
     let _ipe_recursion_guard = crate::recursion_guard();
     format!(
         "{}{}",
-        (c.clone()).format.clone()((c.clone()).count.clone()),
+        (&c).format.clone()((&c).count.clone()),
         format!(
             "{}{}",
             "/".to_string(),
-            (c.clone()).format.clone()((c).count.clone())
+            (&c).format.clone()((c).count.clone())
         )
     )
 }

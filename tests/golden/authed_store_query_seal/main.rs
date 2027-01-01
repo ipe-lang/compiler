@@ -686,7 +686,7 @@ pub fn file_rename(src: ipe_runtime::path::Path, dst: ipe_runtime::path::Path) -
 }
 
 // ── Crypto (entropy) kernels ───────────────────────────────────────────────
-pub fn crypto_random_bytes(n: i64) -> IpeTask<String> {
+pub fn crypto_random_bytes(n: i64) -> IpeTask<Vec<u8>> {
     ipe_runtime::crypto_core::crypto_random_bytes(n)
 }
 

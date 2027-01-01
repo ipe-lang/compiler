@@ -9,9 +9,11 @@ Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 Security notes:
 
   * `constantTimeEqual` runs in constant time.
-  * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
-    random nonce on every call; the nonce is prepended to the ciphertext so
-    decryption can recover it.
+  * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) draw a fresh
+    random nonce on every call, so they are `Task`s; no function takes a
+    nonce.  The nonce travels inside the `Ciphertext`.
+  * Every encryption binds an `Aad`, the context the value belongs to;
+    decryption succeeds only under the same `Aad`.
   * Key and secret material is never logged.
   * Every hash and HMAC is over `Bytes`, never a text encoding: convert a
     `String` with `Bytes.fromString`.  A hash returns a `Digest`; read its
@@ -20,7 +22,7 @@ Security notes:
     use them only for legacy interop or non-security checksums, never for
     passwords, signatures, or MACs.  Prefer `sha256` or `sha512`.
   * `Key` and `Mac` separate roles at compile time.  Every key-consuming
-    function — `hmacSha256`, `hmacSha512`, and the AES-GCM and ChaCha20
+    function — `hmacSha256`, `hmacSha512`, `hmacSha1`, and the AES-GCM and ChaCha20
     encrypt and decrypt functions — requires a `Key`; passing a bare `String`
     (a message or a password) where a key is expected is a type error.
     Build a `Key` with `keyFromString`, `keyFromBytes`, or a password
@@ -84,16 +86,74 @@ SHA-256). The key is a PEM private key, `BEGIN PRIVATE KEY` or
 `BEGIN RSA PRIVATE KEY`; the signature is standard base64 with padding. A key
 that cannot be read is an `Err`.
 
-## `rsaSha256Verify`
+## `PublicKey`
+
+A public key that verifies signatures. Build one with `publicKeyFromPem`,
+`publicKeyFromDer` or `publicKeyFromCertificate`.
+
+## `publicKeyFromPem`
 
 ```ipe
-rsaSha256Verify : String -> String -> String -> Bool
+publicKeyFromPem : String -> Result Error PublicKey
 ```
 
-`rsaSha256Verify publicKey message signature` — `True` exactly when the
-base64 signature was made for this message by the matching private key. The
-key is a PEM public key, `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`. A bad
-key or signature gives `False`.
+A public key from PEM text: `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY`, or
+`BEGIN CERTIFICATE` (its subject key, see `publicKeyFromCertificate`). The
+text holds exactly one block.
+
+## `publicKeyFromDer`
+
+```ipe
+publicKeyFromDer : Bytes -> Result Error PublicKey
+```
+
+A public key from the DER bytes of a `SubjectPublicKeyInfo`.
+
+## `publicKeyFromCertificate`
+
+```ipe
+publicKeyFromCertificate : Bytes -> Result Error PublicKey
+```
+
+The subject public key of a DER X.509 certificate. This reads the key and
+decides nothing about the certificate: its signature, issuer, chain, validity
+dates, names and revocation are not checked. Use it only for a certificate
+you already trust, such as one pinned in your program or fetched over an
+authenticated channel.
+
+## `Signature`
+
+The raw bytes of a signature. They prove nothing until a verify function
+returns `True`.
+
+## `signatureFromBytes`
+
+```ipe
+signatureFromBytes : Bytes -> Signature
+```
+
+A signature from its raw bytes. A base64 or hex signature is decoded to
+bytes first.
+
+## `verifyRsaSha256`
+
+```ipe
+verifyRsaSha256 : PublicKey -> Bytes -> Signature -> Bool
+```
+
+`verifyRsaSha256 key message signature` — `True` exactly when `signature`
+is the RSA PKCS#1 v1.5 SHA-256 signature of `message` under the private key
+matching `key`.
+
+## `verifyRsaPkcs1Digest`
+
+```ipe
+verifyRsaPkcs1Digest : PublicKey -> Digest -> Signature -> Bool
+```
+
+`verifyRsaPkcs1Digest key digest signature` — `verifyRsaSha256` for a
+message you have already hashed. The digest is a `sha256` or `sha512` one;
+a `sha1` or `md5` digest is always `False`.
 
 ## `constantTimeEqual`
 
@@ -104,37 +164,79 @@ constantTimeEqual : String -> String -> Bool
 Compare two strings without leaking, through timing, where they differ. Use
 it instead of `==` to compare secrets such as API tokens.
 
+## `Aad`
+
+The associated data an encryption authenticates without storing: the
+context a value belongs to, such as its table, column and row id.
+
+## `aadFromBytes`
+
+```ipe
+aadFromBytes : Bytes -> Aad
+```
+
+The bytes as associated data. Encode the context so that two different
+contexts never give the same bytes. The empty bytes bind nothing.
+
+## `Ciphertext`
+
+A sealed value: the nonce, the encrypted bytes and the authentication tag,
+at least 28 bytes. Store it with `ciphertextToBytes`.
+
+## `ciphertextFromBytes`
+
+```ipe
+ciphertextFromBytes : Bytes -> Maybe Ciphertext
+```
+
+Read a stored sealed value. `Nothing` when the bytes are shorter than a
+nonce and a tag (28 bytes). Only decryption tells whether it is authentic.
+
+## `ciphertextToBytes`
+
+```ipe
+ciphertextToBytes : Ciphertext -> Bytes
+```
+
+The bytes of a sealed value, for storage or transport.
+
 ## `aesGcmEncrypt`
 
 ```ipe
-aesGcmEncrypt : Key -> String -> Result Error String
+aesGcmEncrypt : Key -> Aad -> Bytes -> Task Error Ciphertext
 ```
 
-`aesGcmEncrypt key plaintext` — AES-256-GCM encrypt with a typed `Key`.
+`aesGcmEncrypt key aad plaintext` — AES-256-GCM under a fresh random nonce.
+`aad` is authenticated and not stored: pass the same one to decrypt. Fails
+when the key is not 32 bytes or the system has no secure random source.
+Native targets only.
 
 ## `aesGcmDecrypt`
 
 ```ipe
-aesGcmDecrypt : Key -> String -> Result Error String
+aesGcmDecrypt : Key -> Aad -> Ciphertext -> Result Error Bytes
 ```
 
-`aesGcmDecrypt key ciphertext` — AES-256-GCM decrypt with a typed `Key`.
+`aesGcmDecrypt key aad ciphertext` — open an AES-256-GCM value. A wrong
+key, a different `aad` and an altered value all give the same `Err`.
 
 ## `chacha20Encrypt`
 
 ```ipe
-chacha20Encrypt : Key -> String -> Result Error String
+chacha20Encrypt : Key -> Aad -> Bytes -> Task Error Ciphertext
 ```
 
-`chacha20Encrypt key plaintext` — ChaCha20-Poly1305 encrypt with a typed `Key`.
+`chacha20Encrypt key aad plaintext` — ChaCha20-Poly1305 under a fresh
+random nonce, with the same arguments and failures as `aesGcmEncrypt`.
 
 ## `chacha20Decrypt`
 
 ```ipe
-chacha20Decrypt : Key -> String -> Result Error String
+chacha20Decrypt : Key -> Aad -> Ciphertext -> Result Error Bytes
 ```
 
-`chacha20Decrypt key ciphertext` — ChaCha20-Poly1305 decrypt with a typed `Key`.
+`chacha20Decrypt key aad ciphertext` — open a ChaCha20-Poly1305 value, with
+the same single failure as `aesGcmDecrypt`.
 
 ## `aesKeyFromPassword`
 
@@ -155,12 +257,13 @@ Derive a ChaCha20 `Key` from a password + salt string.
 ## `randomBytes`
 
 ```ipe
-randomBytes : Int -> Task Error String
+randomBytes : Int -> Task Error Bytes
 ```
 
-`randomBytes n` draws `n` bytes from the system's secure random source and
-gives them as `2 * n` lowercase hex characters. `n` must be between 1 and
-1024.
+`randomBytes n` draws `n` bytes from the system's secure random source.
+The task fails with `InvalidInput` when `n` is not between 1 and 1024, and
+with `Unavailable` when the random source cannot be read. `Bytes.toHex` or
+`Bytes.toBase64Url` gives a text form.
 
 ## `randomToken`
 
@@ -203,7 +306,7 @@ or `keyFromBytes`; never forge from a plain string.
 ## `Mac`
 
 An opaque message authentication code (HMAC output).  Inspect via
-`macToHex`; check a tag against a message with `verifyHmacSha256`, which
+`macToHex` or `macToBytes`; check a tag against a message with `verifyHmacSha256`, which
 recomputes it and compares in constant time.
 
 ## `keyFromString`
@@ -235,6 +338,16 @@ macToHex : Mac -> String
 
 Render a `Mac` as a lowercase hex string for storage or display.
 
+## `macToBytes`
+
+```ipe
+macToBytes : Mac -> Bytes
+```
+
+The raw bytes of a tag (20 for `hmacSha1`, 32 for `hmacSha256`, 64 for
+`hmacSha512`), as HOTP truncation reads them. Check a tag with
+`verifyHmacSha256`, never with `==` on these bytes.
+
 ## `macFromHex`
 
 ```ipe
@@ -262,6 +375,18 @@ hmacSha512 : Key -> Bytes -> Mac
 ```
 
 `hmacSha512 key message` — HMAC-SHA-512.  Returns a typed `Mac`.
+
+## `hmacSha1`
+
+```ipe
+hmacSha1 : Key -> Bytes -> Mac
+```
+
+`hmacSha1 key message` — HMAC-SHA-1 (RFC 2104). For HOTP/TOTP
+(RFC 4226/6238) and legacy interop only; prefer `hmacSha256`. HMAC-SHA-1
+stays sound where bare SHA-1 is broken, but it is not for new designs.
+RFC 4226 asks for a key of at least 128 bits (160 recommended). Native
+targets only.
 
 ## `verifyHmacSha256`
 

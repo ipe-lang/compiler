@@ -11,7 +11,7 @@ import Ipe.Result as Result exposing (Result(..))
 import Ipe.Set as Set
 import Ipe.String as String
 import Ipe.Task as Task exposing (Task)
-import Ipe.Test as Test
+import Ipe.Test as Test exposing (TestResult(..))
 
 
 -- Every constructible leaf renders through its own show row: a `Value` leaf
@@ -51,10 +51,10 @@ wrap value =
 render : a -> String
 render value =
     case Test.err (wrap value) of
-        Test.Failed reason ->
+        Failed reason ->
             String.replace "expected Err but got Ok " "" reason
 
-        Test.Passed ->
+        Passed ->
             ""
 
 

@@ -5,7 +5,7 @@ module Main exposing (main, showAny, eqOrShow)
 
 import Ipe.Io as Io
 import Ipe.String as String
-import Ipe.Test as Test
+import Ipe.Test as Test exposing (TestResult(..))
 
 wrap : a -> Result () a
 wrap value =
@@ -15,10 +15,10 @@ wrap value =
 render : a -> String
 render value =
     case Test.err (wrap value) of
-        Test.Failed reason ->
+        Failed reason ->
             String.replace "expected Err but got Ok " "" reason
 
-        Test.Passed ->
+        Passed ->
             ""
 
 showAny : a -> String

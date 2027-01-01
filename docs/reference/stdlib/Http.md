@@ -35,8 +35,9 @@ printStatus raw =
 What the program is protected from:
 
   * A status such as 404 or 500 is a normal `HttpResponse`; check `status`.
-  * The body is the exact text the server sent. Bytes that are not UTF-8 fail
-    with a `Decode` error naming the byte offset.
+  * A response body from `get`, `post` or `request` is the exact text the
+    server sent. Bytes that are not UTF-8 fail with a `Decode` error naming
+    the byte offset; `requestBytes` returns any body as `Bytes`.
   * A body longer than `IPE_HTTP_MAX_BODY_BYTES`, or a redirect chain longer
     than the request allows, fails with `LimitExceeded`.
   * Requests to loopback, private-network and link-local addresses are
@@ -56,10 +57,14 @@ page's own origin or to an origin listed in `delivery.servers` in
 The HTTP method of a request. Write the constructor directly; use
 `methodFromString` for a method name that arrives as text.
 
+## `HttpBytesResponse`
+
+`HttpResponse` with the body as the bytes the server sent.
+
 ## `HttpRequest`
 
-A request ready to send with `request`. Build one with `defaultRequest`;
-`timeout` is in milliseconds.
+A request ready to send with `request` or `requestBytes`. Build one with
+`defaultRequest`; `timeout` is in milliseconds.
 
 ## `HttpResponse`
 
@@ -165,13 +170,30 @@ request : HttpRequest -> Task Error HttpResponse
 `request req` sends a request built with `defaultRequest` and the `with*`
 functions.
 
+## `requestBytes`
+
+```ipe
+requestBytes : HttpRequest -> Task Error HttpBytesResponse
+```
+
+`requestBytes req` sends a request like `request` and returns the response
+body as `Bytes`, for a file, an image or any other body that is not text.
+
 ## `withBody`
 
 ```ipe
 withBody : String -> HttpRequest -> HttpRequest
 ```
 
-Set the request body.
+Set the request body to a text, sent as its UTF-8 bytes.
+
+## `withBodyBytes`
+
+```ipe
+withBodyBytes : Bytes -> HttpRequest -> HttpRequest
+```
+
+Set the request body to bytes, sent unchanged.
 
 ## `withHeader`
 
