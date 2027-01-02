@@ -13,7 +13,7 @@ use e2e_support::{Tier, require_runtime};
 #[allow(clippy::expect_used)] // unwritable test scratch is an environment failure, not a case under test
 fn scratch(tag: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("resolve-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir).expect("create test scratch dir");
     dir
 }
@@ -274,7 +274,7 @@ fn outside_scratch(tag: &str) -> PathBuf {
         "ipe-e2e-support-resolve-{tag}-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir).expect("create test scratch dir");
     dir
 }
