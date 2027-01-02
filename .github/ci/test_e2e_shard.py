@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -1040,12 +1041,20 @@ class CensusTest(unittest.TestCase):
             self.assertEqual((found, unproven), ([], []))
             self.assertEqual(refused[1], [f"{locked}: unreadable (Permission denied)"])
 
-    def test_a_directory_of_another_user_without_write_access_is_foreign(self) -> None:
+    def test_a_directory_of_another_user_without_search_access_is_foreign(self) -> None:
         if os.geteuid() == 0:
-            self.skipTest("root may write every directory")
-        self.assertTrue(ed.foreign_sealed("/"))
+            self.skipTest("root may search every directory")
         with tempfile.TemporaryDirectory() as own:
             self.assertFalse(ed.foreign_sealed(own))
+            other = os.geteuid() + 1
+            for mode, sealed in ((0o000, True), (0o600, True), (0o100, False), (0o500, False)):
+                os.chmod(own, mode)
+                try:
+                    with mock.patch.object(ed.os, "geteuid", return_value=other):
+                        self.assertEqual(ed.foreign_sealed(own), sealed, oct(mode))
+                finally:
+                    os.chmod(own, 0o700)
+        self.assertFalse(ed.foreign_sealed("/"))
         self.assertFalse(ed.foreign_sealed(os.path.join(tempfile.gettempdir(), "missing-census-dir")))
 
     def test_census_depth_is_bounded(self) -> None:

@@ -133,11 +133,14 @@ def _excluded(path: str, excluded: set[str]) -> bool:
 def foreign_sealed(path: str) -> bool:
     """Return whether nothing this user ran can have written under `path`: it is
     owned by another user (so this user cannot change its mode) and this user
-    may not create an entry in it (no write or no search permission).
+    may not search it, so no entry below it is reachable by this user at all.
 
-    A system directory in a shared temp root (`systemd-private-*`, apt's
-    `partial`) is one; a directory this user owns is never one, whatever its
-    mode, since its owner could have written in it and then locked it.
+    Lacking write permission alone is not enough: a directory this user may
+    search still reaches every child it already holds by name, and such a
+    child may be writable. A system directory in a shared temp root
+    (`systemd-private-*`, apt's `partial`) is one; a directory this user owns
+    is never one, whatever its mode, since its owner could have written in it
+    and then locked it.
     """
     try:
         st = os.lstat(path)
@@ -145,7 +148,7 @@ def foreign_sealed(path: str) -> bool:
         return False
     if st.st_uid == os.geteuid():
         return False
-    return not os.access(path, os.W_OK | os.X_OK, follow_symlinks=False)
+    return not os.access(path, os.X_OK, follow_symlinks=False)
 
 
 def census_walk(
@@ -172,7 +175,7 @@ def census_walk(
             entries = list(os.scandir(path))
         except OSError as exc:
             if sealed(path):
-                print(f"e2e census: {path}: another user's directory this user cannot write in, skipped")
+                print(f"e2e census: {path}: another user's directory this user cannot search, skipped")
             else:
                 unproven.append(f"{path}: unreadable ({exc.strerror})")
             continue
