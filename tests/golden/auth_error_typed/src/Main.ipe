@@ -65,8 +65,16 @@ refusal err =
                 Just (Authentication cause) ->
                     Describe.describe cause
 
-                _ ->
-                    "not an authentication refusal: " ++ Error.toString err
+                Just _ ->
+                    unrefused err
+
+                Nothing ->
+                    unrefused err
+
+
+unrefused : Error -> String
+unrefused err =
+    "not an authentication refusal: " ++ Error.toString err
 
 
 verdict : String -> Task Error (Dict String String) -> Task Error String

@@ -105,6 +105,11 @@ password raw =
     Form.answerSecret passwordField (Secret.fromString raw)
 
 
+sealedAs : String -> String -> Form.Answer
+sealedAs name raw =
+    Form.answerSecret (Form.password name) (Secret.fromString raw)
+
+
 secret : String
 secret =
     "hunter2-sentinel"
@@ -122,9 +127,9 @@ main =
             , submit "twiceemail" [ email "a@b.c", password secret, email "second@b.c" ]
             , submit "twicepassword" [ email "a@b.c", password secret, password secret ]
             , submit "unknown" [ email "a@b.c", password secret, Form.answer (Form.text "admin") "true" ]
-            , submit "unknownsecret" [ email "a@b.c", password secret, Form.answerSecret (Form.password "pin") (Secret.fromString secret) ]
+            , submit "unknownsecret" [ email "a@b.c", password secret, sealedAs "pin" secret ]
             , submit "passwordastext" [ email "a@b.c", Form.answer (Form.text "password") secret ]
-            , submit "textassecret" [ Form.answerSecret (Form.password "email") (Secret.fromString "a@b.c"), password secret ]
+            , submit "textassecret" [ sealedAs "email" "a@b.c", password secret ]
             , submit "atceiling" [ email ("@" ++ String.repeat 1023 "a"), password secret ]
             , submit "longemail" [ email ("@" ++ String.repeat 1024 "a"), password secret ]
             , submit "longpassword" [ email "a@b.c", password (secret ++ String.repeat 1009 "x") ]

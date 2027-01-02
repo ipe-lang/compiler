@@ -17,8 +17,8 @@ import Ipe.System as System
 type alias Config =
     { apiKey : Secret, label : String }
 
-config : String -> String -> Config
-config raw label =
+sealed : String -> String -> Config
+sealed raw label =
     { apiKey = Secret.fromString raw, label = label }
 
 boolStr : Bool -> String
@@ -32,10 +32,10 @@ report : String -> String
 report raw =
     let
         cfg1 =
-            config raw "prod"
+            sealed raw "prod"
 
         cfg2 =
-            config raw "prod"
+            sealed raw "prod"
 
         cfg3 =
             { cfg1 | label = "staging" }

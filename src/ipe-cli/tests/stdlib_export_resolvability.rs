@@ -1265,15 +1265,18 @@ fn alias_gate_accepts_an_alpha_renamed_annotation() {
     let m = ProbeModule {
         dotted: "Ipe.System".to_owned(),
         replacement: None,
-        imports: String::new(),
+        imports: "import Ipe.Error exposing (Error)\n".to_owned(),
         own_types: BTreeSet::new(),
         members: vec![AliasMember {
             name: "exit".to_owned(),
-            annotation: "Int -> zzz".to_owned(),
+            annotation: "Int -> Task Error zzz".to_owned(),
         }],
     };
     let drifts = module_drifts(&m);
-    assert!(drifts.is_empty(), "`Int -> zzz` is `Int -> a`: {drifts:?}");
+    assert!(
+        drifts.is_empty(),
+        "`Int -> Task Error zzz` is `Int -> Task Error a`: {drifts:?}"
+    );
 }
 
 /// Refusal: a compiled-source module WITHOUT the `Ipe.Ffi.Kernel` import is
