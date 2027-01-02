@@ -1,10 +1,10 @@
 //! Ipe.Auth kernels — authentication helpers.
 //!
 //! Two tiers (matches the Ipê-side `Ipe.Auth` doc):
-//!   - Plain results (Result): the password hash, verify and policy kernels,
+//!   - Plain results (Result): the password verify and policy kernels,
 //!     verifyToken.
-//!   - Tasks (Task Error _): signToken, and the DB flows register, login,
-//!     setRole.
+//!   - Tasks (Task Error _): the password hash kernels, signToken, and the DB
+//!     flows register, login, setRole.
 //!
 //! Passwords are hashed with Argon2id (`auth/password.rs`); `jsonwebtoken`
 //! backs JWT HS256. DB kernels reuse the sqlx pool from the `db` module.
@@ -30,21 +30,29 @@ fn password_result<E: crate::FromIpeError, T>(result: Result<T, IpeError>) -> Ip
 }
 
 /// Ipê `hashPassword`: the Argon2id hash of a new password.
-pub fn auth_hash_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, String> {
-    password_result(password::hash_password(&password::HASH_BUDGET, &pw))
+///
+/// The salt is drawn when the task runs, never when it is built.
+pub fn auth_hash_password<E: crate::FromIpeError + Send + 'static>(
+    pw: Secret,
+) -> IpeTask<E, String> {
+    Box::pin(async move { password_result(password::hash_password(&password::HASH_BUDGET, &pw)) })
 }
 
 /// Ipê `hashPasswordBcrypt`: a bcrypt hash of a new password, for a system
 /// that reads only bcrypt. `cost` is clamped to 10 to 15.
-pub fn auth_hash_password_bcrypt<E: crate::FromIpeError>(
+///
+/// The salt is drawn when the task runs, never when it is built.
+pub fn auth_hash_password_bcrypt<E: crate::FromIpeError + Send + 'static>(
     pw: Secret,
     cost: i64,
-) -> IpeResult<E, String> {
-    password_result(password::hash_password_bcrypt(
-        &password::HASH_BUDGET,
-        &pw,
-        cost,
-    ))
+) -> IpeTask<E, String> {
+    Box::pin(async move {
+        password_result(password::hash_password_bcrypt(
+            &password::HASH_BUDGET,
+            &pw,
+            cost,
+        ))
+    })
 }
 
 /// Ipê `verifyPassword`: whether the password matches an Argon2id or bcrypt
@@ -1056,6 +1064,16 @@ mod tests {
         sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
     }
 
+    /// `auth_hash_password`'s task, run to its result.
+    fn hash_now(pw: Secret) -> IpeResult<IpeError, String> {
+        crate::task::block_on(auth_hash_password(pw))
+    }
+
+    /// `auth_hash_password_bcrypt`'s task, run to its result.
+    fn hash_bcrypt_now(pw: Secret, cost: i64) -> IpeResult<IpeError, String> {
+        crate::task::block_on(auth_hash_password_bcrypt(pw, cost))
+    }
+
     /// A passphrase every policy admits.
     const PASSPHRASE: &str = "correct horse battery staple";
 
@@ -1069,7 +1087,7 @@ mod tests {
 
     #[test]
     fn test_hash_verify_roundtrip() {
-        let hash: IpeResult<IpeError, String> = auth_hash_password(pw());
+        let hash: IpeResult<IpeError, String> = hash_now(pw());
         let IpeResult::Ok(hash) = hash else {
             #[allow(clippy::panic)] // test
             {
@@ -1088,7 +1106,7 @@ mod tests {
 
     #[test]
     fn test_hash_too_short() {
-        let r: IpeResult<IpeError, String> = auth_hash_password(typed("short"));
+        let r: IpeResult<IpeError, String> = hash_now(typed("short"));
         assert!(matches!(r, IpeResult::Err(_)));
     }
 
@@ -2178,12 +2196,9 @@ mod tests {
         let short = "fourteen chars";
         assert_eq!(short.chars().count(), 14);
         let expected = invalid("password must be at least 15 characters");
+        assert_eq!(refusal::<String>(hash_now(typed(short))), expected);
         assert_eq!(
-            refusal::<String>(auth_hash_password(typed(short))),
-            expected
-        );
-        assert_eq!(
-            refusal::<String>(auth_hash_password_bcrypt(typed(short), 10)),
+            refusal::<String>(hash_bcrypt_now(typed(short), 10)),
             expected
         );
         assert_eq!(refusal::<()>(auth_check_password(typed(short))), expected);
@@ -2215,10 +2230,7 @@ mod tests {
         };
         let expected = invalid("password is on the list of common passwords");
         for typed_as in [(*listed).to_owned(), listed.to_uppercase()] {
-            assert_eq!(
-                refusal::<String>(auth_hash_password(typed(&typed_as))),
-                expected
-            );
+            assert_eq!(refusal::<String>(hash_now(typed(&typed_as))), expected);
             assert_eq!(
                 refusal::<()>(auth_check_password(typed(&typed_as))),
                 expected
@@ -2228,8 +2240,7 @@ mod tests {
 
     #[test]
     fn composed_and_decomposed_forms_are_one_password() {
-        let hash: IpeResult<IpeError, String> =
-            auth_hash_password(typed("caf\u{e9} au lait tous les jours"));
+        let hash: IpeResult<IpeError, String> = hash_now(typed("caf\u{e9} au lait tous les jours"));
         let IpeResult::Ok(hash) = hash else {
             #[allow(clippy::panic)] // test
             {
@@ -2260,7 +2271,7 @@ mod tests {
 
     #[test]
     fn the_bcrypt_writer_clamps_its_cost_and_refuses_73_bytes() {
-        let written: IpeResult<IpeError, String> = auth_hash_password_bcrypt(pw(), 9);
+        let written: IpeResult<IpeError, String> = hash_bcrypt_now(pw(), 9);
         let IpeResult::Ok(written) = written else {
             #[allow(clippy::panic)] // test
             {
@@ -2271,7 +2282,7 @@ mod tests {
         let verified = auth_verify_password(pw(), written);
         assert!(matches!(verified, IpeResult::Ok(true)), "{verified:?}");
         assert_eq!(
-            refusal::<String>(auth_hash_password_bcrypt(typed(&"ab".repeat(37)), 10)),
+            refusal::<String>(hash_bcrypt_now(typed(&"ab".repeat(37)), 10)),
             invalid("a bcrypt password must be at most 72 bytes")
         );
     }

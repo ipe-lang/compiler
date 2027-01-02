@@ -1380,6 +1380,8 @@ pub const CRYPTO_KEY_TO_AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
 // Crypto/Jwt `String -> String -> Result Error String`.
 pub const STRING_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_STRING);
+// Jwt.decodeHs256 / decodeRs256.
+pub const STRING_TO_STRING_TO_TASK_STRING: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_STRING);
 // Crypto.randomToken : Int -> Task String.
 pub const INT_TO_TASK_STRING_LEAF: TyShape = TyShape::Fun(&INT, &TASK_STRING);
 // EmailAddress.
@@ -1400,13 +1402,11 @@ pub const AUTH_VERIFY_TOKEN: TyShape =
     TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &RESULT_AUTH_ERROR_DICT_SS));
 pub const STRING_TO_RESULT_ERR_BOOL: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_BOOL);
 // Auth passwords cross as `Secret`; a stored hash stays a `String`.
-pub const SECRET_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_STRING);
+pub const SECRET_TO_TASK_STRING: TyShape = TyShape::Fun(&SECRET, &TASK_STRING);
 pub const SECRET_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
     TyShape::Fun(&SECRET, &STRING_TO_RESULT_ERR_BOOL);
 pub const SECRET_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_UNIT);
-pub const INT_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&INT, &RESULT_ERR_STRING);
-pub const SECRET_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&SECRET, &INT_TO_RESULT_ERR_STRING);
+pub const SECRET_TO_INT_TO_TASK_STRING: TyShape = TyShape::Fun(&SECRET, &INT_TO_TASK_STRING);
 pub const DB_TO_STRING_TO_SECRET_TO_TASK_INT: TyShape = TyShape::Fun(
     &DB,
     &TyShape::Fun(&STRING, &TyShape::Fun(&SECRET, &TASK_INT)),

@@ -3467,11 +3467,11 @@ impl StdlibKernel {
                     "ipe_jwt_decode_hs256",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Clock),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::JwtEncodeRs256 => row!(
                 d(
@@ -3497,11 +3497,11 @@ impl StdlibKernel {
                     "ipe_jwt_decode_rs256",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Clock),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::JwtClaims => row!(
                 d("Jwt", "claims", 0, Pure, "ipe_jwt_claims", IpeOrder),
@@ -3955,7 +3955,7 @@ impl StdlibKernel {
             ),
             Self::TimeTimeString => row!(
                 d("Time", "timeString", 1, Pure, "time_time_string", IpeOrder),
-                Some(Capability::Clock),
+                PURE,
                 None,
                 None,
                 NO_SLOTS,
@@ -9080,11 +9080,11 @@ impl StdlibKernel {
                     "auth_hash_password",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Random),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::SECRET_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_TASK_STRING),
             ),
             Self::AuthHashPasswordBcrypt => row!(
                 d(
@@ -9095,11 +9095,11 @@ impl StdlibKernel {
                     "auth_hash_password_bcrypt",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Random),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::SECRET_TO_INT_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_INT_TO_TASK_STRING),
             ),
             Self::AuthVerifyPassword => row!(
                 d(

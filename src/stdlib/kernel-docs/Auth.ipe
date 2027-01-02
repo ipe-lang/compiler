@@ -31,19 +31,21 @@ import Ipe.Ffi.Kernel as Kernel
 
 -- | Hash a new password with Argon2id, giving the string to store.
 --
--- `Auth.hashPassword password` refuses a password that the policy of
--- `checkPassword` refuses. The string names its scheme and parameters, so
--- `verifyPassword` needs nothing else.
+-- `Auth.hashPassword password` gives a `Task Error String`, not a `Result`,
+-- because each run draws a fresh salt: chain it with `Task.andThen` in a
+-- handler, or run it with `Cmd.perform` in an app. The task fails on a password
+-- that the policy of `checkPassword` refuses. The string names its scheme and
+-- parameters, so `verifyPassword` needs nothing else.
 hashPassword =
     Kernel.kernel "Auth_hashPassword"
 
 
 -- | Hash a new password with bcrypt, for a system that reads only bcrypt.
 --
--- `Auth.hashPasswordBcrypt password cost` holds `cost` within 10 to 15. It
--- applies the policy of `checkPassword` and refuses a password over 72 bytes,
--- which bcrypt would otherwise cut short. Prefer `hashPassword` for everything
--- else.
+-- `Auth.hashPasswordBcrypt password cost` is a `Task Error String`, like
+-- `hashPassword`, and holds `cost` within 10 to 15. It applies the policy of
+-- `checkPassword` and refuses a password over 72 bytes, which bcrypt would
+-- otherwise cut short. Prefer `hashPassword` for everything else.
 hashPasswordBcrypt =
     Kernel.kernel "Auth_hashPasswordBcrypt"
 

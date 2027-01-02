@@ -1735,10 +1735,10 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 ///
 /// The db-backed wrappers live in [`AUTH_DB_WRAPPERS`], chosen at emit time.
 const AUTH_WRAPPERS: &str = "\
-pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_hash_password(pw)\n\
 }\n\n\
-pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_hash_password_bcrypt(pw, cost)\n\
 }\n\n\
 pub fn auth_verify_password(pw: ipe_runtime::secret::Secret, hash: String) -> IpeResult<IpeError, bool> {\n    \

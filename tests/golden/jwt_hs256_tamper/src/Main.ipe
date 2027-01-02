@@ -1,6 +1,7 @@
 module Main exposing (main)
 import Ipe.Io as Io
 import Ipe.Jwt
+import Ipe.Task as Task
 
 -- JWT HS256 tamper detection: appending a character to the token must cause
 -- decode to fail — any signature modification is rejected.
@@ -13,21 +14,12 @@ main =
         decSecret = "test-secret-key-0123456789abcdef"
 
         claims = "{\"sub\":\"alice\",\"exp\":9999999999}"
-
-        result =
-            case Jwt.encodeHs256 encSecret claims of
-                Err _ ->
-                    "encode-failed"
-
-                Ok token ->
-                    let
-                        tampered = token ++ "x"
-                    in
-                    case Jwt.decodeHs256 decSecret tampered of
-                        Err _ ->
-                            "tamper-detected"
-
-                        Ok _ ->
-                            "tamper-missed"
     in
-    Io.println result
+    case Jwt.encodeHs256 encSecret claims of
+        Err _ ->
+            Io.println "encode-failed"
+
+        Ok token ->
+            Jwt.decodeHs256 decSecret (token ++ "x")
+                |> Task.andThen (\_ -> Io.println "tamper-missed")
+                |> Task.onError (\_ -> Io.println "tamper-detected")

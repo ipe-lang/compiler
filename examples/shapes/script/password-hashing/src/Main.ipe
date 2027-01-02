@@ -4,7 +4,6 @@ module Main exposing (main)
 -- it, and verify it against the stored string.
 
 import Ipe.Auth as Auth
-import Ipe.Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.Secret as Secret
 import Ipe.System as System
@@ -39,34 +38,24 @@ policy candidate =
 
 
 -- Verify a candidate against a stored hash of either scheme.
-verdict : Secret.Secret -> Result Error String -> String
-verdict candidate hashed =
-    case hashed of
-        Ok stored ->
-            case Auth.verifyPassword candidate stored of
-                Ok matched ->
-                    if matched then
-                        "match"
+verdict : Secret.Secret -> String -> String
+verdict candidate stored =
+    case Auth.verifyPassword candidate stored of
+        Ok matched ->
+            if matched then
+                "match"
 
-                    else
-                        "no match"
-
-                Err _ ->
-                    "verification failed"
+            else
+                "no match"
 
         Err _ ->
-            "hashing failed"
+            "verification failed"
 
 
 main =
-    let
-        current =
-            Auth.hashPassword password
-
-        legacy =
-            Auth.hashPasswordBcrypt password 12
-    in
     do
+        current <- Auth.hashPassword password
+        legacy <- Auth.hashPasswordBcrypt password 12
         Io.println ("policy, short password: " ++ policy shortPassword)
         Io.println ("policy, long password: " ++ policy password)
         Io.println ("argon2id, right password: " ++ verdict password current)

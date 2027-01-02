@@ -1,6 +1,7 @@
 module Main exposing (main)
 import Ipe.Io as Io
 import Ipe.Jwt
+import Ipe.Task as Task
 
 -- JWT HS256: encode with a fixed 32-byte key and claims, then decode.
 -- Two separate bindings for the secret avoid double-move of the String.
@@ -12,18 +13,12 @@ main =
         decSecret = "test-secret-key-0123456789abcdef"
 
         claims = "{\"sub\":\"alice\",\"exp\":9999999999}"
-
-        result =
-            case Jwt.encodeHs256 encSecret claims of
-                Err _ ->
-                    "encode-error"
-
-                Ok token ->
-                    case Jwt.decodeHs256 decSecret token of
-                        Err _ ->
-                            "decode-error"
-
-                        Ok _ ->
-                            "ok"
     in
-    Io.println result
+    case Jwt.encodeHs256 encSecret claims of
+        Err _ ->
+            Io.println "encode-error"
+
+        Ok token ->
+            Jwt.decodeHs256 decSecret token
+                |> Task.andThen (\_ -> Io.println "ok")
+                |> Task.onError (\_ -> Io.println "decode-error")

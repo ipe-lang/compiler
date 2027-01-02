@@ -4,6 +4,7 @@ import Ipe.Io as Io
 import Ipe.Auth
 import Ipe.Secret
 import Ipe.System as System
+import Ipe.Task as Task
 
 
 -- golden: every Db-free `Ipe.Auth` password function takes a `Secret`. The
@@ -31,17 +32,12 @@ verified hash =
 main =
     case Auth.checkPassword password of
         Ok _ ->
-            case Auth.hashPassword password of
-                Ok current ->
-                    case Auth.hashPasswordBcrypt password 10 of
-                        Ok legacy ->
-                            Io.println (verified current ++ " " ++ verified legacy)
-
-                        Err _ ->
-                            Io.println "bcrypt-failed"
-
-                Err _ ->
-                    Io.println "hash-failed"
+            Task.map2
+                (\current legacy -> verified current ++ " " ++ verified legacy)
+                (Auth.hashPassword password)
+                (Auth.hashPasswordBcrypt password 10)
+                |> Task.andThen Io.println
+                |> Task.onError (\_ -> Io.println "hash-failed")
 
         Err _ ->
             Io.println "refused"

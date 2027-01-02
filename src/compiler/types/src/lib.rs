@@ -8839,6 +8839,47 @@ mod tests {
         }
     }
 
+    /// The password hash kernels and the flat `Jwt` decoders are `Task`s: each
+    /// type-checks as one and is refused annotated or matched as a `Result`.
+    #[test]
+    fn hash_and_decode_kernels_used_as_a_result_are_refused() {
+        let secret = "(Secret.fromString \"s\")";
+        let calls = [
+            format!("Auth.hashPassword {secret}"),
+            format!("Auth.hashPasswordBcrypt {secret} 12"),
+            "Jwt.decodeHs256 \"s\" \"t\"".to_owned(),
+            "Jwt.decodeRs256 \"k\" \"t\"".to_owned(),
+        ];
+        let head = "module Main exposing (run)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Jwt as Jwt\n\
+             import Ipe.Secret as Secret\n\n";
+        for call in &calls {
+            let task = format!("{head}run : Task Error String\nrun =\n    {call}\n");
+            let (m, mut i) = canon_src(&task).expect("the Task fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                solved.is_ok(),
+                "`{call}` must type-check as a Task: {solved:?}"
+            );
+
+            let annotated = format!("{head}run : Result Error String\nrun =\n    {call}\n");
+            let matched = format!(
+                "{head}run : String\nrun =\n    case {call} of\n        \
+                 Ok value ->\n            value\n\n        \
+                 Err _ ->\n            \"\"\n"
+            );
+            for src in [annotated, matched] {
+                let (m, mut i) = canon_src(&src).expect("the Result-use fixture must canonicalise");
+                let solved = infer(&m, &mut i);
+                assert!(
+                    matches!(solved, Err(Diagnostic::Type { .. })),
+                    "`{call}` used as a Result must be rejected at type-check: {solved:?}"
+                );
+            }
+        }
+    }
+
     /// Reference-parity semantics (Boundary Scheme Promotion, class-1
     /// inference fix #2): an *un*annotated binding is monomorphic *within its
     /// home module* — every same-module reference shares one variable, so

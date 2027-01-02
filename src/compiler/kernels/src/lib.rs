@@ -6871,6 +6871,8 @@ impl StdlibKernel {
             self,
             Self::TaskSucceed
                 | Self::AuthSignToken
+                | Self::AuthHashPassword
+                | Self::AuthHashPasswordBcrypt
                 | Self::LogInfo
                 | Self::LogDebug
                 | Self::LogWarn
@@ -7960,13 +7962,12 @@ impl StdlibKernel {
         )
     }
 
-    /// `true` for the kernels declaring [`Capability::Clock`] that answer as a plain value.
+    /// `true` for the kernel declaring [`Capability::Clock`] that answers as a plain value.
     ///
-    /// `Auth.verifyToken` is a verdict on a token at the current time, and
-    /// `Time.timeString` formats the time its caller passes in.
+    /// `Auth.verifyToken` is a verdict on a token at the current time.
     #[must_use]
     pub const fn answers_undeferred(self) -> bool {
-        matches!(self, Self::AuthVerifyToken | Self::TimeTimeString)
+        matches!(self, Self::AuthVerifyToken)
     }
 
     /// `true` when this variant belongs to the `Ipe.Auth` kernel family
@@ -9376,7 +9377,7 @@ mod tests {
     /// and the exception list is refused where no exception is needed.
     #[test]
     fn a_nondeterministic_kernel_with_a_plain_result_is_refused() {
-        const PLAIN: &TyShape = &super::schemes::SECRET_TO_RESULT_ERR_STRING;
+        const PLAIN: &TyShape = &super::schemes::STRING_TO_STRING_TO_RESULT_ERR_STRING;
         const DEFERRED: &TyShape = &super::schemes::AUTH_SIGN_TOKEN;
         for capability in [Capability::Random, Capability::Clock] {
             let capability = Some(capability);
@@ -9884,6 +9885,9 @@ mod tests {
         //   - Auth kernels over a live `Db` handle disclose `database`;
         //     `Auth.signToken` mints a random `jti`, `Auth.verifyToken` reads the
         //     clock for `exp`/`nbf`.
+        //   - the password hash kernels draw a salt; the flat `Jwt` decoders
+        //     read the clock for `exp`/`nbf`; `Time.timeString` formats the
+        //     instant its caller passes in.
         let cases: &[(StdlibKernel, Option<Capability>)] = &[
             (StdlibKernel::HttpGet, Some(Capability::Network)),
             (StdlibKernel::ServerListen, Some(Capability::Network)),
@@ -9915,6 +9919,14 @@ mod tests {
             (StdlibKernel::AuthSetRole, Some(Capability::Database)),
             (StdlibKernel::AuthSignToken, Some(Capability::Random)),
             (StdlibKernel::AuthVerifyToken, Some(Capability::Clock)),
+            (StdlibKernel::AuthHashPassword, Some(Capability::Random)),
+            (
+                StdlibKernel::AuthHashPasswordBcrypt,
+                Some(Capability::Random),
+            ),
+            (StdlibKernel::JwtDecodeHs256, Some(Capability::Clock)),
+            (StdlibKernel::JwtDecodeRs256, Some(Capability::Clock)),
+            (StdlibKernel::TimeTimeString, None),
             // An AEAD seal draws its nonce; an open draws nothing.
             (StdlibKernel::CryptoAesGcmEncrypt, Some(Capability::Random)),
             (

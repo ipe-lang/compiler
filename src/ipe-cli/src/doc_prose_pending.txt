@@ -337,8 +337,6 @@ Ipe.Io.writeStdout
 Ipe.Jwt.audience
 Ipe.Jwt.claims
 Ipe.Jwt.decode
-Ipe.Jwt.decodeHs256
-Ipe.Jwt.decodeRs256
 Ipe.Jwt.encode
 Ipe.Jwt.encodeHs256
 Ipe.Jwt.encodeRs256

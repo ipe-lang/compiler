@@ -1,6 +1,7 @@
 module Main exposing (main)
 import Ipe.Io as Io
 import Ipe.Jwt
+import Ipe.Task as Task
 
 -- JWT RS256: sign with RSA private key (PKCS#8), verify with public key (SPKI).
 -- Test key pair is RSA-2048 generated for this test only; never used outside tests.
@@ -12,18 +13,12 @@ main =
         pubKey = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyreSl/QM3azSJSo/Vqiy\nNbyNRPrOsnTrhbSWl/t3srwckX/vqinknGvVkIRVooeiDTUj8h4iNcOe9I3oJZsH\nEHvFl8ltecP3N2v05GCerYashTgUwqJY7jr/p1JCMh5DhceBk7U8I3CENaPrIA8v\ndDayMo72YShsb/waEbL5nDzXDveTAtpU2a4YyMD6Uwg5/4w9Q4TZkbXLL4NFpqFy\nhnxZvmGAC0+PQrNoVNs/JEK5aqOavGc7MWt/sIeMhe1vzuWgKFASrXGDUjr7pr4e\n2gZ7h2U+OWb2BgjXUzxV/uBNuyVsgMnKfuBqn73G3H3A8I4aZKYQIWKM4mfc4HPu\nBQIDAQAB\n-----END PUBLIC KEY-----\n"
 
         claims = "{\"sub\":\"bob\",\"exp\":9999999999}"
-
-        result =
-            case Jwt.encodeRs256 privKey claims of
-                Err _ ->
-                    "encode-error"
-
-                Ok token ->
-                    case Jwt.decodeRs256 pubKey token of
-                        Err _ ->
-                            "decode-error"
-
-                        Ok _ ->
-                            "ok"
     in
-    Io.println result
+    case Jwt.encodeRs256 privKey claims of
+        Err _ ->
+            Io.println "encode-error"
+
+        Ok token ->
+            Jwt.decodeRs256 pubKey token
+                |> Task.andThen (\_ -> Io.println "ok")
+                |> Task.onError (\_ -> Io.println "decode-error")
