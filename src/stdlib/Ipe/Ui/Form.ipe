@@ -138,7 +138,13 @@ import Ipe.Ui as Ui
 It holds functions, so it is a top-level value and never part of a model.
 -}
 type Form a
-    = Form (List Slot) (Dict String String -> Result (List ( String, Problem )) a)
+    = Form (List Slot) (Answers -> Result (List ( String, Problem )) a)
+
+
+-- The submitted answers by declared name: shown text, and each password already
+-- sealed. A password name never appears among the texts.
+type Answers
+    = Answers (Dict String String) (Dict String Secret)
 
 
 -- One declared name, and whether its submitted text may be shown again.
@@ -236,7 +242,9 @@ strongLength =
 
 
 -- The length ceiling of a `text` field and of any password, in characters. A
--- login accepts every password a sign-up accepts because both stop here.
+-- login accepts every password a sign-up accepts because both stop here. At four
+-- UTF-8 bytes a character it fits one terminal line of a running `Cli.tea`
+-- (64 KiB), which is within `Io.readLine`'s 1 MiB; a runtime test pins this.
 fieldCeiling : Int
 fieldCeiling =
     1024
@@ -372,7 +380,7 @@ field declared =
         Field name limit parse ->
             Form
                 [ Shown name ]
-                (\pairs -> named name (readText limit parse (Dict.get name pairs)))
+                (\answers -> named name (readText limit parse (textOf name answers)))
 
 
 {-| `secretField input` — a form that reads the one password field `input` as a
@@ -384,7 +392,7 @@ secretField declared =
         SecretField name use ->
             Form
                 [ Hidden name ]
-                (\pairs -> named name (readSecret use (Dict.get name pairs)))
+                (\answers -> named name (readSecret use (secretOf name answers)))
 
 
 {-| `map change form` — the form that applies `change` to the value `form`
@@ -394,7 +402,7 @@ map : (a -> b) -> Form a -> Form b
 map change form =
     case form of
         Form slots build ->
-            Form slots (\pairs -> Result.map change (build pairs))
+            Form slots (\answers -> Result.map change (build answers))
 
 
 {-| `map2 combine first second` — the form that reads both forms and combines
@@ -408,7 +416,7 @@ map2 combine first second =
                 Form secondSlots buildSecond ->
                     Form
                         (List.append firstSlots secondSlots)
-                        (\pairs -> merge combine (buildFirst pairs) (buildSecond pairs))
+                        (\answers -> merge combine (buildFirst answers) (buildSecond answers))
 
 
 named : String -> Result Problem a -> Result (List ( String, Problem )) a
@@ -459,23 +467,43 @@ readText limit parse submitted =
                 parse raw
 
 
-readSecret : PasswordUse -> Maybe String -> Result Problem Secret
+textOf : String -> Answers -> Maybe String
+textOf name answers =
+    case answers of
+        Answers texts _ ->
+            Dict.get name texts
+
+
+secretOf : String -> Answers -> Maybe Secret
+secretOf name answers =
+    case answers of
+        Answers _ secrets ->
+            Dict.get name secrets
+
+
+-- The password is read inside the check and handed on still sealed.
+readSecret : PasswordUse -> Maybe Secret -> Result Problem Secret
 readSecret use submitted =
     case submitted of
         Nothing ->
             Err Missing
 
-        Just raw ->
-            if String.isEmpty raw then
-                Err Missing
+        Just secret ->
+            case Secret.use secret (\raw -> secretProblem use raw) of
+                Just problem ->
+                    Err problem
 
-            else
-                case passwordProblem use raw of
-                    Just problem ->
-                        Err problem
+                Nothing ->
+                    Ok secret
 
-                    Nothing ->
-                        Ok (Secret.fromString raw)
+
+secretProblem : PasswordUse -> String -> Maybe Problem
+secretProblem use raw =
+    if String.isEmpty raw then
+        Just Missing
+
+    else
+        passwordProblem use raw
 
 
 passwordProblem : PasswordUse -> String -> Maybe Problem
@@ -572,25 +600,73 @@ run : Form a -> Dict String String -> Result State a
 run form pairs =
     case form of
         Form slots build ->
-            settle slots pairs (build pairs)
+            let
+                answers =
+                    sealAnswers slots pairs
+            in
+            settle slots
+                answers
+                (hasUndeclared (List.map slotName slots) (Dict.keys pairs))
+                (build answers)
 
 
-settle : List Slot -> Dict String String -> Result (List ( String, Problem )) a -> Result State a
-settle slots pairs built =
-    let
-        unexpected =
-            hasUndeclared (List.map slotName slots) (Dict.keys pairs)
-    in
+-- Take the submitted text of each declared name, sealing the passwords. A text
+-- field that shares a password's name reads nothing.
+sealAnswers : List Slot -> Dict String String -> Answers
+sealAnswers slots pairs =
+    List.foldl (sealSlot (List.filterMap hiddenName slots) pairs) noAnswers slots
+
+
+noAnswers : Answers
+noAnswers =
+    Answers Dict.empty Dict.empty
+
+
+sealSlot : List String -> Dict String String -> Slot -> Answers -> Answers
+sealSlot secretNames pairs slot answers =
+    case Dict.get (slotName slot) pairs of
+        Nothing ->
+            answers
+
+        Just raw ->
+            case slot of
+                Hidden name ->
+                    addSecret name (Secret.fromString raw) answers
+
+                Shown name ->
+                    if List.member name secretNames then
+                        answers
+
+                    else
+                        addText name raw answers
+
+
+addText : String -> String -> Answers -> Answers
+addText name raw answers =
+    case answers of
+        Answers texts secrets ->
+            Answers (Dict.insert name raw texts) secrets
+
+
+addSecret : String -> Secret -> Answers -> Answers
+addSecret name secret answers =
+    case answers of
+        Answers texts secrets ->
+            Answers texts (Dict.insert name secret secrets)
+
+
+settle : List Slot -> Answers -> Bool -> Result (List ( String, Problem )) a -> Result State a
+settle slots answers unexpected built =
     case built of
         Ok value ->
             if unexpected then
-                Err (refused slots pairs [] True)
+                Err (refused slots answers [] True)
 
             else
                 Ok value
 
         Err problems ->
-            Err (refused slots pairs problems unexpected)
+            Err (refused slots answers problems unexpected)
 
 
 hasUndeclared : List String -> List String -> Bool
@@ -618,37 +694,33 @@ hiddenName slot =
             Just name
 
 
-refused : List Slot -> Dict String String -> List ( String, Problem ) -> Bool -> State
-refused slots pairs problems unexpected =
-    { values = List.foldl (keep (List.filterMap hiddenName slots) pairs) Dict.empty slots
+refused : List Slot -> Answers -> List ( String, Problem ) -> Bool -> State
+refused slots answers problems unexpected =
+    { values = List.foldl (keep answers) Dict.empty slots
     , problems = Dict.fromList problems
     , unexpected = unexpected
     }
 
 
--- Keep a submitted text only for a shown field whose name no password field
--- also claims, and only within the ceiling.
-keep : List String -> Dict String String -> Slot -> Dict String String -> Dict String String
-keep secrets pairs slot values =
+-- Keep an answered text only within the ceiling. A password is never among the
+-- texts.
+keep : Answers -> Slot -> Dict String String -> Dict String String
+keep answers slot values =
     case slot of
         Hidden _ ->
             values
 
         Shown name ->
-            if List.member name secrets then
-                values
-
-            else
-                case Dict.get name pairs of
-                    Just raw ->
-                        if String.length raw > fieldCeiling then
-                            values
-
-                        else
-                            Dict.insert name raw values
-
-                    Nothing ->
+            case textOf name answers of
+                Just raw ->
+                    if String.length raw > fieldCeiling then
                         values
+
+                    else
+                        Dict.insert name raw values
+
+                Nothing ->
+                    values
 
 
 {-| The `State` of a form nobody has submitted: no text and no problems.
