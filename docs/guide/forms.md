@@ -142,6 +142,7 @@ import Ipe.List as List
 import Ipe.Result exposing (Result(..))
 import Ipe.Secret exposing (Secret)
 import Ipe.String as String
+import Ipe.Task as Task
 import Ipe.Ui.Form as Form
 
 

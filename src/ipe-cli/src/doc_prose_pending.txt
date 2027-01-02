@@ -331,7 +331,6 @@ Ipe.Http.Stream.forEachChunk
 Ipe.Http.Stream.open
 Ipe.Io.eprintln
 Ipe.Io.println
-Ipe.Io.readLine
 Ipe.Io.writeStderr
 Ipe.Io.writeStdout
 Ipe.Jwt.audience

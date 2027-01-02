@@ -43,6 +43,12 @@ Chain them with `Task.andThen`, so a conversion runs after the rate it needs is
 registered:
 
 ```ipe
+import Ipe.Decimal as Decimal
+import Ipe.Error exposing (Error)
+import Ipe.Money as Money exposing (Currency(..), Money)
+import Ipe.Task as Task exposing (Task)
+
+
 inEuros : Money -> Task Error Money
 inEuros bill =
     Money.setRate USD EUR (Decimal.fromInt 2)

@@ -36,8 +36,9 @@ the greeting — to stdout:
 main =
     do
         argv <- System.args ()
+        word <- greeting
         Io.eprintln ("user args: " ++ String.fromInt (List.length argv))
-        Io.println (greeting ++ ", " ++ firstName argv ++ "!")
+        Io.println (word ++ ", " ++ firstName argv ++ "!")
 ```
 
 Running it (`ipe dev run`) with the streams shown separately:
