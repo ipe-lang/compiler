@@ -338,17 +338,60 @@ impl<'t> MapperSpine<'t> {
 }
 
 /// Whether parameter `param` (solved type `ty`) of the mapper at kernel
-/// position `arg` receives a stored FUNCTION element — the parameter the
-/// carrier choke point re-carries to `Arc`.
-const fn mapper_param_binds_fn_element(
+/// position `arg` receives a shared FUNCTION — the parameter the carrier choke
+/// point re-carries to `Arc`.
+fn mapper_param_binds_fn_element(
     shape: &ipe_kernels::TyShape,
     arity: u8,
     arg: usize,
     param: usize,
     ty: &Ty,
+    shared_vars: &[u8],
 ) -> bool {
-    matches!(ty, Ty::Fun(..))
-        && ipe_kernels::mapper_param_binds_stored_element(shape, arity, arg, param)
+    matches!(ty, Ty::Fun(..)) && mapper_param_binds_shared(shape, arity, arg, param, shared_vars)
+}
+
+/// Whether parameter `param` of the mapper at kernel position `arg` is handed a
+/// shared value: another argument stores its scheme variable in a collection,
+/// or the call's carrier plan binds that variable to the shared carrier
+/// (`shared_vars`), whatever container the value comes out of.
+fn mapper_param_binds_shared(
+    shape: &ipe_kernels::TyShape,
+    arity: u8,
+    arg: usize,
+    param: usize,
+    shared_vars: &[u8],
+) -> bool {
+    ipe_kernels::mapper_param_binds_stored_element(shape, arity, arg, param)
+        || matches!(
+            ipe_kernels::spine_arg(shape, arg)
+                .and_then(|mapper| ipe_kernels::spine_arg(mapper, param)),
+            Some(ipe_kernels::TyShape::Var(var)) if shared_vars.contains(var)
+        )
+}
+
+/// The scheme variables the arguments other than `arg` mention: every variable
+/// a call's carrier plan can bind for the mapper at `arg`.
+fn scheme_vars_beside(shape: &ipe_kernels::TyShape, arity: u8, arg: usize) -> Vec<u8> {
+    use ipe_kernels::TyShape;
+    let mut vars = Vec::new();
+    let mut work: Vec<&TyShape> = (0..usize::from(arity))
+        .filter(|other| *other != arg)
+        .filter_map(|other| ipe_kernels::spine_arg(shape, other))
+        .collect();
+    while let Some(shape) = work.pop() {
+        match shape {
+            TyShape::Var(var) => vars.push(*var),
+            TyShape::Con(_, items) | TyShape::Tuple(items) => work.extend(items.iter()),
+            TyShape::Fun(param, result) => {
+                work.push(param);
+                work.push(result);
+            }
+            TyShape::Record { fields, .. } => work.extend(fields.iter().map(|(_, field)| field)),
+            TyShape::Unit => {}
+        }
+    }
+    vars
 }
 
 /// Every app-entry kernel reference in `body`, with its span, in source order.
@@ -8574,7 +8617,8 @@ fn ir_holds_fn(ty: &IrType) -> bool {
 enum LocalFnCarrier {
     /// A function read out of storage, on `Arc`, with its parameter and return types.
     Stored(Vec<IrType>, IrType),
-    /// A parameter holding a function under a `Maybe`/`Result` payload, on its declared type.
+    /// A local holding a function under a `Maybe`/`Result` payload: a parameter
+    /// on its declared type, or a `let` value on the carrier it was built on.
     Param(IrType),
     /// A def parameter that is itself a function, read on its declared direct carrier.
     DirectParam(IrType),
@@ -9306,6 +9350,15 @@ impl SchemeVarCarriers {
             }
         }
         Ok(plan)
+    }
+
+    /// The scheme variables the plan binds to a function on the shared carrier.
+    fn shared_vars(&self) -> Vec<u8> {
+        self.bound
+            .iter()
+            .filter(|(_, ty)| matches!(ty, IrType::SharedFun(..)))
+            .map(|(var, _)| *var)
+            .collect()
     }
 
     /// The type the bare slots of scheme variable `var` convert to, when the plan converts them.
@@ -14944,12 +14997,15 @@ impl EtaDemand {
         arity: u8,
         arg: usize,
         spine: &MapperSpine<'_>,
+        shared_vars: &[u8],
     ) -> usize {
         let mut bound = spine
             .params()
             .iter()
             .enumerate()
-            .filter(|(param, ty)| mapper_param_binds_fn_element(shape, arity, arg, *param, ty))
+            .filter(|(param, ty)| {
+                mapper_param_binds_fn_element(shape, arity, arg, *param, ty, shared_vars)
+            })
             .peekable();
         if bound.peek().is_none() {
             return 0;
@@ -14981,7 +15037,11 @@ impl EtaDemand {
             .enumerate()
             .filter_map(|(arg, ty)| {
                 let spine = MapperSpine::peel(ty?, scheme_mapper_arity(shape, arg))?;
-                Some(Self::mapper_wrap_names(shape, arity, arg, &spine))
+                // No plan here: reserve for every variable one could bind.
+                let bindable = scheme_vars_beside(shape, arity, arg);
+                Some(Self::mapper_wrap_names(
+                    shape, arity, arg, &spine, &bindable,
+                ))
             })
             .fold(0, usize::saturating_add)
     }
@@ -26079,12 +26139,14 @@ impl<'a> Lowerer<'a> {
     /// every block drawn here is charged on top of it ([`EtaDemand`]) and the
     /// grown demand returned, and a site past [`MAX_ETA_PER_SITE`] fails
     /// closed with IPE-L0155.
+    #[allow(clippy::too_many_arguments)] // the site demand and span thread through the one choke point
     fn retype_collection_element_param<'t>(
         &self,
         resolved: &Callee,
         first: usize,
         lowered_args: &mut [Expr],
         arg_ty: impl Fn(usize) -> Option<&'t Ty>,
+        shared_vars: &[u8],
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
@@ -26102,14 +26164,22 @@ impl<'a> Lowerer<'a> {
             | Expr::SharedLambda { params, body, .. }
             | Expr::OnceLambda { params, body, .. } = lowered
             {
-                site =
-                    self.flip_mapper_lambda_params(shape, arity, arg, params, body, site, span)?;
+                site = self.flip_mapper_lambda_params(
+                    shape,
+                    arity,
+                    arg,
+                    params,
+                    body,
+                    shared_vars,
+                    site,
+                    span,
+                )?;
                 continue;
             }
             let binding = scheme_mapper_arity(shape, arg);
-            if !(0..binding).any(|param| {
-                ipe_kernels::mapper_param_binds_stored_element(shape, arity, arg, param)
-            }) {
+            if !(0..binding)
+                .any(|param| mapper_param_binds_shared(shape, arity, arg, param, shared_vars))
+            {
                 continue;
             }
             let Some(spine) = arg_ty(arg).and_then(|ty| MapperSpine::peel(ty, binding)) else {
@@ -26119,7 +26189,16 @@ impl<'a> Lowerer<'a> {
                     ElementRefusal::UncarriedCallback,
                 ));
             };
-            site = self.wrap_mapper_value(*kernel, shape, arg, &spine, lowered, site, span)?;
+            site = self.wrap_mapper_value(
+                *kernel,
+                shape,
+                arg,
+                &spine,
+                lowered,
+                shared_vars,
+                site,
+                span,
+            )?;
         }
         Ok(site)
     }
@@ -26155,6 +26234,7 @@ impl<'a> Lowerer<'a> {
         arg: usize,
         params: &mut [(Symbol, IrType)],
         body: &mut Expr,
+        shared_vars: &[u8],
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
@@ -26163,7 +26243,7 @@ impl<'a> Lowerer<'a> {
             let IrType::Fun(fn_params, ret) = ty else {
                 continue;
             };
-            if !ipe_kernels::mapper_param_binds_stored_element(shape, arity, arg, param) {
+            if !mapper_param_binds_shared(shape, arity, arg, param, shared_vars) {
                 continue;
             }
             let (sym, fn_params, ret) = (*sym, fn_params.clone(), (**ret).clone());
@@ -26245,17 +26325,19 @@ impl<'a> Lowerer<'a> {
         arg: usize,
         spine: &MapperSpine<'_>,
         lowered: &mut Expr,
+        shared_vars: &[u8],
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
         let arity = kernel.def().arity;
         let refuse = || function_element_refused(span, kernel, ElementRefusal::UncarriedCallback);
-        let names = EtaDemand::mapper_wrap_names(shape, arity, arg, spine);
+        let names = EtaDemand::mapper_wrap_names(shape, arity, arg, spine, shared_vars);
         if names == 0 {
             return Ok(site);
         }
-        let bound =
-            |param: usize, ty: &Ty| mapper_param_binds_fn_element(shape, arity, arg, param, ty);
+        let bound = |param: usize, ty: &Ty| {
+            mapper_param_binds_fn_element(shape, arity, arg, param, ty, shared_vars)
+        };
         let ret = self
             .ir_type_from_ty(spine.ret(), span)
             .map_err(|_| refuse())?;
@@ -26405,6 +26487,11 @@ impl<'a> Lowerer<'a> {
                 let arity = self.ctor_arity_of(&ctor_home, *name)?;
                 self.refuse_codomain_function_built(call_span)?;
                 if args.len() == arity {
+                    let lowered_args = if self.is_builtin_runtime_ctor(*name) {
+                        self.box_builtin_payload(args, lowered_args, call_span)?
+                    } else {
+                        lowered_args
+                    };
                     // `Ok x` whose `Result e a` error type `e` is still
                     // unconstrained after solving would emit an ambiguous
                     // `IpeResult<_, _>` that rustc rejects (E0282). Route it to
@@ -26430,14 +26517,12 @@ impl<'a> Lowerer<'a> {
                     // payload field the type-side flip
                     // ([`normalize_enum_payload_fun_carrier`]) stored on the
                     // `Arc<dyn Fn>` carrier, so the argument constructs with
-                    // `Arc::new` to match. A built-in `Ok`/`Just`/`Err` routes to
-                    // the runtime `IpeResult`/`IpeMaybe` enum whose fn payload is
-                    // consumed by the `andMap`/`map` kernels as an OWNED `FnOnce`
-                    // (`Box`), never a shared `Arc` — so its payload stays on the
-                    // `Box` carrier, unchanged.
+                    // `Arc::new` to match. A built-in `Ok`/`Just`/`Err` payload is
+                    // already on `Box` ([`Self::box_builtin_payload`]).
                     let args = if self.is_builtin_runtime_ctor(*name) {
                         lowered_args
                     } else {
+                        self.reject_shared_in_direct_payload(&ctor_home, *type_name, *name, args)?;
                         lowered_args
                             .into_iter()
                             .zip(args.iter())
@@ -26511,11 +26596,16 @@ impl<'a> Lowerer<'a> {
                 // so the saturated, partial, and over-applied shapes share one
                 // choke point (see method doc).
                 let mut lowered_args = lowered_args;
+                let plan = self.kernel_carrier_plan(&resolved, callee, args, call_span)?;
+                let shared_vars = plan
+                    .as_ref()
+                    .map_or_else(Vec::new, SchemeVarCarriers::shared_vars);
                 let site = self.retype_collection_element_param(
                     &resolved,
                     0,
                     &mut lowered_args,
                     |arg| args.get(arg).and_then(|a| self.region_ty(a.span)),
+                    &shared_vars,
                     EtaDemand::EMPTY,
                     call_span,
                 )?;
@@ -26527,6 +26617,7 @@ impl<'a> Lowerer<'a> {
                     &resolved,
                     callee,
                     args,
+                    plan.as_ref(),
                     &mut lowered_args,
                     site,
                     call_span,
@@ -26985,6 +27076,19 @@ impl<'a> Lowerer<'a> {
                 param_tpl.as_ref(),
                 Ty::Fun(_, _) | Ty::Var(_) | Ty::Wildcard
             );
+            // A `Maybe`/`Result` payload is emitted on the direct carrier the
+            // declared type names, so a value built on `Arc` cannot fill it.
+            if !direct_fn_slot
+                && ty_holds_fun(param_tpl)
+                && let Some(canon_arg) = canon_args.get(offset)
+                && let Some(from) = self.value_carrier_type(canon_arg)
+                && ir_holds_shared(&from)
+                && matches!(carrier_shape(&from), CarrierShape::Branchable(_))
+            {
+                let to = self.ir_type_from_ty(param_tpl, canon_arg.span)?;
+                let value = std::mem::replace(slot, Expr::Unit);
+                (*slot, site) = self.fn_carrier_coerce(value, &from, &to, site, span)?;
+            }
             if direct_fn_slot
                 && let Some(canon_arg) = canon_args.get(offset)
                 && let Some(FnCarrier::Shared(params, ret)) = self.fn_carrier_of(canon_arg, slot)
@@ -27035,11 +27139,13 @@ impl<'a> Lowerer<'a> {
     /// converted alike (an argument past the arity is no slot). Each
     /// conversion draws its eta names on `site`; a site past
     /// [`MAX_ETA_PER_SITE`] fails closed with IPE-L0155.
+    #[allow(clippy::too_many_arguments)] // the site demand and span thread through the one choke point
     fn coerce_kernel_fn_args(
         &self,
         resolved: &Callee,
         callee: &canon::Expr,
         canon_args: &[canon::Expr],
+        plan: Option<&SchemeVarCarriers>,
         lowered_args: &mut [Expr],
         site: EtaDemand,
         span: Span,
@@ -27076,24 +27182,12 @@ impl<'a> Lowerer<'a> {
                 .first()
                 .map_or(Ok(site), |first| Err(refuse_pending(first)));
         };
-        if pending.is_empty()
-            && !canon_args
-                .iter()
-                .any(|arg| self.region_ty(arg.span).is_some_and(ty_holds_fun))
-        {
-            return Ok(site);
-        }
+        let Some(plan) = plan else {
+            return pending
+                .first()
+                .map_or(Ok(site), |first| Err(refuse_pending(first)));
+        };
         let arity = usize::from(kernel.decl().arity);
-        let carried: Vec<Carried> = (0..arity)
-            .map(|slot| {
-                canon_args.get(slot).map_or_else(
-                    || Carried::typed(self.eta_slot_type(callee.span, slot, arity)),
-                    |arg| self.carried(arg),
-                )
-            })
-            .collect();
-        let plan = SchemeVarCarriers::plan(shape, &carried, &clone_row_vars(*kernel))
-            .map_err(|CarrierConflict(refusal)| unsupported(span, refusal))?;
         // A pending variable is discharged once the plan puts it on the
         // shared carrier and every bare slot of it is an argument the plan
         // converts; a slot a partial application leaves to an eta binder is
@@ -27117,18 +27211,61 @@ impl<'a> Lowerer<'a> {
             let Some(ipe_kernels::TyShape::Var(var)) = ipe_kernels::spine_arg(shape, slot) else {
                 continue;
             };
-            let (Some(to), Some(from)) = (
-                plan.conversion(*var),
-                carried.get(slot).and_then(|found| found.ty.as_ref()),
-            ) else {
+            let Some(to) = plan.conversion(*var) else {
                 continue;
             };
-            let (converted, next) =
-                self.fn_carrier_coerce(std::mem::replace(value, Expr::Unit), from, to, site, span)?;
+            let Some(from) = canon_args.get(slot).and_then(|arg| self.carried(arg).ty) else {
+                continue;
+            };
+            let (converted, next) = self.fn_carrier_coerce(
+                std::mem::replace(value, Expr::Unit),
+                &from,
+                to,
+                site,
+                span,
+            )?;
             *value = converted;
             site = next;
         }
         Ok(site)
+    }
+
+    /// The carrier plan of the kernel call `canon_args` of `resolved`.
+    ///
+    /// `None` when `resolved` has no kernel scheme or no argument holds a
+    /// function. A slot a partial application leaves missing is planned on the
+    /// type its eta binder takes ([`Self::eta_slot_type`]).
+    fn kernel_carrier_plan(
+        &self,
+        resolved: &Callee,
+        callee: &canon::Expr,
+        canon_args: &[canon::Expr],
+        span: Span,
+    ) -> DResult<Option<SchemeVarCarriers>> {
+        let Callee::Kernel(kernel) = resolved else {
+            return Ok(None);
+        };
+        let Some(shape) = kernel.scheme_shape() else {
+            return Ok(None);
+        };
+        if !canon_args
+            .iter()
+            .any(|arg| self.region_ty(arg.span).is_some_and(ty_holds_fun))
+        {
+            return Ok(None);
+        }
+        let arity = usize::from(kernel.decl().arity);
+        let carried: Vec<Carried> = (0..arity)
+            .map(|slot| {
+                canon_args.get(slot).map_or_else(
+                    || Carried::typed(self.eta_slot_type(callee.span, slot, arity)),
+                    |arg| self.carried(arg),
+                )
+            })
+            .collect();
+        SchemeVarCarriers::plan(shape, &carried, &clone_row_vars(*kernel))
+            .map(Some)
+            .map_err(|CarrierConflict(refusal)| unsupported(span, refusal))
     }
 
     /// Rebuild a stored function read as a direct closure that calls it.
@@ -27193,20 +27330,6 @@ impl<'a> Lowerer<'a> {
             .filter(|ty| matches!(ty, Ty::Fun(..)))?;
         match self.ir_type_from_ty(ty, canon_arg.span).ok()? {
             IrType::Fun(params, ret) | IrType::SharedFun(params, ret) => Some((params, *ret)),
-            _ => None,
-        }
-    }
-
-    /// The stored carrier of a source expression whose value is a function read out of storage.
-    ///
-    /// The projection of [`Self::value_carrier_type`] onto a `SharedFun`
-    /// value: a record field read, a local bound to a stored function, a
-    /// kernel call whose result carries a stored argument, and an `if`,
-    /// `let`, or `case` with such a result in any branch. Every other value is
-    /// `None`.
-    fn canon_stored_fn_carrier(&self, expr: &canon::Expr) -> Option<(Vec<IrType>, IrType)> {
-        match self.value_carrier_type(expr)? {
-            IrType::SharedFun(params, ret) => Some((params, *ret)),
             _ => None,
         }
     }
@@ -27631,9 +27754,18 @@ impl<'a> Lowerer<'a> {
         scrutinee: Option<&Expr>,
     ) -> StoredScrutinee {
         let lowered = scrutinee.and_then(|s| self.shared_fn_read_carrier(s));
-        let builtin_payload =
+        let mut builtin_payload =
             lowered.is_some() || self.scrutinee_projects_collection_fn(canon_scrutinee);
-        let value = lowered.or_else(|| self.canon_stored_fn_carrier(canon_scrutinee));
+        let value = lowered.or_else(|| match self.value_carrier_type(canon_scrutinee)? {
+            IrType::SharedFun(params, ret) => Some((params, *ret)),
+            // A `Maybe`/`Result` built on a stored function hands it to its
+            // arm binders on `Arc`.
+            ty => {
+                builtin_payload |= matches!(carrier_shape(&ty), CarrierShape::Branchable(_))
+                    && ir_holds_shared(&ty);
+                None
+            }
+        });
         StoredScrutinee {
             value,
             builtin_payload,
@@ -27756,8 +27888,8 @@ impl<'a> Lowerer<'a> {
     /// Run `f` with the binders of a `let` group registered as stored function reads.
     ///
     /// Bindings register in source order, so a later value sees its
-    /// predecessors (`let*`); a binding's value is a stored read when
-    /// [`Self::canon_stored_fn_carrier`] detects one.
+    /// predecessors (`let*`); a binding takes the carrier its value is emitted
+    /// on ([`Self::value_carrier_type`]).
     fn with_stored_fn_let_binders<T>(
         &self,
         bindings: &[canon::LetBinding],
@@ -27765,8 +27897,24 @@ impl<'a> Lowerer<'a> {
     ) -> T {
         let saved = self.local_fn_carriers.borrow().clone();
         for binding in bindings {
-            let value = self.canon_stored_fn_carrier(&binding.body);
-            self.register_stored_fn_root(&binding.pat, value, false);
+            match self.value_carrier_type(&binding.body) {
+                Some(IrType::SharedFun(params, ret)) => {
+                    self.register_stored_fn_root(&binding.pat, Some((params, *ret)), false);
+                }
+                carried => {
+                    self.register_stored_fn_root(&binding.pat, None, false);
+                    // A `Maybe`/`Result` of a stored function keeps the carrier
+                    // its value was built on, which the solved type cannot say.
+                    if let (canon::Pattern_::PVar(sym), Some(ty)) = (&binding.pat.value, carried)
+                        && matches!(carrier_shape(&ty), CarrierShape::Branchable(_))
+                        && ir_holds_shared(&ty)
+                    {
+                        self.local_fn_carriers
+                            .borrow_mut()
+                            .insert(*sym, LocalFnCarrier::Param(ty));
+                    }
+                }
+            }
         }
         let out = f();
         *self.local_fn_carriers.borrow_mut() = saved;
@@ -28315,6 +28463,7 @@ impl<'a> Lowerer<'a> {
                         supplied,
                         missing,
                         |arg| arg_tys.get(arg).copied(),
+                        &[],
                         site,
                         call_span,
                     )?;
@@ -29028,6 +29177,76 @@ impl<'a> Lowerer<'a> {
 
     fn is_builtin_runtime_ctor(&self, name: Symbol) -> bool {
         self.builtin_runtime_ctors().contains(&name)
+    }
+
+    /// Convert a stored function filling an `Ok`/`Just`/`Err` payload to the `Box` carrier.
+    ///
+    /// The runtime enum's function payload is owned (`andMap` consumes it as
+    /// `FnOnce`) and the solved type names `Box` for it, so a value read from
+    /// storage is re-dispatched through a `Box` closure here, whatever
+    /// expression read it.
+    fn box_builtin_payload(
+        &self,
+        canon_args: &[canon::Expr],
+        mut lowered_args: Vec<Expr>,
+        span: Span,
+    ) -> DResult<Vec<Expr>> {
+        let mut site = EtaDemand::EMPTY;
+        for (canon_arg, slot) in canon_args.iter().zip(lowered_args.iter_mut()) {
+            let Some(FnCarrier::Shared(params, ret)) = self.fn_carrier_of(canon_arg, slot) else {
+                continue;
+            };
+            let (params, ret) = self.use_site_arrow(canon_arg).unwrap_or((params, ret));
+            site = site
+                .charge(params.len().saturating_add(1))
+                .ok_or_else(|| unsupported(span, Feature::EtaSiteLimit))?;
+            let read = std::mem::replace(slot, Expr::Unit);
+            *slot = self.hoist_stored_fn_read(read, &params, &ret)?;
+        }
+        Ok(lowered_args)
+    }
+
+    /// Refuse a `Maybe`/`Result` built on the `Arc` carrier as the argument of a
+    /// user constructor whose declared payload holds a direct function.
+    fn reject_shared_in_direct_payload(
+        &self,
+        home: &ModPath,
+        type_name: Symbol,
+        name: Symbol,
+        canon_args: &[canon::Expr],
+    ) -> DResult<()> {
+        let Some((vars, ctor)) = self
+            .m
+            .unions
+            .iter()
+            .filter(|u| u.name == type_name && u.home == home.0)
+            .find_map(|u| {
+                u.ctors
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map(|c| (&u.vars, c))
+            })
+        else {
+            return Ok(());
+        };
+        for (declared, canon_arg) in ctor.args.iter().zip(canon_args) {
+            let shared = self.value_carrier_type(canon_arg).is_some_and(|from| {
+                matches!(carrier_shape(&from), CarrierShape::Branchable(_))
+                    && ir_holds_shared(&from)
+            });
+            if !shared || matches!(declared, canon::Type::Var(_)) {
+                continue;
+            }
+            let to = normalize_enum_payload_fun_carrier(self.ir_type_from_canon(
+                declared,
+                vars,
+                canon_arg.span,
+            )?);
+            if ir_holds_fn(&to) && !ir_holds_shared(&to) {
+                return Err(unsupported(canon_arg.span, Feature::FnCarrierConflict));
+            }
+        }
+        Ok(())
     }
 
     /// The declared payload arity of a constructor. Name resolution guarantees
@@ -32503,7 +32722,7 @@ mod tests {
             "a five-arrow mapper peels along map5's spine"
         );
         let Some(spine) = spine else { return };
-        let names = EtaDemand::mapper_wrap_names(shape, kernel.def().arity, 0, &spine);
+        let names = EtaDemand::mapper_wrap_names(shape, kernel.def().arity, 0, &spine, &[]);
         // holder + 5 wrapper params + 5 x 3 demote params
         assert_eq!(names, 21);
         // Past the per-site ceiling, so the wrap is refused before any draw.
@@ -32525,7 +32744,7 @@ mod tests {
             "a five-arrow mapper peels along map5's spine"
         );
         let Some(spine) = spine else { return };
-        let names = EtaDemand::mapper_wrap_names(shape, kernel.def().arity, 0, &spine);
+        let names = EtaDemand::mapper_wrap_names(shape, kernel.def().arity, 0, &spine, &[]);
         assert_eq!(names, 0);
     }
 
@@ -32593,6 +32812,7 @@ mod tests {
                     0,
                     &mut args,
                     |_| mapper_ty,
+                    &[],
                     EtaDemand::EMPTY,
                     UNIT_SPAN,
                 )

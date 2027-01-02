@@ -1707,3 +1707,128 @@ main =
         "1",
     );
 }
+
+/// A function read out of storage under a `Maybe` or `Result` keeps its `Arc`
+/// carrier through mapper parameters, `let` bindings, and pattern binders, and
+/// is converted to `Box` where it fills a built-in constructor.
+#[test]
+fn stored_functions_under_maybe_payloads_build_and_runs() {
+    assert_accepted(
+        "stored_fn_under_maybe",
+        r#"module Main exposing (main)
+
+import Ipe.Dict as Dict
+import Ipe.Io as Io
+import Ipe.Maybe as Maybe
+import Ipe.Result as Result
+
+
+go : (String -> String) -> String
+go f =
+    f "b"
+
+
+opt : Maybe String -> String
+opt m =
+    Maybe.withDefault "" m
+
+
+opt2 : Maybe (String -> String) -> String
+opt2 m =
+    case m of
+        Just f ->
+            f "g"
+
+        Nothing ->
+            ""
+
+
+main : Task Error ()
+main =
+    let
+        d =
+            Dict.fromList [ ( 1, \z -> z ++ "!" ) ]
+
+        rs =
+            [ \z -> z ++ "?" ]
+    in
+    let
+        m =
+            Dict.get 1 d
+    in
+    case rs of
+        r :: _ ->
+            Io.writeStdout
+                (opt (Maybe.map (\f -> f "a") (Dict.get 1 d))
+                    ++ opt (Maybe.map (\f -> f "c") m)
+                    ++ opt (Maybe.map (\f -> f "d") (Just r))
+                    ++ go r
+                    ++ opt2 (Just r)
+                    ++ Result.withDefault "" (Result.andMap (Ok "e") (Ok r))
+                    ++ go (Maybe.withDefault (\x -> x) (Just r))
+                    ++ go (Result.withDefault (\x -> x) (Ok r))
+                    ++ (case Just r of
+                            Just g ->
+                                go g
+
+                            Nothing ->
+                                ""
+                       )
+                )
+
+        [] ->
+            Io.writeStdout ""
+"#,
+        "a!c!d?b?g?e?b?b?b?",
+    );
+}
+
+/// A stored function cannot fill a declared `Maybe` of a function, whose
+/// payload is on `Box`: `ipe` refuses the call.
+#[test]
+fn a_stored_function_refuses_a_declared_maybe_payload() {
+    const SOURCE: &str = r#"module Main exposing (main)
+
+import Ipe.Dict as Dict
+import Ipe.Io as Io
+
+
+run : Maybe (String -> String) -> String
+run m =
+    case m of
+        Just f ->
+            f "a"
+
+        Nothing ->
+            ""
+
+
+type W
+    = W (Maybe (String -> String))
+
+
+unwrap : W -> String
+unwrap w =
+    case w of
+        W m ->
+            run m
+
+
+main : Task Error ()
+main =
+    let
+        d =
+            Dict.fromList [ ( 1, \z -> z ++ "!" ) ]
+
+        rs =
+            [ \z -> z ++ "?" ]
+    in
+    Io.writeStdout (__ARG__)
+"#;
+    for (name, arg) in [
+        ("maybe_from_dict", "run (Dict.get 1 d)"),
+        ("maybe_through_ctor", "unwrap (W (Dict.get 1 d))"),
+    ] {
+        assert_refused(name, &SOURCE.replace("__ARG__", arg), "IPE-L0107");
+    }
+}

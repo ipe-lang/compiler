@@ -159,6 +159,10 @@ impl Builder<'_> {
                 self.eq(pat.span, list, scrut_var)?;
                 for sub in elems {
                     self.constrain_pattern(local, sub, elem)?;
+                    // Every element binder keeps its type for the lowerer, as a
+                    // tuple component does.
+                    self.regions
+                        .insert((self.home()?.into_path(), sub.span), elem);
                 }
                 Ok(())
             }
@@ -169,6 +173,8 @@ impl Builder<'_> {
                 let list = self.list_var(elem)?;
                 self.eq(pat.span, list, scrut_var)?;
                 self.constrain_pattern(local, head, elem)?;
+                self.regions
+                    .insert((self.home()?.into_path(), head.span), elem);
                 self.constrain_pattern(local, tail, list)
             }
             // An or-pattern `p1 | p2 | …`: every alternative is constrained
