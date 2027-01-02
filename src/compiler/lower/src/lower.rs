@@ -26625,14 +26625,18 @@ impl<'a> Lowerer<'a> {
                 // The same conversion for a direct function parameter of a
                 // top-level user def, on the same site budget.
                 let site = match &callee.value {
-                    canon::Expr_::VarTopLevel { module, name } => self.demote_shared_fn_read_args(
-                        module,
-                        *name,
-                        args,
-                        &mut lowered_args,
-                        site,
-                        call_span,
-                    )?,
+                    canon::Expr_::VarTopLevel { module, name } => {
+                        match self.types.env.get(&(module.clone(), *name)) {
+                            Some(declared) => self.demote_shared_fn_read_args(
+                                declared,
+                                args,
+                                &mut lowered_args,
+                                site,
+                                call_span,
+                            )?,
+                            None => site,
+                        }
+                    }
                     _ => site,
                 };
                 // Every supplied adapted-callback slot takes handler normal form
@@ -26739,6 +26743,17 @@ impl<'a> Lowerer<'a> {
                         arity,
                         call_span,
                     );
+                }
+                // A function value's parameters are direct positions too.
+                let mut lowered_args = lowered_args;
+                if let Some(callee_ty) = self.region_ty(callee.span) {
+                    self.demote_shared_fn_read_args(
+                        callee_ty,
+                        args,
+                        &mut lowered_args,
+                        EtaDemand::EMPTY,
+                        call_span,
+                    )?;
                 }
                 Ok(Expr::Apply {
                     func: Box::new(self.lower_expr(callee)?),
@@ -27035,15 +27050,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Demote every `SharedFun`-carried argument that flows into a DIRECT
-    /// higher-order parameter of a top-level user def onto the `Box<dyn Fn>`
-    /// carrier. A parameter is a direct fn position when the def's DECLARED
-    /// signature has an arrow (`Ty::Fun`) there — an ordinary `Box<dyn Fn>` param —
-    /// or a bare type variable (`Ty::Var`) there — a monomorphized `FN: Fn(..)`
-    /// generic slot; both reject an `Arc<dyn Fn>` (`E0277`). An argument on the
-    /// shared carrier ([`Self::fn_carrier_of`]) is eta-demoted; every other
-    /// argument is untouched, so a call with no
-    /// stored-function read is byte-identical. A missing declared template fails
-    /// open exactly as the sibling generic-slot gate does.
+    /// higher-order parameter of a top-level def or a function value onto the
+    /// `Box<dyn Fn>` carrier. `callee_ty` is the def's DECLARED signature or the
+    /// value's solved type; a parameter is a direct fn position when it has an
+    /// arrow (`Ty::Fun`) there — an ordinary `Box<dyn Fn>` param — or a bare
+    /// type variable (`Ty::Var`) there — a monomorphized `FN: Fn(..)` generic
+    /// slot; both reject an `Arc<dyn Fn>` (`E0277`). An argument on the shared
+    /// carrier ([`Self::fn_carrier_of`]) is eta-demoted; every other argument is
+    /// untouched, so a call with no stored-function read is byte-identical.
     ///
     /// A GENUINELY-generic slot bound to a function is already fail-closed upstream
     /// by [`Self::reject_fn_through_generic_slot`] (the `Clone`-bounded `FN` a
@@ -27053,18 +27067,14 @@ impl<'a> Lowerer<'a> {
     /// slot that the upstream gate leaves live.
     fn demote_shared_fn_read_args(
         &self,
-        module: &[Symbol],
-        name: Symbol,
+        callee_ty: &Ty,
         canon_args: &[canon::Expr],
         lowered_args: &mut [Expr],
         site: EtaDemand,
         span: Span,
     ) -> DResult<EtaDemand> {
-        let Some(declared) = self.types.env.get(&(module.to_vec(), name)) else {
-            return Ok(site);
-        };
         let mut site = site;
-        let mut cur = declared;
+        let mut cur = callee_ty;
         for (offset, slot) in lowered_args.iter_mut().enumerate() {
             let Ty::Fun(param_tpl, rest) = cur else {
                 break;

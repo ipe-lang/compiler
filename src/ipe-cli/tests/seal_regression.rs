@@ -1827,6 +1827,10 @@ main =
 "#;
     for (name, arg) in [
         ("maybe_from_dict", "run (Dict.get 1 d)"),
+        (
+            "maybe_through_value",
+            "let\n        go =\n            run\n    in\n    go (Dict.get 1 d)",
+        ),
         ("maybe_through_ctor", "unwrap (W (Dict.get 1 d))"),
     ] {
         assert_refused(name, &SOURCE.replace("__ARG__", arg), "IPE-L0107");
@@ -1894,5 +1898,107 @@ main =
     Io.writeStdout (String.fromInt (swap 3 "a" 1 + reset 2 True + outer 2 'c'))
 "#,
         "9",
+    );
+}
+
+/// A function value's parameter is a direct position: a function read out of
+/// storage is converted where it is passed to a local, a parameter, a record
+/// field, or a constructor payload that holds a function.
+#[test]
+fn stored_functions_passed_to_function_values_build_and_run() {
+    assert_accepted(
+        "stored_fn_into_value_call",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+
+
+type alias R =
+    { apply : (String -> String) -> String }
+
+
+type Holder
+    = Holder ((String -> String) -> String)
+
+
+run : (String -> String) -> String
+run f =
+    f "z"
+
+
+run2 : (String -> String) -> Int -> String
+run2 f _ =
+    f "y"
+
+
+two : (String -> String) -> (String -> String) -> String
+two f g =
+    f (g "2")
+
+
+fs : List (String -> String)
+fs =
+    [ \z -> z ++ "?" ]
+
+
+viaParam : ((String -> String) -> String) -> String
+viaParam show =
+    case fs of
+        a :: _ ->
+            show a ++ (a |> show) ++ (show <| a) ++ (\f -> f "l") a
+
+        [] ->
+            ""
+
+
+viaLocal : (String -> String) -> String
+viaLocal v =
+    let
+        show =
+            run
+    in
+    case ( v, 1 ) of
+        ( a, _ ) ->
+            show a
+
+
+viaPartial : ((String -> String) -> Int -> String) -> String
+viaPartial show =
+    case fs of
+        a :: _ ->
+            let
+                g =
+                    show a
+            in
+            g 1
+
+        [] ->
+            ""
+
+
+viaStored : R -> Holder -> ((String -> String) -> (String -> String) -> String) -> String
+viaStored r b t =
+    case ( fs, b ) of
+        ( a :: _, Holder h ) ->
+            r.apply a ++ h a ++ t a a ++ String.join "" (List.map (\k -> k a) [ run, h ])
+
+        _ ->
+            ""
+
+
+main : Task Error ()
+main =
+    Io.writeStdout
+        (String.join ";"
+            [ viaParam run
+            , viaLocal (\z -> z ++ "!")
+            , viaPartial run2
+            , viaStored { apply = run } (Holder run) two
+            ]
+        )
+"#,
+        "z?z?z?l?;z!;y?;z?z?2??z?z?",
     );
 }
