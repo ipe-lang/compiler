@@ -490,7 +490,7 @@ pub fn error_screen(err: &CliError, color: bool) -> Option<Screen> {
     } else {
         screen.line(fault.tone(), &text);
     }
-    if fault == Fault::Internal {
+    if fault == Fault::Internal && !err.carries_report_link() {
         screen.with_bug_footer();
     }
     Some(screen)
@@ -649,12 +649,14 @@ mod tests {
 
     /// An emitted build failed for `cargo` stderr `stderr`.
     fn emitted_build_failed(stderr: &str) -> CliError {
-        CliError::EmittedBuildFailed {
-            what: "the emitted program",
-            code: 101,
-            stderr: TerminalSafe::sanitize(stderr),
-            runtime: None,
-        }
+        crate::cargo_step::emitted_build_failed(
+            "the emitted program",
+            Some(101),
+            None,
+            "",
+            stderr,
+            None,
+        )
     }
 
     #[test]
@@ -667,7 +669,9 @@ mod tests {
         let miscompile = emitted_build_failed("error[E0609]: no field `x` on type `Y`");
         assert_eq!(miscompile.fault(), Fault::Internal);
         let out = screen_of(&miscompile);
-        assert!(out.contains(REPORT_BUGS_PHRASE), "{out:?}");
+        let report = format!("{}/new?title=", style::issues_url());
+        assert!(out.contains(&report), "{out:?}");
+        assert!(!out.contains(REPORT_BUGS_PHRASE), "one link: {out:?}");
 
         let offline = emitted_build_failed("Could not resolve host: index.crates.io");
         assert_eq!(offline.fault(), Fault::User);
@@ -866,15 +870,17 @@ mod tests {
 
     #[test]
     fn external_tool_output_cannot_inject_escapes() {
-        let err = CliError::EmittedBuildFailed {
-            what: "the emitted program",
-            code: 101,
-            stderr: TerminalSafe::sanitize(&format!("error: {HOSTILE}")),
-            runtime: Some(crate::RuntimeContext {
+        let err = crate::cargo_step::emitted_build_failed(
+            "the emitted program",
+            Some(101),
+            None,
+            "",
+            &format!("error: {HOSTILE}"),
+            Some(crate::RuntimeContext {
                 root: TerminalSafe::sanitize(&format!("/rt/{HOSTILE}")),
                 version: TerminalSafe::sanitize(HOSTILE),
             }),
-        };
+        );
         assert_no_foreign_control(&screen_of(&err));
     }
 

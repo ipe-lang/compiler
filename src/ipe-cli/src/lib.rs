@@ -21,6 +21,7 @@ pub mod api_surface;
 pub mod audit;
 pub mod audit_native;
 mod browser;
+pub mod build_failure;
 pub mod build_plan;
 pub mod bundle_www;
 mod cache;

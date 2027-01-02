@@ -3871,7 +3871,8 @@ impl RebuildEnd {
             (Some((status, false)), _) => {
                 CargoOutcome::Red(CargoRed::Refused(crate::cargo_step::emitted_build_failed(
                     "the watch rebuild",
-                    status.code().unwrap_or(1),
+                    status.code(),
+                    Some(crate_path),
                     &out_buf,
                     &err_buf,
                     None,

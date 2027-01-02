@@ -821,13 +821,25 @@ fn toml_value_path_values(value: &toml_edit::Value, out: &mut Vec<String>) {
 
 /// Build the build-fails-in-jail reject (an ordinary compile/link/test error,
 /// distinct from a capability denial).
+///
+/// The jailed build writes to the inherited streams, so its cause is unread:
+/// the report link is offered only for an error in generated code.
 fn build_failed(reason: &str) -> Rejection {
+    let mut message = format!(
+        "the package's native code failed to build or pass its probe under the declared-scoped \
+         jail (not a capability denial): {reason}"
+    );
+    let unread = crate::build_failure::BuildCause::CompilerBug {
+        certainty: crate::build_failure::Certainty::Probable,
+        codes: Vec::new(),
+    };
+    if let Some(url) = unread.issue_url("the native package probe") {
+        message.push_str("\n\n");
+        message.push_str(&crate::text::cli_build_bug_maybe_generated(&url));
+    }
     Rejection {
         check: Check::NativeTier2,
-        message: format!(
-            "the package's native code failed to build or pass its probe under the declared-scoped \
-             jail (not a capability denial): {reason}"
-        ),
+        message,
     }
 }
 
@@ -3075,6 +3087,8 @@ mod tests {
         let r = reconcile_native(&declared, &runner, &scan(&[]), &profile())
             .expect_err("a build failure must reject");
         assert!(r.message.contains("failed to build"), "{}", r.message);
+        let report = format!("{}/new?title=", crate::style::issues_url());
+        assert!(r.message.contains(&report), "{}", r.message);
         assert!(
             !r.message.contains("hidden effect"),
             "must not be a used-but-undeclared diagnostic: {}",

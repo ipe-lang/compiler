@@ -109,10 +109,10 @@ fn build_propagates_a_failed_emitted_cargo_build() {
 
     // The ICE wording must be present.
     assert!(
-        stderr.contains("bug in the Ipe")
-            || stderr.contains("bug in Ipe")
-            || stderr.contains("please report"),
-        "unattributed cargo failure must render as a humble compiler-bug ICE, got:\n{stderr}"
+        stderr.contains("probably a bug in the Ip\u{ea} compiler")
+            && stderr.contains("/new?title="),
+        "unattributed cargo failure must render as a probable compiler bug with its report \
+         link, got:\n{stderr}"
     );
 
     // The cargo stderr detail (the E0609 error) must remain visible for

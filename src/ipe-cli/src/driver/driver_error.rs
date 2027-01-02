@@ -1,4 +1,6 @@
 use super::{line_col, nearest_command, nearest_group_member};
+use crate::build_failure::{BuildCause, Certainty, MachineFault};
+pub use crate::build_failure::{is_registry_unreachable, missing_runtime_feature};
 use crate::project_root::SourceDir;
 use crate::style::TerminalSafe;
 use crate::{
@@ -265,6 +267,8 @@ pub enum CliError {
         /// The runtime crate root the emitted project linked against, when the
         /// caller resolved one — named in a runtime-feature-gap message.
         runtime: Option<RuntimeContext>,
+        /// Why the build failed, read once where the build output was captured.
+        cause: Box<BuildCause>,
     },
     /// A `cargo build` ran past its wall and was stopped with every process it started.
     CargoBuildTimedOut {
@@ -858,7 +862,21 @@ pub fn emit_machine_error(
     if err.to_string().is_empty() {
         return CliError::DiagnosticJsonEmitted;
     }
-    let rendered = match err {
+    let rendered = machine_rendering(format, command, err);
+    // Best-effort write; if stderr is closed we still exit non-zero.
+    let _ = crate::progress::Door::Stderr.write_all(rendered.as_bytes());
+    CliError::DiagnosticJsonEmitted
+}
+
+/// The record a failure writes to stderr under a machine `format`.
+#[must_use]
+pub fn machine_rendering(
+    format: crate::cli_args::OutputFormat,
+    command: &str,
+    err: &CliError,
+) -> String {
+    use crate::cli_args::OutputFormat;
+    match err {
         CliError::Pipeline { file, src, diag } if format == OutputFormat::Json => {
             machine_output::machine_error_with(
                 format,
@@ -871,6 +889,19 @@ pub fn emit_machine_error(
                         .trim_end()
                         .to_owned(),
                 )],
+            )
+        }
+        CliError::EmittedBuildFailed { what, cause, .. } if format == OutputFormat::Json => {
+            let mut extra = vec![("cause", machine_output::json::string(cause.slug()))];
+            if let Some(url) = cause.issue_url(*what) {
+                extra.push(("issue_url", machine_output::json::string(&url)));
+            }
+            machine_output::machine_error_with(
+                format,
+                command,
+                err.machine_kind(),
+                &machine_reason(format, err),
+                &extra,
             )
         }
         CliError::DocNotFound { miss } => crate::doc_pick::machine_miss(
@@ -886,10 +917,7 @@ pub fn emit_machine_error(
             err.machine_kind(),
             &machine_reason(format, err),
         ),
-    };
-    // Best-effort write; if stderr is closed we still exit non-zero.
-    let _ = crate::progress::Door::Stderr.write_all(rendered.as_bytes());
-    CliError::DiagnosticJsonEmitted
+    }
 }
 
 /// The reason a machine failure carries.
@@ -1099,9 +1127,7 @@ impl CliError {
     pub fn fault(&self) -> crate::screen::Fault {
         use crate::screen::Fault::{Internal, User};
         match self {
-            Self::EmittedBuildFailed { stderr, .. } => {
-                EmittedBuildCause::of(stderr.as_str().trim()).fault()
-            }
+            Self::EmittedBuildFailed { cause, .. } => cause.fault(),
             Self::RuntimeVersionMismatch { .. }
             | Self::BundledManifest { .. }
             | Self::TestRunnerStale { .. } => Internal,
@@ -1196,6 +1222,17 @@ impl CliError {
             | Self::WasiRunFailed { .. }
             | Self::WasiRunExited { .. } => User,
         }
+    }
+
+    /// Whether the error's own text already links the report form, so the
+    /// frame adds no second, generic invitation.
+    #[must_use]
+    pub fn carries_report_link(&self) -> bool {
+        matches!(
+            self,
+            Self::EmittedBuildFailed { cause, .. }
+                if matches!(cause.as_ref(), BuildCause::CompilerBug { .. })
+        )
     }
 
     /// Whether this error's `Display` is a complete screen of its own.
@@ -1859,23 +1896,10 @@ const fn runtime_remedy_line(remedy: crate::runtime_embed::RuntimeRemedy) -> &'s
 
 /// Render [`CliError::EmittedBuildFailed`] for `Display`.
 ///
-/// Four cases, one per [`EmittedBuildCause`]:
-///
-/// - **Stale runtime**: `cargo`'s stderr names a missing runtime feature — lead
-///   with a targeted line pointing at the stale runtime crate.
-/// - **Registry unreachable**: `cargo` could not reach the crate registry — a
-///   network problem, rendered with no bug-report invitation.
-/// - **Unopenable linker input**: the host linker could not open a file it was
-///   asked to link — the build's location, rendered with no bug-report
-///   invitation.
-/// - **Miscompile**: every other `cargo` failure after a successful Ipê
-///   compile. The front-end gate ensures only valid programs reach emit, so a
-///   `cargo` failure here means the emitted Rust is wrong — a miscompile in Ipê,
-///   not the user's source. Render it as a humble `CompilerBug` ICE so the user
-///   knows to file a report rather than try to fix their source. The full `cargo`
-///   stderr is embedded as the reportable detail.
-///
-/// No form shows any command's `--help` page.
+/// The typed [`BuildCause`] picks the message. A compiler bug leads with the
+/// fact that the user's code is not at fault and carries the prefilled report
+/// link; a failure of the machine, the toolchain, the network or a dependency
+/// invites no report. No form shows any command's `--help` page.
 pub fn fmt_emitted_build_failed(
     err: &CliError,
     f: &mut std::fmt::Formatter<'_>,
@@ -1885,16 +1909,23 @@ pub fn fmt_emitted_build_failed(
         code,
         stderr,
         runtime,
+        cause,
     } = err
     else {
         // The caller only dispatches the one variant here.
         return Ok(());
     };
-    let runtime = runtime.as_ref();
     let trimmed = stderr.as_str().trim();
-    match EmittedBuildCause::of(trimmed) {
-        EmittedBuildCause::MissingRuntimeFeature(feature) => {
-            f.write_str(&text::cli_emitted_build_feature_missing(what, &feature))?;
+    let cargo_said = || {
+        String::from(if trimmed.is_empty() {
+            text::cli_cargo_compile_failed(code, what)
+        } else {
+            text::cli_cargo_compile_failed_detail(code, what, &trimmed)
+        })
+    };
+    match cause.as_ref() {
+        BuildCause::MissingRuntimeFeature(feature) => {
+            f.write_str(&text::cli_emitted_build_feature_missing(what, feature))?;
             if let Some(rt) = runtime {
                 write!(
                     f,
@@ -1907,7 +1938,7 @@ pub fn fmt_emitted_build_failed(
         // An environment failure (DNS, offline, proxy), not a compiler bug and
         // not the user's source: a calm, actionable message with no bug-report
         // invitation.
-        EmittedBuildCause::RegistryUnreachable => {
+        BuildCause::RegistryUnreachable => {
             let detail = String::from(if trimmed.is_empty() {
                 text::cli_cargo_fetch_failed(code, what)
             } else {
@@ -1920,7 +1951,7 @@ pub fn fmt_emitted_build_failed(
         // machine's toolchain, not a miscompile. The driver judges the floor
         // before cargo runs; this catches a toolchain that changed between
         // the two, or a dependency declaring a later `rust-version`.
-        EmittedBuildCause::ToolchainBelowRustVersion => {
+        BuildCause::ToolchainBelowRustVersion => {
             let detail = String::from(text::cli_cargo_compile_failed_detail(code, what, &trimmed));
             let d = Diagnostic::HostToolchainUnsupported {
                 detail: format!(
@@ -1929,9 +1960,12 @@ pub fn fmt_emitted_build_failed(
             };
             write_sourceless(f, &d)
         }
+        BuildCause::Machine(fault) => {
+            write!(f, "{}\n\n{}", machine_headline(*fault, what), cargo_said())
+        }
         // A missing C toolchain component: the machine's install, not a
         // miscompile, and the remedy is the command that installs it.
-        EmittedBuildCause::HostToolchain(gap) => {
+        BuildCause::HostToolchain(gap) => {
             let d = Diagnostic::HostToolchainMissing {
                 detail: gap.detail(crate::host_toolchain::HostPlatform::current()),
             };
@@ -1940,7 +1974,7 @@ pub fn fmt_emitted_build_failed(
         // The host linker could not open an input (a path its family cannot
         // open, a toolchain file under such a path): the machine's layout, not
         // a miscompile, so no bug-report invitation.
-        EmittedBuildCause::HostLinkerCannotOpenInput(failure) => {
+        BuildCause::HostLinkerCannotOpenInput(failure) => {
             let mut detail = String::from(text::cli_link_input_unopenable(
                 &failure.linker,
                 &failure.missing,
@@ -1954,171 +1988,52 @@ pub fn fmt_emitted_build_failed(
             let d = Diagnostic::HostLinkerCannotOpenInput { detail };
             write_sourceless(f, &d)
         }
-        // The front-end gate lets only valid programs reach emit, so this cargo
-        // failure is a bug in ipe's own emission: a humble ICE whose detail
-        // embeds the full cargo stderr, so a report carries everything needed to
-        // reproduce the miscompile.
-        EmittedBuildCause::Miscompile => {
-            let detail = String::from(if trimmed.is_empty() {
-                text::cli_cargo_compile_failed(code, what)
-            } else {
-                text::cli_cargo_compile_failed_detail(code, what, &trimmed)
-            });
-            let ice = Diagnostic::CompilerBug {
-                where_: "emit.cargo_build",
-                detail,
-            };
-            write_sourceless(f, &ice)
+        BuildCause::Dependency => {
+            write!(
+                f,
+                "{}\n\n{}",
+                text::cli_build_dependency_failed(what),
+                cargo_said()
+            )
+        }
+        // `ipe` accepted the program, so this failure is its own.
+        BuildCause::CompilerBug { certainty, .. } => {
+            fmt_compiler_bug(f, *certainty, cause.issue_url(*what), &cargo_said())
         }
     }
 }
 
-/// Why an emitted crate's `cargo build` failed, read from `cargo`'s stderr.
-///
-/// The one classification both the rendered message and the error's
-/// [`crate::screen::Fault`] follow, so the two never disagree.
-enum EmittedBuildCause {
-    /// The runtime crate lacks a feature the emitted crate enables: a stale
-    /// runtime crate.
-    MissingRuntimeFeature(String),
-    /// `cargo` could not reach the crate registry: DNS, offline, or a proxy.
-    RegistryUnreachable,
-    /// `cargo` refused the toolchain as older than a package's `rust-version`.
-    ToolchainBelowRustVersion,
-    /// A component of the host C toolchain is missing.
-    HostToolchain(crate::host_toolchain::ToolchainGap),
-    /// The host linker could not open one of its input files.
-    HostLinkerCannotOpenInput(LinkFailure),
-    /// Any other failure: the emitted Rust is wrong, a miscompile in ipe.
-    Miscompile,
-}
-
-impl EmittedBuildCause {
-    /// Who the failure belongs to: the host's network, linker, or toolchain
-    /// are the user's to fix; a stale runtime or a miscompile is ipe's.
-    const fn fault(&self) -> crate::screen::Fault {
-        use crate::screen::Fault::{Internal, User};
-        match self {
-            Self::RegistryUnreachable
-            | Self::ToolchainBelowRustVersion
-            | Self::HostToolchain(_)
-            | Self::HostLinkerCannotOpenInput(_) => User,
-            Self::MissingRuntimeFeature(_) | Self::Miscompile => Internal,
-        }
+/// Render a compiler bug: that the user's code is not at fault, the report
+/// link, then the whole cargo text a report needs.
+fn fmt_compiler_bug(
+    f: &mut std::fmt::Formatter<'_>,
+    certainty: Certainty,
+    report: Option<String>,
+    cargo_said: &str,
+) -> std::fmt::Result {
+    f.write_str(match certainty {
+        Certainty::Proven => text::cli_build_bug_proven(),
+        Certainty::Probable => text::cli_build_bug_probable(),
+    })?;
+    if let Some(url) = report {
+        write!(f, "\n\n{}", text::cli_build_bug_report(&url))?;
     }
-
-    /// Classify `cargo`'s trimmed stderr.
-    fn of(stderr: &str) -> Self {
-        missing_runtime_feature(stderr).map_or_else(
-            || {
-                if is_registry_unreachable(stderr) {
-                    Self::RegistryUnreachable
-                } else if is_below_rust_version(stderr) {
-                    Self::ToolchainBelowRustVersion
-                } else if let Some(gap) = crate::host_toolchain::ToolchainGap::classify(stderr) {
-                    Self::HostToolchain(gap)
-                } else {
-                    LinkFailure::parse(stderr)
-                        .map_or(Self::Miscompile, Self::HostLinkerCannotOpenInput)
-                }
-            },
-            Self::MissingRuntimeFeature,
-        )
-    }
+    let diagnostic = ipe_diagnostics::IPE_I0001.as_str();
+    write!(
+        f,
+        "\n\n{cargo_said}\n\n{}",
+        text::cli_build_bug_explain(&diagnostic)
+    )
 }
 
-/// Whether `cargo` refused its toolchain as older than a package's `rust-version`.
-///
-/// The text of cargo's own check: `error: rustc <found> is not supported by
-/// the following package` (or `packages`), each line after it naming a
-/// package and the release it `requires`.
-fn is_below_rust_version(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("error: rustc ")
-            .and_then(|rest| rest.split_once(" is not supported by the following package"))
-            .is_some()
-    })
-}
-
-/// A link step that failed because the host linker could not open one of its inputs.
-///
-/// Read from rustc's ``error: linking with `<linker>` failed`` block: a note
-/// line `<linker>: cannot find <file>` names an input file the linker could
-/// not open. A missing library (`cannot find -lfoo`) or entry symbol is a
-/// different failure and stays unclassified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LinkFailure {
-    /// The linker rustc ran, as display text.
-    linker: TerminalSafe,
-    /// The input file it could not open, as display text.
-    missing: TerminalSafe,
-}
-
-impl LinkFailure {
-    /// The first unopenable-input link failure in `stderr`, if any.
-    fn parse(stderr: &str) -> Option<Self> {
-        crate::host_toolchain::link_block_lines(stderr).find_map(|(linker, line)| {
-            unopenable_input(line).map(|missing| Self {
-                linker: TerminalSafe::sanitize(linker),
-                missing: TerminalSafe::sanitize(missing),
-            })
-        })
-    }
-}
-
-/// The input file a linker note line says could not be opened, if it says so.
-fn unopenable_input(note: &str) -> Option<&str> {
-    let (_, rest) = note.split_once(": cannot find ")?;
-    if rest.starts_with("-l") || rest.starts_with("entry symbol") {
-        return None;
-    }
-    let missing = rest
-        .strip_suffix(": No such file or directory")
-        .unwrap_or(rest)
-        .trim();
-    (!missing.is_empty()).then_some(missing)
-}
-
-/// Detect whether cargo's stderr signals a network-level registry failure
-/// (offline, DNS resolution, or a transient fetch error) rather than a compiler
-/// miscompile.
-///
-/// Only genuinely network-level phrases qualify. Broader phrases like "failed to
-/// load source for dependency" or "registry index" are deliberately excluded:
-/// they also fire when a local path dependency is missing or a manifest is
-/// malformed — not connectivity problems, and reporting them as "check your
-/// connection" would misdirect the user. The offline case always surfaces one of
-/// the network phrases below as its root cause.
-pub fn is_registry_unreachable(stderr: &str) -> bool {
-    stderr.contains("Could not resolve host")
-        || stderr.contains("spurious network error")
-        || stderr.contains("failed to fetch")
-}
-
-/// Extract the runtime feature name from a `cargo` feature-resolution error of
-/// the form ``… depends on ipe-runtime-rust with feature `X` but ipe-runtime-rust
-/// does not have that feature``. The name is quoted in backticks or single
-/// quotes; both are accepted. `None` when the stderr is some other failure.
-pub fn missing_runtime_feature(stderr: &str) -> Option<String> {
-    if !stderr.contains("does not have that feature") {
-        return None;
-    }
-    // The name sits between `with feature <q>` and the matching close quote,
-    // where the quote is a backtick or a single quote.
-    let after = stderr.split_once("with feature ")?.1;
-    let mut chars = after.chars();
-    let close = match chars.next()? {
-        '`' => '`',
-        '\'' => '\'',
-        _ => return None,
-    };
-    let rest = chars.as_str();
-    let name = rest.split_once(close)?.0;
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_owned())
+/// What stopped a build the machine could not finish, and what to do.
+fn machine_headline(fault: MachineFault, what: &str) -> text::Message {
+    match fault {
+        MachineFault::Killed => text::cli_build_killed(&what),
+        MachineFault::OutOfMemory => text::cli_build_out_of_memory(&what),
+        MachineFault::DiskFull => text::cli_build_disk_full(&what),
+        MachineFault::PermissionDenied => text::cli_build_permission_denied(&what),
+        MachineFault::RustStdMissing => text::cli_build_rust_std_missing(&what),
     }
 }
 
@@ -2261,12 +2176,14 @@ mod tests {
         assert!(!bare.contains('\u{2502}'), "no snippet gutter: {bare:?}");
         assert_ne!(bare, err.to_string(), "the human screen stays framed");
 
-        let emitted = CliError::EmittedBuildFailed {
-            what: "the emitted program",
-            code: 101,
-            stderr: TerminalSafe::sanitize("error[E0308]: mismatched types"),
-            runtime: None,
-        };
+        let emitted = crate::cargo_step::emitted_build_failed(
+            "the emitted program",
+            Some(101),
+            None,
+            "",
+            "error[E0308]: mismatched types",
+            None,
+        );
         let bare = format!("{emitted:#}");
         assert!(bare.contains("E0308"), "{bare:?}");
         assert!(!bare.starts_with(['\n', ' ']), "unframed: {bare:?}");
@@ -2429,97 +2346,5 @@ mod tests {
         }
         assert_eq!(internal.machine_kind(), "usage");
         assert!(!internal.renders_own_screen());
-    }
-}
-
-#[cfg(test)]
-mod link_failure {
-    use super::{EmittedBuildCause, LinkFailure};
-
-    const UNOPENABLE: &str = "error: linking with `x86_64-w64-mingw32-gcc` failed: exit code: 1
-  |
-  = note: \"x86_64-w64-mingw32-gcc\" \"-m64\" \"C:\\Users\\Jo\u{e3}o\\out\\rust\\target\\debug\\deps\\app.o\"
-  = note: C:\\msys64\\mingw64\\bin\\ld.exe: cannot find C:\\Users\\Jo\u{e3}o\\out\\rust\\target\\debug\\deps\\app.o: No such file or directory
-          collect2.exe: error: ld returned 1 exit status
-
-error: could not compile `app` (bin \"app\") due to 1 previous error";
-
-    #[test]
-    fn unopenable_input_is_classified() {
-        let failure = LinkFailure::parse(UNOPENABLE).expect("an unopenable input");
-        assert_eq!(failure.linker.as_str(), "x86_64-w64-mingw32-gcc");
-        assert_eq!(
-            failure.missing.as_str(),
-            "C:\\Users\\Jo\u{e3}o\\out\\rust\\target\\debug\\deps\\app.o"
-        );
-        assert!(!failure.missing.as_str().is_ascii());
-        assert!(matches!(
-            EmittedBuildCause::of(UNOPENABLE),
-            EmittedBuildCause::HostLinkerCannotOpenInput(_)
-        ));
-    }
-
-    #[test]
-    fn undefined_reference_stays_ice() {
-        let stderr = "error: linking with `cc` failed: exit status: 1
-  |
-  = note: /usr/bin/ld: app.o: in function `main':
-          app.rs:(.text+0x1): undefined reference to `missing_symbol'
-          collect2: error: ld returned 1 exit status";
-        assert_eq!(LinkFailure::parse(stderr), None);
-        assert!(matches!(
-            EmittedBuildCause::of(stderr),
-            EmittedBuildCause::Miscompile
-        ));
-    }
-
-    #[test]
-    fn cannot_find_dash_l_is_not_input() {
-        let stderr = "error: linking with `cc` failed: exit status: 1
-  |
-  = note: /usr/bin/ld: cannot find -lsqlite3: No such file or directory
-  = note: /usr/bin/ld: cannot find entry symbol _start; defaulting to 401000";
-        assert_eq!(LinkFailure::parse(stderr), None);
-    }
-
-    #[test]
-    fn a_cannot_find_outside_the_link_block_is_ignored() {
-        let stderr = "error: linking with `cc` failed: exit status: 1
-
-error[E0425]: cannot find value `x` in this scope
- --> src/main.rs:1:1
-  = note: cc: cannot find /tmp/app.o";
-        assert_eq!(LinkFailure::parse(stderr), None);
-    }
-
-    /// Many indented link headers ahead of the one real block are read once
-    /// each: a rescan of every later line per header would take minutes here.
-    #[test]
-    fn the_scan_is_linear_in_the_link_headers() {
-        let mut stderr = "  error: linking with `cc` failed\n".repeat(60_000);
-        stderr.push_str(UNOPENABLE);
-        let started = std::time::Instant::now();
-        let failure = LinkFailure::parse(&stderr).expect("the real block still classifies");
-        assert_eq!(failure.linker.as_str(), "x86_64-w64-mingw32-gcc");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the scan took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn no_link_block_is_no_link_failure() {
-        assert_eq!(
-            LinkFailure::parse("ld: cannot find /tmp/app.o: No such file or directory"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_missing_linker_is_the_users_toolchain_not_a_miscompile() {
-        let cause = EmittedBuildCause::of("error: linker `cc` not found");
-        assert!(matches!(cause, EmittedBuildCause::HostToolchain(_)));
-        assert_eq!(cause.fault(), crate::screen::Fault::User);
     }
 }

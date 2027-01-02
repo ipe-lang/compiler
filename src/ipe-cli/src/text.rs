@@ -988,6 +988,32 @@ messages! {
     cli_cargo_fetch_failed(code, what) = "cli-cargo-fetch-failed";
     /// `cargo` could not reach the registry while fetching crates, with detail.
     cli_cargo_fetch_failed_detail(code, what, trimmed) = "cli-cargo-fetch-failed-detail";
+    /// An error in the generated sources: a compiler bug.
+    cli_build_bug_proven = "cli-build-bug-proven";
+    /// A build failure no known cause explains: probably a compiler bug.
+    cli_build_bug_probable = "cli-build-bug-probable";
+    /// How to report a compiler bug met while building.
+    cli_build_bug_report(url) = "cli-build-bug-report";
+    /// How to report a build failure whose output `ipe` could not read.
+    cli_build_bug_maybe_generated(url) = "cli-build-bug-maybe-generated";
+    /// The explain page of a compiler bug met while building.
+    cli_build_bug_explain(code) = "cli-build-bug-explain";
+    /// The title a build-failure report link fills in.
+    cli_build_bug_issue_title(what, codes) = "cli-build-bug-issue-title";
+    /// The body a build-failure report link fills in.
+    cli_build_bug_issue_body(version, os, arch, what, codes, cause) = "cli-build-bug-issue-body";
+    /// A signal stopped the build.
+    cli_build_killed(what) = "cli-build-killed";
+    /// The build ran out of memory.
+    cli_build_out_of_memory(what) = "cli-build-out-of-memory";
+    /// The build found the disk full.
+    cli_build_disk_full(what) = "cli-build-disk-full";
+    /// The OS refused the build access to a file.
+    cli_build_permission_denied(what) = "cli-build-permission-denied";
+    /// The standard library of the build target is not installed.
+    cli_build_rust_std_missing(what) = "cli-build-rust-std-missing";
+    /// A third-party crate or native build step failed.
+    cli_build_dependency_failed(what) = "cli-build-dependency-failed";
     /// `cargo` produced no output while failing to compile the emitted project.
     cli_cargo_compile_failed(code, what) = "cli-cargo-compile-failed";
     /// `cargo` failed to compile the emitted project, with detail.

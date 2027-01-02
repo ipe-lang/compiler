@@ -16,6 +16,7 @@
 //! the plain palette, whose every escape is the empty string, so one format
 //! string yields either coloured or clean plain text.
 
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 /// The repository home, shown in the CLI header and the "report bugs" footer,
@@ -32,6 +33,33 @@ pub const REPORT_BUGS_PHRASE: &str = "If you find any bugs, please report them a
 #[must_use]
 pub fn issues_url() -> String {
     format!("{REPO_URL}/issues")
+}
+
+/// The link that opens a new issue with `title` and `body` filled in.
+///
+/// Nothing is sent: the link only fills the form of [`issues_url`].
+#[must_use]
+pub fn new_issue_url(title: &str, body: &str) -> String {
+    format!(
+        "{}/new?title={}&body={}",
+        issues_url(),
+        percent_encoded(title),
+        percent_encoded(body)
+    )
+}
+
+/// `text` as a URL query value: every byte outside the unreserved set escaped.
+fn percent_encoded(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// The "report bugs" footer, `{REPORT_BUGS_PHRASE}{issues_url()}.`, unstyled.

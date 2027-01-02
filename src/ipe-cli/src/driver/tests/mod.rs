@@ -315,23 +315,37 @@ fn extracts_missing_runtime_feature() {
     );
 }
 
+/// The generated crate directory of [`build_refusal`].
+fn emitted_crate_dir() -> PathBuf {
+    std::path::absolute("emitted-crate").unwrap_or_default()
+}
+
+/// The refusal of a build whose cargo stderr is `stderr` and JSON is `stdout`.
+fn build_refusal(stdout: &str, stderr: &str, runtime: Option<RuntimeContext>) -> CliError {
+    crate::cargo_step::emitted_build_failed(
+        "the emitted program",
+        Some(101),
+        Some(&emitted_crate_dir()),
+        stdout,
+        stderr,
+        runtime,
+    )
+}
+
 /// A cargo build failure whose stderr names a missing runtime feature renders
 /// a targeted, actionable diagnostic that names the feature and the stale
 /// runtime — and never the `run` command's `--help` page.
 #[test]
 fn emitted_build_failure_reports_missing_feature() {
-    let err = CliError::EmittedBuildFailed {
-        what: "the emitted program",
-        code: 101,
-        stderr: style::TerminalSafe::sanitize(
-            "package `ipe-app` depends on `ipe-runtime-rust` with feature `regex` \
-             but `ipe-runtime-rust` does not have that feature.",
-        ),
-        runtime: Some(RuntimeContext {
+    let err = build_refusal(
+        "",
+        "package `ipe-app` depends on `ipe-runtime-rust` with feature `regex` \
+         but `ipe-runtime-rust` does not have that feature.",
+        Some(RuntimeContext {
             root: style::TerminalSafe::sanitize("/tmp/rt"),
             version: style::TerminalSafe::sanitize("0.1.34"),
         }),
-    };
+    );
     let rendered = err.to_string();
     assert!(rendered.contains("runtime feature `regex`"), "{rendered}");
     assert!(rendered.contains("/tmp/rt"), "{rendered}");
@@ -342,27 +356,29 @@ fn emitted_build_failure_reports_missing_feature() {
     );
 }
 
-/// A cargo build failure that is not a feature gap is unattributable: the
-/// front-end gate already rejected invalid programs, so a cargo failure here
-/// is a miscompile in Ipê's own emission, not the user's fault. It renders as
-/// a humble compiler-bug ICE that apologises, points at the issue tracker, and
-/// still embeds the raw cargo stderr as the reportable detail — never a bare
-/// rustc error presented as user error, and never any command's help page.
+/// A cargo failure no known cause explains is probably a miscompile: it says the
+/// user's code is not at fault, links the report form, and keeps cargo's text.
 #[test]
 fn emitted_build_failure_reports_unattributed_as_compiler_bug() {
-    let err = CliError::EmittedBuildFailed {
-        what: "the emitted program",
-        code: 101,
-        stderr: style::TerminalSafe::sanitize("error[E0425]: cannot find value `x` in this scope"),
-        runtime: None,
-    };
+    let err = build_refusal(
+        "",
+        "error[E0425]: cannot find value `x` in this scope",
+        None,
+    );
     let rendered = err.to_string();
-    // The humble ICE framing: this is the compiler's fault, please report it.
-    assert!(rendered.contains("please report"), "{rendered}");
-    assert!(rendered.contains("bug in Ipe"), "{rendered}");
+    assert!(
+        rendered.starts_with("`ipe` accepted your program"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("probably a bug in the Ip\u{ea} compiler"),
+        "{rendered}"
+    );
+    let report = format!("{}/new?title=", style::issues_url());
+    assert!(rendered.contains(&report), "{rendered}");
+    assert!(rendered.contains("IPE-I0001"), "{rendered}");
     // The raw cargo error is preserved for the bug report.
     assert!(rendered.contains("cannot find value"), "{rendered}");
-    assert!(rendered.contains("E0425"), "{rendered}");
     // Neither a help page nor the old plain-header user-error framing.
     assert!(!rendered.contains("ipe dev run [<dir>]"), "{rendered}");
     assert!(
@@ -371,26 +387,61 @@ fn emitted_build_failure_reports_unattributed_as_compiler_bug() {
     );
 }
 
+/// An error located in the generated sources is stated as a compiler bug, and
+/// the machine record carries the same cause and link.
+#[test]
+fn a_generated_source_error_is_reported_as_a_compiler_bug_in_every_format() {
+    let record = serde_json::json!({
+        "reason": "compiler-message",
+        "manifest_path": emitted_crate_dir().join("Cargo.toml"),
+        "target": { "name": "app" },
+        "message": {
+            "level": "error",
+            "code": { "code": "E0308" },
+            "spans": [{ "file_name": "src/main.rs", "is_primary": true }],
+            "rendered": "error[E0308]: mismatched types",
+        },
+    })
+    .to_string();
+    let err = build_refusal(&record, "error: could not compile `app`", None);
+    assert_eq!(err.fault(), crate::screen::Fault::Internal);
+    assert!(err.carries_report_link());
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("This is a bug in the Ip\u{ea} compiler. Your code is not at fault."),
+        "{rendered}"
+    );
+    let line = machine_rendering(cli_args::OutputFormat::Json, "build", &err);
+    let value = serde_json::from_str::<serde_json::Value>(line.trim_end()).unwrap_or_default();
+    let text_at = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    assert_eq!(text_at("/payload/cause"), "compiler-bug", "{line}");
+    let url = text_at("/payload/issue_url");
+    assert!(url.contains("E0308"), "{line}");
+    assert!(rendered.contains(url), "{line}");
+}
+
 /// cargo's own `rust-version` refusal is the host's toolchain, not a
 /// miscompile: a user-fault unsupported-toolchain diagnostic, never the ICE.
 #[test]
 fn emitted_build_refused_by_rust_version_is_a_host_toolchain_error() {
-    let err = CliError::EmittedBuildFailed {
-        what: "the emitted program",
-        code: 101,
-        stderr: style::TerminalSafe::sanitize(
-            "error: rustc 1.97.1 is not supported by the following package:\n  \
-             app_0123@0.1.0 requires rustc 1.98.1",
-        ),
-        runtime: None,
-    };
+    let err = build_refusal(
+        "",
+        "error: rustc 1.97.1 is not supported by the following package:\n  \
+         app_0123@0.1.0 requires rustc 1.98.1",
+        None,
+    );
     assert_eq!(err.fault(), crate::screen::Fault::User);
     let rendered = err.to_string();
     assert!(rendered.contains("IPE-E0014"), "{rendered}");
     assert!(rendered.contains("requires rustc 1.98.1"), "{rendered}");
     assert!(rendered.contains("rustup update stable"), "{rendered}");
     assert!(!rendered.contains("IPE-I0001"), "{rendered}");
-    assert!(!rendered.contains("please report"), "{rendered}");
+    assert!(!err.carries_report_link(), "{rendered}");
 }
 
 /// A toolchain judged below the pin before cargo runs renders the

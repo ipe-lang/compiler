@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use ipe_backend_rust::static_build::StaticTriple;
 
+use crate::build_failure::BuildCause;
 use crate::output_dir::held::{EntryKind, HeldDir};
 use crate::output_dir::{OutputRefusal, OwnedDir};
 use crate::pinned_deps::{Agrees, FfiPosture, LOCK_CAP, LockDrift, LockRefusal, PinnedSet};
@@ -651,7 +652,8 @@ impl CargoBuild<'_> {
         if !status.success() {
             return Err(emitted_build_failed(
                 self.what,
-                status.code().unwrap_or(1),
+                status.code(),
+                self.krate.owned().map(OwnedDir::path),
                 &drained.stdout.text,
                 &drained.stderr.text,
                 self.runtime.clone(),
@@ -945,28 +947,33 @@ fn wait_within(
     }
 }
 
-/// The refusal of a failed build of `what` that exited `code`.
+/// The refusal of a failed build of `what`, its cause read once.
 ///
+/// `exit` is cargo's exit code (`None` when a signal stopped it) and `emitted`
+/// the directory of the generated crate, when the build compiled one.
 /// Under `--message-format=json` rustc's diagnostics reach stdout as
 /// `compiler-message` records, never stderr, so their rendered text leads the
-/// kept text, then cargo's own stderr: every build mode classifies a failure
-/// (a link input the host linker cannot open, for one) from the same text.
+/// kept text, then cargo's own stderr.
 /// `cargo_json_stdout` is empty for a build whose stdout was not captured.
 #[must_use]
 pub fn emitted_build_failed(
     what: &'static str,
-    code: i32,
+    exit: Option<i32>,
+    emitted: Option<&Path>,
     cargo_json_stdout: &str,
     stderr: &str,
     runtime: Option<RuntimeContext>,
 ) -> CliError {
+    let stderr = TerminalSafe::sanitize(stderr);
+    let cause = BuildCause::classify(exit, emitted, cargo_json_stdout, stderr.as_str());
     let mut text = rendered_diagnostics(cargo_json_stdout);
-    text.push_str(stderr);
+    text.push_str(stderr.as_str());
     CliError::EmittedBuildFailed {
         what,
-        code,
+        code: exit.unwrap_or(1),
         stderr: TerminalSafe::sanitize(&text),
         runtime,
+        cause: Box::new(cause),
     }
 }
 
@@ -1305,12 +1312,14 @@ fn derive_lock(build: &Command, crate_dir: &OwnedDir) -> Result<Locked, CliError
         update_lock_online_within(env, dir, LOCK_FETCH_LIMITS)?
     };
     if !updated.status.success() {
-        return Err(CliError::EmittedBuildFailed {
-            what: "the emitted crate's dependency lock",
-            code: updated.status.code().unwrap_or(1),
-            stderr: updated.stderr.to_terminal(),
-            runtime: None,
-        });
+        return Err(emitted_build_failed(
+            "the emitted crate's dependency lock",
+            updated.status.code(),
+            None,
+            "",
+            updated.stderr.to_terminal().as_str(),
+            None,
+        ));
     }
     judge_lock(&held, set, posture)?
         .map(|Agrees { .. }| Locked(LockOrigin::Seeded))
@@ -3227,7 +3236,8 @@ mod tests {
         let stdout = format!("not json\n{record}\n");
         let refusal = super::emitted_build_failed(
             "the watch rebuild",
-            101,
+            Some(101),
+            None,
             &stdout,
             "error: could not compile `app`\n",
             None,
@@ -3235,7 +3245,8 @@ mod tests {
         assert!(matches!(refusal.fault(), crate::screen::Fault::User));
         let unclassified = super::emitted_build_failed(
             "the watch rebuild",
-            101,
+            Some(101),
+            None,
             "",
             "error: could not compile `app`\n",
             None,

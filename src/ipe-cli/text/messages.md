@@ -663,6 +663,81 @@ cargo exited {code} while fetching crates for {what}
 cargo exited {code} while fetching crates for {what}:
 {trimmed}
 
+## cli-build-bug-proven
+
+`ipe` accepted your program, but the Rust it generated from it does not compile.
+This is a bug in the Ipê compiler. Your code is not at fault.
+
+## cli-build-bug-probable
+
+`ipe` accepted your program, but building the Rust it generated failed.
+This is probably a bug in the Ipê compiler, not in your code.
+
+## cli-build-bug-report
+
+To get it fixed, please report it. This link opens a new issue with your ipe version, platform, build step and error codes filled in. `ipe` sends nothing by itself:
+{url}
+
+Add the error text below and a small program that shows the failure, after checking both for secrets.
+Rewriting the code you changed last may avoid the bug until it is fixed.
+
+## cli-build-bug-maybe-generated
+
+If the build output shows the error in code `ipe` generated, not in the package's own source, it is a bug in the Ipê compiler: please report it. This link opens a new issue, and `ipe` sends nothing by itself:
+{url}
+
+## cli-build-bug-explain
+
+More: `ipe doc {code}`
+
+## cli-build-bug-issue-title
+
+Generated Rust does not compile: {what} ({codes})
+
+## cli-build-bug-issue-body
+
+`ipe` accepted a program and building the Rust it generated failed.
+
+- ipe version: {version}
+- platform: {os} {arch}
+- build step: {what}
+- rustc error codes: {codes}
+- classification: {cause}
+
+Error text (check it for secrets before pasting):
+
+Smallest program that shows the failure (check it for secrets):
+
+## cli-build-killed
+
+building {what} did not finish: the system stopped it, usually because the machine ran out of memory.
+Your code is not at fault. Free some memory, then try again.
+
+## cli-build-out-of-memory
+
+building {what} ran out of memory.
+Your code is not at fault. Free some memory, then try again.
+
+## cli-build-disk-full
+
+building {what} found the disk full.
+Your code is not at fault. Free some disk space, then try again.
+
+## cli-build-permission-denied
+
+building {what} was refused access to a file.
+Your code is not at fault. Check that you can write the project and build directories, then try again.
+
+## cli-build-rust-std-missing
+
+building {what} found no Rust standard library for its target.
+Your code is not at fault. Install it with `rustup target add <target>`, then try again.
+
+## cli-build-dependency-failed
+
+a dependency of {what}, or a native build step, failed to build.
+Your Ipê code is not the cause. The error below names the package and what it needs.
+
 ## cli-cargo-compile-failed
 
 cargo exited {code} with no output while compiling {what}
