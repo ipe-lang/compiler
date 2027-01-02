@@ -9817,37 +9817,38 @@ mod tests {
     fn verify_token_is_a_task_refusing_with_auth_error() {
         let program = |body: &str| {
             [
-                "module Main exposing (check)\n\n\
+                "module Main exposing (verify, check)\n\n\
                  import Ipe.Auth as Auth exposing (AuthError(..))\n\
                  import Ipe.Error as Error\n\
-                 import Ipe.Secret as Secret\n\
-                 import Ipe.Task as Task\n\n\
+                 import Ipe.Secret as Secret\n\n\
+                 verify : String -> Task Error (Dict String String)\n\
                  verify token =\n    \
-                 Auth.verifyToken (Secret.fromString \"s\") token\n\n\
-                 check : String -> ",
+                 Auth.verifyToken (Secret.fromString \"s\") token\n\n",
                 body,
             ]
             .concat()
         };
         let handled = |arm: &str| {
-            program(&[
-                "Task Error Int\n\
-                 check token =\n    \
-                 verify token\n        \
-                 |> Task.map (\\_ -> 0)\n        \
-                 |> Task.onError\n            \
-                 (\\err ->\n                \
-                 case err of\n                    \
-                 Error _ info ->\n                        \
-                 case info.details of\n                            ",
-                arm,
-                " -> Task.succeed 1\n                            _ -> Task.succeed 2\n            )\n",
-            ]
-            .concat())
+            program(
+                &[
+                    "check : Error -> Int\n\
+                 check err =\n    \
+                 case err of\n        \
+                 Error _ info ->\n            \
+                 case info.details of\n                ",
+                    arm,
+                    " -> 1\n                \
+                 Just _ -> 2\n                \
+                 Nothing -> 3\n",
+                ]
+                .concat(),
+            )
         };
-        let typed = handled("Just (Authentication Expired)");
-        let (m, mut i) = canon_src(&typed).expect("the AuthError-arm fixture must canonicalise");
-        let solved = infer(&m, &mut i);
+        let solve = |src: &str| {
+            let (m, mut i) = canon_src(src).expect("the fixture must canonicalise");
+            infer(&m, &mut i)
+        };
+        let solved = solve(&handled("Just (Authentication Expired)"));
         assert!(
             solved.is_ok(),
             "an `Authentication Expired` arm must type-check: {solved:?}"
@@ -9856,15 +9857,14 @@ mod tests {
         for refused in [
             handled("Just (Authentication \"text\")"),
             program(
-                "Int\n\
+                "check : String -> Int\n\
                  check token =\n    \
                  case verify token of\n        \
                  Ok _ -> 0\n        \
                  Err _ -> 1\n",
             ),
         ] {
-            let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
-            let solved = infer(&m, &mut i);
+            let solved = solve(&refused);
             assert!(
                 matches!(solved, Err(Diagnostic::Type { .. })),
                 "must be a type error: {solved:?}\n{refused}"
@@ -9872,8 +9872,6 @@ mod tests {
         }
     }
 
-    /// `System.exit` is a `Task`, so it never stands for a value of another
-    /// type. CI job: `test` (nextest `ipe_types`).
     #[test]
     fn system_exit_is_a_task_never_a_bare_value() {
         let program = |result: &str| {
