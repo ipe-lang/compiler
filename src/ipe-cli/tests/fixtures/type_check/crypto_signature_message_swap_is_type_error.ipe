@@ -1,0 +1,27 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: the message and the signature have different types. Swapping
+-- them must be a compile error.
+main : Task ()
+main =
+    case Crypto.publicKeyFromPem "-----BEGIN PUBLIC KEY-----" of
+        Ok key ->
+            let
+                message =
+                    Bytes.fromString "message"
+
+                signature =
+                    Crypto.signatureFromBytes (Bytes.fromString "signature")
+            in
+            if Crypto.verifyRsaSha256 key signature message then
+                Io.println "valid"
+
+            else
+                Io.println "invalid"
+
+        Err _ ->
+            Io.println "key refused at the boundary"

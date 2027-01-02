@@ -480,7 +480,7 @@ pub fn render_type_at(
         // preamble as `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
         // The lowerer decides the payload's carrier (`IrType::decoder` puts a
         // function payload on its `FnOnceChain`); the payload renders as it is.
-        IrType::Decoder(inner) => match inner.as_ref() {
+        IrType::Decoder { 0: inner, .. } => match inner.as_ref() {
             IrType::Fun(..) | IrType::SharedFun(..) => {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::render_type",
@@ -548,6 +548,10 @@ pub fn render_type_at(
         IrType::CryptoKey => "ipe_runtime::crypto_core::Key".to_owned(),
         IrType::CryptoMac => "ipe_runtime::crypto_core::Mac".to_owned(),
         IrType::CryptoDigest => "ipe_runtime::crypto_core::Digest".to_owned(),
+        IrType::CryptoAad => "ipe_runtime::crypto_core::Aad".to_owned(),
+        IrType::CryptoCiphertext => "ipe_runtime::crypto_core::Ciphertext".to_owned(),
+        IrType::CryptoPublicKey => "ipe_runtime::crypto_core::PublicKey".to_owned(),
+        IrType::CryptoSignature => "ipe_runtime::crypto_core::Signature".to_owned(),
         IrType::EmailAddress => "ipe_runtime::email::EmailAddress".to_owned(),
         // `Ipe.Url`'s opaque validated URL — fully-qualified to avoid ambiguity
         // with any user-defined `Url` type.
@@ -865,7 +869,7 @@ fn render_fn_once_chain(
 /// impl<T1: IpeStringify> IpeStringify for MainMaybe<T1> {
 ///     fn ipe_show(&self) -> String {
 ///         match self {
-///             MainMaybe::Just(p0) => format!("Just {}", IpeStringify::ipe_show(p0)),
+///             MainMaybe::Just(p0) => format!("Just {}", IpeStringify::ipe_argument(p0)),
 ///             MainMaybe::Nothing => "Nothing".to_string(),
 ///         }
 ///     }
@@ -982,7 +986,7 @@ pub fn emit_enum(ctx: &EmitCtx, def: &EnumDef) -> DResult<String> {
     // Both browser shapes force the runtime `json` feature and route seal types
     // through serde: Ipe.Web serialises the Model in its session store
     // (`Model: serde::Serialize + serde::de::DeserializeOwned`), and BOTH Web and
-    // Ipe.WebView carry a `CustomElement.node`'s down/up seal types through `ui_widget_`
+    // a `web desktop` app carry a `CustomElement.node`'s down/up seal types through `ui_widget_`
     // (`Down: Serialize`, `Up: DeserializeOwned`). WebView's own Model bound is
     // only `Clone + Send`, so without unioning `uses_webview` here a serde-legal
     // widget seal type in a WebView program ipe-accepts but cargo-fails E0277 —
@@ -1107,7 +1111,7 @@ fn emit_enum_variant_lines_and_arms(
                 match refused_marker(field_ty, &ctx.enum_variants, ctx.interner) {
                     None => {
                         let binder = format!("p{i}");
-                        show_args.push(format!("IpeStringify::ipe_show({binder})"));
+                        show_args.push(format!("IpeStringify::ipe_argument({binder})"));
                         binders.push(binder);
                     }
                     Some(marker) => {
@@ -1118,8 +1122,8 @@ fn emit_enum_variant_lines_and_arms(
             }
             variant_lines.push(format!("    {vn}({}),", field_types.join(", ")));
             let placeholders = vec!["{}"; variant.fields.len()].join(" ");
-            // `Vname <f0> <f1> …` (variant name, then space-
-            // separated fields). Matches `ipeStringifyEnumImpl`.
+            // `Vname <f0> <f1> …`: the constructor applied to its arguments, as
+            // Ipê writes it.
             // The arm head `            {name}::{vn}(binders) => ` sits at block
             // indent 12; `render_stringify_enum_arm` lays the `format!` tail out in
             // `rustfmt`'s inline / block-wrap / delimiter-break tiers.
@@ -1354,16 +1358,15 @@ fn impl_header(bounds: &str, trait_name: &str, ty: &str) -> String {
 ///
 /// impl IpeStringify for RecXY {
 ///     fn ipe_show(&self) -> String {
-///         format!("{{{} {}}}", IpeStringify::ipe_show(&self.x), IpeStringify::ipe_show(&self.y))
+///         format!("{{ x = {}, y = {} }}", IpeStringify::ipe_field(&self.x), IpeStringify::ipe_field(&self.y))
 ///     }
 /// }
 /// ```
 ///
-/// The `ipe_show` body mirrors the reference's `%v` rendering of a struct
-/// (`{f0 f1 ...}`, fields space-separated in declared order, no field names) so
-/// stringifying a record reads identically across the two backends. Each field
-/// renders through its `IpeStringify` impl, or as a fixed marker when it holds
-/// a component with no rendering ([`refused_marker`]).
+/// The `ipe_show` body writes the record as Ipê does (`{ x = 1, y = 2 }`,
+/// fields in the shape's order). Each field renders through its `IpeStringify`
+/// impl, or as a fixed marker when it holds a component with no rendering
+/// ([`refused_marker`]).
 ///
 /// A GENERIC record shape (a field typed by a type variable) gains a
 /// generic clause on both the struct and its impl. Shape (for `{ value : a }`):
@@ -1394,9 +1397,23 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     // serde ([`measured_field`]): computed in the same loop as the show
     // arguments, so a field can never render without its measure.
     let mut measured = Some(Vec::with_capacity(rec.fields.len()));
+    let serde_derives = if rec.is_serde && ctx.derives_serde() {
+        ", serde::Serialize, serde::Deserialize"
+    } else {
+        ""
+    };
     for (field_name, field_ty) in &rec.fields {
         let ident = mangle_reserved(field_name.clone());
         let rust_ty = render_type(ctx, field_ty, scope)?;
+        // A field whose Ipê name is a Rust keyword renders as `name_`; serde
+        // keeps the Ipê name, so a form input or a JSON key spelled as the
+        // program spells the field still reaches it.
+        if !serde_derives.is_empty() && ident != *field_name {
+            field_lines.push(format!(
+                "    #[serde(rename = {})]",
+                rust_str_lit(field_name)
+            ));
+        }
         field_lines.push(format!("    {ident}: {rust_ty},"));
         measured = measured.filter(|_| measured_field(ctx, field_ty));
         if let Some(terms) = measured.as_mut() {
@@ -1405,7 +1422,7 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
         // seal: a field holding a component with no show row has no
         // `IpeStringify` impl, so it renders as its fixed marker.
         match refused_marker(field_ty, &ctx.enum_variants, ctx.interner) {
-            None => show_args.push(format!("IpeStringify::ipe_show(&self.{ident})")),
+            None => show_args.push(format!("IpeStringify::ipe_field(&self.{ident})")),
             Some(marker) => show_args.push(rust_str_lit(&marker)),
         }
     }
@@ -1446,8 +1463,8 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
         )
     };
 
-    // Stringify of a struct: `{v0 v1 ...}` — N space-separated `{}` placeholders
-    // wrapped in literal braces. With zero fields the rendering is just `{}`.
+    // Stringify of a struct: `{ f0 = v0, f1 = v1 }` — one `name = {}` slot per
+    // field, wrapped in literal braces. With zero fields the rendering is `{}`.
     //
     // The `format!` body is laid out natively (not hand-inlined then handed to
     // `rustfmt`): it lands at column 8 — `fn ipe_show`'s body, two block-indent
@@ -1456,8 +1473,12 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     let body = if rec.fields.is_empty() {
         "\"{}\".to_string()".to_owned()
     } else {
-        let placeholders = vec!["{}"; rec.fields.len()].join(" ");
-        let fmt_literal = format!("\"{{{{{placeholders}}}}}\"");
+        let slots: Vec<String> = rec
+            .fields
+            .iter()
+            .map(|(field_name, _)| format!("{field_name} = {{}}"))
+            .collect();
+        let fmt_literal = rust_str_lit(&format!("{{{{ {} }}}}", slots.join(", ")));
         render_stringify_format(&fmt_literal, &show_args, 8, 8)?
     };
 
@@ -1484,11 +1505,6 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     // WebView program but cargo-fails E0277 — the SEAL breach. `is_serde`
     // guarantees the derive always compiles, so unioning `uses_webview` is
     // fail-closed.
-    let serde_derives = if rec.is_serde && ctx.derives_serde() {
-        ", serde::Serialize, serde::Deserialize"
-    } else {
-        ""
-    };
     let derive_prefix = if rec.is_derivable {
         format!("#[derive(Clone, Debug, PartialEq{serde_derives})]\n")
     } else {
@@ -1841,7 +1857,7 @@ mod show_pin_agreement {
             IrType::Task(unit()),
             IrType::Bytes,
             IrType::Json,
-            IrType::Decoder(unit()),
+            IrType::decoder(*unit()),
             IrType::Db,
             IrType::Cmd(unit()),
             IrType::Sub(unit()),
@@ -1890,6 +1906,10 @@ mod show_pin_agreement {
             IrType::CryptoKey,
             IrType::CryptoMac,
             IrType::CryptoDigest,
+            IrType::CryptoAad,
+            IrType::CryptoCiphertext,
+            IrType::CryptoPublicKey,
+            IrType::CryptoSignature,
             IrType::EmailAddress,
             IrType::Url,
             IrType::UrlRelative,
@@ -2064,6 +2084,7 @@ mod show_pin_agreement {
             modules: vec![aliased_module],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         let backend = RustBackend::new(&interner);
         let ctx = backend.emit_ctx_for_tests(&program).expect("build EmitCtx");
@@ -2244,6 +2265,7 @@ mod decoder_payload_render {
             modules: vec![],
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         let backend = RustBackend::new(&interner);
         let ctx = backend.emit_ctx_for_tests(&program).expect("build EmitCtx");
@@ -2261,8 +2283,13 @@ mod decoder_payload_render {
             IrType::Fun(vec![IrType::Str], Box::new(IrType::Int)),
             IrType::SharedFun(vec![IrType::Str], Box::new(IrType::Int)),
         ] {
+            // `decoder` never yields an off-chain arrow, so write one in place.
+            let mut decoder = IrType::decoder(IrType::Unit);
+            if let IrType::Decoder { 0: payload, .. } = &mut decoder {
+                **payload = off_chain;
+            }
             assert!(matches!(
-                render(IrType::Decoder(Box::new(off_chain))),
+                render(decoder),
                 Err(Diagnostic::CompilerBug { .. })
             ));
         }

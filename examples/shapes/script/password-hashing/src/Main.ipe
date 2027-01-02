@@ -1,0 +1,74 @@
+module Main exposing (main)
+
+-- `Ipe.Auth` password handling: check a new password against the policy, hash
+-- it, and verify it against the stored string.
+
+import Ipe.Auth as Auth
+import Ipe.Error exposing (Error)
+import Ipe.Io as Io
+import Ipe.Secret as Secret
+import Ipe.System as System
+
+
+-- Seal the password where it enters the program. A `Secret` cannot be printed,
+-- logged or serialised.
+password : Secret.Secret
+password =
+    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern")
+
+
+shortPassword : Secret.Secret
+shortPassword =
+    Secret.fromString (System.getenvOr "DEMO_SHORT_PASSWORD" "tulip42")
+
+
+wrongPassword : Secret.Secret
+wrongPassword =
+    Secret.fromString (System.getenvOr "DEMO_WRONG_PASSWORD" "quiet-violet-harbor-lanterns")
+
+
+-- The policy alone, without hashing.
+policy : Secret.Secret -> String
+policy candidate =
+    case Auth.checkPassword candidate of
+        Ok _ ->
+            "accepted"
+
+        Err _ ->
+            "refused"
+
+
+-- Verify a candidate against a stored hash of either scheme.
+verdict : Secret.Secret -> Result Error String -> String
+verdict candidate hashed =
+    case hashed of
+        Ok stored ->
+            case Auth.verifyPassword candidate stored of
+                Ok matched ->
+                    if matched then
+                        "match"
+
+                    else
+                        "no match"
+
+                Err _ ->
+                    "verification failed"
+
+        Err _ ->
+            "hashing failed"
+
+
+main =
+    let
+        current =
+            Auth.hashPassword password
+
+        legacy =
+            Auth.hashPasswordBcrypt password 12
+    in
+    do
+        Io.println ("policy, short password: " ++ policy shortPassword)
+        Io.println ("policy, long password: " ++ policy password)
+        Io.println ("argon2id, right password: " ++ verdict password current)
+        Io.println ("argon2id, wrong password: " ++ verdict wrongPassword current)
+        Io.println ("bcrypt, right password: " ++ verdict password legacy)

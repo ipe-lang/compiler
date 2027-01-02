@@ -48,15 +48,17 @@ pub enum MainSqlValue {
 impl IpeStringify for MainSqlValue {
     fn ipe_show(&self) -> String {
         match self {
-            MainSqlValue::SqlString(p0) => format!("SqlString {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlInt(p0) => format!("SqlInt {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlFloat(p0) => format!("SqlFloat {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlBool(p0) => format!("SqlBool {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlBytes(p0) => format!("SqlBytes {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlTime(p0) => format!("SqlTime {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlDecimal(p0) => format!("SqlDecimal {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlMoney(p0) => format!("SqlMoney {}", IpeStringify::ipe_show(p0)),
-            MainSqlValue::SqlNull(p0) => format!("SqlNull {}", IpeStringify::ipe_show(p0)),
+            MainSqlValue::SqlString(p0) => format!("SqlString {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlInt(p0) => format!("SqlInt {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlFloat(p0) => format!("SqlFloat {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlBool(p0) => format!("SqlBool {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlBytes(p0) => format!("SqlBytes {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlTime(p0) => format!("SqlTime {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlDecimal(p0) => {
+                format!("SqlDecimal {}", IpeStringify::ipe_argument(p0))
+            }
+            MainSqlValue::SqlMoney(p0) => format!("SqlMoney {}", IpeStringify::ipe_argument(p0)),
+            MainSqlValue::SqlNull(p0) => format!("SqlNull {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -86,7 +88,7 @@ pub enum MainSqlField {
 impl IpeStringify for MainSqlField {
     fn ipe_show(&self) -> String {
         match self {
-            MainSqlField::SetField(p0) => format!("SetField {}", IpeStringify::ipe_show(p0)),
+            MainSqlField::SetField(p0) => format!("SetField {}", IpeStringify::ipe_argument(p0)),
             MainSqlField::OmitField => "OmitField".to_string(),
         }
     }
@@ -131,9 +133,9 @@ pub struct RecAuthorBody {
 impl IpeStringify for RecAuthorBody {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.author),
-            IpeStringify::ipe_show(&self.body)
+            "{{ author = {}, body = {} }}",
+            IpeStringify::ipe_field(&self.author),
+            IpeStringify::ipe_field(&self.body)
         )
     }
 }
@@ -181,16 +183,16 @@ impl<T1: IpeStringify + 'static> IpeStringify
 {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {} {} {} {} {} {}}}",
+            "{{ codec = {}, currentColumns = {}, frozenColumns = {}, frozenTable = {}, indexes = {}, ops = {}, pk = {}, specs = {}, table = {} }}",
             "<function>",
-            IpeStringify::ipe_show(&self.currentColumns),
-            IpeStringify::ipe_show(&self.frozenColumns),
-            IpeStringify::ipe_show(&self.frozenTable),
-            IpeStringify::ipe_show(&self.indexes),
-            IpeStringify::ipe_show(&self.ops),
-            IpeStringify::ipe_show(&self.pk),
-            IpeStringify::ipe_show(&self.specs),
-            IpeStringify::ipe_show(&self.table)
+            IpeStringify::ipe_field(&self.currentColumns),
+            IpeStringify::ipe_field(&self.frozenColumns),
+            IpeStringify::ipe_field(&self.frozenTable),
+            IpeStringify::ipe_field(&self.indexes),
+            IpeStringify::ipe_field(&self.ops),
+            IpeStringify::ipe_field(&self.pk),
+            IpeStringify::ipe_field(&self.specs),
+            IpeStringify::ipe_field(&self.table)
         )
     }
 }
@@ -212,9 +214,9 @@ pub struct RecColTypeName {
 impl IpeStringify for RecColTypeName {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.colType),
-            IpeStringify::ipe_show(&self.name)
+            "{{ colType = {}, name = {} }}",
+            IpeStringify::ipe_field(&self.colType),
+            IpeStringify::ipe_field(&self.name)
         )
     }
 }
@@ -241,14 +243,14 @@ pub struct RecDeleteImmutablesInsertMasksOwnersReadUpdate {
 impl IpeStringify for RecDeleteImmutablesInsertMasksOwnersReadUpdate {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {} {} {} {}}}",
-            IpeStringify::ipe_show(&self.delete),
-            IpeStringify::ipe_show(&self.immutables),
-            IpeStringify::ipe_show(&self.insert),
-            IpeStringify::ipe_show(&self.masks),
-            IpeStringify::ipe_show(&self.owners),
-            IpeStringify::ipe_show(&self.read),
-            IpeStringify::ipe_show(&self.update)
+            "{{ delete = {}, immutables = {}, insert = {}, masks = {}, owners = {}, read = {}, update = {} }}",
+            IpeStringify::ipe_field(&self.delete),
+            IpeStringify::ipe_field(&self.immutables),
+            IpeStringify::ipe_field(&self.insert),
+            IpeStringify::ipe_field(&self.masks),
+            IpeStringify::ipe_field(&self.owners),
+            IpeStringify::ipe_field(&self.read),
+            IpeStringify::ipe_field(&self.update)
         )
     }
 }
@@ -275,9 +277,9 @@ pub struct RecDocRefMember {
 impl IpeStringify for RecDocRefMember {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.docRef),
-            IpeStringify::ipe_show(&self.member)
+            "{{ docRef = {}, member = {} }}",
+            IpeStringify::ipe_field(&self.docRef),
+            IpeStringify::ipe_field(&self.member)
         )
     }
 }
@@ -309,10 +311,10 @@ impl<T1: Clone + 'static> Clone for RecEncMkDecShp<T1> {
 impl<T1: IpeStringify + 'static> IpeStringify for RecEncMkDecShp<T1> {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {}}}",
+            "{{ enc = {}, mkDec = {}, shp = {} }}",
             "<function>",
             "<function>",
-            IpeStringify::ipe_show(&self.shp)
+            IpeStringify::ipe_field(&self.shp)
         )
     }
 }
@@ -335,12 +337,12 @@ pub struct RecOuterColShareColShareReadShareTableShareView {
 impl IpeStringify for RecOuterColShareColShareReadShareTableShareView {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {} {} {} {}}}",
-            IpeStringify::ipe_show(&self.outerCol),
-            IpeStringify::ipe_show(&self.shareCol),
-            IpeStringify::ipe_show(&self.shareRead),
-            IpeStringify::ipe_show(&self.shareTable),
-            IpeStringify::ipe_show(&self.shareView)
+            "{{ outerCol = {}, shareCol = {}, shareRead = {}, shareTable = {}, shareView = {} }}",
+            IpeStringify::ipe_field(&self.outerCol),
+            IpeStringify::ipe_field(&self.shareCol),
+            IpeStringify::ipe_field(&self.shareRead),
+            IpeStringify::ipe_field(&self.shareTable),
+            IpeStringify::ipe_field(&self.shareView)
         )
     }
 }
@@ -365,9 +367,9 @@ pub struct RecOwnerSsn {
 impl IpeStringify for RecOwnerSsn {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.owner),
-            IpeStringify::ipe_show(&self.ssn)
+            "{{ owner = {}, ssn = {} }}",
+            IpeStringify::ipe_field(&self.owner),
+            IpeStringify::ipe_field(&self.ssn)
         )
     }
 }
@@ -575,12 +577,8 @@ pub fn io_eprintln(msg: String) -> IpeTask<()> {
 }
 
 // ── Io secret kernels ──────────────────────────────────────────────────────
-// `Io.readSecret` returns the opaque `Secret`, so its wrapper hard-references
-// `ipe_runtime::secret::Secret`. That module is `secret`-gated in the dependency
-// model, so this wrapper is cut from the prelude for a program that reaches no
-// secret surface (`!reach.secret`) — the same drop the crypto/random/log
-// sections take. A program that reads a secret holds a `Secret`-typed value,
-// which turns the `secret` feature on and keeps this wrapper.
+// `Io.readSecret` returns the opaque `Secret`; the runtime's `secret` feature
+// provides it, so this wrapper is present only in a program that reads a secret.
 pub fn io_read_secret(prompt: String) -> IpeTask<ipe_runtime::secret::Secret> {
     ipe_runtime::io::io_read_secret(prompt)
 }
@@ -688,7 +686,7 @@ pub fn file_rename(src: ipe_runtime::path::Path, dst: ipe_runtime::path::Path) -
 }
 
 // ── Crypto (entropy) kernels ───────────────────────────────────────────────
-pub fn crypto_random_bytes(n: i64) -> IpeTask<String> {
+pub fn crypto_random_bytes(n: i64) -> IpeTask<Vec<u8>> {
     ipe_runtime::crypto_core::crypto_random_bytes(n)
 }
 
@@ -706,9 +704,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

@@ -202,7 +202,7 @@ fn f3_partial_noncopy() {
 
 /// `tag prefix items = List.map (\x -> String.append prefix x) items`
 /// T3 rewrites captured `prefix : String` to `CloneVar(prefix)`.
-/// F11 shadow: inner `let prefix = count in …` must not affect the lambda's
+/// F11 shadow: inner `case count of prefix -> …` must not affect the lambda's
 /// capture (lambda was already lowered with the parameter's `prefix`).
 #[test]
 fn f4_lambda_capture_noncopy_and_f11_shadow() {

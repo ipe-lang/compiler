@@ -1,28 +1,21 @@
--- | `Ipe.Parser` — build parsers for DSLs and structured text by composing
--- small, total pieces, no regular expressions required.
+-- | `Ipe.Parser` — build parsers for small languages and structured text by
+-- composing small, total pieces, without regular expressions.
 --
 -- A `Parser a` reads from the front of a `String` and either succeeds with an
--- `a` (advancing past the text it consumed) or fails at a definite position
--- with an expectation of what it wanted. `run` drives a parser over a whole
--- string and hands back `Result (List DeadEnd) a`: the `Ok` value on a clean
--- parse, or the list of dead ends (each a row, a column, and the `Problem` that
--- stopped it) on a failure.
+-- `a` (moving past the text it consumed) or fails at a definite position with
+-- an expectation of what it wanted. `run` runs a parser over a whole string and
+-- returns `Result (List DeadEnd) a`: the `Ok` value on a clean parse, or the
+-- list of dead ends (each a row, a column, and the `Problem` that stopped it).
 --
--- The design mirrors Elm's `elm/parser`, the reference for this style: you
--- start from `succeed` (a parser that consumes nothing and yields a value),
--- pull in token and character parsers (`symbol`, `keyword`, `int`, `chompWhile`,
--- `spaces`), and combine them with `map2` … `map5` — apply a builder function
--- directly to the results of several parsers run in sequence. `keep` and
--- `ignore` sequence two parsers when one part is punctuation to skip, `oneOf`
--- tries alternatives, `andThen` sequences a step that depends on the previous
--- result, and `loop` folds a repetition without growing the call stack.
+-- The design follows Elm's `elm/parser`: start from `succeed` (consume nothing,
+-- yield a value), use token and character parsers (`symbol`, `keyword`, `int`,
+-- `chompWhile`, `spaces`), and combine them with `map2` … `map5`, which apply a
+-- function to the results of several parsers run in order. `keep` and `ignore`
+-- run two parsers when one part is punctuation to skip, `oneOf` tries
+-- alternatives, `andThen` runs a step that depends on the previous result, and
+-- `loop` repeats without growing the call stack. Parsing is pure.
 --
--- Everything here is pure and total: parsing is a deterministic
--- `String -> Result` transformation with no `Task`, no capability, and no
--- effect. A `Parser` cannot both succeed and fail, and every `DeadEnd` always
--- carries a position and a problem, so an invalid outcome is unrepresentable.
---
--- Example — classify a token as an integer or a word:
+-- Example — read a token as a number or a word:
 --
 --     import Ipe.Parser as Parser exposing (Parser)
 --     import Ipe.Char as Char
@@ -40,25 +33,32 @@
 --
 --     Parser.run token "42" --> Ok (Number 42)
 --
--- Divergences from `elm/parser` (recorded in `docs/divergences-from-elm.md`):
+-- Which combinator to reach for:
 --
---   * `Parser a` is a transparent type alias for the underlying step function,
---     not an opaque wrapper. Elm hides the function inside an opaque
---     `Parser context problem value`; a bare function-typed value lowers cleanly
---     while a union wrapper around it does not (IPE-L0107), so the alias is the
---     sound shape. Building a parser by hand is possible but unsupported —
---     always compose through the combinators.
---   * Records are built with `map2` … `map5` (apply a builder directly to the
---     results of several parsers) and sequenced with `keep` / `ignore` (or their
---     infix aliases `|.` / `|=`, available after `import Ipe.Parser` in any
---     form) for punctuation to skip.
---     `a |= b` desugars to `ignore a b` (run a then b, yield b's result — keep
---     the right); `a |. b` desugars to `keep a b` (run a then b, yield a's
---     result — keep the left). Elm instead threads a curried constructor through
---     a fully applicative `succeed ctor |= partA |= partB` pipeline; the named
---     combinators with `map2` … `map5` are the Ipê equivalent.
---   * Elm's `Parser.Advanced` context stack and its custom-`problem` type
---     parameter are omitted — `Problem` is the fixed union below.
+--   * One fixed token: `symbol` for punctuation, `keyword` for a reserved word
+--     (`keyword "let"` does not match the start of `"letter"`).
+--   * A number: `int` or `float`. Both read unsigned digits; parse a leading
+--     `-` yourself with `symbol "-"`.
+--   * A run of characters: `chompWhile` with `getChompedString`.
+--   * One of several shapes: `oneOf`, tried in order. A branch that consumed
+--     input and then failed does not fall through unless wrapped in
+--     `backtrackable`.
+--   * Several parts in order: `map2` … `map5`.
+--   * Repetition, such as a list: `loop`.
+--
+-- How it differs from `elm/parser`:
+--
+--   * `Parser a` is a type alias for the step function rather than an opaque
+--     type. Build parsers only through the combinators.
+--   * Elm's pipeline `succeed ctor |= a |= b` does not exist. Combine several
+--     results with `map2` … `map5`, and skip punctuation with `keep` / `ignore`
+--     or their operators: `a |. b` keeps the result of `a`, and `a |= b` keeps
+--     the result of `b`.
+--   * Elm's `Parser.Advanced` context stack and custom problem type are not
+--     provided; `Problem` is the fixed type below.
+--
+-- See also: `Ipe.Regex` for pattern matching, `Ipe.Json.Decode` for JSON, and
+-- `Ipe.Url.Parser` for routes.
 module Ipe.Parser exposing
     ( Parser
     , Problem(..)

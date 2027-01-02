@@ -36,7 +36,7 @@
 //! install runs a fixed `argv`; a package-manager command (which needs
 //! elevation the command deliberately does not take) is shown, never run.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::io::Write as _;
@@ -50,6 +50,7 @@ use zeroize::Zeroizing;
 use crate::agents_guide::GuideStatus;
 use crate::cli_args::OutputFormat;
 use crate::io_bounded::SMALL_FILE_CAP;
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::{self, BackedUp, Created, HeldDir, ReadMiss, Replaced};
 use crate::remote_ingest::{
@@ -353,13 +354,17 @@ impl SharedTargetSetup {
     /// failure.
     fn create_target(&self) -> Result<PathBuf, CliError> {
         std::fs::create_dir_all(&self.home).map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: self.home.clone(),
             source: e,
         })?;
-        let home = HeldDir::open_following(&self.home)?.ok_or_else(|| CliError::Io {
-            path: self.home.clone(),
-            source: std::io::ErrorKind::NotFound.into(),
-        })?;
+        let home = HeldDir::open_following(&self.home, crate::PathRole::BuildOutput)?.ok_or_else(
+            || CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path: self.home.clone(),
+                source: std::io::ErrorKind::NotFound.into(),
+            },
+        )?;
         let (target, _) = home.create_child(OsStr::new(SHARED_TARGET_DIR))?;
         Ok(target.path().to_path_buf())
     }
@@ -388,7 +393,7 @@ impl Check {
     /// Whether a `Missing` here should drive a non-zero exit. Only the hard
     /// pipeline prerequisites are critical; an absent optimization is a `Warn`.
     fn critical(&self) -> bool {
-        matches!(self.id, "rustc" | "cargo" | "runtime")
+        matches!(self.id, "rustc" | "cargo" | "runtime" | "c-toolchain")
     }
 }
 
@@ -435,7 +440,8 @@ pub fn run_health(rest: &[String]) -> Result<(), CliError> {
         }
         OutputFormat::Json => {
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &render_json(&report));
-            return finish(&report);
+            // The record is the verdict; nothing more is written.
+            return finish(&report).map_err(|_| CliError::DiagnosticJsonEmitted);
         }
         OutputFormat::Human => {
             crate::screen::Screen::new(crate::screen::Stream::Stdout)
@@ -526,7 +532,7 @@ fn detect() -> Report {
 fn check_agents_guide() -> Option<Check> {
     let cwd = std::env::current_dir().ok()?;
     crate::project::locate_project(&cwd).ok()?;
-    let dir = crate::output_dir::held::HeldDir::open(&cwd)
+    let dir = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)
         .ok()
         .flatten()?;
     Some(guide_check(&crate::agents_guide::read_guide(&dir)))
@@ -576,12 +582,187 @@ fn detect_machine() -> Report {
     checks.push(check_ipe_version());
     checks.extend(check_rust_toolchain());
     checks.push(check_runtime());
-    checks.push(check_linker());
+    let c_toolchain = c_toolchain_check(&crate::host_toolchain::probe_host());
+    let linker = if c_toolchain.status == Status::Missing {
+        linker_skipped_check()
+    } else {
+        check_linker()
+    };
+    checks.push(c_toolchain);
+    checks.push(linker);
+    checks.push(check_curl());
+    checks.extend(check_web_client());
     checks.push(check_cache());
     checks.push(check_shared_target());
     checks.extend(check_sandbox());
     checks.push(check_disk());
     Report { checks }
+}
+
+/// The host C toolchain a native build links with, as a health [`Check`].
+///
+/// The remedy is shown as a suggestion only: `ipe health` never runs a system
+/// package manager.
+fn c_toolchain_check(verdict: &crate::host_toolchain::Verdict) -> Check {
+    use crate::host_toolchain::{HostPlatform, Verdict};
+    let (status, detail, suggestion) = match verdict {
+        Verdict::Satisfied => (Status::Ok, "C compiler and linker found".to_owned(), None),
+        Verdict::Gap(gap) => (
+            Status::Missing,
+            gap.problem(),
+            Some(gap.remedy(HostPlatform::current())),
+        ),
+        Verdict::Undetermined => (
+            Status::Unknown,
+            "a linker is configured or found outside PATH — not checked".to_owned(),
+            None,
+        ),
+    };
+    Check {
+        group: Group::Linker,
+        id: "c-toolchain",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The fast-linker row when there is no C toolchain to link with: a probe
+/// would only report every linker as rejected.
+fn linker_skipped_check() -> Check {
+    Check {
+        group: Group::Linker,
+        id: "linker",
+        status: Status::Unknown,
+        detail: "fast-linker selection skipped: no C toolchain".to_owned(),
+        suggestion: None,
+        fix: None,
+    }
+}
+
+/// `curl`, which `ipe upgrade`, `ipe login` and publishing run.
+fn check_curl() -> Check {
+    let found = which_on_path("curl").is_some();
+    Check {
+        group: Group::Toolchain,
+        id: "curl",
+        status: if found { Status::Ok } else { Status::Warn },
+        detail: if found {
+            "curl found".to_owned()
+        } else {
+            "curl not found — upgrading, signing in and publishing need it".to_owned()
+        },
+        suggestion: if found {
+            None
+        } else {
+            let commands = crate::host_toolchain::HostPlatform::current().curl_commands();
+            (!commands.is_empty()).then(|| commands.join("; "))
+        },
+        fix: None,
+    }
+}
+
+/// The two prerequisites only a web app's browser client needs: the
+/// `wasm32-unknown-unknown` target and the matching `wasm-bindgen` CLI.
+fn check_web_client() -> [Check; 2] {
+    [
+        wasm_target_check(crate::build_plan::rustup_installed_targets().as_deref()),
+        wasm_bindgen_check(
+            installed_wasm_bindgen_version().as_deref(),
+            crate::driver::WASM_BINDGEN_VERSION,
+        ),
+    ]
+}
+
+/// The `wasm32-unknown-unknown` row, from the targets `rustup` lists (`None`
+/// when it cannot be asked).
+fn wasm_target_check(installed: Option<&[String]>) -> Check {
+    const TARGET: &str = "wasm32-unknown-unknown";
+    let (status, detail, suggestion) = match installed {
+        Some(targets) if targets.iter().any(|t| t == TARGET) => {
+            (Status::Ok, format!("{TARGET} installed"), None)
+        }
+        Some(_) => (
+            Status::Warn,
+            format!("{TARGET} not installed — needed only to build a web client"),
+            Some(format!("rustup target add {TARGET}")),
+        ),
+        None => (
+            Status::Unknown,
+            format!("cannot list targets without rustup — a web client needs {TARGET}"),
+            None,
+        ),
+    };
+    Check {
+        group: Group::Target,
+        id: "wasm32-target",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The version `wasm-bindgen --version` reports, or `None` when it is absent or
+/// does not answer.
+fn installed_wasm_bindgen_version() -> Option<String> {
+    let bindgen = toolchain::require_wasm_bindgen(crate::driver::WASM_BINDGEN_VERSION).ok()?;
+    let mut query = Command::new(bindgen.path());
+    query.arg("--version");
+    let captured = crate::remote_ingest::run_local(
+        query,
+        crate::remote_ingest::TOOL_QUERY_LIMITS,
+        crate::remote_ingest::LocalSource::ToolQuery,
+    )
+    .ok()
+    .filter(|captured| captured.status.success())?;
+    let text = String::from_utf8(captured.stdout).ok()?;
+    text.split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// The `wasm-bindgen` row: the CLI must be the exact release the runtime pins.
+fn wasm_bindgen_check(found: Option<&str>, wanted: &str) -> Check {
+    let install = format!("cargo install wasm-bindgen-cli --version {wanted} --locked");
+    let (status, detail, suggestion) = match found {
+        Some(version) if version == wanted => {
+            (Status::Ok, format!("wasm-bindgen {wanted} found"), None)
+        }
+        Some(version) => (
+            Status::Warn,
+            format!(
+                "wasm-bindgen {} found — a web client build needs {wanted}",
+                crate::style::TerminalSafe::sanitize(version)
+            ),
+            Some(install),
+        ),
+        None => (
+            Status::Warn,
+            format!("wasm-bindgen {wanted} not found — needed only to build a web client"),
+            Some(install),
+        ),
+    };
+    Check {
+        group: Group::Target,
+        id: "wasm-bindgen",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The rows a freshly scaffolded project cannot build without: Rust, the C
+/// toolchain, and for a web client its wasm prerequisites.
+#[must_use]
+pub fn first_build_gaps(web_client: bool) -> Vec<Check> {
+    let mut checks = check_rust_toolchain();
+    checks.push(c_toolchain_check(&crate::host_toolchain::probe_host()));
+    if web_client {
+        checks.extend(check_web_client());
+    }
+    checks.retain(|check| matches!(check.status, Status::Missing | Status::Warn));
+    checks
 }
 
 /// Map a [`version_check::VersionCheck`] result to a health [`Check`].
@@ -733,9 +914,11 @@ fn runtime_check(resolved: Result<runtime_embed::RuntimeSource, CliError>) -> Ch
 /// The check order:
 /// 0. The host's link driver is MSVC → not applicable, nothing to do.
 /// 1. Already configured in `~/.cargo/config.toml` → `Ok`, nothing to do.
-/// 2. A linker is on PATH AND passes a link probe → offer the `rustflags` fix.
-/// 3. A linker is on PATH but fails the probe → report found-but-rejected
-///    (neutral; never offer a fix that would break the user's builds).
+/// 2. The fastest linker on PATH that passes a link probe → offer the
+///    `rustflags` fix.
+/// 3. Linkers are on PATH but every one fails the probe → report
+///    found-but-rejected (neutral; never offer a fix that would break the
+///    user's builds).
 /// 4. Nothing found → suggest installation.
 fn check_linker() -> Check {
     // 0. MSVC links through `link.exe`, which has no `-fuse-ld=` concept.
@@ -767,73 +950,151 @@ fn check_linker() -> Check {
         };
     }
 
-    // 2 & 3. Probe candidates in fastest-first order.
-    let candidates: &[&str] = &["mold", "ld.lld", "lld", "ld.gold"];
-    for name in candidates {
-        let id: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => "linker",
-        };
-        let flag_name: &'static str = match *name {
-            "mold" => "mold",
-            "ld.lld" | "lld" => "lld",
-            "ld.gold" | "gold" => "gold",
-            _ => name,
-        };
-        let Some(path) = which_on_path(name) else {
+    // 2, 3 & 4.
+    linker_check(select_linker(which_on_path, probe_linker))
+}
+
+/// The fast linkers, fastest first: the program looked up on `PATH` and the
+/// `-fuse-ld=` name that selects it.
+const LINKER_CANDIDATES: &[(&str, &str)] = &[
+    ("mold", "mold"),
+    ("ld.lld", "lld"),
+    ("lld", "lld"),
+    ("ld.gold", "gold"),
+];
+
+/// A candidate found on `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundLinker {
+    program: &'static str,
+    flag: &'static str,
+    path: PathBuf,
+}
+
+/// What probing the fast linkers on `PATH` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkerSelection {
+    /// The toolchain links with this one.
+    Usable(FoundLinker),
+    /// Each one found was rejected, `first` being the fastest.
+    Rejected {
+        first: FoundLinker,
+        rest: Vec<FoundLinker>,
+    },
+    /// None is on `PATH`.
+    Absent,
+}
+
+/// The first of [`LINKER_CANDIDATES`] that `find` locates and `probe` accepts.
+/// A rejected candidate never ends the search, and no `-fuse-ld=` name is
+/// probed twice.
+fn select_linker(
+    find: impl Fn(&str) -> Option<PathBuf>,
+    mut probe: impl FnMut(&str) -> LinkerProbeResult,
+) -> LinkerSelection {
+    let mut rejected: Vec<FoundLinker> = Vec::new();
+    for &(program, flag) in LINKER_CANDIDATES {
+        if rejected.iter().any(|linker| linker.flag == flag) {
+            continue;
+        }
+        let Some(path) = find(program) else {
             continue;
         };
-        match probe_linker(flag_name) {
-            LinkerProbeResult::Accepted => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Ok,
-                    detail: format!(
-                        "{name} found at {} — not yet configured for native builds",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
-                    ),
-                    fix: Some(Fix::ConfigEdit(linker_edit(flag_name))),
-                };
-            }
-            LinkerProbeResult::Rejected => {
-                return Check {
-                    group: Group::Linker,
-                    id,
-                    status: Status::Warn,
-                    detail: format!(
-                        "{name} found at {} but the toolchain rejected -fuse-ld={flag_name} — \
-                         the current compiler cannot use it",
-                        path.display()
-                    ),
-                    suggestion: Some(
-                        "upgrade your compiler toolchain or install a newer version of the linker"
-                            .to_owned(),
-                    ),
-                    fix: None,
-                };
-            }
+        let linker = FoundLinker {
+            program,
+            flag,
+            path,
+        };
+        match probe(flag) {
+            LinkerProbeResult::Accepted => return LinkerSelection::Usable(linker),
+            LinkerProbeResult::Rejected => rejected.push(linker),
         }
     }
+    let mut rejected = rejected.into_iter();
+    rejected
+        .next()
+        .map_or(LinkerSelection::Absent, |first| LinkerSelection::Rejected {
+            first,
+            rest: rejected.collect(),
+        })
+}
 
-    // 4. Nothing found.
-    Check {
-        group: Group::Linker,
-        id: "linker",
-        status: Status::Warn,
-        detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
-            .to_owned(),
-        suggestion: Some(installer_hint(
-            "mold",
-            "a fast linker that cuts native link time",
-        )),
-        fix: None,
+/// The fast-linker row for what [`select_linker`] found.
+fn linker_check(selection: LinkerSelection) -> Check {
+    match selection {
+        LinkerSelection::Usable(linker) => Check {
+            group: Group::Linker,
+            id: linker.flag,
+            status: Status::Ok,
+            detail: format!(
+                "{} found at {} — not yet configured for native builds",
+                linker.program,
+                linker.path.display()
+            ),
+            suggestion: Some(
+                "configure it in ~/.cargo/config.toml to halve native link time".to_owned(),
+            ),
+            fix: Some(Fix::ConfigEdit(linker_edit(linker.flag))),
+        },
+        LinkerSelection::Rejected { first, rest } => {
+            let detail = std::iter::once(&first)
+                .chain(&rest)
+                .map(|linker| {
+                    format!(
+                        "{} found at {} but the toolchain rejected -fuse-ld={}",
+                        linker.program,
+                        linker.path.display(),
+                        linker.flag
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Check {
+                group: Group::Linker,
+                id: first.flag,
+                status: Status::Warn,
+                detail: format!("{detail} — the current compiler cannot use it"),
+                suggestion: Some(
+                    "upgrade your compiler toolchain or install a newer version of the linker"
+                        .to_owned(),
+                ),
+                fix: None,
+            }
+        }
+        LinkerSelection::Absent => Check {
+            group: Group::Linker,
+            id: "linker",
+            status: Status::Warn,
+            detail: "no fast linker (mold, lld, or gold) found — links use the default linker"
+                .to_owned(),
+            suggestion: Some(installer_hint(
+                "mold",
+                "a fast linker that cuts native link time",
+            )),
+            fix: None,
+        },
     }
+}
+
+/// Whether the user Cargo config names a linker for `triple`.
+pub(crate) fn cargo_config_names_linker(triple: &str) -> bool {
+    cargo_config_path()
+        .ok()
+        .and_then(|path| {
+            crate::io_bounded::read_leaf_capped(
+                crate::PathRole::Cache,
+                &path,
+                crate::io_bounded::SMALL_FILE_READ_CAP,
+            )
+            .ok()
+        })
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .is_some_and(|doc| {
+            doc.get("target")
+                .and_then(|t| t.get(triple))
+                .and_then(|t| t.get("linker"))
+                .is_some()
+        })
 }
 
 /// Whether a fast linker is already wired in `~/.cargo/config.toml` for the
@@ -843,9 +1104,11 @@ fn linker_already_configured() -> bool {
     let Ok(path) = cargo_config_path() else {
         return false;
     };
-    let Ok(text) =
-        crate::io_bounded::read_leaf_capped(&path, crate::io_bounded::SMALL_FILE_READ_CAP)
-    else {
+    let Ok(text) = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        &path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    ) else {
         return false;
     };
     let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
@@ -928,8 +1191,8 @@ fn link_driver_for_host_triple(host: &str) -> LinkDriver {
 /// `None` when the query is refused: `rustc` is missing, crosses its ceiling,
 /// exits non-zero, or prints a report [`toolchain::RustcVersion::parse`] refuses.
 fn rustc_host_triple() -> Option<&'static str> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(toolchain::RustcVersion::host)
 }
 
@@ -944,8 +1207,8 @@ fn host_link_driver() -> Option<LinkDriver> {
 ///
 /// `None` when the query is refused, as [`rustc_host_triple`] is.
 fn rustc_version_string() -> Option<String> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(|version| format!("release: {}", version.release()))
 }
 
@@ -1009,8 +1272,12 @@ fn probe_cache_path() -> Option<PathBuf> {
 /// (toolchain upgrade → re-probe).
 fn read_probe_cache(name: &str, toolchain_key: Option<&str>) -> Option<LinkerProbeResult> {
     let path = probe_cache_path()?;
-    let text =
-        crate::io_bounded::read_leaf_capped(&path, crate::io_bounded::SMALL_FILE_READ_CAP).ok()?;
+    let text = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        &path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    )
+    .ok()?;
     let doc: toml::Table = text.parse().ok()?;
     let entry = doc.get(name)?.as_table()?;
     // If the cached entry carries a toolchain key that differs from the running
@@ -1048,7 +1315,7 @@ fn write_probe_cache_in(
     result: &LinkerProbeResult,
 ) {
     let _ = std::fs::create_dir_all(home);
-    let Ok(Some(dir)) = HeldDir::open_following(home) else {
+    let Ok(Some(dir)) = HeldDir::open_following(home, crate::PathRole::Cache) else {
         return;
     };
     let Ok(cache) = dir.entry(OsStr::new(PROBE_CACHE_FILE)) else {
@@ -1097,37 +1364,164 @@ fn linker_edit(flag_name: &'static str) -> ConfigEdit {
     }
 }
 
-/// `sccache` present → offer to set `build.rustc-wrapper` in the user Cargo
-/// config so repeated builds reuse cached compilations.
-// A `match` reads clearer than a `map_or_else` over two full `Check` literals.
-#[allow(clippy::option_if_let_else)]
+/// `sccache` present and nothing wrapping `rustc` yet → offer to set
+/// `build.rustc-wrapper` in the user Cargo config so repeated builds reuse
+/// cached compilations. A wrapper already named, or turned off, is left as is.
 fn check_cache() -> Check {
-    match which_on_path("sccache") {
-        Some(path) => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Ok,
-            detail: format!("sccache found at {}", path.display()),
-            suggestion: Some("set it as the rustc wrapper to cache compilations".to_owned()),
-            fix: Some(Fix::ConfigEdit(ConfigEdit {
-                target: ConfigTarget::Cargo,
-                key: vec!["build", "rustc-wrapper"],
-                value: ConfigValue::Str("sccache".to_owned()),
-                rationale: "cache Rust compilations across builds with sccache",
-            })),
-        },
-        None => Check {
-            group: Group::Cache,
-            id: "sccache",
-            status: Status::Warn,
-            detail: "sccache not found — compilations are not cached across builds".to_owned(),
-            suggestion: Some(installer_hint(
+    cache_check(which_on_path("sccache").as_deref(), &rustc_wrapper())
+}
+
+/// What cargo's user settings already run `rustc` through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustcWrapper {
+    /// No variable or user config key names one.
+    Unset,
+    /// `source` names `program`; an empty `program` turns wrapping off.
+    Set {
+        program: OsString,
+        source: WrapperSource,
+    },
+    /// The user config is there but could not be read, is not TOML, or holds no
+    /// string at the key.
+    Unreadable,
+}
+
+/// Where a [`RustcWrapper::Set`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperSource {
+    RustcWrapperVar,
+    CargoBuildVar,
+    Config,
+}
+
+impl WrapperSource {
+    const fn phrase(self) -> &'static str {
+        match self {
+            Self::RustcWrapperVar => "RUSTC_WRAPPER",
+            Self::CargoBuildVar => "CARGO_BUILD_RUSTC_WRAPPER",
+            Self::Config => "the Cargo user config",
+        }
+    }
+}
+
+/// The wrapper cargo would use, in its precedence: `RUSTC_WRAPPER`, then
+/// `CARGO_BUILD_RUSTC_WRAPPER`, then the user config.
+fn rustc_wrapper() -> RustcWrapper {
+    let variables = [
+        (
+            ipe_env::registry::RUSTC_WRAPPER,
+            WrapperSource::RustcWrapperVar,
+        ),
+        (
+            ipe_env::registry::CARGO_BUILD_RUSTC_WRAPPER,
+            WrapperSource::CargoBuildVar,
+        ),
+    ];
+    for (key, source) in variables {
+        if let Some(program) = key.var_os() {
+            return RustcWrapper::Set { program, source };
+        }
+    }
+    let Ok(config) = cargo_config_path() else {
+        return RustcWrapper::Unreadable;
+    };
+    // Cargo reads an extensionless `config` in preference to `config.toml`.
+    match config_wrapper(&config.with_file_name("config")) {
+        RustcWrapper::Unset => config_wrapper(&config),
+        found => found,
+    }
+}
+
+/// The wrapper the config file at `path` names; an absent file names none.
+fn config_wrapper(path: &Path) -> RustcWrapper {
+    match crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    ) {
+        Ok(text) => wrapper_in_config(&text),
+        Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            RustcWrapper::Unset
+        }
+        Err(_) => RustcWrapper::Unreadable,
+    }
+}
+
+/// The wrapper the Cargo config `text` names at `build.rustc-wrapper`.
+fn wrapper_in_config(text: &str) -> RustcWrapper {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return RustcWrapper::Unreadable;
+    };
+    let Some(item) = doc
+        .get("build")
+        .and_then(|build| build.get("rustc-wrapper"))
+    else {
+        return RustcWrapper::Unset;
+    };
+    item.as_str()
+        .map_or(RustcWrapper::Unreadable, |program| RustcWrapper::Set {
+            program: program.into(),
+            source: WrapperSource::Config,
+        })
+}
+
+/// The cache row for the `sccache` found on `PATH` (if any) and the wrapper
+/// already in force. Only an [`Unset`](RustcWrapper::Unset) wrapper is offered
+/// a fix.
+fn cache_check(sccache: Option<&Path>, wrapper: &RustcWrapper) -> Check {
+    let row = |status, detail: String, suggestion, fix| Check {
+        group: Group::Cache,
+        id: "sccache",
+        status,
+        detail,
+        suggestion,
+        fix,
+    };
+    if let RustcWrapper::Set { program, source } = wrapper {
+        let named = Path::new(program);
+        let by = source.phrase();
+        if program.is_empty() {
+            if sccache.is_some() {
+                let detail = format!("rustc wrapping is turned off by {by} — left as is");
+                return row(Status::Ok, detail, None, None);
+            }
+        } else if named.file_stem() != Some(OsStr::new("sccache")) {
+            let detail = format!("another rustc wrapper is set by {by} — left as is");
+            return row(Status::Ok, detail, None, None);
+        } else if sccache.is_some() || (named.is_absolute() && is_executable_file(named)) {
+            let detail = format!("sccache is the rustc wrapper, set by {by}");
+            return row(Status::Ok, detail, None, None);
+        }
+    }
+    let Some(path) = sccache else {
+        return row(
+            Status::Warn,
+            "sccache not found — compilations are not cached across builds".to_owned(),
+            Some(installer_hint(
                 "sccache",
                 "a compilation cache that speeds repeated builds",
             )),
-            fix: None,
-        },
+            None,
+        );
+    };
+    let found = format!("sccache found at {}", path.display());
+    if *wrapper != RustcWrapper::Unset {
+        let detail = format!(
+            "{found} — the Cargo user config could not be read, so the rustc wrapper was not checked"
+        );
+        return row(Status::Warn, detail, None, None);
     }
+    row(
+        Status::Ok,
+        found,
+        Some("set it as the rustc wrapper to cache compilations".to_owned()),
+        Some(Fix::ConfigEdit(ConfigEdit {
+            target: ConfigTarget::Cargo,
+            key: vec!["build", "rustc-wrapper"],
+            value: ConfigValue::Str("sccache".to_owned()),
+            rationale: "cache Rust compilations across builds with sccache",
+        })),
+    )
 }
 
 /// Whether the ipe-managed shared build target is configured, and — when it is
@@ -1386,7 +1780,7 @@ const fn cfg_host_triple_fallback() -> &'static str {
 }
 
 /// Resolve `name` on `PATH` to its absolute executable path, or `None`.
-fn which_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn which_on_path(name: &str) -> Option<PathBuf> {
     let path_var = ipe_env::var_os("PATH")?;
     let exe = exe_name(name, ipe_path_core::HOST);
     std::env::split_paths(&path_var)
@@ -1459,6 +1853,7 @@ fn ipe_home_config_value(key: &[&str]) -> HomeConfigValue {
 /// Read a dotted string value from `config.toml` in `home`, never following a link there.
 fn home_config_value(home: &Path, key: &[&str]) -> HomeConfigValue {
     let text = match crate::io_bounded::read_named_in(
+        crate::PathRole::Cache,
         home,
         &["config.toml"],
         crate::io_bounded::SMALL_FILE_CAP,
@@ -1588,8 +1983,9 @@ fn render_plain(report: &Report) -> String {
     out
 }
 
-/// The `--json` report: `{"checks":[{"id","group","status","detail",...}]}`, a
-/// stable object a machine consumes. Never framed, never coloured.
+/// The `--json` report: one `ipe.cli.health/1` envelope with payload
+/// `{"checks":[{"id","group","status","detail",...}],"critical_failure":…}`,
+/// its status `error` on a critical failure. Never framed, never coloured.
 fn render_json(report: &Report) -> String {
     let items: Vec<serde_json::Value> = report
         .checks
@@ -1605,11 +2001,17 @@ fn render_json(report: &Report) -> String {
             })
         })
         .collect();
-    let value = serde_json::json!({
+    let payload = serde_json::json!({
         "checks": items,
         "critical_failure": report.has_critical_failure(),
     });
-    format!("{value}\n")
+    MachineOutput::report(
+        MachineStatus::of(!report.has_critical_failure()),
+        "ipe.cli.health/1",
+        "health",
+        payload.to_string(),
+    )
+    .render_json()
 }
 
 // ---- apply engine ---------------------------------------------------------
@@ -1974,12 +2376,16 @@ fn edit_config(
         return Err(OutputRefusal::UnnameableEntry(path.to_path_buf()).into());
     };
     std::fs::create_dir_all(parent).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: parent.to_path_buf(),
         source: e,
     })?;
-    let dir = HeldDir::open_following(parent)?.ok_or_else(|| CliError::Io {
-        path: parent.to_path_buf(),
-        source: std::io::ErrorKind::NotFound.into(),
+    let dir = HeldDir::open_following(parent, crate::PathRole::BuildOutput)?.ok_or_else(|| {
+        CliError::Io {
+            role: crate::PathRole::BuildOutput,
+            path: parent.to_path_buf(),
+            source: std::io::ErrorKind::NotFound.into(),
+        }
     })?;
     let entry = dir.entry(name)?;
     let judged = match dir.read_file_capped_identified(&entry, SMALL_FILE_CAP) {
@@ -2328,7 +2734,11 @@ mod tests {
     #[test]
     fn json_is_a_stable_object_with_every_check() {
         let out = render_json(&sample_report());
-        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        let record: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        // A critical failure is an `error` verdict, matching the exit code.
+        assert_eq!(record.get("status"), Some(&serde_json::json!("error")));
+        assert_eq!(record.get("command"), Some(&serde_json::json!("health")));
+        let parsed = record.get("payload").expect("an enveloped record");
         let checks = parsed
             .get("checks")
             .and_then(serde_json::Value::as_array)
@@ -2676,6 +3086,102 @@ mod tests {
                 "rustflags array must contain -fuse-ld=mold, got: {elems:?}"
             );
         }
+    }
+
+    /// A wrapper already in force, or one that could not be read, is never
+    /// offered a replacement.
+    #[test]
+    fn cache_check_offers_the_wrapper_fix_only_when_none_is_set() {
+        let sccache = Path::new("/opt/tools/sccache");
+        let set = |program: &str, source| RustcWrapper::Set {
+            program: program.into(),
+            source,
+        };
+        let offered = cache_check(Some(sccache), &RustcWrapper::Unset);
+        assert!(offered.fix.is_some(), "an unset wrapper is offered sccache");
+        for wrapper in [
+            set("sccache", WrapperSource::Config),
+            set("/opt/tools/sccache", WrapperSource::RustcWrapperVar),
+            set("ccache", WrapperSource::Config),
+            set("/usr/local/bin/my-wrapper", WrapperSource::CargoBuildVar),
+            set("", WrapperSource::RustcWrapperVar),
+            RustcWrapper::Unreadable,
+        ] {
+            let found = cache_check(Some(sccache), &wrapper);
+            assert!(found.fix.is_none(), "{wrapper:?} must not be replaced");
+            let missing = cache_check(None, &wrapper);
+            assert!(missing.fix.is_none(), "{wrapper:?} with no sccache on PATH");
+        }
+    }
+
+    #[test]
+    fn wrapper_in_config_reads_the_key_or_refuses() {
+        assert_eq!(wrapper_in_config(""), RustcWrapper::Unset);
+        assert_eq!(
+            wrapper_in_config("[build]\njobs = 2\n"),
+            RustcWrapper::Unset
+        );
+        for text in [
+            "[build]\nrustc-wrapper = \"ccache\"\n",
+            "build = { rustc-wrapper = \"ccache\" }\n",
+        ] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Set {
+                    program: "ccache".into(),
+                    source: WrapperSource::Config,
+                },
+                "{text:?}"
+            );
+        }
+        for text in ["[build\n", "[build]\nrustc-wrapper = 3\n"] {
+            assert_eq!(
+                wrapper_in_config(text),
+                RustcWrapper::Unreadable,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A linker the toolchain rejects never hides a later usable one.
+    #[test]
+    fn a_rejected_linker_does_not_end_the_search() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let selected = select_linker(on_path, |flag| match flag {
+            "lld" => LinkerProbeResult::Accepted,
+            _ => LinkerProbeResult::Rejected,
+        });
+        assert_eq!(
+            selected,
+            LinkerSelection::Usable(FoundLinker {
+                program: "ld.lld",
+                flag: "lld",
+                path: PathBuf::from("/opt/tools/ld.lld"),
+            })
+        );
+    }
+
+    /// With every linker rejected no fix is offered, and each name is probed
+    /// once.
+    #[test]
+    fn all_linkers_rejected_offers_no_fix() {
+        let on_path = |name: &str| Some(Path::new("/opt/tools").join(name));
+        let mut probed = Vec::new();
+        let selected = select_linker(on_path, |flag| {
+            probed.push(flag.to_owned());
+            LinkerProbeResult::Rejected
+        });
+        assert_eq!(probed, ["mold", "lld", "gold"]);
+        let check = linker_check(selected);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        for name in ["mold", "ld.lld", "ld.gold"] {
+            assert!(check.detail.contains(name), "{}", check.detail);
+        }
+        assert_eq!(
+            select_linker(|_| None, |_| LinkerProbeResult::Accepted),
+            LinkerSelection::Absent
+        );
     }
 
     #[test]
@@ -3034,7 +3540,7 @@ mod tests {
                 .and_then(|file| ipe_fs_open::FileId::of_file(&file).ok())
         };
         let before = id();
-        let held = crate::output_dir::held::HeldDir::open(dir.path())
+        let held = crate::output_dir::held::HeldDir::open(dir.path(), crate::PathRole::Project)
             .expect("open project")
             .expect("project exists");
         let report = Report {
@@ -3057,7 +3563,7 @@ mod tests {
         let planted = "<!-- ipe-guide:1 ipe 1.0.0-\x1b]52;c;UExBTlRFRA==\x07 sha256 00 -->\n\x1b]52;c;UExBTlRFRA==\x07 body\n";
         std::fs::write(dir.path().join(crate::agents_guide::FILE_NAME), planted)
             .expect("plant the guide");
-        let held = crate::output_dir::held::HeldDir::open(dir.path())
+        let held = crate::output_dir::held::HeldDir::open(dir.path(), crate::PathRole::Project)
             .expect("open project")
             .expect("project exists");
         let report = Report {
@@ -3084,5 +3590,43 @@ mod tests {
             };
             assert!(!report.has_critical_failure(), "{status:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_c_toolchain_is_a_critical_missing_row_with_a_remedy() {
+        use crate::host_toolchain::{ToolchainGap, Verdict};
+        let check = c_toolchain_check(&Verdict::Gap(ToolchainGap::MsvcBuildToolsMissing));
+        assert_eq!(check.status, Status::Missing);
+        assert!(check.critical());
+        assert!(check.suggestion.is_some());
+        assert_eq!(
+            c_toolchain_check(&Verdict::Undetermined).status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn a_web_client_prerequisite_that_is_absent_or_stale_warns_with_its_command() {
+        let absent = wasm_target_check(Some(&[]));
+        assert_eq!(absent.status, Status::Warn);
+        assert_eq!(
+            absent.suggestion.as_deref(),
+            Some("rustup target add wasm32-unknown-unknown")
+        );
+        assert_eq!(wasm_target_check(None).status, Status::Unknown);
+        for found in [None, Some("0.2.1")] {
+            let check = wasm_bindgen_check(found, "0.2.126");
+            assert_eq!(check.status, Status::Warn, "{found:?}");
+            assert!(!check.critical());
+            assert!(
+                check
+                    .suggestion
+                    .is_some_and(|s| s.contains("--version 0.2.126 --locked"))
+            );
+        }
+        assert_eq!(
+            wasm_bindgen_check(Some("0.2.126"), "0.2.126").status,
+            Status::Ok
+        );
     }
 }

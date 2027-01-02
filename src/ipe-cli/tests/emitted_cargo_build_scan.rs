@@ -71,6 +71,8 @@ const INCLUDE_MACRO: &str = "include";
 const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ("cargo_step.rs", "CargoBuild::command", "build_command", 1),
     ("cargo_step.rs", "WatchBuild::command", "build_command", 1),
+    // Runs no build: it requires the floor, then locks the crate.
+    ("cargo_step.rs", "lock_handover", "build_command", 1),
     (
         "driver/build_pipeline.rs",
         "EmittedCrate::dev_marked",
@@ -557,7 +559,8 @@ fn admitted_with(rel: &str, extra: &str) -> String {
         "cargo_step.rs" => {
             "impl CargoBuild<'_> { fn command(&self) -> Command { build_command(self.cargo.path(), d) } }\n\
              impl WatchBuild<'_> { fn command(&self) -> Command { build_command(self.cargo, d) } }\n\
-             fn build_command(cargo: &Path, dir: &Path) -> Command { Command::new(cargo) }\n"
+             fn build_command(cargo: &Path, dir: &Path) -> Command { Command::new(cargo) }\n\
+             pub fn lock_handover(cargo: &Path, dir: &Path) { let build = build_command(cargo, dir); }\n"
         }
         "watch.rs" => {
             "fn spawn_cargo_build(krate: crate::DevMarkedCrate<'_>) {\n\
@@ -565,7 +568,7 @@ fn admitted_with(rel: &str, extra: &str) -> String {
              }\n"
         }
         "driver/build_pipeline.rs" => {
-            "pub fn write_emitted_project() -> Result<EmittedCrate, CliError> {\n\
+            "fn write_emitted_project() -> Result<EmittedCrate, CliError> {\n\
              Ok(EmittedCrate { dir: crate_dir, floor })\n\
              }\n\
              impl EmittedCrate {\n\

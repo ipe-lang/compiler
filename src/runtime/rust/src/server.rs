@@ -9,7 +9,7 @@
 //! `Request` and `Response` are OPAQUE `Ty::Con` types in the compiler IR
 //! (`ipe_ir::IrType::ServerRequest` / `ServerResponse`). Ipê code cannot
 //! construct or mutate them directly — it reads a request via ACCESSOR KERNELS
-//! (`Server.body` / `Server.path` / `Server.method` / `Server.header` /
+//! (`Server.body` / `Server.bodyBytes` / `Server.path` / `Server.method` / `Server.header` /
 //! `Server.queryParam` / `Server.getCookie` / `Server.param`) and builds a
 //! response via typed builder kernels (`Server.text` / `Server.json` /
 //! `Server.html` / `Server.withStatus` / `Server.withHeader` /
@@ -28,13 +28,16 @@ use crate::encoding::{EndpointMethod, EndpointMethodRefusal, WireMethod};
 use crate::entropy::EntropyError;
 use crate::http_method::HttpMethod;
 use crate::redact::{Redacted, redacting_debug};
+use crate::string::{ForeignText, foreign_text};
 use crate::system::RefusedText;
 
 /// Ipe.Http.Server.Request — opaque parsed request handle.
 // camelCase field names are required because accessor kernels (server_body,
 // server_path, server_method, …) read these fields directly by name, and Ipê
 // `req.<field>` access lowers to `(req).<field>.clone()` against the field
-// types of `RequestFields` in `ipe_types` — so every field keeps its plain type.
+// types of `RequestFields` in `ipe_types` — so every field it names keeps its plain
+// type. `body` is not one of them: it holds the bytes exactly as received and is
+// read only through `server_body` / `server_body_bytes`.
 // `build_request` populates every field exactly once at the axum boundary.
 // Every field but the method is client-supplied data that can carry a credential
 // (an `Authorization` header, a session cookie, a token in the path, query or
@@ -44,7 +47,7 @@ use crate::system::RefusedText;
 pub struct ServerRequest {
     pub method: String,
     pub path: String,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: HashMap<String, String>,
     pub params: HashMap<String, String>,
     pub query: HashMap<String, String>,
@@ -76,7 +79,13 @@ impl ServerRequest {
             &[
                 ("method", self.method.clone()),
                 ("path", self.path.clone()),
-                ("body", self.body.clone()),
+                (
+                    "body",
+                    std::str::from_utf8(&self.body).map_or_else(
+                        |_| format!("<{} bytes, not UTF-8>", self.body.len()),
+                        str::to_owned,
+                    ),
+                ),
                 ("headers", dev_header_map(&self.headers)),
                 ("params", self.params.ipe_render(view)),
                 ("query", self.query.ipe_render(view)),
@@ -106,7 +115,6 @@ const _: fn(
     String,
     String,
     String,
-    String,
     HashMap<String, String>,
     HashMap<String, String>,
     HashMap<String, String>,
@@ -115,7 +123,6 @@ const _: fn(
     (
         r.method,
         r.path,
-        r.body,
         r.remoteAddr,
         r.headers,
         r.params,
@@ -837,6 +844,14 @@ where
                 return ok_res(unauthorized());
             };
 
+            // The token's lifetime bounds every channel this request opens,
+            // whether or not a revocation store is armed.
+            if let Some(bindings) = request_bindings()
+                && crate::revocation::bound_lifetime_shared(&bindings, &claims).is_err()
+            {
+                return ok_res(unauthorized());
+            }
+
             // Revocation gate — only when armed. Runs AFTER token verification
             // and BEFORE `Principal` mint; every denial answers `401`, and so
             // does a dispatch with no request binding set to hold the credential.
@@ -1065,6 +1080,14 @@ fn parse_response_header(
     Ok((name, value))
 }
 
+/// `value` as a `content-type` header value, or `None` for one no header
+/// carries: non-ASCII, or a CR, LF or other control byte than a tab.
+pub(crate) fn parse_content_type(value: &str) -> Option<axum::http::HeaderValue> {
+    parse_response_header("content-type", value)
+        .ok()
+        .map(|(_, value)| value)
+}
+
 /// `Server.withHeader : String -> String -> Response -> Result Error Response`.
 ///
 /// The header enters the response only when its name is a `token` other than
@@ -1197,6 +1220,18 @@ mod response_head {
             self.headers
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+        }
+
+        /// This head with `content_type` as its only content type.
+        ///
+        /// # Errors
+        ///
+        /// [`HeadRefusal::Oversize`] when the header map holds no more names.
+        pub fn with_content_type(mut self, content_type: HeaderValue) -> Result<Self, HeadRefusal> {
+            self.headers
+                .try_insert(header::CONTENT_TYPE, content_type)
+                .map_err(|_| HeadRefusal::Oversize)?;
+            Ok(self)
         }
 
         /// The response with this head over `body`.
@@ -1353,13 +1388,26 @@ pub fn server_get_cookie(name: String, req: ServerRequest) -> IpeMaybe<String> {
     }
 }
 
-// These three are total (every well-formed request has a body, path, and
-// method — they are populated unconditionally by `build_request`), so they
-// return plain `String`, NOT `IpeMaybe<String>`.  analogous
-// accessors return the raw parsed string values with no Maybe wrapper.
-pub fn server_body(req: ServerRequest) -> String {
+/// `Server.body : Request -> Result Error String` — the request body as text.
+///
+/// The strict UTF-8 reading of the bytes received; a body with no such reading
+/// is refused (`Decode`, naming the offset), never rewritten.
+pub fn server_body(req: ServerRequest) -> IpeResult<IpeError, String> {
+    match foreign_text(ForeignText::RequestBody, req.body) {
+        Ok(text) => IpeResult::Ok(text),
+        Err(refused) => IpeResult::Err(refused.into_error()),
+    }
+}
+
+/// `Server.bodyBytes : Request -> Bytes` — the request body exactly as received.
+#[must_use]
+pub fn server_body_bytes(req: ServerRequest) -> Vec<u8> {
     req.body
 }
+
+// These two are total (every well-formed request has a path and a method —
+// they are populated unconditionally by `build_request`), so they return plain
+// `String`, not `IpeMaybe<String>`.
 pub fn server_path(req: ServerRequest) -> String {
     req.path
 }
@@ -1662,7 +1710,7 @@ impl RequestRejection {
 
     /// The fixed refusal answered for this rejection, with the response
     /// security headers.
-    fn refused(self) -> axum::response::Response {
+    pub(crate) fn refused(self) -> axum::response::Response {
         use axum::response::IntoResponse;
         with_security_headers(
             self.status_and_reason().into_response(),
@@ -1885,12 +1933,20 @@ pub enum Spelling {
 pub(crate) struct StrictUrl {
     #[cfg(feature = "web")]
     spelling: Spelling,
+    #[cfg(feature = "web")]
+    method: WireMethod,
     path: crate::encoding::RequestPath,
     query: Arc<HashMap<String, String>>,
     headers: Arc<crate::http_header::RequestHeaders>,
 }
 
 impl StrictUrl {
+    /// The request method as the listener parsed it, the one reading of it.
+    #[cfg(feature = "web")]
+    pub(crate) const fn method(&self) -> WireMethod {
+        self.method
+    }
+
     /// Whether the client sent the canonical spelling of its path.
     #[cfg(feature = "web")]
     pub(crate) const fn spelling(&self) -> Spelling {
@@ -1924,6 +1980,8 @@ impl StrictUrl {
         Some(Self {
             #[cfg(feature = "web")]
             spelling: self.spelling,
+            #[cfg(feature = "web")]
+            method: self.method,
             path: self.path.below(base)?,
             query: Arc::clone(&self.query),
             headers: Arc::clone(&self.headers),
@@ -2404,11 +2462,12 @@ fn existence_probe(request: axum::extract::Request) -> axum::extract::Request {
 /// authority-form `CONNECT` target names no path, so it is answered `404`.
 async fn unroutable_method(
     mut request: axum::extract::Request,
+    method: WireMethod,
     allow: AllowOracle,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
     use axum::response::IntoResponse;
     if request.uri().path().starts_with('/') {
-        if let Err(rejection) = canonicalise(&mut request) {
+        if let Err(rejection) = canonicalise(&mut request, method) {
             return Ok(rejection.refused());
         }
         if let Some(methods) = allow.methods_at(request).await {
@@ -2445,17 +2504,17 @@ where
         let refuse = |rejection: RequestRejection| {
             Either::Left(Either::Left(std::future::ready(Ok(rejection.refused()))))
         };
-        match WireMethod::parse(request.method().as_str()).map(WireMethod::routable) {
-            Err(_) => return refuse(RequestRejection::MethodNotImplemented),
-            Ok(None) => {
-                return Either::Left(Either::Right(Box::pin(unroutable_method(
-                    request,
-                    self.allow.clone(),
-                ))));
-            }
-            Ok(Some(_)) => {}
+        let Ok(method) = WireMethod::parse(request.method().as_str()) else {
+            return refuse(RequestRejection::MethodNotImplemented);
+        };
+        if method.routable().is_none() {
+            return Either::Left(Either::Right(Box::pin(unroutable_method(
+                request,
+                method,
+                self.allow.clone(),
+            ))));
         }
-        match canonicalise(&mut request) {
+        match canonicalise(&mut request, method) {
             Ok(()) => Either::Right(self.inner.call(request)),
             Err(rejection) => refuse(rejection),
         }
@@ -2547,14 +2606,18 @@ fn work_cancelled() -> axum::response::Response {
 }
 
 /// Parse `request`'s URL and headers once, respell its path canonically and
-/// record the parse as its [`StrictUrl`] extension.
+/// record the parse, with its already-parsed `method`, as its [`StrictUrl`]
+/// extension.
 ///
 /// # Errors
 ///
 /// `BadRequest` for a malformed path or query, a path whose canonical
 /// spelling exceeds the URL component ceiling, or headers with no one reading
 /// ([`crate::http_header::RequestHeaders::parse`]).
-fn canonicalise(request: &mut axum::extract::Request) -> Result<(), RequestRejection> {
+fn canonicalise(
+    request: &mut axum::extract::Request,
+    #[cfg_attr(not(feature = "web"), allow(unused_variables))] method: WireMethod,
+) -> Result<(), RequestRejection> {
     let headers = crate::http_header::RequestHeaders::parse(request.headers())
         .map_err(|_| RequestRejection::BadRequest)?;
     let uri = request.uri();
@@ -2573,6 +2636,8 @@ fn canonicalise(request: &mut axum::extract::Request) -> Result<(), RequestRejec
     request.extensions_mut().insert(StrictUrl {
         #[cfg(feature = "web")]
         spelling,
+        #[cfg(feature = "web")]
+        method,
         path,
         query: Arc::new(query),
         headers: Arc::new(headers),
@@ -2877,7 +2942,8 @@ fn remote_address(
 /// the handler runs: a request without the listener's parse is `Unparsed`, one
 /// `pattern` does not match is `Unrouted`, an oversize body is
 /// `PayloadTooLarge`. Rejecting here ensures a handler never sees a lossily
-/// decoded URL, an empty parameter table or a silently-truncated body.
+/// decoded URL, an empty parameter table or a silently-truncated body. The body
+/// is handed over as the bytes received.
 async fn build_request(
     req: axum::extract::Request,
     pattern: &crate::encoding::ServerPattern,
@@ -2944,9 +3010,7 @@ async fn build_request(
         return Err(RequestRejection::PayloadTooLarge);
     }
     let body = match axum::body::to_bytes(body, cap).await {
-        #[allow(clippy::disallowed_methods)]
-        // a request body reaches the handler as `String` text, not a URL component
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => Vec::from(b),
         // to_bytes-with-limit fails almost exclusively on cap-exceeded; a
         // transport read error means the client is already gone so the status
         // is moot. Either way never hand the handler a silently-truncated body.
@@ -3003,8 +3067,8 @@ async fn websocket_upgrader(
 
 /// The response `r` sends, claiming its stream from `streams`, the table of
 /// the request `r` answers.
-fn to_axum_response(r: ServerResponse, streams: RequestStreams) -> axum::response::Response {
-    to_axum_response_with(r, streams, response_security_headers())
+async fn to_axum_response(r: ServerResponse, streams: RequestStreams) -> axum::response::Response {
+    to_axum_response_with(r, streams, response_security_headers()).await
 }
 
 /// The security headers of a handler response or a static file: the
@@ -3015,7 +3079,7 @@ pub(crate) fn response_security_headers()
 }
 
 /// [`to_axum_response`] over the outcome of reading the security headers.
-fn to_axum_response_with(
+async fn to_axum_response_with(
     r: ServerResponse,
     streams: RequestStreams,
     security: Result<Vec<(&'static str, String)>, crate::telemetry::FrameAncestorsRefusal>,
@@ -3042,7 +3106,7 @@ fn to_axum_response_with(
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if let Some(pending) = pending {
-        return pending.serve(head);
+        return pending.serve(head).await;
     }
     // Dev-only "🔍 Console" banner injection for every text/html buffered body.
     // Prefix test matches `strings.HasPrefix(ct, "text/html")` exactly:
@@ -3146,7 +3210,7 @@ fn handler_endpoint(
                             return ws_resp;
                         }
                         match result {
-                            Ok(resp) => to_axum_response(resp, streams),
+                            Ok(resp) => to_axum_response(resp, streams).await,
                             Err(fault) => {
                                 handler_fault_response(&fault, &request_method, request_route)
                             }
@@ -3305,29 +3369,36 @@ fn quoted_endpoint(method: &str, path: &str) -> RefusedText {
     ))
 }
 
-impl std::fmt::Display for EndpointRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let endpoint = &self.endpoint;
+impl crate::system::ScrubbedDisplay for EndpointRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        out.write_str(match self.cause {
+            RouteCause::Prefix(_) => "Server.listen: mount ",
+            RouteCause::Pattern(_) | RouteCause::Method(_) => "Server.listen: endpoint ",
+        })?;
+        self.endpoint.render(out)?;
         match &self.cause {
-            RouteCause::Pattern(refusal) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` is not a well-formed route path: {refusal}"
+            RouteCause::Pattern(refusal) => {
+                write!(out, " is not a well-formed route path: {refusal}")
+            }
+            RouteCause::Prefix(refusal) => {
+                write!(out, " is not a well-formed mount prefix: {refusal}")
+            }
+            RouteCause::Method(EndpointMethodRefusal::Unknown) => out.write_str(
+                " names no HTTP method; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY",
             ),
-            RouteCause::Prefix(refusal) => write!(
-                f,
-                "Server.listen: mount `{endpoint}` is not a well-formed mount prefix: {refusal}"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::Unknown) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names no HTTP method; use GET, POST, PUT, \
-                 DELETE, PATCH, HEAD, OPTIONS or ANY"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names TRACE or CONNECT, which no route \
-                 serves; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY"
+            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => out.write_str(
+                " names TRACE or CONNECT, which no route serves; use GET, POST, PUT, DELETE, \
+                 PATCH, HEAD, OPTIONS or ANY",
             ),
         }
+    }
+}
+
+/// The refusal's text raw, as a text value holds it.
+impl std::fmt::Display for EndpointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
@@ -3353,37 +3424,59 @@ enum ServerStartRefusal {
     Database(crate::db::OperatorUrlRefusal),
 }
 
+impl crate::system::ScrubbedDisplay for ServerStartRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        match self {
+            Self::Route(refusal) => refusal.render(out),
+            Self::Overlap { earlier, later } => {
+                out.write_str("Server.listen: endpoint ")?;
+                earlier.render(out)?;
+                out.write_str(" conflicts with ")?;
+                later.render(out)?;
+                out.write_str(
+                    " — two handlers may not claim the same path with an overlapping method; \
+                     give each endpoint a distinct path or method",
+                )
+            }
+            Self::SharedPrefix { earlier, later } => {
+                out.write_str("Server.listen: mount ")?;
+                earlier.render(out)?;
+                out.write_str(" and mount ")?;
+                later.render(out)?;
+                out.write_str(
+                    " serve one prefix — two mounts may not share a prefix; give each mount its \
+                     own prefix (a prefix nested under another is served by the longer one)",
+                )
+            }
+            Self::RouterRejected { endpoint } => {
+                out.write_str("Server.listen: the router refused to register endpoint ")?;
+                endpoint.render(out)?;
+                out.write_str(
+                    " beside the routes before it, although every listen check admitted the \
+                     route set",
+                )
+            }
+            #[cfg(feature = "db-operator")]
+            Self::Database(refusal) => write!(out, "Server.listen: {refusal}"),
+        }
+    }
+}
+
+/// The refusal's text raw, as its `IpeError` message holds it.
 impl std::fmt::Display for ServerStartRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Route(refusal) => write!(f, "{refusal}"),
-            Self::Overlap { earlier, later } => write!(
-                f,
-                "Server.listen: endpoint `{earlier}` conflicts with `{later}` — two handlers may \
-                 not claim the same path with an overlapping method; give each endpoint a \
-                 distinct path or method"
-            ),
-            Self::SharedPrefix { earlier, later } => write!(
-                f,
-                "Server.listen: mount `{earlier}` and mount `{later}` serve one prefix — two \
-                 mounts may not share a prefix; give each mount its own prefix (a prefix nested \
-                 under another is served by the longer one)"
-            ),
-            Self::RouterRejected { endpoint } => write!(
-                f,
-                "Server.listen: the router refused to register endpoint `{endpoint}` beside the \
-                 routes before it, although every listen check admitted the route set"
-            ),
-            #[cfg(feature = "db-operator")]
-            Self::Database(refusal) => write!(f, "Server.listen: {refusal}"),
-        }
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
 impl ServerStartRefusal {
     /// The error `Server.listen` fails with, of the kind this refusal is.
+    ///
+    /// Its message is the refusal's text raw: the print that shows it scrubs
+    /// it once, so a `\` the route quotes shows as `\\`, never `\\\\`.
     fn into_ipe_error(self) -> IpeError {
-        let message = self.to_string();
+        let message = crate::system::refusal_text(&self);
         match self {
             Self::Route(refusal) if refusal.cause.is_ceiling() => IpeError::limit_exceeded(message),
             Self::Route(_) => IpeError::invalid_input(message),
@@ -3567,6 +3660,240 @@ pub(crate) enum AppBindError {
     Admission(crate::env_grammar::EnvRefusal),
     /// The socket's own bind error.
     Bind(std::io::Error),
+    /// The `ipe release run` jail's network posture gives this app no listener
+    /// it can serve on; no socket was opened.
+    Jail(JailListenRefusal),
+}
+
+/// Why an app under `ipe release run` gets no listener.
+///
+/// Every variant is decided before the startup lines, so a refused app never
+/// prints a "listening on" line.
+#[derive(Debug)]
+pub(crate) enum JailListenRefusal {
+    /// The posture variable is set but names no posture.
+    UnknownJailNet(crate::env_grammar::EnvRefusal),
+    /// The jail granted no listener (the `isolated` posture).
+    NotGranted,
+    /// The resolved host is not loopback; the jail hands a loopback listener
+    /// only. Names who opted in, never the address.
+    #[cfg(unix)]
+    ExposedNotYetJailed {
+        /// Who opted in to the exposure.
+        by: crate::app_config::ExposedBy,
+    },
+    /// The inherited listener was already taken by an earlier listen.
+    #[cfg(unix)]
+    AlreadyAdopted,
+    /// Standard input is not a listening TCP socket.
+    #[cfg(unix)]
+    NotAListener,
+    /// The inherited listener is bound to another address than the one the
+    /// runtime resolved.
+    #[cfg(unix)]
+    InheritedMismatch {
+        /// The address the inherited listener is bound to.
+        granted: std::net::SocketAddr,
+        /// The address the runtime resolved for this app.
+        resolved: std::net::SocketAddr,
+    },
+    /// Reading the inherited listener failed.
+    #[cfg(unix)]
+    Inherited(std::io::Error),
+    /// This platform cannot hand a jailed app its listener.
+    #[cfg(not(unix))]
+    Unsupported,
+}
+
+impl std::fmt::Display for JailListenRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownJailNet(refusal) => write!(f, "{refusal}"),
+            Self::NotGranted => f.write_str(
+                "the `ipe release run` jail granted this app no listener, yet it listens; \
+                 this is an `ipe` bug, please report it",
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar,
+            } => write!(
+                f,
+                "{} names a non-loopback address, but `ipe release run` gives a jailed app a \
+                 loopback listener only; unset {} or set it to 127.0.0.1",
+                crate::app_config::HTTP_BIND_VAR,
+                crate::app_config::HTTP_BIND_VAR,
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::Setting,
+            } => f.write_str(
+                "the app sets `Host.bind Host.allInterfaces`, but `ipe release run` gives a \
+                 jailed app a loopback listener only; drop the setting to run it here",
+            ),
+            #[cfg(unix)]
+            Self::AlreadyAdopted => f.write_str(
+                "the listener `ipe release run` handed this app is already in use; an app \
+                 serves on one listener",
+            ),
+            #[cfg(unix)]
+            Self::NotAListener => f.write_str(
+                "standard input is not the listening socket `ipe release run` hands a jailed \
+                 app; start the app with `ipe release run`",
+            ),
+            #[cfg(unix)]
+            Self::InheritedMismatch { granted, resolved } => write!(
+                f,
+                "the listener `ipe release run` handed this app is bound to {granted}, but the \
+                 app resolved {resolved}; give `ipe release run` and the app the same port and \
+                 bind settings"
+            ),
+            #[cfg(unix)]
+            Self::Inherited(e) => write!(
+                f,
+                "the listener `ipe release run` handed this app cannot be read: {}",
+                crate::system::scrub_log_controls(&e.to_string())
+            ),
+            #[cfg(not(unix))]
+            Self::Unsupported => f.write_str(
+                "`ipe release run` cannot hand a jailed app its listener on this platform",
+            ),
+        }
+    }
+}
+
+/// The network posture the `ipe release run` jail set on this process, or
+/// `None` outside that jail.
+///
+/// Read once per listen through the env grammar; a value that parses but
+/// names no posture is taken as `isolated`, the posture that grants nothing.
+fn jail_net_posture()
+-> Result<Option<crate::env_registry::listen::JailNetPosture>, JailListenRefusal> {
+    use crate::env_registry::listen::{JAIL_NET, JailNetPosture};
+    match JAIL_NET.read() {
+        Ok(None) => Ok(None),
+        Ok(Some(name)) => Ok(Some(
+            JailNetPosture::from_name(name).unwrap_or(JailNetPosture::Isolated),
+        )),
+        Err(refusal) => Err(JailListenRefusal::UnknownJailNet(refusal)),
+    }
+}
+
+/// The one inherited listener a served app takes, at most once per process.
+#[cfg(unix)]
+struct InheritedListener(std::sync::atomic::AtomicBool);
+
+#[cfg(unix)]
+impl InheritedListener {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Take the listener `inherited` yields, checked to be a listening TCP
+    /// socket bound to `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`JailListenRefusal::AlreadyAdopted`] on any take after the first, then
+    /// the refusals of [`adopt_listener`].
+    fn take(
+        &self,
+        inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+        expected: std::net::SocketAddr,
+    ) -> Result<std::net::TcpListener, JailListenRefusal> {
+        if self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(JailListenRefusal::AlreadyAdopted);
+        }
+        let fd = inherited().map_err(JailListenRefusal::Inherited)?;
+        adopt_listener(fd, expected)
+    }
+}
+
+/// The process's inherited listener: standard input under the `served`
+/// posture.
+#[cfg(unix)]
+static INHERITED_LISTENER: InheritedListener = InheritedListener::new();
+
+/// `fd` as a listener, when it is a listening TCP socket bound to `expected`.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::NotAListener`] for anything but a listening TCP
+/// socket; [`JailListenRefusal::InheritedMismatch`] naming both addresses
+/// when it is bound elsewhere.
+#[cfg(unix)]
+fn adopt_listener(
+    fd: std::os::fd::OwnedFd,
+    expected: std::net::SocketAddr,
+) -> Result<std::net::TcpListener, JailListenRefusal> {
+    use rustix::net::{SocketType, sockopt};
+    let kind = sockopt::socket_type(&fd).map_err(|_| JailListenRefusal::NotAListener)?;
+    if kind != SocketType::STREAM {
+        return Err(JailListenRefusal::NotAListener);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let listening =
+            sockopt::socket_acceptconn(&fd).map_err(|e| JailListenRefusal::Inherited(e.into()))?;
+        if !listening {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let listener = std::net::TcpListener::from(fd);
+    // Apple has no `SO_ACCEPTCONN`: a connected stream has a peer, a listener
+    // has none.
+    #[cfg(target_vendor = "apple")]
+    {
+        if listener.peer_addr().is_ok() {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let granted = listener
+        .local_addr()
+        .map_err(|_| JailListenRefusal::NotAListener)?;
+    if granted != expected {
+        return Err(JailListenRefusal::InheritedMismatch {
+            granted,
+            resolved: expected,
+        });
+    }
+    Ok(listener)
+}
+
+/// Standard input, duplicated, with standard input itself then pointed at
+/// `/dev/null`, so the listener has one owner and reads of standard input
+/// never reach the socket.
+#[cfg(unix)]
+fn take_stdin() -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd as _;
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    rustix::stdio::dup2_stdin(&null)?;
+    Ok(fd)
+}
+
+/// The listener a `served` app serves on: the one `ipe release run` handed in
+/// on standard input, never a socket of its own.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::ExposedNotYetJailed`] for a non-loopback host, before
+/// standard input is touched; then the refusals of [`InheritedListener::take`]
+/// and the conversion's own I/O error.
+#[cfg(unix)]
+fn adopt_served(
+    adoption: &InheritedListener,
+    inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+    host: RecordedHost,
+    addr: std::net::SocketAddr,
+) -> Result<tokio::net::TcpListener, AppBindError> {
+    if let crate::app_config::ListenHost::Exposed { by, .. } = host.0 {
+        return Err(AppBindError::Jail(JailListenRefusal::ExposedNotYetJailed {
+            by,
+        }));
+    }
+    let listener = adoption.take(inherited, addr).map_err(AppBindError::Jail)?;
+    listener.set_nonblocking(true).map_err(AppBindError::Bind)?;
+    tokio::net::TcpListener::from_std(listener).map_err(AppBindError::Bind)
 }
 
 /// The DNS names every app listener of this process admits, judged once.
@@ -3600,21 +3927,50 @@ pub(crate) fn fix_declared_names() {
 /// it, so neither keeps a `TcpListener::bind` of its own, and neither admits a
 /// DNS name `IPE_HTTP_ALLOWED_HOSTS` does not declare.
 ///
+/// Under `ipe release run` the jail's network posture decides the socket:
+/// `shared` (and no jail) binds here, `served` takes the listener the jail
+/// handed in on standard input, and `isolated` refuses.
+///
 /// # Errors
 ///
 /// [`AppBindError::Admission`] for a refused host list, before any socket
-/// opens; [`AppBindError::Bind`] with the bind's own error, for the caller to
-/// word.
+/// opens; [`AppBindError::Jail`] when the jail's posture gives no listener,
+/// also before any socket opens; [`AppBindError::Bind`] with the bind's own
+/// error, for the caller to word.
 pub(crate) async fn bind_app_listener(
     tag: &'static str,
     host: RecordedHost,
     port: u16,
 ) -> Result<AppListener, AppBindError> {
     let names = declared_names().map_err(|refusal| AppBindError::Admission(refusal.clone()))?;
+    let posture = jail_net_posture().map_err(AppBindError::Jail)?;
+    bind_under_posture(posture, names, tag, host, port).await
+}
+
+/// [`bind_app_listener`] once the host list and the jail's posture are read.
+async fn bind_under_posture(
+    posture: Option<crate::env_registry::listen::JailNetPosture>,
+    names: &crate::inbound_authority::DeclaredNames,
+    tag: &'static str,
+    host: RecordedHost,
+    port: u16,
+) -> Result<AppListener, AppBindError> {
+    use crate::env_registry::listen::JailNetPosture;
     let addr = host.addr(port);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(AppBindError::Bind)?;
+    let listener = match posture {
+        None | Some(JailNetPosture::Shared) => tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(AppBindError::Bind)?,
+        Some(JailNetPosture::Isolated) => {
+            return Err(AppBindError::Jail(JailListenRefusal::NotGranted));
+        }
+        #[cfg(unix)]
+        Some(JailNetPosture::Served) => adopt_served(&INHERITED_LISTENER, take_stdin, host, addr)?,
+        #[cfg(not(unix))]
+        Some(JailNetPosture::Served) => {
+            return Err(AppBindError::Jail(JailListenRefusal::Unsupported));
+        }
+    };
     let admission = crate::inbound_authority::HostAdmission::new(names.clone());
     for line in startup_lines(addr, host.0, admission.names()) {
         crate::system::emit_runtime_log(tag, &line);
@@ -4182,6 +4538,11 @@ pub fn server_listen<E: crate::FromIpeError + Send + 'static>(
                     "Server.listen: {refusal}"
                 ))));
             }
+            Err(AppBindError::Jail(refusal)) => {
+                return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                    "Server.listen: {refusal}"
+                ))));
+            }
             Err(AppBindError::Bind(e)) => {
                 return IpeResult::Err(E::from_ipe_error(resolved.bind_refusal(
                     "Server.listen",
@@ -4248,7 +4609,7 @@ pub struct WsServerCfg<E> {
     pub onClose: Arc<dyn Fn(WsHandle) -> IpeTask<E, ()> + Send + Sync>,
     pub onError: Arc<dyn Fn(WsHandle, E) -> IpeTask<E, ()> + Send + Sync>,
     pub maxMessageBytes: i64,
-    pub originPatterns: Vec<String>,
+    pub originPatterns: Vec<OriginPattern>,
 }
 
 crate::stringify::show_row!("WebSocketServerCfg", Internals, [E] WsServerCfg<E>, |_| "<Ipe.Http.Server.WebSocket.Config>".to_owned());
@@ -4452,16 +4813,16 @@ impl ChannelCredentials {
     }
 }
 
-/// The revocation gate of one long-lived channel (a WebSocket, a stream).
+/// The credential gate of one long-lived channel (a WebSocket, a stream).
 ///
 /// It holds the binding set of the request that opened the channel and
-/// re-proves every bound credential on a revocation (coalesced over
-/// [`RECHECK_COALESCE`]), at the earliest deadline, and whenever the channel
-/// asks before it commits an action. The set is the channel's own: a
-/// credential its code verifies later joins it.
+/// re-proves it on a revocation (coalesced over [`RECHECK_COALESCE`]), at the
+/// earliest deadline, and whenever the channel asks before it commits an
+/// action. Unarmed, only the token lifetimes are proved; armed, every bound
+/// credential also passes the store. The set is the channel's own: a token its
+/// code verifies later joins it.
 #[cfg(feature = "jwt")]
 pub(crate) struct ChannelGate {
-    gate: crate::revocation::ArmedGate,
     bindings: Arc<Mutex<crate::revocation::SessionBindings>>,
     /// The size and earliest deadline of the set at the last recheck: a
     /// change means a credential joined since.
@@ -4480,8 +4841,9 @@ pub(crate) struct ChannelGate {
 impl ChannelGate {
     /// The gate of a channel bound to `credentials`, re-proved once now.
     ///
-    /// `None` when the process is unarmed. A request that bound nothing still
-    /// gets a gate, since the channel's code may verify a credential later.
+    /// `None` for an unarmed channel no `Server` request opened. A request that
+    /// bound nothing still gets a gate, since the channel's code may verify a
+    /// token later.
     ///
     /// # Errors
     ///
@@ -4494,16 +4856,17 @@ impl ChannelGate {
         // Subscribed before the opening recheck: a revocation that lands after
         // the recheck read the store is still seen as a generation change.
         let generation = subscribe();
-        let Some(gate) = ArmedGate::resolve(process_mode()) else {
-            return Ok(None);
+        let bindings = match credentials {
+            ChannelCredentials::Request(bindings) => Arc::clone(bindings),
+            ChannelCredentials::Unscoped => {
+                return match ArmedGate::resolve(process_mode()) {
+                    Some(_) => Err(ChannelDenial::Unscoped),
+                    None => Ok(None),
+                };
+            }
         };
-        let ChannelCredentials::Request(bindings) = credentials else {
-            return Err(ChannelDenial::Unscoped);
-        };
-        let bindings = Arc::clone(bindings);
         let now = tokio::time::Instant::now();
         let mut channel = Self {
-            gate,
             bindings,
             proved: (0, None),
             generation,
@@ -4524,7 +4887,7 @@ impl ChannelGate {
         crate::jwt::now_unix_seconds().max(self.opened_unix.saturating_add(elapsed))
     }
 
-    /// Re-prove every bound credential now, and re-arm the deadline.
+    /// Re-prove the channel's set now, and re-arm the deadline.
     ///
     /// Every generation already observed is marked seen BEFORE the store is
     /// read, so a revocation that lands after the read is a later change.
@@ -4543,7 +4906,10 @@ impl ChannelGate {
             .bindings
             .lock()
             .map_err(|_| crate::revocation::Denial::StoreUnavailable)?;
-        held.recheck_all(self.gate, now_unix)?;
+        match crate::revocation::ArmedGate::resolve(crate::revocation::process_mode()) {
+            Some(gate) => held.recheck_all(gate, now_unix)?,
+            None => held.check_lifetime(now_unix)?,
+        }
         let earliest = held.earliest_deadline();
         self.proved = (held.len(), earliest);
         self.deadline_at = earliest.and_then(|deadline| {
@@ -4692,6 +5058,21 @@ fn ws_away_close() -> axum::extract::ws::Message {
     }))
 }
 
+/// The close frame for a binary frame that is not UTF-8 text: 1007, invalid
+/// frame payload data.
+fn ws_not_text_close() -> axum::extract::ws::Message {
+    axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::INVALID,
+        reason: "binary frame is not UTF-8 text".into(),
+    }))
+}
+
+/// A binary frame's bytes as the `String` `onMessage` receives: the strict
+/// UTF-8 reading, or `None`.
+fn binary_frame_text(bytes: axum::body::Bytes) -> Option<String> {
+    String::from_utf8(Vec::from(bytes)).ok()
+}
+
 /// The close frame a gated WebSocket sends once its credentials no longer hold.
 fn ws_denied_close() -> axum::extract::ws::Message {
     axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -4735,6 +5116,26 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
     }
 }
 
+/// Pings left unanswered before a WebSocket peer counts as dead.
+const WS_UNANSWERED_PINGS_MAX: u8 = 2;
+
+/// Send `frame`; `false` once the peer refuses it or takes longer than `bound`
+/// to accept it.
+async fn ws_send_within<S>(
+    socket: &mut S,
+    frame: axum::extract::ws::Message,
+    bound: std::time::Duration,
+) -> bool
+where
+    S: futures_util::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    matches!(
+        tokio::time::timeout(bound, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Serve one upgraded WebSocket until either side closes it.
 ///
 /// Every callback runs inside `credentials`, so a token it verifies binds to
@@ -4744,6 +5145,10 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
 /// joined and a revocation whose coalesced recheck is due; it also ends on a
 /// coalesced revocation and at the earliest deadline. A denial sends close
 /// code 1008 and ends the loop.
+///
+/// A dead peer ends the loop too: one that sends nothing for
+/// [`WS_UNANSWERED_PINGS_MAX`] heartbeats after a Ping, or does not accept a
+/// frame within that time.
 ///
 /// The drain counts the socket until `onClose` returns. Once it drains, the
 /// socket sends close code 1001 and ends the loop. Every close frame goes
@@ -4761,13 +5166,13 @@ async fn ws_loop<E, S>(
     mut gate: Option<ChannelGate>,
     mut drain: shutdown::Drain,
 ) where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
     S: futures_util::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
         + futures_util::Sink<axum::extract::ws::Message>
         + Unpin,
 {
     use axum::extract::ws::Message;
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::StreamExt;
     use std::time::Duration;
     let max_bytes: usize = ws_max_message_bytes(cfg.maxMessageBytes);
     // Framing-layer enforcement lives on the `WebSocketUpgrade` builder, applied
@@ -4818,12 +5223,16 @@ async fn ws_loop<E, S>(
         ws_close_cancelled(socket, id, work).await;
         return;
     }
-    // Heartbeat: send a Ping every `ceilings.heartbeat_secs` seconds to keep the
-    // connection alive through proxies and detect silent drops.  Mirrors
-    // `wsDefaultPingInterval = 30s` + `wsPingTimeout = 10s` pattern in
-    // ``.  axum auto-replies to incoming Pong
-    // frames on our behalf, so we only need to send the Ping here.
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(ceilings.heartbeat_secs));
+    // A Ping goes out every `ceilings.heartbeat_secs` seconds and any inbound
+    // frame answers it. A peer silent for two intervals after a Ping, or one
+    // that takes two intervals to accept a frame, is disconnected.
+    let interval = Duration::from_secs(ceilings.heartbeat_secs);
+    let silence_bound = interval.saturating_mul(u32::from(WS_UNANSWERED_PINGS_MAX));
+    let mut unanswered_pings: u8 = 0;
+    let mut heartbeat = tokio::time::interval(interval);
+    // A tick missed while a callback ran never fires in a burst, so the peer
+    // always has a whole interval to answer.
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // consume the immediate first tick
     loop {
         if channel_unsettled(&mut gate) {
@@ -4840,7 +5249,11 @@ async fn ws_loop<E, S>(
                 ws_send_close(&mut socket, ws_away_close()).await;
                 break;
             },
-            incoming = socket.next() => match incoming {
+            incoming = socket.next() => match incoming.inspect(|frame| {
+                if frame.is_ok() {
+                    unanswered_pings = 0;
+                }
+            }) {
                 Some(Ok(Message::Text(t))) => {
                     if t.len() > max_bytes {
                         ws_send_close(&mut socket, Message::Close(None)).await;
@@ -4868,15 +5281,13 @@ async fn ws_loop<E, S>(
                         ws_send_close(&mut socket, ws_denied_close()).await;
                         break;
                     }
-                    // Convert binary frame bytes to String via UTF-8 (lossy): Ipê's
-                    // String invariant is valid UTF-8; non-UTF-8 binary replaces
-                    // malformed sequences with U+FFFD rather than producing an
-                    // ill-formed String. The server `onMessage` callback receives a
-                    // uniform `String` for both text and binary frames; applications
-                    // that need lossless binary round-trips should use a text+base64
-                    // encoding at the Ipê level.
-                    #[allow(clippy::disallowed_methods)] // a binary frame reaches `onMessage` as `String` text
-                    let s = String::from_utf8_lossy(&b).into_owned();
+                    // `onMessage` receives `String` for text and binary frames
+                    // alike: a binary frame with no UTF-8 reading closes the
+                    // socket with 1007, never reaches it with bytes replaced.
+                    let Some(s) = binary_frame_text(b) else {
+                        ws_send_close(&mut socket, ws_not_text_close()).await;
+                        break;
+                    };
                     let handled = work
                         .unless_cancelled(
                             credentials.scoped(|| (cfg.onMessage)(WsHandle::WebSocketServer(id), s)),
@@ -4887,11 +5298,14 @@ async fn ws_loop<E, S>(
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => break,
-                // Incoming Ping/Pong frames are auto-handled by axum; no user
-                // callback needed.
+                // axum answers an incoming Ping itself; no user callback
+                // runs for a Ping or a Pong.
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
-                    let error = format!("ws read error: {}", e).into();
+                    let error = E::from_ipe_error(crate::IpeError::network(format!(
+                        "ws read error: {}",
+                        e
+                    )));
                     let _ = work
                         .unless_cancelled(
                             credentials.scoped(|| (cfg.onError)(WsHandle::WebSocketServer(id), error)),
@@ -4900,22 +5314,33 @@ async fn ws_loop<E, S>(
                     break;
                 }
             },
-            outgoing = rx.recv() => match outgoing {
-                Some(WsOut::Text(s)) => { if socket.send(Message::Text(s.into())).await.is_err() { break; } }
-                Some(WsOut::Binary(b)) => { if socket.send(Message::Binary(b.into())).await.is_err() { break; } }
-                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
-                None => break,
-            },
+            // Ahead of the outbound queue, which would otherwise starve it.
             _ = heartbeat.tick() => {
                 if channel_refuses(&mut gate) {
                     ws_send_close(&mut socket, ws_denied_close()).await;
                     break;
                 }
-                // Send a Ping frame; if the peer has gone away the send will
-                // fail and we break, triggering onClose cleanup.
-                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                if unanswered_pings >= WS_UNANSWERED_PINGS_MAX {
+                    ws_send_close(&mut socket, Message::Close(None)).await;
                     break;
                 }
+                let ping = Message::Ping(axum::body::Bytes::new());
+                if !ws_send_within(&mut socket, ping, silence_bound).await {
+                    break;
+                }
+                unanswered_pings = unanswered_pings.saturating_add(1);
+            },
+            outgoing = rx.recv() => match outgoing {
+                Some(WsOut::Text(s)) => {
+                    let frame = Message::Text(s.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Binary(b)) => {
+                    let frame = Message::Binary(b.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
+                None => break,
             },
         }
     }
@@ -4952,66 +5377,134 @@ fn ws_resp(status: i64, body: &str) -> ServerResponse {
     }
 }
 
-/// Glob match with `*` wildcards (e.g. "https://*.example.com"). `*` matches any
-/// run of characters; all other chars are literal. Used for WS origin allowlists.
+/// One entry of a served WebSocket's origin allowlist, parsed once when the
+/// allowlist is set.
 ///
-/// Security (CSWSH glob bypass): when a `*` is followed by a non-empty literal
-/// anchor (a middle segment, or the trailing domain suffix), the region the `*`
-/// covers MUST be a syntactic host fragment — `[A-Za-z0-9.:-]` only. Without this
-/// a pattern like `https://*.example.com` would wrongly accept a forged origin
-/// such as `https://evil.com/.example.com` or `https://evil.com@x.example.com`,
-/// where the trusted suffix sits behind a path / userinfo delimiter. The explicit
-/// allow-all pattern `*` (and any pattern ending in `*`) keeps matching anything —
-/// that region has no literal anchor after it, so the user has opted into it.
-fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
-    // A `*`-covered span that precedes a literal anchor may only contain host
-    // characters — never a `/`, `@`, `?`, `#`, whitespace, or control byte that
-    // could push the trusted literal behind a URL delimiter.
-    fn host_safe(span: &str) -> bool {
-        span.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+/// A `*` covers a run of host characters only (`[A-Za-z0-9.:-]`), never a `/`,
+/// `@`, `?`, `#`, whitespace or control byte that would put the literal after it
+/// behind a URL delimiter. A pattern may end in `*` only as the whole pattern
+/// (`*`, every origin) or as the port (`:*`, any port of the host before it).
+/// Any other trailing `*` leaves the end of the origin unchecked, so such a
+/// pattern admits nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginPattern(OriginRule);
+
+/// What an [`OriginPattern`] admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OriginRule {
+    /// `*`: every origin.
+    Any,
+    /// The whole origin matches the glob.
+    Whole(OriginGlob),
+    /// The origin is `<host>:<decimal port>` and `<host>` matches the glob.
+    AnyPort(OriginGlob),
+    /// A trailing `*` in any other place: nothing.
+    Refused,
+}
+
+/// The literals of a glob: the one before the first `*`, then the one after
+/// each `*`. No `*` leaves `rest` empty and the glob exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginGlob {
+    first: String,
+    rest: Vec<String>,
+}
+
+impl OriginGlob {
+    fn split(pattern: &str) -> Self {
+        let mut literals = pattern.split('*').map(str::to_owned);
+        Self {
+            first: literals.next().unwrap_or_default(),
+            rest: literals.collect(),
+        }
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == origin; // no wildcard → exact
-    }
-    let mut rest = origin;
-    // First segment must be a prefix (unless pattern starts with '*').
-    if let Some(first) = parts.first() {
-        if !rest.starts_with(first) {
+
+    fn matches(&self, text: &str) -> bool {
+        fn host_safe(span: &str) -> bool {
+            span.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        }
+        let Some((last, middle)) = self.rest.split_last() else {
+            return text == self.first;
+        };
+        let Some(mut rest) = text.strip_prefix(self.first.as_str()) else {
             return false;
-        }
-        rest = rest.get(first.len()..).unwrap_or("");
-    }
-    // Middle segments must appear in order. (parts.len() >= 2 here — the
-    // len == 1 case returned early — so the slice is total.)
-    for seg in parts.get(1..parts.len() - 1).unwrap_or(&[]) {
-        if seg.is_empty() {
-            continue;
-        }
-        match rest.find(seg) {
-            Some(i) => {
-                // `rest[..i]` was covered by the preceding `*`, and `seg` is a
-                // literal anchor after it → enforce host-only.
-                if !host_safe(rest.get(..i).unwrap_or("")) {
-                    return false;
-                }
-                rest = rest.get(i + seg.len()..).unwrap_or("");
+        };
+        for literal in middle.iter().filter(|literal| !literal.is_empty()) {
+            let Some((covered, after)) = rest.split_once(literal.as_str()) else {
+                return false;
+            };
+            if !host_safe(covered) {
+                return false;
             }
-            None => return false,
+            rest = after;
+        }
+        // An empty last literal is the `*` before a `:*` port.
+        if last.is_empty() {
+            return host_safe(rest);
+        }
+        rest.strip_suffix(last.as_str()).is_some_and(host_safe)
+    }
+}
+
+impl OriginPattern {
+    /// The rule `pattern` states; a pattern outside the grammar admits nothing.
+    #[must_use]
+    pub fn parse(pattern: &str) -> Self {
+        if pattern == "*" {
+            return Self(OriginRule::Any);
+        }
+        if let Some(host) = pattern.strip_suffix(":*") {
+            // A host ending in `*` is checked only when that `*` is all of it.
+            if host.ends_with('*') && !host.ends_with("://*") {
+                return Self(OriginRule::Refused);
+            }
+            return Self(OriginRule::AnyPort(OriginGlob::split(host)));
+        }
+        if pattern.ends_with('*') {
+            return Self(OriginRule::Refused);
+        }
+        Self(OriginRule::Whole(OriginGlob::split(pattern)))
+    }
+
+    /// Whether this entry admits `origin`, the whole `Origin` header value.
+    fn admits(&self, origin: &str) -> bool {
+        match &self.0 {
+            OriginRule::Any => true,
+            OriginRule::Whole(glob) => glob.matches(origin),
+            OriginRule::AnyPort(host) => origin.rsplit_once(':').is_some_and(|(front, port)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && host.matches(front)
+            }),
+            OriginRule::Refused => false,
         }
     }
-    // Last segment must be a suffix (unless pattern ends with '*').
-    let last = parts.last().copied().unwrap_or("");
-    if last.is_empty() {
-        // Pattern ends with `*` → trailing region unrestricted (explicit allow-all).
-        return true;
+}
+
+/// Most distinct refused origin patterns one process reports.
+const REFUSED_ORIGIN_REPORTS_MAX: usize = 16;
+
+/// Report that `pattern` admits no origin: once per distinct text, since a
+/// handler may build its config on every request.
+fn report_refused_origin_pattern(pattern: &str) {
+    static REPORTED: std::sync::Mutex<Vec<RefusedText>> = std::sync::Mutex::new(Vec::new());
+    let text = RefusedText::new(pattern);
+    {
+        let mut reported = REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported.len() >= REFUSED_ORIGIN_REPORTS_MAX || reported.contains(&text) {
+            return;
+        }
+        reported.push(text.clone());
     }
-    if !rest.ends_with(last) {
-        return false;
-    }
-    // The span the trailing `*` covered (before the literal suffix) must be a host.
-    host_safe(rest.get(..rest.len() - last.len()).unwrap_or(""))
+    crate::system::emit_runtime_log(
+        "ws",
+        &format!(
+            "origin pattern `{}` admits no origin: `*` may end a pattern only alone (`*`) \
+             or as the port after a complete host (`:*`)",
+            text.raw()
+        ),
+    );
 }
 
 /// True when `Origin` is present and does not match `authority`, the
@@ -5062,7 +5555,7 @@ const fn ws_origin_decision(
 }
 
 /// ServerWebSocket_upgrade : Request -> WebSocketServerCfg -> Task Error Response
-pub fn server_web_socket_upgrade<E: From<String> + Send + 'static>(
+pub fn server_web_socket_upgrade<E: crate::FromIpeError + Send + 'static>(
     req: ServerRequest,
     cfg: WsServerCfg<E>,
 ) -> IpeTask<E, ServerResponse> {
@@ -5083,11 +5576,7 @@ pub fn server_web_socket_upgrade<E: From<String> + Send + 'static>(
                 crate::http_header::OriginHeader::One(origin) => Some(origin),
                 crate::http_header::OriginHeader::Refused => None,
             }
-            .is_some_and(|origin| {
-                cfg.originPatterns
-                    .iter()
-                    .any(|p| ws_origin_matches(p, origin))
-            });
+            .is_some_and(|origin| cfg.originPatterns.iter().any(|p| p.admits(origin)));
             if !allowed {
                 return ok_res(ws_resp(403, "websocket: origin not allowed"));
             }
@@ -5158,75 +5647,118 @@ pub fn server_web_socket_upgrade<E: From<String> + Send + 'static>(
     })
 }
 
-fn ws_send_raw(id: i64, out: WsOut) -> bool {
+/// Why a frame reached no peer's send queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsSendRefusal {
+    /// No open socket has this id.
+    NoClient,
+    /// The peer's bounded send queue is full (a slow consumer).
+    QueueFull,
+}
+
+impl WsSendRefusal {
+    /// The typed error of a send to the one client `id`.
+    fn into_error(self, id: i64) -> crate::IpeError {
+        match self {
+            Self::NoClient => {
+                crate::IpeError::not_found().with_message(format!("ws: no client {id}"))
+            }
+            Self::QueueFull => {
+                crate::IpeError::unavailable(format!("ws: client {id} send queue is full"))
+            }
+        }
+    }
+}
+
+/// Queue the frame `frame` builds for client `id`; no frame is built for an id
+/// the registry does not hold.
+fn ws_queue(
+    registry: &HashMap<i64, tokio::sync::mpsc::Sender<WsOut>>,
+    id: i64,
+    frame: impl FnOnce() -> WsOut,
+) -> Result<(), WsSendRefusal> {
+    use tokio::sync::mpsc::error::TrySendError;
+    let Some(tx) = registry.get(&id) else {
+        return Err(WsSendRefusal::NoClient);
+    };
     // try_send (non-blocking): a full per-peer queue (slow consumer) drops the
-    // frame and returns false rather than buffering unboundedly — bounded memory.
-    match ws_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-    {
-        Some(tx) => tx.try_send(out).is_ok(),
-        None => false,
+    // frame and refuses rather than buffering unboundedly: bounded memory.
+    tx.try_send(frame()).map_err(|refused| match refused {
+        TrySendError::Full(_) => WsSendRefusal::QueueFull,
+        TrySendError::Closed(_) => WsSendRefusal::NoClient,
+    })
+}
+
+fn ws_send_raw(id: i64, out: WsOut) -> Result<(), WsSendRefusal> {
+    let registry = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
+    ws_queue(&registry, id, || out)
+}
+
+/// The result of a send to the one client `id`.
+fn ws_send_to<E: crate::FromIpeError>(id: i64, out: WsOut) -> IpeResult<E, ()> {
+    match ws_send_raw(id, out) {
+        Ok(()) => ok_res(()),
+        Err(refused) => IpeResult::Err(E::from_ipe_error(refused.into_error(id))),
     }
 }
 
 /// ServerWebSocket_sendToClient : Int -> String -> Task Error ()
-pub fn server_web_socket_send_to_client<E: From<String> + Send + 'static>(
+pub fn server_web_socket_send_to_client<E: crate::FromIpeError + Send + 'static>(
     id: i64,
     msg: String,
 ) -> IpeTask<E, ()> {
-    Box::pin(async move {
-        if ws_send_raw(id, WsOut::Text(msg)) {
-            ok_res(())
-        } else {
-            IpeResult::Err(format!("ws: no client {}", id).into())
-        }
-    })
+    Box::pin(async move { ws_send_to(id, WsOut::Text(msg)) })
 }
 
 /// ServerWebSocket_sendBinaryToClient : Int -> Bytes -> Task Error ()
-pub fn server_web_socket_send_binary_to_client<E: From<String> + Send + 'static>(
+pub fn server_web_socket_send_binary_to_client<E: crate::FromIpeError + Send + 'static>(
     id: i64,
     msg: Vec<u8>,
 ) -> IpeTask<E, ()> {
-    Box::pin(async move {
-        if ws_send_raw(id, WsOut::Binary(msg)) {
-            ok_res(())
-        } else {
-            IpeResult::Err(format!("ws: no client {}", id).into())
-        }
-    })
+    Box::pin(async move { ws_send_to(id, WsOut::Binary(msg)) })
 }
 
 /// ServerWebSocket_broadcast : List Int -> String -> Task Error ()
-pub fn server_web_socket_broadcast<E: From<String> + Send + 'static>(
+///
+/// Succeeds when `ids` is empty or one send is queued. A total failure is
+/// `Unavailable` when a send queue was full, else `NotFound`.
+pub fn server_web_socket_broadcast<E: crate::FromIpeError + Send + 'static>(
     ids: Vec<i64>,
     msg: String,
 ) -> IpeTask<E, ()> {
     Box::pin(async move {
         let mut any_ok = false;
+        let mut any_full = false;
         {
-            let reg = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let registry = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
             for id in &ids {
-                if let Some(tx) = reg.get(id)
-                    && tx.try_send(WsOut::Text(msg.clone())).is_ok()
-                {
-                    any_ok = true;
+                match ws_queue(&registry, *id, || WsOut::Text(msg.clone())) {
+                    Ok(()) => any_ok = true,
+                    Err(WsSendRefusal::QueueFull) => any_full = true,
+                    Err(WsSendRefusal::NoClient) => {}
                 }
             }
         }
         if ids.is_empty() || any_ok {
-            ok_res(())
-        } else {
-            IpeResult::Err("ws broadcast: every send failed".to_string().into())
+            return ok_res(());
         }
+        let message = "ws broadcast: every send failed".to_owned();
+        let error = if any_full {
+            crate::IpeError::unavailable(message)
+        } else {
+            crate::IpeError::not_found().with_message(message)
+        };
+        IpeResult::Err(E::from_ipe_error(error))
     })
 }
 
 /// ServerWebSocket_closeClient : Int -> Task Error () (idempotent)
-pub fn server_web_socket_close_client<E: From<String> + Send + 'static>(id: i64) -> IpeTask<E, ()> {
+pub fn server_web_socket_close_client<E: crate::FromIpeError + Send + 'static>(
+    id: i64,
+) -> IpeTask<E, ()> {
     Box::pin(async move {
+        // Idempotent and best-effort: a socket already gone, or one with a
+        // full send queue, is not an error.
         let _ = ws_send_raw(id, WsOut::Close);
         ok_res(())
     })
@@ -5247,7 +5779,7 @@ pub fn server_web_socket_close_client<E: From<String> + Send + 'static>(id: i64)
 /// `ws_loop`), empty `originPatterns` (dev: same-origin only — `Origin` must
 /// match `Host` when `Origin` is present, `ws_cross_origin`; production: 403
 /// on `upgrade`).
-pub fn ws_server_default_cfg<E: From<String> + Send + 'static>() -> WsServerCfg<E> {
+pub fn ws_server_default_cfg<E: crate::FromIpeError + Send + 'static>() -> WsServerCfg<E> {
     WsServerCfg {
         onConnect: Arc::new(|_| Box::pin(async { ok_res(()) })),
         onMessage: Arc::new(|_, _| Box::pin(async { ok_res(()) })),
@@ -5268,7 +5800,7 @@ pub fn ws_server_with_on_connect<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg {
         onConnect: cb,
@@ -5287,7 +5819,7 @@ pub fn ws_server_with_on_message<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg {
         onMessage: cb,
@@ -5303,7 +5835,7 @@ pub fn ws_server_with_on_close<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg { onClose: cb, ..cfg }
 }
@@ -5316,14 +5848,14 @@ pub fn ws_server_with_on_error<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg { onError: cb, ..cfg }
 }
 
 /// `Ws.withMaxMessageBytes` — set per-message size cap (0 → 1 MiB default
 /// in `ws_loop`).
-pub fn ws_server_with_max_message_bytes<E: From<String> + Send + 'static>(
+pub fn ws_server_with_max_message_bytes<E: crate::FromIpeError + Send + 'static>(
     n: i64,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
@@ -5333,22 +5865,33 @@ pub fn ws_server_with_max_message_bytes<E: From<String> + Send + 'static>(
     }
 }
 
-/// `Ws.withOriginPatterns` — set the origin allowlist.  Empty list = dev
-/// allow-all; production mode with an empty list causes `upgrade` to return
-/// 403 (see `server_web_socket_upgrade`).
-pub fn ws_server_with_origin_patterns<E: From<String> + Send + 'static>(
+/// `Ws.withOriginPatterns` — set the origin allowlist, parsing each entry into
+/// an [`OriginPattern`]. An entry outside the grammar admits nothing and is
+/// reported on stderr. An empty list is no allowlist: `upgrade` then admits
+/// only a same-origin request under a dev surface and answers 403 otherwise.
+pub fn ws_server_with_origin_patterns<E: crate::FromIpeError + Send + 'static>(
     ps: Vec<String>,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
+    let patterns = ps
+        .iter()
+        .map(|text| {
+            let pattern = OriginPattern::parse(text);
+            if pattern == OriginPattern(OriginRule::Refused) {
+                report_refused_origin_pattern(text);
+            }
+            pattern
+        })
+        .collect();
     WsServerCfg {
-        originPatterns: ps,
+        originPatterns: patterns,
         ..cfg
     }
 }
 
 /// `Ws.sendToClient` — send a text frame.  D3: unwraps `WsHandle` before
 /// delegating to the i64 registry family.
-pub fn ws_server_send_to_client<E: From<String> + Send + 'static>(
+pub fn ws_server_send_to_client<E: crate::FromIpeError + Send + 'static>(
     h: WsHandle,
     msg: String,
 ) -> IpeTask<E, ()> {
@@ -5358,7 +5901,7 @@ pub fn ws_server_send_to_client<E: From<String> + Send + 'static>(
 
 /// `Ws.sendBinaryToClient` — send a binary frame.  `Bytes = Vec<u8>` (ipe
 /// divergence: upstream Ipe uses `Bytes = String`; see divergences doc §D2).
-pub fn ws_server_send_binary_to_client<E: From<String> + Send + 'static>(
+pub fn ws_server_send_binary_to_client<E: crate::FromIpeError + Send + 'static>(
     h: WsHandle,
     data: Vec<u8>,
 ) -> IpeTask<E, ()> {
@@ -5367,7 +5910,7 @@ pub fn ws_server_send_binary_to_client<E: From<String> + Send + 'static>(
 }
 
 /// `Ws.broadcast` — best-effort text broadcast.  D3: unwraps each handle.
-pub fn ws_server_broadcast<E: From<String> + Send + 'static>(
+pub fn ws_server_broadcast<E: crate::FromIpeError + Send + 'static>(
     hs: Vec<WsHandle>,
     msg: String,
 ) -> IpeTask<E, ()> {
@@ -5379,7 +5922,9 @@ pub fn ws_server_broadcast<E: From<String> + Send + 'static>(
 }
 
 /// `Ws.closeClient` — close a peer connection.  D3; idempotent.
-pub fn ws_server_close_client<E: From<String> + Send + 'static>(h: WsHandle) -> IpeTask<E, ()> {
+pub fn ws_server_close_client<E: crate::FromIpeError + Send + 'static>(
+    h: WsHandle,
+) -> IpeTask<E, ()> {
     let WsHandle::WebSocketServer(id) = h;
     server_web_socket_close_client(id)
 }
@@ -5387,6 +5932,57 @@ pub fn ws_server_close_client<E: From<String> + Send + 'static>(h: WsHandle) -> 
 #[cfg(test)]
 mod ws_adapter_tests {
     use super::*;
+    use crate::{IpeError, IpeErrorKind};
+
+    /// The kind a WebSocket send task failed with, `None` when it succeeded. A
+    /// send never waits, so a task still pending reads as `Timeout`.
+    fn refused_kind(task: IpeTask<IpeError, ()>) -> Option<IpeErrorKind> {
+        match futures_util::FutureExt::now_or_never(task) {
+            Some(IpeResult::Err(error)) => Some(crate::ipe_error_kind(error)),
+            Some(IpeResult::Ok(())) => None,
+            None => Some(IpeErrorKind::Timeout),
+        }
+    }
+
+    #[test]
+    fn a_send_to_no_client_is_not_found() {
+        let gone = WsHandle::WebSocketServer(-101);
+        assert_eq!(
+            refused_kind(ws_server_send_to_client(gone, "x".to_owned())),
+            Some(IpeErrorKind::NotFound)
+        );
+        assert_eq!(
+            refused_kind(server_web_socket_send_binary_to_client(-101, vec![1])),
+            Some(IpeErrorKind::NotFound)
+        );
+        assert_eq!(
+            refused_kind(server_web_socket_broadcast(
+                vec![-101, -102],
+                "x".to_owned()
+            )),
+            Some(IpeErrorKind::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_full_send_queue_is_unavailable() {
+        let id = -103;
+        let (tx, _rx) = tokio::sync::mpsc::channel::<WsOut>(1);
+        ws_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, tx);
+        let first = refused_kind(server_web_socket_send_to_client(id, "a".to_owned()));
+        let full = refused_kind(server_web_socket_send_to_client(id, "b".to_owned()));
+        let broadcast = refused_kind(server_web_socket_broadcast(vec![id, -104], "c".to_owned()));
+        ws_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        assert_eq!(first, None);
+        assert_eq!(full, Some(IpeErrorKind::Unavailable));
+        assert_eq!(broadcast, Some(IpeErrorKind::Unavailable));
+    }
 
     #[test]
     fn default_cfg_max_message_bytes_is_zero() {
@@ -5423,7 +6019,10 @@ mod ws_adapter_tests {
     fn with_origin_patterns_sets_field() {
         let cfg = ws_server_default_cfg::<String>();
         let cfg2 = ws_server_with_origin_patterns(vec!["https://example.com".into()], cfg);
-        assert_eq!(cfg2.originPatterns, vec!["https://example.com"]);
+        assert_eq!(
+            cfg2.originPatterns,
+            vec![OriginPattern::parse("https://example.com")]
+        );
     }
 
     #[test]
@@ -6195,7 +6794,7 @@ mod revocation_env_tests {
         let req = ServerRequest {
             method: "GET".to_string(),
             path: "/me".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers: [(
                 "authorization".to_string(),
                 format!("Bearer {}", token_for(jti)),
@@ -6287,6 +6886,208 @@ mod revocation_env_tests {
                  naming the variable, got {refusal:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod jail_listener_tests {
+    use super::*;
+
+    /// The deadline every socket step in these tests runs under.
+    #[cfg(unix)]
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn loopback() -> RecordedHost {
+        RecordedHost(crate::app_config::ListenHost::Loopback(
+            crate::app_config::LoopbackIp::DEFAULT,
+        ))
+    }
+
+    fn names() -> &'static crate::inbound_authority::DeclaredNames {
+        declared_names().expect("the test environment declares no malformed host list")
+    }
+
+    #[cfg(unix)]
+    fn std_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = listener.local_addr().expect("a bound address");
+        (listener, addr)
+    }
+
+    #[tokio::test]
+    async fn isolated_posture_refuses_before_any_socket_or_startup_line() {
+        use crate::env_registry::listen::JailNetPosture;
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = held.local_addr().expect("a bound address");
+        let refused = bind_under_posture(
+            Some(JailNetPosture::Isolated),
+            names(),
+            "test",
+            loopback(),
+            addr.port(),
+        )
+        .await;
+        // The port is held, so any bind attempt would fail with `AddrInUse`;
+        // the jail refusal proves the bind was never tried.
+        assert!(matches!(
+            refused,
+            Err(AppBindError::Jail(JailListenRefusal::NotGranted))
+        ));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn shared_posture_and_no_jail_bind_their_own_socket() {
+        use crate::env_registry::listen::JailNetPosture;
+        for posture in [None, Some(JailNetPosture::Shared)] {
+            let app = bind_under_posture(posture, names(), "test", loopback(), 0)
+                .await
+                .expect("a loopback port binds");
+            assert!(app.listener.local_addr().is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_is_taken_once() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let taken = adoption
+            .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+            .expect("the inherited listener is adopted");
+        let client = std::net::TcpStream::connect_timeout(&addr, DEADLINE)
+            .expect("the adopted listener accepts");
+        drop(client);
+        let (again, again_addr) = std_listener();
+        let second = adoption.take(|| Ok(std::os::fd::OwnedFd::from(again)), again_addr);
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+        drop(taken);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_take_never_reads_its_source() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let first = adoption.take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr);
+        assert!(first.is_ok());
+        let second = adoption.take(
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("the second take read its source"))
+            },
+            addr,
+        );
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_on_another_port_refuses_naming_both() {
+        let (listener, granted) = std_listener();
+        let resolved =
+            std::net::SocketAddr::new(granted.ip(), granted.port().checked_add(1).unwrap_or(1024));
+        let refusal = adopt_listener(std::os::fd::OwnedFd::from(listener), resolved).err();
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::InheritedMismatch { granted: g, resolved: r })
+                if g == granted && r == resolved
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(&granted.to_string()), "{text}");
+        assert!(text.contains(&resolved.to_string()), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_input_that_is_not_a_listener_refuses() {
+        // A pipe is no socket.
+        let (reader, writer) = std::io::pipe().expect("a pipe opens");
+        drop(writer);
+        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8000));
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(reader), any),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A datagram socket is no stream.
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback datagram socket binds");
+        let udp_addr = udp.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(udp), udp_addr),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A connected stream is no listener, even on the expected address.
+        let (listener, addr) = std_listener();
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, DEADLINE).expect("the listener accepts");
+        let (server_side, _) = listener.accept().expect("the connection is accepted");
+        let local = server_side.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(server_side), local),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        drop(client);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exposed_host_refuses_naming_the_variable_not_the_value() {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let host = RecordedHost(crate::app_config::ListenHost::Exposed {
+            ip,
+            by: crate::app_config::ExposedBy::EnvVar,
+        });
+        let adoption = InheritedListener::new();
+        let refused = adopt_served(
+            &adoption,
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("standard input was read"))
+            },
+            host,
+            host.addr(8000),
+        );
+        let refusal = match refused {
+            Err(AppBindError::Jail(refusal)) => Some(refusal),
+            Err(AppBindError::Admission(_) | AppBindError::Bind(_)) | Ok(_) => None,
+        };
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar
+            })
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(crate::app_config::HTTP_BIND_VAR), "{text}");
+        assert!(!text.contains("203.0.113.7"), "{text}");
+        // The refusal left the one adoption untaken.
+        let (listener, addr) = std_listener();
+        assert!(
+            adoption
+                .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_adoption_serves_on_the_inherited_listener() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let served = adopt_served(
+            &adoption,
+            || Ok(std::os::fd::OwnedFd::from(listener)),
+            loopback(),
+            addr,
+        )
+        .expect("the inherited listener is adopted");
+        assert_eq!(served.local_addr().ok(), Some(addr));
+        let connect = tokio::time::timeout(DEADLINE, tokio::net::TcpStream::connect(addr));
+        let accept = tokio::time::timeout(DEADLINE, served.accept());
+        let (client, accepted) = tokio::join!(connect, accept);
+        assert!(matches!(client, Ok(Ok(_))));
+        assert!(matches!(accepted, Ok(Ok(_))));
     }
 }
 
@@ -7066,6 +7867,81 @@ mod tests {
         })
     }
 
+    /// A `POST /echo` route answering its request body's bytes (as hex) and its
+    /// text reading, counting its runs.
+    fn echo_body_route(runs: Arc<std::sync::atomic::AtomicUsize>) -> ServerRoute {
+        server_post::<IpeError, _>("/echo".to_owned(), move |req: ServerRequest| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let hex = crate::bytes::bytes_to_hex(server_body_bytes(req.clone()));
+            let text = match server_body(req) {
+                IpeResult::Ok(text) => format!("ok {text}"),
+                IpeResult::Err(IpeError::Error(kind, _)) => format!("refused {kind:?}"),
+            };
+            Box::pin(async move { IpeResult::Ok(server_text(format!("{hex} {text}"))) })
+                as IpeTask<IpeError, ServerResponse>
+        })
+    }
+
+    /// A body with no UTF-8 reading reaches its handler byte for byte, and only
+    /// its text reading is refused; a body past the ceiling is `413` before the
+    /// handler runs.
+    #[tokio::test]
+    #[allow(clippy::expect_used)] // test: the fixed requests build and their bodies read
+    async fn a_body_reaches_its_handler_as_the_bytes_received() {
+        use tower::ServiceExt;
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = served(vec![echo_body_route(Arc::clone(&runs))]).await;
+        let post = |body: Vec<u8>| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/echo")
+                .body(axum::body::Body::from(body))
+                .expect("test request builds")
+        };
+        for (sent, answered) in [
+            (vec![0xFF, 0xFE, 0x00], "fffe00 refused Decode"),
+            (b"a\xC3\xA9".to_vec(), "61c3a9 ok a\u{e9}"),
+        ] {
+            let response = match app.clone().oneshot(post(sent)).await {
+                Ok(r) => r,
+                Err(e) => match e {},
+            };
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .expect("the answer reads");
+            assert_eq!(body.as_ref(), answered.as_bytes());
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let oversize = match app.oneshot(post(vec![0; 32 * 1024 * 1024 + 1])).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(oversize.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A binary WebSocket frame reaches `onMessage` only as its exact UTF-8
+    /// text; one with no UTF-8 reading has none, and closes with 1007.
+    #[test]
+    fn a_binary_frame_reaches_on_message_only_as_its_exact_text() {
+        let text = "a\u{e9}\u{20ac}\u{1F600}";
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(text.as_bytes())),
+            Some(text.to_owned())
+        );
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(b"ok\xFF")),
+            None
+        );
+        assert!(matches!(
+            ws_not_text_close(),
+            axum::extract::ws::Message::Close(Some(ref frame))
+                if frame.code == axum::extract::ws::close_code::INVALID
+        ));
+    }
+
     /// The child half of [`failed_handler_logs_one_line_without_request_data`]:
     /// one secret-laden request to a failing handler, its `500` checked, and
     /// the ref its body names written to stderr for the parent.
@@ -7607,7 +8483,7 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.starts_with("Server.listen: endpoint `GET /a/:x` conflicts with `GET /a/:y`"),
+            msg.starts_with("Server.listen: endpoint \"GET /a/:x\" conflicts with \"GET /a/:y\""),
             "{msg}"
         );
     }
@@ -7673,7 +8549,7 @@ mod tests {
             assert_eq!(crate::ipe_error_kind(error.clone()), kind, "{cause}");
             let msg = crate::ipe_error_message(error);
             assert!(
-                msg.starts_with("Server.listen: endpoint `GET ")
+                msg.starts_with("Server.listen: endpoint \"GET ")
                     && msg.contains("is not a well-formed route path")
                     && msg.contains(cause),
                 "{msg:.200}"
@@ -7705,9 +8581,9 @@ mod tests {
                 assert!(refused.is_err(), "{prefix:?} must be refused");
                 return;
             };
-            let msg = refusal.to_string();
+            let msg = crate::system::refusal_text(&refusal);
             assert!(
-                msg.starts_with("Server.listen: mount `")
+                msg.starts_with("Server.listen: mount \"")
                     && msg.contains("is not a well-formed mount prefix"),
                 "{msg}"
             );
@@ -7736,7 +8612,7 @@ mod tests {
         };
         for pair in [["/a", "/a"], ["/", ""], ["", ""]] {
             let msg = mount_conflict(&mounts(&pair))
-                .map(|r| r.to_string())
+                .map(|r| crate::system::refusal_text(&r))
                 .unwrap_or_default();
             assert!(msg.contains("serve one prefix"), "{pair:?}: {msg}");
         }
@@ -7821,9 +8697,53 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.contains("`GET /a`") && !msg.contains("conflicts"),
+            msg.contains("\"GET /a\"") && !msg.contains("conflicts"),
             "{msg}"
         );
+    }
+
+    /// Prove the single scrub: a listen refusal's error message holds the
+    /// quoted route raw, so the task-error print escapes a `\` in it once
+    /// (`\\`), never twice (`\\\\`), and a control in it stays a visible
+    /// escape.
+    #[test]
+    fn a_listen_refusal_message_is_scrubbed_once_at_print() {
+        let refusals = [
+            ServerStartRefusal::RouterRejected {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+            },
+            ServerStartRefusal::Overlap {
+                earlier: quoted_endpoint("GET", "/a\\b\n"),
+                later: quoted_endpoint("GET", "/c"),
+            },
+            ServerStartRefusal::SharedPrefix {
+                earlier: quoted_endpoint("STATIC", "/a\\b\n"),
+                later: quoted_endpoint("STATIC", "/c"),
+            },
+            ServerStartRefusal::Route(EndpointRefusal {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+                cause: RouteCause::Pattern(crate::encoding::ServerPatternRefusal::NotAbsolute),
+            }),
+        ];
+        for refusal in refusals {
+            let msg = crate::ipe_error_message(refusal.into_ipe_error());
+            assert!(
+                msg.contains("/a\\b\n\""),
+                "the message holds the route raw: {msg:?}"
+            );
+            let printed = crate::core::format_task_error(&msg, false);
+            assert!(printed.contains("/a\\\\b"), "{printed:?}");
+            assert!(
+                !printed.contains("/a\\\\\\\\b"),
+                "scrubbed twice: {printed:?}"
+            );
+            assert!(
+                !printed
+                    .chars()
+                    .any(|c| c != '\n' && crate::system::is_log_hazard(c)),
+                "{printed:?}"
+            );
+        }
     }
 
     /// Prove the refusal of log hazards: a refused endpoint's quoted text has
@@ -7839,14 +8759,19 @@ mod tests {
         ] {
             // A trailing catch-all makes every path a refused one.
             let refused = parse_routes(vec![get_route(&format!("{raw}/*rest"))]).err();
-            let msg = refused.map(|r| r.to_string()).unwrap_or_default();
+            let msg = refused
+                .map(|r| crate::system::ScrubbedLine::of_refusal(&r).to_string())
+                .unwrap_or_default();
             assert!(
                 msg.contains(escaped) && !msg.contains('\n') && !msg.contains('\u{1b}'),
                 "{raw:?}: {msg:?}"
             );
             assert!(!msg.contains('\u{202e}'), "{raw:?}: {msg:?}");
         }
-        assert_eq!(RefusedText::new("a\tb").to_string(), "a\\tb");
+        assert_eq!(
+            crate::system::ScrubbedLine::of_refusal(&RefusedText::new("a\tb")).to_string(),
+            "\"a\\tb\""
+        );
     }
 
     /// Prove the bound on a refused method: a method of any length is quoted
@@ -7859,8 +8784,10 @@ mod tests {
             refused.as_ref().map(|r| r.cause.clone()),
             Some(RouteCause::Method(EndpointMethodRefusal::Unknown))
         );
-        let msg = refused.map(|r| r.to_string()).unwrap_or_default();
-        let quoted = format!("`{} /ok`", excerpt(&method, METHOD_EXCERPT_CHARS));
+        let msg = refused
+            .map(|r| crate::system::refusal_text(&r))
+            .unwrap_or_default();
+        let quoted = format!("\"{} /ok\"", excerpt(&method, METHOD_EXCERPT_CHARS));
         assert!(msg.contains(&quoted), "{msg:.200}");
         assert!(msg.len() < 400, "{msg:.200}");
         assert_eq!(excerpt("CONNECT", METHOD_EXCERPT_CHARS), "CONNECT");
@@ -7923,7 +8850,7 @@ mod tests {
             ),
         ];
         for (refusal, kind) in cases {
-            let shown = refusal.to_string();
+            let shown = crate::system::refusal_text(&refusal);
             assert_eq!(
                 crate::ipe_error_kind(refusal.into_ipe_error()),
                 kind,
@@ -7944,7 +8871,7 @@ mod tests {
                 driver: crate::db::DbEngine::Postgres,
             },
         });
-        let shown = refusal.to_string();
+        let shown = crate::system::refusal_text(&refusal);
         assert_eq!(
             shown,
             "Server.listen: db: DATABASE_URL selects SQLite but this build's driver is \
@@ -8300,7 +9227,7 @@ mod tests {
         let req = ServerRequest {
             method: "GET".to_string(),
             path: "/".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -8329,7 +9256,7 @@ mod tests {
         ServerRequest {
             method: "POST".to_owned(),
             path: "/reset/P4THT0K".to_owned(),
-            body: "password=PW0RD".to_owned(),
+            body: b"password=PW0RD".to_vec(),
             headers: pair("Authorization", "Bearer S3CR3T"),
             params: pair("id", "P4R4M"),
             query: pair("token", "QT0K3N"),
@@ -8475,7 +9402,8 @@ mod tests {
                 .uri(uri)
                 .body(axum::body::Body::empty())
                 .expect("test request builds");
-            assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
+            let get = WireMethod::Routable(HttpMethod::Get);
+            assert!(canonicalise(&mut wire, get).is_ok(), "{uri} parses");
             assert!(
                 matches!(
                     build_request(
@@ -9061,6 +9989,8 @@ mod tests {
             wire.extensions_mut().insert(StrictUrl {
                 #[cfg(feature = "web")]
                 spelling: Spelling::Canonical,
+                #[cfg(feature = "web")]
+                method: WireMethod::Routable(HttpMethod::Get),
                 path: crate::encoding::RequestPath::parse(parsed).expect("the path parses"),
                 query: Arc::new(HashMap::new()),
                 headers: Arc::new(
@@ -9326,7 +10256,7 @@ mod tests {
         crate::system::locked_remove_var("IPE_ENV");
         crate::telemetry::record_bind(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let ipe = server_html("<html><body><h1>hi</h1></body></html>".to_string());
-        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new())).await;
+        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new()).await).await;
         assert!(
             out.contains(r#"<a id="__ipe-dev-console""#),
             "banner must be injected: {out}"
@@ -9349,10 +10279,9 @@ mod tests {
         crate::system::locked_set_var("ENV", "dev");
         crate::telemetry::record_bind(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let html = "<html><body><h1>hi</h1></body></html>";
-        let out = axum_body_string(to_axum_response(
-            server_html(html.to_string()),
-            RequestStreams::new(),
-        ))
+        let out = axum_body_string(
+            to_axum_response(server_html(html.to_string()), RequestStreams::new()).await,
+        )
         .await;
         crate::system::locked_remove_var("ENV");
         assert_eq!(out, html, "release HTML must be verbatim");
@@ -9362,11 +10291,12 @@ mod tests {
     async fn to_axum_response_leaves_non_html_untouched() {
         // JSON / plain-text responses never get the banner (only text/html).
         let ipe = server_json(r#"{"ok":true}"#.to_string());
-        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new())).await;
+        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new()).await).await;
         assert_eq!(out, r#"{"ok":true}"#, "non-html body must be verbatim");
 
         let ipe_text = server_text("plain body</body>".to_string());
-        let out_text = axum_body_string(to_axum_response(ipe_text, RequestStreams::new())).await;
+        let out_text =
+            axum_body_string(to_axum_response(ipe_text, RequestStreams::new()).await).await;
         assert_eq!(
             out_text, "plain body</body>",
             "text/plain body must be verbatim even with a </body> substring"
@@ -9400,6 +10330,18 @@ mod tests {
             "http://app.example.com"
         ));
         assert!(ws_origin_matches("*", "anything://x"));
+        assert!(ws_origin_matches(
+            "http://localhost:*",
+            "http://localhost:3000"
+        ));
+        assert!(ws_origin_matches(
+            "https://*.example.com:*",
+            "https://app.example.com:8443"
+        ));
+        assert!(ws_origin_matches(
+            "https://*:*",
+            "https://app.example.com:8443"
+        ));
         assert!(ws_origin_matches("*.local", "x.local"));
         assert!(!ws_origin_matches("*.local", "x.remote"));
         // CSWSH glob-bypass: the trusted suffix must not be reachable behind a
@@ -9420,11 +10362,67 @@ mod tests {
             "https://*.example.com",
             "https://evil.com#.example.com"
         ));
-        // A trailing `*` is an explicit allow-all of the remainder (opt-in).
-        assert!(ws_origin_matches(
+    }
+
+    /// A trailing `*` that is neither the whole pattern nor the port admits no
+    /// origin, not even the text before it.
+    #[test]
+    fn origin_pattern_with_an_unchecked_end_admits_nothing() {
+        let refused = [
             "https://app.example.com*",
-            "https://app.example.com/anything"
-        ));
+            "https://app.example.com/*",
+            "https://app.example.com:80*",
+            "https://app.example.com**",
+            "https://*",
+            "https://*.example.*",
+            "**",
+            "*:*",
+            "https://app.example.com*:*",
+        ];
+        let origins = [
+            "https://app.example.com",
+            "https://app.example.com:80",
+            "https://app.example.com:8080",
+            "https://app.example.company",
+            "https://app.example.company:443",
+            "https://app.example.com.attacker.net",
+            "https://app.example.com@attacker.net",
+            "https://app.example.com/anything",
+            "",
+        ];
+        for pattern in refused {
+            for origin in origins {
+                assert!(
+                    !ws_origin_matches(pattern, origin),
+                    "{pattern} must not admit {origin:?}"
+                );
+            }
+        }
+    }
+
+    /// `:*` stands for a decimal port and nothing else.
+    #[test]
+    fn origin_port_wildcard_admits_only_a_port() {
+        let pattern = "https://app.example.com:*";
+        assert!(ws_origin_matches(pattern, "https://app.example.com:8443"));
+        for origin in [
+            "https://app.example.com",
+            "https://app.example.com:",
+            "https://app.example.com:8443/path",
+            "https://app.example.com:8443@attacker.net",
+            "https://app.example.com:8443.attacker.net",
+            "https://app.example.com.attacker.net:8443",
+        ] {
+            assert!(
+                !ws_origin_matches(pattern, origin),
+                "{pattern} must not admit {origin}"
+            );
+        }
+    }
+
+    /// Whether the allowlist entry `pattern` admits `origin`.
+    fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
+        OriginPattern::parse(pattern).admits(origin)
     }
 
     fn mk_ws_req(headers: &[(&str, &str)]) -> ServerRequest {
@@ -9435,7 +10433,7 @@ mod tests {
         ServerRequest {
             method: "GET".to_string(),
             path: "/ws".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers: h,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -9531,7 +10529,7 @@ mod tests {
     async fn ws_allowlist_refuses_a_repeated_or_undecodable_origin() {
         let status = |pattern: &str, headers: &[(&str, &str)]| {
             let mut cfg = ws_server_default_cfg::<String>();
-            cfg.originPatterns = vec![pattern.to_owned()];
+            cfg.originPatterns = vec![OriginPattern::parse(pattern)];
             let req = mk_ws_req(headers);
             async move {
                 match server_web_socket_upgrade::<String>(req, cfg).await {
@@ -9547,12 +10545,14 @@ mod tests {
             status(exact, &[("Origin", exact), ("origin", exact)]).await,
             403
         );
-        let open_tail = "https://victim.example*";
-        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 400);
+        assert_eq!(status("*", &[("Origin", exact)]).await, 400);
         assert_eq!(
-            status(open_tail, &[("Origin", "https://victim.example\u{1}")]).await,
+            status("*", &[("Origin", "https://victim.example\u{1}")]).await,
             403
         );
+        // A refused entry keeps the allowlist in force and admits nothing.
+        let open_tail = "https://victim.example*";
+        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 403);
     }
 
     /// The authority a request carries reaches the upgrade's origin check: an
@@ -9572,7 +10572,8 @@ mod tests {
                 .header(axum::http::header::ORIGIN, "https://evil.example")
                 .body(axum::body::Body::empty())
                 .expect("test request builds");
-            assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
+            let get = WireMethod::Routable(HttpMethod::Get);
+            assert!(canonicalise(&mut wire, get).is_ok(), "{uri} parses");
             let built = build_request(
                 wire,
                 &pattern,
@@ -9759,7 +10760,7 @@ mod tests {
             }
         }
         let mut cfg = ws_server_default_cfg::<String>();
-        cfg.originPatterns = vec!["https://victim.example".to_owned()];
+        cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
         let req = mk_ws_req(&[
             ("origin", "https://victim.example"),
             ("host", "victim.example"),
@@ -9928,7 +10929,7 @@ mod tests {
         let mut r = server_text("ok".to_string());
         r = server_with_cookie(cookie("a", "1"), r);
         r = server_with_cookie(cookie("b", "2"), r);
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         let cookies: Vec<_> = resp
             .headers()
             .get_all(axum::http::header::SET_COOKIE)
@@ -9954,8 +10955,9 @@ mod tests {
     }
 
     /// The `Set-Cookie` lines of `r` once it is an HTTP response.
-    fn set_cookie_lines(r: ServerResponse) -> Vec<String> {
+    async fn set_cookie_lines(r: ServerResponse) -> Vec<String> {
         to_axum_response(r, RequestStreams::new())
+            .await
             .headers()
             .get_all(axum::http::header::SET_COOKIE)
             .iter()
@@ -10083,7 +11085,7 @@ mod tests {
             cookie("sid", "é; a, b \"c\""),
             server_text("ok".to_string()),
         );
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let cookies: Vec<_> = resp
             .headers()
@@ -10186,7 +11188,8 @@ mod tests {
             let lines = set_cookie_lines(server_with_cookie(
                 cookie(raw, "v"),
                 server_text("ok".to_owned()),
-            ));
+            ))
+            .await;
             assert_eq!(lines.len(), 1, "name {raw:?}: {lines:?}");
             for line in &lines {
                 assert!(!line.starts_with('='), "name {raw:?}: {line}");
@@ -10215,7 +11218,8 @@ mod tests {
                 let lines = set_cookie_lines(server_with_cookie(
                     cookie(name, value),
                     server_text("ok".to_owned()),
-                ));
+                ))
+                .await;
                 assert_eq!(lines.len(), 1, "name {name:?}: {lines:?}");
                 let Some((pair, _)) = lines.first().and_then(|l| l.split_once(';')) else {
                     panic!("name {name:?} value {value:?}: no `name=value;` pair in {lines:?}");
@@ -10306,13 +11310,14 @@ mod tests {
 
     /// A refused `IPE_WEB_FRAME_ANCESTORS` answers 500: no response ships with
     /// a header set missing its framing policy.
-    #[test]
-    fn response_refuses_a_refused_framing_policy() {
+    #[tokio::test]
+    async fn response_refuses_a_refused_framing_policy() {
         let refused = to_axum_response_with(
             server_text("ok".to_owned()),
             RequestStreams::new(),
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(
             refused.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -10322,7 +11327,8 @@ mod tests {
             server_text("ok".to_owned()),
             RequestStreams::new(),
             Ok(vec![("x-frame-options", "SAMEORIGIN".to_owned())]),
-        );
+        )
+        .await;
         assert_eq!(framed.status(), axum::http::StatusCode::OK);
         assert_eq!(
             framed
@@ -10345,9 +11351,10 @@ mod tests {
 
     /// An HTML handler response that sets no policy gets the `Response`
     /// profile through the production header path.
-    #[test]
-    fn server_default_csp_present() {
-        let resp = to_axum_response(server_html("<p>hi</p>".to_owned()), RequestStreams::new());
+    #[tokio::test]
+    async fn server_default_csp_present() {
+        let resp =
+            to_axum_response(server_html("<p>hi</p>".to_owned()), RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let want = response_policy();
         assert_eq!(
@@ -10366,13 +11373,13 @@ mod tests {
 
     /// A handler-set `content-security-policy` is kept verbatim, and no second
     /// policy header is added beside it.
-    #[test]
-    fn server_handler_csp_wins() {
+    #[tokio::test]
+    async fn server_handler_csp_wins() {
         let own = "default-src 'self'; script-src 'self' https://cdn.example";
         let mut r = server_html("<p>hi</p>".to_owned());
         r.headers
             .insert("Content-Security-Policy".to_owned(), own.to_owned());
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -10423,8 +11430,8 @@ mod tests {
 
     /// Each refused framing class answers 500 on a handler response, and a
     /// refused set never reaches a static or console response either.
-    #[test]
-    fn frame_ancestors_refusal_answers_500() {
+    #[tokio::test]
+    async fn frame_ancestors_refusal_answers_500() {
         for raw in ["'self'; script-src *", "a, b", "a\rb", "a\u{1}b", " \t "] {
             let parsed = crate::telemetry::FrameAncestors::parse(raw);
             assert!(parsed.is_err(), "{raw:?}");
@@ -10433,7 +11440,8 @@ mod tests {
                     server_html("<p>hi</p>".to_owned()),
                     RequestStreams::new(),
                     Err(refusal),
-                );
+                )
+                .await;
                 assert_eq!(
                     resp.status(),
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10560,7 +11568,7 @@ mod tests {
         ) else {
             panic!("`X-Frame-Options: DENY` must be accepted by `withHeader`");
         };
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -10584,7 +11592,7 @@ mod tests {
         ] {
             let mut r = server_text("ok".to_owned());
             r.headers.insert(name.to_owned(), value.to_owned());
-            let resp = to_axum_response(r, RequestStreams::new());
+            let resp = to_axum_response(r, RequestStreams::new()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10604,7 +11612,7 @@ mod tests {
         let mut r = server_text("ok".to_owned());
         r.cookies
             .push(SetCookie::unchecked_for_test("sid=a\r\nX-Injected: 1"));
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(resp.headers().get(axum::http::header::SET_COOKIE).is_none());
         assert!(resp.headers().get("x-injected").is_none());
@@ -10684,7 +11692,7 @@ mod tests {
         let (mut r, streams) = streamed("text/event-stream").await;
         r.headers
             .insert("Cache-Control".to_owned(), "no-store".to_owned());
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(single_header(&resp, "x-frame-options"), Some("SAMEORIGIN"));
         assert_eq!(
@@ -10705,7 +11713,7 @@ mod tests {
         let (mut r, streams) = streamed("text/event-stream").await;
         r = server_with_cookie(cookie("a", "1"), r);
         r = server_with_cookie(cookie("b", "2"), r);
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let lines: Vec<_> = resp
             .headers()
@@ -10726,7 +11734,8 @@ mod tests {
             r,
             streams,
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(resp.headers().get("x-frame-options").is_none());
         assert!(resp.headers().get("x-accel-buffering").is_none());
@@ -10758,7 +11767,7 @@ mod tests {
             }
             let (mut r, streams) = streamed("text/event-stream").await;
             r.headers.insert(name.to_owned(), value.to_owned());
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10799,7 +11808,8 @@ mod tests {
                     "{first:?}/{second:?} under {delivery:?}"
                 );
             }
-            let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security());
+            let resp =
+                to_axum_response_with(buffered, RequestStreams::new(), framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10808,7 +11818,7 @@ mod tests {
             let (mut r, streams) = streamed("text/event-stream").await;
             r.headers.insert(first.to_owned(), first_value.to_owned());
             r.headers.insert(second.to_owned(), second_value.to_owned());
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10820,8 +11830,8 @@ mod tests {
 
     /// `Server.withHeader` replaces a header of the same name in any case, so
     /// a response it builds holds one value per header name.
-    #[test]
-    fn with_header_replaces_a_header_of_the_same_name_in_any_case() {
+    #[tokio::test]
+    async fn with_header_replaces_a_header_of_the_same_name_in_any_case() {
         let set = |k: &str, v: &str, r: ServerResponse| {
             let built = match server_with_header(k.to_owned(), v.to_owned(), r) {
                 IpeResult::Ok(r) => Some(r),
@@ -10833,7 +11843,7 @@ mod tests {
         let r = set("X-Custom", "1", r);
         let r = set("x-custom", "2", r);
         assert_eq!(r.headers.len(), 2, "{:?}", r.headers);
-        let resp = to_axum_response_with(r, RequestStreams::new(), framed_security());
+        let resp = to_axum_response_with(r, RequestStreams::new(), framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::FOUND);
         assert_eq!(single_header(&resp, "location"), Some("/b"));
         assert_eq!(single_header(&resp, "x-custom"), Some("2"));
@@ -10882,7 +11892,7 @@ mod tests {
         let IpeResult::Ok(r) = h(mk_req(method, HashMap::new(), req_headers)).await else {
             panic!("the CORS middleware must pass the handler's response through");
         };
-        to_axum_response_with(r, RequestStreams::new(), framed_security())
+        to_axum_response_with(r, RequestStreams::new(), framed_security()).await
     }
 
     /// A request spelling `Origin` twice gets no grant, even when both copies
@@ -10906,7 +11916,7 @@ mod tests {
                 let IpeResult::Ok(r) = h(mk_req("GET", HashMap::new(), headers)).await else {
                     return None;
                 };
-                let resp = to_axum_response_with(r, RequestStreams::new(), framed_security());
+                let resp = to_axum_response_with(r, RequestStreams::new(), framed_security()).await;
                 single_header(&resp, "access-control-allow-origin").map(str::to_owned)
             }
         };
@@ -11200,16 +12210,74 @@ mod tests {
                 "{delivery:?}"
             );
         }
-        let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security());
+        let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let (r, streams) = streamed("text/\u{e9}").await;
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             resp.headers()
                 .get(axum::http::header::CONTENT_TYPE)
                 .is_none()
         );
+    }
+
+    /// `withContentType` before the first emit sets the streamed response's
+    /// content type, over the one `stream` was given.
+    #[tokio::test]
+    async fn with_content_type_sets_the_streamed_content_type() {
+        let task = server_stream_stream::<IpeError, _>("text/plain".to_owned(), |writer| {
+            Box::pin(async move {
+                let _ = crate::server_stream::server_stream_with_content_type::<IpeError>(
+                    "text/event-stream".to_owned(),
+                    writer,
+                )
+                .await;
+                crate::server_stream::server_stream_emit::<IpeError>("x".to_owned(), writer).await
+            }) as IpeTask<IpeError, ()>
+        });
+        let (result, streams) = crate::server_stream::in_stream_scope(task).await;
+        let IpeResult::Ok(r) = result else {
+            panic!("`stream` must build a response");
+        };
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
+        assert_eq!(
+            single_header(&resp, "content-type"),
+            Some("text/event-stream")
+        );
+        assert_eq!(axum_body_string(resp).await, "x");
+    }
+
+    /// A handler that waits releases its head: the response is sent while it
+    /// is still parked, and `withContentType` after that fails and changes
+    /// nothing.
+    #[tokio::test]
+    async fn with_content_type_after_the_handler_waits_is_refused() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (outcome_tx, mut outcome) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let release_in = Arc::clone(&release);
+        let task = server_stream_stream::<IpeError, _>("text/plain".to_owned(), move |writer| {
+            let release = Arc::clone(&release_in);
+            let outcome_tx = outcome_tx.clone();
+            Box::pin(async move {
+                release.notified().await;
+                let late = crate::server_stream::server_stream_with_content_type::<IpeError>(
+                    "text/html".to_owned(),
+                    writer,
+                )
+                .await;
+                let _ = outcome_tx.send(matches!(late, IpeResult::Err(_)));
+                IpeResult::Ok(())
+            }) as IpeTask<IpeError, ()>
+        });
+        let (result, streams) = crate::server_stream::in_stream_scope(task).await;
+        let IpeResult::Ok(r) = result else {
+            panic!("`stream` must build a response");
+        };
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
+        assert_eq!(single_header(&resp, "content-type"), Some("text/plain"));
+        release.notify_one();
+        assert_eq!(outcome.recv().await, Some(true));
     }
 
     /// A refused head never runs the stream handler; an assembled head does.
@@ -11236,7 +12304,8 @@ mod tests {
             r,
             streams,
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         for _ in 0..16 {
             tokio::task::yield_now().await;
@@ -11246,7 +12315,7 @@ mod tests {
         let (result, streams) =
             crate::server_stream::in_stream_scope(stream_with_flag(served_ran.clone())).await;
         let r = built(result);
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         for _ in 0..1024 {
             if served_ran.load(std::sync::atomic::Ordering::SeqCst) {
@@ -11264,9 +12333,9 @@ mod tests {
     async fn abandoned_stream_sentinel_answers_500_without_the_sentinel() {
         let (r, streams) = streamed("text/event-stream").await;
         let again = r.clone();
-        let first = to_axum_response_with(r, streams, framed_security());
+        let first = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(first.status(), axum::http::StatusCode::OK);
-        let second = to_axum_response_with(again, RequestStreams::new(), framed_security());
+        let second = to_axum_response_with(again, RequestStreams::new(), framed_security()).await;
         assert_eq!(
             second.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -11282,7 +12351,7 @@ mod tests {
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (minted, streams) = flagged(&ran).await;
         let foreign =
-            to_axum_response_with(minted.clone(), RequestStreams::new(), framed_security());
+            to_axum_response_with(minted.clone(), RequestStreams::new(), framed_security()).await;
         assert_eq!(
             foreign.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -11293,7 +12362,7 @@ mod tests {
             !ran_eventually(&ran).await,
             "a foreign claim runs no handler"
         );
-        let own = to_axum_response_with(minted, streams, framed_security());
+        let own = to_axum_response_with(minted, streams, framed_security()).await;
         assert_eq!(own.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await, "the minting request runs it");
     }
@@ -11318,7 +12387,7 @@ mod tests {
             assert_eq!(ticket.len(), 32, "{:?}", r.body);
             r.body = wrap(&r.body);
             let wrapped = r.body.clone();
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -11330,7 +12399,7 @@ mod tests {
         }
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (r, streams) = flagged(&ran).await;
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await);
     }
@@ -11353,7 +12422,8 @@ mod tests {
             server_text("replaced".to_owned()),
             streams,
             framed_security(),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(Arc::strong_count(&held), 1, "the unclaimed handler dropped");
     }
@@ -11373,7 +12443,7 @@ mod tests {
         let Some(r) = built else {
             return;
         };
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await);
     }
@@ -11393,7 +12463,8 @@ mod tests {
             ),
             ("/\u{65e5}", "/%E6%97%A5"),
         ] {
-            let resp = to_axum_response(server_redirect(raw.to_owned()), RequestStreams::new());
+            let resp =
+                to_axum_response(server_redirect(raw.to_owned()), RequestStreams::new()).await;
             assert_eq!(resp.status(), axum::http::StatusCode::FOUND, "{raw:?}");
             assert_eq!(
                 resp.headers()
@@ -11449,7 +12520,7 @@ mod tests {
         ServerRequest {
             method: method.to_string(),
             path: "/".to_string(),
-            body: String::new(),
+            body: Vec::new(),
             headers,
             params: HashMap::new(),
             query: HashMap::new(),
@@ -12218,6 +13289,154 @@ mod tests {
         );
     }
 
+    /// A socket whose peer answers every Ping with a Pong and takes every frame.
+    struct AnsweringSocket {
+        pongs: tokio::sync::mpsc::UnboundedReceiver<axum::extract::ws::Message>,
+        peer: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+    }
+
+    impl futures_util::Stream for AnsweringSocket {
+        type Item = Result<axum::extract::ws::Message, axum::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.pongs.poll_recv(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<axum::extract::ws::Message> for AnsweringSocket {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: Pin<&mut Self>,
+            item: axum::extract::ws::Message,
+        ) -> Result<(), Self::Error> {
+            if let axum::extract::ws::Message::Ping(payload) = item {
+                let _ = self.peer.send(axum::extract::ws::Message::Pong(payload));
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// How long `ws_loop` serves `socket` under a 30 second heartbeat, or
+    /// `None` when it is still serving after ten minutes.
+    async fn heartbeat_lifetime<S>(
+        socket: S,
+        cfg: WsServerCfg<String>,
+    ) -> Option<std::time::Duration>
+    where
+        S: futures_util::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
+            + futures_util::Sink<axum::extract::ws::Message>
+            + Unpin,
+    {
+        let ceilings = WsCeilings {
+            send_buffer: 16,
+            max_connections: usize::MAX,
+            heartbeat_secs: 30,
+        };
+        let id = WS_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let served = ws_loop(
+            socket,
+            cfg,
+            id,
+            ceilings,
+            ChannelCredentials::of_request(),
+            None,
+            shutdown::Drain::never(),
+        );
+        let began = tokio::time::Instant::now();
+        let lived = tokio::time::timeout(std::time::Duration::from_secs(600), served)
+            .await
+            .ok()
+            .map(|()| began.elapsed());
+        // A socket still served when the wait ends leaves no registry entry.
+        ws_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        lived
+    }
+
+    /// Whether `lived` is `secs` seconds, to the timer's granularity.
+    fn lasted(lived: Option<std::time::Duration>, secs: u64) -> bool {
+        lived.is_some_and(|lived| {
+            lived >= std::time::Duration::from_secs(secs)
+                && lived < std::time::Duration::from_secs(secs + 1)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_is_disconnected_after_two_unanswered_pings() {
+        use axum::extract::ws::Message;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lived = heartbeat_lifetime(
+            RecordingSocket(Arc::clone(&sent)),
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert!(lasted(lived, 90), "closed two intervals on: {lived:?}");
+        let frames = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Message::Ping(_), Message::Ping(_), Message::Close(None)]
+            ),
+            "two pings then the close; sent {frames:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_answers_each_ping_stays_connected() {
+        let (peer, pongs) = tokio::sync::mpsc::unbounded_channel();
+        let lived = heartbeat_lifetime(
+            AnsweringSocket { pongs, peer },
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert_eq!(lived, None, "an answering peer is never dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_ping_is_disconnected() {
+        let lived = heartbeat_lifetime(StalledSocket, ws_server_default_cfg::<String>()).await;
+        assert!(lasted(lived, 90), "a stalled ping is bounded: {lived:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_message_is_disconnected() {
+        let cfg = WsServerCfg {
+            onConnect: Arc::new(|handle: WsHandle| {
+                ws_server_send_to_client::<String>(handle, "unread".to_string())
+            }),
+            ..ws_server_default_cfg::<String>()
+        };
+        let lived = heartbeat_lifetime(StalledSocket, cfg).await;
+        assert!(lasted(lived, 60), "a stalled message is bounded: {lived:?}");
+    }
+
     // ── authenticated routes (fail-closed) ────────────────────────────
     #[cfg(feature = "jwt")]
     mod authed {
@@ -12229,7 +13448,7 @@ mod tests {
             ServerRequest {
                 method: "GET".to_string(),
                 path: "/me".to_string(),
-                body: String::new(),
+                body: Vec::new(),
                 headers: headers
                     .iter()
                     .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -13052,7 +14271,7 @@ mod tests {
             };
             let (resp, streams) = dispatch(&h, bearer_req(&claims)).await;
             let resp = resp.expect("the stream handler answers");
-            let streamed = to_axum_response(resp, streams);
+            let streamed = to_axum_response(resp, streams).await;
             assert_eq!(streamed.status(), axum::http::StatusCode::OK);
             let mut body = streamed.into_body().into_data_stream();
             let first = tokio::time::timeout(RECHECK_COALESCE, body.next()).await;
@@ -13148,6 +14367,92 @@ mod tests {
                 is_denied_close(frame.as_ref()),
                 "revoking the verified token closes the socket 1008: {frame:?}"
             );
+        }
+
+        // The lifetime tests arm nothing, so a process of their own runs them
+        // without a revocation store.
+
+        #[tokio::test(start_paused = true)]
+        async fn ws_closes_at_the_verified_tokens_deadline_without_a_store() {
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-life-subject", "ws-life-jti", cap));
+            let (credentials, gate) = in_request_scope(async move {
+                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                assert!(
+                    matches!(verified, IpeResult::Ok(_)),
+                    "the kernel admits the token"
+                );
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(gate.is_some(), "a request's channel is gated");
+            let mut peer = serve_ws(credentials, gate).await;
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives the token: {frame:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn token_verified_in_on_message_bounds_the_socket_lifetime() {
+            let (credentials, gate) = in_request_scope(async {
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(
+                gate.is_some(),
+                "a request that bound nothing is still gated"
+            );
+            let mut peer = serve_ws_with(credentials, gate, OnMessage::Verify).await;
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-late-subject", "ws-late-jti", cap));
+            assert!(
+                peer.to_server
+                    .send(axum::extract::ws::Message::Text(token.into()))
+                    .is_ok()
+            );
+            let delivered = tokio::time::timeout(RECHECK_COALESCE, peer.delivered.recv()).await;
+            assert!(
+                matches!(delivered, Ok(Some(_))),
+                "the token reaches onMessage"
+            );
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives a token it verified: {frame:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn authed_route_bounds_its_request_by_the_token_lifetime() {
+            let cap = crate::jwt::now_unix_seconds() + 120;
+            let claims = session_claims("route-life-subject", "route-life-jti", cap);
+            let route =
+                server_get_authed::<String, _>("/me".to_string(), bearer_cfg(), |_req, _p| {
+                    let deadline = request_bindings()
+                        .and_then(|bindings| {
+                            bindings
+                                .lock()
+                                .ok()
+                                .and_then(|held| held.earliest_deadline())
+                        })
+                        .map_or_else(String::new, |at| at.get().to_string());
+                    Box::pin(std::future::ready(ok_res(server_text(deadline))))
+                });
+            let RouteTarget::Handler(_, h) = route.target else {
+                panic!("a GET route carries a handler");
+            };
+            let admitted = dispatch(&h, bearer_req(&claims))
+                .await
+                .0
+                .expect("guarded handler never returns Err");
+            assert_eq!(admitted.status, 200);
+            assert_eq!(admitted.body, cap.to_string());
         }
 
         /// Serve one GET of `/public` through a real `method_router` whose
@@ -13316,7 +14621,7 @@ mod tests {
             let IpeResult::Ok(resp) = registered else {
                 return;
             };
-            let served = to_axum_response(resp, streams);
+            let served = to_axum_response(resp, streams).await;
             assert_eq!(
                 served.status(),
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -13400,6 +14705,7 @@ mod tests {
             let (resp, streams) = dispatch(&h, req_with(&[], &[])).await;
             let resp = resp.expect("the stream handler answers");
             let mut body = to_axum_response(resp, streams)
+                .await
                 .into_body()
                 .into_data_stream();
             let first = tokio::time::timeout(RECHECK_COALESCE, body.next()).await;
@@ -13532,7 +14838,7 @@ mod tests {
                 crate::revocation::revoke_session("ws-upgrade-jti".to_string(), cap)
                     .expect("revoke");
                 let mut cfg = ws_server_default_cfg::<String>();
-                cfg.originPatterns = vec!["https://victim.example".to_owned()];
+                cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
                 let req = mk_ws_req(&[
                     ("origin", "https://victim.example"),
                     ("host", "victim.example"),

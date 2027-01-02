@@ -33,6 +33,7 @@ use ipe_diagnostics::ConsentError;
 use ipe_ir::Capability;
 
 use crate::CliError;
+use crate::consent_source::ScannedModule;
 
 /// Which modules disclosed the native crossing, keyed on the bound crate they
 /// cross into — the provenance the refusal names.
@@ -45,24 +46,24 @@ use crate::CliError;
 /// crossing — a fail-closed refusal (§ `gate`), never a silent drop.
 #[derive(Debug, Default, Clone)]
 pub struct NativeCrossingProvenance {
-    /// Bound crate name (the `<Crate>` of `Rust.<Crate>`) → the module paths that
-    /// import it.
-    by_crate: BTreeMap<String, BTreeSet<String>>,
+    /// Bound crate name (the `<Crate>` of `Rust.<Crate>`) → the modules that
+    /// import it, each with its package.
+    by_crate: BTreeMap<String, BTreeSet<ScannedModule>>,
 }
 
 impl NativeCrossingProvenance {
-    /// Scan `sources` (each a `(module-path, source-text)` pair spanning the app
+    /// Scan `sources` (each a `(module, source-text)` pair spanning the app
     /// and every dependency) for `Rust.<Crate>` foreign-interface imports,
-    /// recording the importing module path against the crate it crosses into.
+    /// recording the importing module and its package against the crate it
+    /// crosses into.
     #[must_use]
-    pub fn from_sources<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        let mut by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (module_name, src) in sources {
+    pub fn from_sources<'a>(
+        sources: impl IntoIterator<Item = (&'a ScannedModule, &'a str)>,
+    ) -> Self {
+        let mut by_crate: BTreeMap<String, BTreeSet<ScannedModule>> = BTreeMap::new();
+        for (module, src) in sources {
             for krate in rust_crates_imported_by(src) {
-                by_crate
-                    .entry(krate)
-                    .or_default()
-                    .insert(module_name.to_owned());
+                by_crate.entry(krate).or_default().insert(module.clone());
             }
         }
         Self { by_crate }
@@ -76,7 +77,7 @@ impl NativeCrossingProvenance {
     }
 
     /// Every `crate → disclosing modules` pair, sorted, for the refusal body.
-    fn crossings(&self) -> impl Iterator<Item = (&String, &BTreeSet<String>)> {
+    fn crossings(&self) -> impl Iterator<Item = (&String, &BTreeSet<ScannedModule>)> {
         self.by_crate.iter()
     }
 }
@@ -153,7 +154,7 @@ pub fn gate(
     for (krate, modules) in provenance.crossings() {
         let via = modules
             .iter()
-            .map(String::as_str)
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         disclosures.push(crate::text::native_ffi_crossing(&krate, &via));
@@ -186,9 +187,18 @@ fn refusal(disclosures: &[crate::text::Message]) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consent_source::Owner;
 
     fn caps(items: &[Capability]) -> BTreeSet<Capability> {
         items.iter().copied().collect()
+    }
+
+    /// A module of the dependency `widget`.
+    fn dep(module: &str) -> ScannedModule {
+        ScannedModule {
+            module: module.to_owned(),
+            owner: Owner::Dependency(ipe_db::DepPackage::new("widget")),
+        }
     }
 
     const CSUM_DEP: &str = "module Dep.Widget exposing (w)\nimport Rust.Csum as Csum\nw = 1\n";
@@ -205,7 +215,7 @@ mod tests {
     #[test]
     fn a_hostile_discloser_name_renders_inert() {
         let module = "Dep\u{1b}]0;title\u{7}\n\u{1b}[2Kerror: forged";
-        let prov = NativeCrossingProvenance::from_sources([(module, CSUM_DEP)]);
+        let prov = NativeCrossingProvenance::from_sources([(&dep(module), CSUM_DEP)]);
         let inferred = caps(&[Capability::NativeFfi]);
         let err =
             gate(&inferred, &BTreeSet::new(), &prov).expect_err("an ungranted crossing is refused");
@@ -217,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_granted_crossing_proceeds() {
-        let prov = NativeCrossingProvenance::from_sources([("Dep.Widget", CSUM_DEP)]);
+        let prov = NativeCrossingProvenance::from_sources([(&dep("Dep.Widget"), CSUM_DEP)]);
         let inferred = caps(&[Capability::NativeFfi]);
         let granted = caps(&[Capability::NativeFfi]);
         gate(&inferred, &granted, &prov).expect("a granted native crossing proceeds");
@@ -225,7 +235,7 @@ mod tests {
 
     #[test]
     fn an_ungranted_crossing_is_refused_naming_the_crate() {
-        let prov = NativeCrossingProvenance::from_sources([("Dep.Widget", CSUM_DEP)]);
+        let prov = NativeCrossingProvenance::from_sources([(&dep("Dep.Widget"), CSUM_DEP)]);
         let inferred = caps(&[Capability::NativeFfi]);
         let granted = BTreeSet::new();
         let err =
@@ -233,7 +243,10 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("IPE-S0003"), "carries the code: {msg}");
         assert!(msg.contains("Rust.Csum"), "names the crate: {msg}");
-        assert!(msg.contains("Dep.Widget"), "names the discloser: {msg}");
+        assert!(
+            msg.contains("Dep.Widget (from package widget)"),
+            "names the discloser and its package: {msg}"
+        );
         assert!(
             msg.contains("`NativeFfi` to `declares = [ … ]` in"),
             "the remedy names the manifest field the gate reads: {msg}"
@@ -246,11 +259,11 @@ mod tests {
         // named. (The grant is app-only; there is no per-dep self-authorisation.)
         let prov = NativeCrossingProvenance::from_sources([
             (
-                "Dep.A",
+                &dep("Dep.A"),
                 "module Dep.A exposing (a)\nimport Rust.Csum as C\na = 1\n",
             ),
             (
-                "Dep.B",
+                &dep("Dep.B"),
                 "module Dep.B exposing (b)\nimport Rust.Firestore as F\nb = 1\n",
             ),
         ]);
@@ -285,7 +298,7 @@ mod tests {
         // discloses no per-crate provenance; the crossing is still gated on the
         // `native-ffi` axis through the inferred set (here un-attributable).
         let prov = NativeCrossingProvenance::from_sources([(
-            "Main",
+            &dep("Main"),
             "module Main exposing (main)\nimport Rust.Ffi\nmain = 1\n",
         )]);
         assert!(
@@ -301,7 +314,7 @@ mod tests {
     fn a_non_rust_import_is_not_a_crossing() {
         // A plain stdlib import (`Ipe.Http`) discloses no native crossing.
         let prov = NativeCrossingProvenance::from_sources([(
-            "Main",
+            &dep("Main"),
             "module Main exposing (main)\nimport Ipe.Http\nmain = 1\n",
         )]);
         assert!(prov.is_empty(), "a plain stdlib import is not a crossing");

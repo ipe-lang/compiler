@@ -1,31 +1,44 @@
 module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
 import Ipe.Io as Io
-import Ipe.Crypto
+import Ipe.Task as Task
 
 -- aesKeyFromPassword is deterministic: same password+salt → same key.
 -- Derive the key twice independently; encrypt with key1, decrypt with key2.
 -- If derivation is deterministic, decrypt succeeds and returns the plaintext.
+
+
+key1 : Crypto.Key
+key1 =
+    Crypto.aesKeyFromPassword "mypassword" "mysalt"
+
+
+key2 : Crypto.Key
+key2 =
+    Crypto.aesKeyFromPassword "mypassword" "mysalt"
+
+
+binding : Crypto.Aad
+binding =
+    Crypto.aadFromBytes (Bytes.fromString "users:ssn:1")
+
+
+opened : Crypto.Ciphertext -> String
+opened sealed =
+    case Crypto.aesGcmDecrypt key2 binding sealed of
+        Ok plaintext ->
+            if Bytes.toString plaintext == Just "secret" then
+                "ok"
+
+            else
+                "wrong"
+
+        Err _ ->
+            "decrypt-failed"
+
+
 main =
-    let
-        key1 = Crypto.aesKeyFromPassword "mypassword" "mysalt"
-
-        key2 = Crypto.aesKeyFromPassword "mypassword" "mysalt"
-
-        result =
-            case Crypto.aesGcmEncrypt key1 "secret" of
-                Ok ciphertext ->
-                    case Crypto.aesGcmDecrypt key2 ciphertext of
-                        Ok plaintext ->
-                            if plaintext == "secret" then
-                                "ok"
-
-                            else
-                                "wrong"
-
-                        Err _ ->
-                            "decrypt-failed"
-
-                Err _ ->
-                    "encrypt-failed"
-    in
-    Io.println result
+    Crypto.aesGcmEncrypt key1 binding (Bytes.fromString "secret")
+        |> Task.andThen (\sealed -> Io.println (opened sealed))

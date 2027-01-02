@@ -309,14 +309,13 @@ code! {
     IPE_P0016 = "IPE-P0016", "float literal out of range", "IPE-P0016";
     /// unterminated block comment
     IPE_P0017 = "IPE-P0017", "unterminated block comment", "IPE-P0017";
-    /// a space before `.` reads as an accessor function (unsupported)
-    IPE_P0018 = "IPE-P0018", "a space before '.' reads as an accessor function", "IPE-P0018";
     /// malformed module header
     IPE_P0020 = "IPE-P0020", "malformed module header", "IPE-P0020";
     /// malformed exposing list
     IPE_P0021 = "IPE-P0021", "malformed exposing list", "IPE-P0021";
-    /// a mobile bundle wraps a `Web` app, and this app's shape is not `Web`
-    IPE_P0022 = "IPE-P0022", "a mobile bundle needs a Web app", "IPE-P0022";
+    /// a mobile or desktop bundle wraps a `Web` app, and this app's shape is not
+    /// `Web`
+    IPE_P0022 = "IPE-P0022", "a native bundle needs a Web app", "IPE-P0022";
     /// missing `=` in definition
     IPE_P0030 = "IPE-P0030", "missing '=' in definition", "IPE-P0030";
     /// malformed type declaration
@@ -339,10 +338,6 @@ code! {
     IPE_P0064 = "IPE-P0064", "bare `_` as a whole `let` binding pattern is not allowed", "IPE-P0064";
     /// a `do` block with no Task steps — use `let … in` for pure bindings
     IPE_P0065 = "IPE-P0065", "a `do` block must contain at least one Task step", "IPE-P0065";
-    /// doc-string on a non-exported binding is unreachable (warning)
-    IPE_P0066 = "IPE-P0066", "doc-string on a non-exported binding is unreachable", "IPE-P0066";
-    /// exported binding has no doc-string — opt-in lint (warning)
-    IPE_P0067 = "IPE-P0067", "exported binding has no doc-string", "IPE-P0067";
     /// type annotation has no matching value binding
     IPE_P0068 = "IPE-P0068", "type annotation has no matching value binding", "IPE-P0068";
     /// duplicate type annotation for one name
@@ -426,8 +421,8 @@ code! {
     IPE_N0035 = "IPE-N0035", "Cmd / Sub imported from a different shape than the app's", "IPE-N0035";
     /// a removed surface binding is used; `ipe fix` can migrate the call site
     IPE_N0036 = "IPE-N0036", "a removed standard-library surface is still being called", "IPE-N0036";
-    /// an asserted foreign call (`Rust.Ffi.call`) is malformed at its use site
-    IPE_N0038 = "IPE-N0038", "an asserted foreign call (Rust.Ffi.call) is malformed", "IPE-N0038";
+    /// an asserted foreign call (`Rust.fn`, `Rust.const`, `Rust.Ffi.call`) is malformed at its use site
+    IPE_N0038 = "IPE-N0038", "an asserted foreign call is malformed", "IPE-N0038";
     /// a `CustomElement` boundary type parameter is not a plain, closed, concrete
     /// value type — the SEAL rejects it before it can cross the Ipê↔JS seam
     IPE_N0039 = "IPE-N0039", "a CustomElement boundary type parameter is not a plain, closed value type", "IPE-N0039";
@@ -480,6 +475,20 @@ code! {
     /// a row-parameter argument of a type alias is not a record, or repeats
     /// one of the alias's own record labels
     IPE_N0053 = "IPE-N0053", "a type alias row argument cannot extend its record", "IPE-N0053";
+    /// a `let` binds a name that the same `let` or an enclosing function scope
+    /// already bound
+    IPE_N0054 = "IPE-N0054", "a let binds a name that is already bound", "IPE-N0054";
+    /// a `let` binding's value names something bound at or after it
+    IPE_N0055 = "IPE-N0055", "a let binding is used before it is bound", "IPE-N0055";
+    /// `Form.fields` given anything but a non-empty record literal in a
+    /// call or pipe
+    IPE_N0056 = "IPE-N0056", "`Form.fields` needs a record written in the call or in a `let`", "IPE-N0056";
+    /// an import names a dependency module the dependency does not expose
+    IPE_N0060 = "IPE-N0060", "a dependency module is internal to its package", "IPE-N0060";
+    /// an import crosses a package boundary its importer may not cross
+    IPE_N0061 = "IPE-N0061", "an import crosses a package boundary", "IPE-N0061";
+    /// a `module` line's `exposing` item names nothing the module declares
+    IPE_N0062 = "IPE-N0062", "`exposing` lists a name the module does not declare", "IPE-N0062";
 
     // -----------------------------------------------------------------------
     // Type (IPE-T####)
@@ -530,32 +539,18 @@ code! {
     // Lower / not-yet-supported (IPE-L####)
     // -----------------------------------------------------------------------
 
-    /// pattern kind not supported yet
-    IPE_L0100 = "IPE-L0100", "pattern kind not supported yet", "IPE-L0100";
     /// operator not supported yet
     IPE_L0101 = "IPE-L0101", "operator not supported yet", "IPE-L0101";
     /// polymorphic type variables not supported yet
     IPE_L0102 = "IPE-L0102", "polymorphic value's type could not be determined", "IPE-L0102";
-    /// function-valued parameters/returns not supported yet
-    IPE_L0103 = "IPE-L0103", "function-valued parameters/returns not supported yet", "IPE-L0103";
-    /// only `Task ()` is supported yet
-    IPE_L0104 = "IPE-L0104", "only Task () is supported yet", "IPE-L0104";
-    /// parameter destructuring not supported yet
-    IPE_L0105 = "IPE-L0105", "parameter destructuring not supported yet", "IPE-L0105";
-    /// top-level function needs a type signature
-    IPE_L0106 = "IPE-L0106", "top-level function needs a type signature", "IPE-L0106";
     /// first-class functions not supported yet
     IPE_L0107 = "IPE-L0107", "function value in a record field not supported here", "IPE-L0107";
     /// kernel function not available yet
     IPE_L0108 = "IPE-L0108", "kernel function not available yet", "IPE-L0108";
-    /// partial or over-application of a function not supported yet
-    IPE_L0110 = "IPE-L0110", "partial or over-application not supported yet", "IPE-L0110";
     /// updating a generic record needs a bounded type parameter
     IPE_L0111 = "IPE-L0111", "updating a generic record is not supported yet", "IPE-L0111";
     /// a constructor payload sub-pattern other than a variable / wildcard
     IPE_L0112 = "IPE-L0112", "nested constructor payload patterns not supported yet", "IPE-L0112";
-    /// a data constructor used as a first-class function value / partially applied
-    IPE_L0113 = "IPE-L0113", "constructor used as a function value not supported yet", "IPE-L0113";
     /// a function value stored in a constructor payload not supported yet
     IPE_L0114 = "IPE-L0114", "function value in a constructor payload not supported yet", "IPE-L0114";
     /// a tuple pattern beyond a single irrefutable destructure not supported yet
@@ -566,8 +561,8 @@ code! {
     IPE_L0117 = "IPE-L0117", "Float is not a valid Set element or Dict key on the Rust backend", "IPE-L0117";
     /// an app-entry cfg must be an inline record literal, not a let-bound variable
     IPE_L0119 = "IPE-L0119", "app entry cfg must be an inline record literal", "IPE-L0119";
-    /// a Web/Terminal/WebView app Model is not admissible for that app shape's
-    /// runtime bound (Web needs serde+Clone+PartialEq; Terminal/WebView need Clone)
+    /// a Web/Tui/Cli app Model is not admissible for that app shape's
+    /// runtime bound (Web needs serde+Clone+PartialEq; Tui/Cli/`web desktop` need Clone)
     IPE_L0120 = "IPE-L0120", "app Model is not admissible for this app shape", "IPE-L0120";
     /// a `Json.Decode` / `Config` / `Db.Decode` `succeed` constructor takes more
     /// fields than a decoder pipeline does
@@ -585,7 +580,7 @@ code! {
     /// Model. Emitted as a **warning** (`applyRoute` silently no-ops the same
     /// shape, so this compiles) to flag the likely mis-named routed-page field.
     IPE_L0124 = "IPE-L0124", "`Web.tea` routes list is non-empty but Model has no `page` field", "IPE-L0124";
-    /// inadmissible Msg type in a Web/Terminal/WebView app.
+    /// inadmissible Msg type in a Web/Tui/Cli app.
     ///
     /// The Msg type's Rust rendering would not satisfy the runtime's
     /// `Clone + Send + Sync + Debug + 'static` bound — converts a
@@ -599,19 +594,17 @@ code! {
     /// an `as`-alias in a refutable match-arm position whose inner pattern needs
     /// Rust-level runtime dispatch (a nested constructor / literal / list pattern)
     IPE_L0128 = "IPE-L0128", "alias over a dispatch-needing nested pattern not supported yet", "IPE-L0128";
-    /// A routed `Web.tea` under `--target wasm` (client router not yet built).
-    IPE_L0129 = "IPE-L0129", "routed Web.tea not supported in a web client build yet", "IPE-L0129";
     /// a foreign opaque FFI handle (possibly non-`Clone`) is used more than once
     IPE_L0130 = "IPE-L0130", "a foreign opaque FFI handle is used more than once", "IPE-L0130";
     /// a row-polymorphic record annotation `{ r | f : T }` reached the backend
     IPE_L0131 = "IPE-L0131", "a row-polymorphic record annotation is not yet emittable", "IPE-L0131";
-    /// `Ui.cells` (a terminal-only raw cell grid) is used in the Web/WebView shape
-    IPE_L0132 = "IPE-L0132", "Ui.cells is terminal-only and not available in the Web/WebView shape", "IPE-L0132";
+    /// `Ui.cells` (a terminal-only raw cell grid) is used in the Web shape
+    IPE_L0132 = "IPE-L0132", "Ui.cells is terminal-only and not available in the Web shape", "IPE-L0132";
     /// an equality/ordering collection op over a function-carrying element.
     ///
     /// `List.member`/`sort`/`unique`/… need `==`/`Ord` on the element; a stored
     /// function is `Clone` but not comparable.
-    IPE_L0134 = "IPE-L0134", "an equality- or ordering-requiring collection operation over a function-carrying element is not sound (a function is not comparable)", "IPE-L0134";
+    IPE_L0134 = "IPE-L0134", "a collection operation cannot work on elements that hold functions", "IPE-L0134";
     /// a non-`Clone` value (a `Task`/`Cmd`/`Sub` effect, bare or inside a
     /// union/tuple/record payload) is used more than once in a value-consuming
     /// position.
@@ -659,9 +652,9 @@ code! {
     /// directly with their accessor and value
     IPE_L0146 = "IPE-L0146", "a Store accessor query/spec builder was applied point-free", "IPE-L0146";
     /// `CustomElement.node` (a server-driven custom element) is used outside a
-    /// Web/WebView shape — its up-event handler rides the seal codec, present
+    /// Web shape — its up-event handler rides the seal codec, present
     /// only in a browser build, so it has no transport under `Terminal` / `Program`
-    IPE_L0147 = "IPE-L0147", "`CustomElement.node` is browser-only and cannot be used outside a Web/WebView shape", "IPE-L0147";
+    IPE_L0147 = "IPE-L0147", "`CustomElement.node` is browser-only and cannot be used outside a Web shape", "IPE-L0147";
     /// a `Js.send`/`Js.subscribe` port value crossed the Ipê↔JS seam with a
     /// non-seal-legal type (a `Secret`/reserved-sink, an untyped `Value`, a
     /// function, or another non-plain value)
@@ -682,7 +675,7 @@ code! {
     /// in hand, so the kernel is legal only as a saturated call
     IPE_L0152 = "IPE-L0152", "a handler-wrapping kernel must be applied to all its arguments", "IPE-L0152";
     /// `Ui.cells` (a terminal character-grid builder) was used in a Cli
-    /// (`Cli.tea`) program. A Cli view returns `String` (line output),
+    /// (`Cli.tea`) program. A Cli view returns `Lines msg` (line output),
     /// so a character grid has no denotation there. Use `Tui.tea` for
     /// a full-screen cell-grid app.
     IPE_L0153 = "IPE-L0153", "Ui.cells is terminal-screen-only and not available in the Cli shape", "IPE-L0153";
@@ -729,6 +722,14 @@ code! {
     /// a `Web.pageLink` table is not the one table of the program: the routed
     /// app's `routes` binding, or the table every other page link names.
     IPE_L0166 = "IPE-L0166", "a `Web.pageLink` table is not the routed app's `routes` binding", "IPE-L0166";
+    /// an `onSubmit` handler takes an argument the form decoder cannot build:
+    /// a record field that is not a text-parsed scalar, a payload-free custom
+    /// type, or a `Maybe` of one, or an argument that is not a record. The
+    /// backend re-refuses an argument with no serde encoding (a `Secret`).
+    IPE_L0167 = "IPE-L0167", "an `onSubmit` handler's argument cannot be decoded from a form", "IPE-L0167";
+    /// emitted code requires `Send` or `Sync` of a value holding a `Task`,
+    /// `Cmd`, or `Sub` that lacks it on the configured target
+    IPE_L0168 = "IPE-L0168", "a `Task`, `Cmd`, or `Sub` is used where the target cannot send or share it", "IPE-L0168";
     /// expression nests too deeply for the backend
     IPE_L0200 = "IPE-L0200", "expression nests too deeply for the backend", "IPE-L0200";
     /// a type nests too deeply for the backend
@@ -753,7 +754,7 @@ code! {
     /// no runtime jail can be established around the emitted app, or a jailed run failed
     IPE_F4413 = "IPE-F4413", "no runtime jail can be established around the emitted app", "IPE-F4413";
     /// an author-asserted foreign call (`Rust.Ffi.call`) was refused
-    IPE_F4414 = "IPE-F4414", "an author-asserted foreign call (Rust.Ffi.call) was refused", "IPE-F4414";
+    IPE_F4414 = "IPE-F4414", "an author-asserted foreign call was refused", "IPE-F4414";
     /// a crate being added needs a system library that is not installed
     IPE_F4415 = "IPE-F4415", "a crate being added needs a system library that is not installed", "IPE-F4415";
     /// a foreign crate cannot take its module slug
@@ -771,8 +772,6 @@ code! {
     IPE_S0002 = "IPE-S0002", "a web capability is reached without the app's grant", "IPE-S0002";
     /// a program crosses into native `Rust.` code the app has not granted
     IPE_S0003 = "IPE-S0003", "native Rust code is crossed without the app's grant", "IPE-S0003";
-    /// the program's control model is not covered by the declared `acceptsControl` set
-    IPE_S0004 = "IPE-S0004", "the control model is not covered by acceptsControl", "IPE-S0004";
 
     // -----------------------------------------------------------------------
     // Environment (IPE-E####)
@@ -810,6 +809,15 @@ code! {
     IPE_E0014 = "IPE-E0014", "unsupported host Rust toolchain", "IPE-E0014";
     /// a `tests/` module has the module path of a `src/` module
     IPE_E0015 = "IPE-E0015", "a tests module shadowed by a src module", "IPE-E0015";
+    /// a mobile bundle was asked for without naming its OS
+    IPE_E0016 = "IPE-E0016", "a mobile bundle needs an OS", "IPE-E0016";
+    /// a bundle OS word outside the closed set
+    IPE_E0017 = "IPE-E0017", "unknown bundle OS", "IPE-E0017";
+    /// the host OS is not a desktop packaging target
+    IPE_E0018 = "IPE-E0018", "this host builds no desktop bundle", "IPE-E0018";
+    /// a native bundle's manifest declares an OS permission no accepted
+    /// capability derives
+    IPE_E0019 = "IPE-E0019", "an OS permission the app has not accepted", "IPE-E0019";
 
     // -----------------------------------------------------------------------
     // Internal (IPE-I####)
@@ -823,18 +831,10 @@ code! {
     IPE_I0011 = "IPE-I0011", "intern: symbol table exhausted", "IPE-I0011";
     /// ICE: match on unknown variant
     IPE_I0100 = "IPE-I0100", "ICE: match on unknown variant", "IPE-I0100";
-    /// ICE: duplicate match arm
-    IPE_I0101 = "IPE-I0101", "ICE: duplicate match arm", "IPE-I0101";
     /// ICE: non-exhaustive match
     IPE_I0102 = "IPE-I0102", "ICE: non-exhaustive match", "IPE-I0102";
-    /// ICE: match arm enum mismatch
-    IPE_I0103 = "IPE-I0103", "ICE: match arm enum mismatch", "IPE-I0103";
-    /// ICE: no Rust name for symbol
-    IPE_I0200 = "IPE-I0200", "ICE: no Rust name for symbol", "IPE-I0200";
     /// ICE: dangling value/variant symbol
     IPE_I0201 = "IPE-I0201", "ICE: dangling value/variant symbol", "IPE-I0201";
-    /// ICE: cross-module type-name collision
-    IPE_I0202 = "IPE-I0202", "ICE: cross-module type-name collision", "IPE-I0202";
     /// ICE: golden anchor missing
     IPE_I0203 = "IPE-I0203", "ICE: golden anchor missing", "IPE-I0203";
 }
@@ -844,7 +844,28 @@ code! {
 /// No live code may take one again: a log, issue or page that cites a retired
 /// code keeps its one meaning, and `ipe doc` reports it as no code rather than
 /// a page about something else.
-pub const RETIRED_CODES: &[&str] = &["IPE-L0118", "IPE-L0133", "IPE-N0037", "IPE-P0023"];
+pub const RETIRED_CODES: &[&str] = &[
+    "IPE-I0101",
+    "IPE-I0103",
+    "IPE-I0200",
+    "IPE-I0202",
+    "IPE-L0100",
+    "IPE-L0103",
+    "IPE-L0104",
+    "IPE-L0105",
+    "IPE-L0106",
+    "IPE-L0110",
+    "IPE-L0113",
+    "IPE-L0118",
+    "IPE-L0129",
+    "IPE-L0133",
+    "IPE-N0037",
+    "IPE-P0018",
+    "IPE-P0023",
+    "IPE-P0066",
+    "IPE-P0067",
+    "IPE-S0004",
+];
 
 /// Whether two wire strings are byte-equal, usable in a `const` context.
 const fn wire_eq(a: &str, b: &str) -> bool {
@@ -1030,6 +1051,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A page states the problem in prose before anything else, and shows the
+    /// way out, not only the code that is refused.
+    #[test]
+    fn every_explain_page_states_the_problem_and_the_fix() {
+        let wanting: Vec<&str> = ALL_CODES
+            .iter()
+            .filter(|&&c| {
+                !explain_page(c).is_some_and(|page| states_the_problem(page) && shows_a_fix(page))
+            })
+            .map(|c| c.as_str())
+            .collect();
+        assert!(wanting.is_empty(), "no problem or no fix: {wanting:?}");
+    }
+
+    /// The first text after the header is prose.
+    fn states_the_problem(page: &str) -> bool {
+        page.lines()
+            .skip(1)
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| !line.starts_with(['#', '-', '|', '>']) && !line.starts_with("```"))
+    }
+
+    /// A `✔` mark, a heading that names the fix, or an `ipe` block that is not
+    /// a refused one.
+    fn shows_a_fix(page: &str) -> bool {
+        page.contains('✔')
+            || page.lines().any(|line| {
+                let line = line.trim();
+                let fix_heading = line.starts_with("##")
+                    && ["Fix", "fix", "What to do", "Right"]
+                        .iter()
+                        .any(|word| line.contains(word));
+                fix_heading || line == "```ipe" || line.starts_with("```ipe ipe:skip")
+            })
+    }
+
+    #[test]
+    fn a_page_of_only_refused_code_states_no_fix() {
+        let page = "# IPE-X0000: t\n\nWhat is wrong.\n\n```ipe ipe:error\nx\n```\n";
+        assert!(states_the_problem(page));
+        assert!(!shows_a_fix(page));
+        assert!(!states_the_problem("# IPE-X0000: t\n\n```ipe\nx\n```\n"));
+        assert!(states_the_problem("# IPE-X0000: t\n\n`x` is unbound.\n"));
     }
 
     #[test]

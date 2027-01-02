@@ -3,17 +3,15 @@ import Ipe.Io as Io
 import Ipe.List
 import Ipe.String
 
--- c02 (#130 seal). An all-Int record alias is captured by a `List.map`
--- lambda on each element.
+-- c02. An all-Int record alias is captured by a `List.map` lambda that runs
+-- once per element.
 --
--- Pre-fix: `clone_class(Record { fields: [Int, Int] })` returned `CopyLeaf`
--- because every field is `CopyLeaf`.  The emitted Rust struct derives
--- `Clone,Debug,PartialEq` but NOT `Copy`, so the bare capture moved the
--- record into the lambda on the first element → FnOnce → E0525 on the
--- second element.
+-- The emitted Rust struct derives `Clone` but not `Copy`, even though every
+-- field is `Copy`, so a bare capture would move the record on the first call
+-- and leave the lambda `FnOnce`.
 --
--- Fix 1 (#130): `clone_class_named_composite` floors `CopyLeaf` → `CloneOk`
--- for named composite types.  The lambda emits `CloneVar(origin)` → re-callable.
+-- `ipe_ir::ir_type_is_copy` is false for every named composite, so
+-- `clone_class` yields `CloneOk` and the lambda clones `origin` on each call.
 
 type alias Point = { x : Int, y : Int }
 

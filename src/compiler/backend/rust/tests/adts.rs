@@ -169,6 +169,7 @@ fn maybe_program(i: &mut Interner) -> DResult<Program> {
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![TypeDef::Enum(def)],
@@ -376,6 +377,7 @@ fn tree_program(interner: &mut Interner) -> DResult<Program> {
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![TypeDef::Enum(def)],
@@ -442,7 +444,9 @@ fn generic_enum_def_construction_and_pattern_emit() -> DResult<()> {
     );
     // The single-field format! arm fits on one line.
     assert!(
-        out.contains("MainMaybe::Just(p0) => format!(\"Just {}\", IpeStringify::ipe_show(p0)),"),
+        out.contains(
+            "MainMaybe::Just(p0) => format!(\"Just {}\", IpeStringify::ipe_argument(p0)),"
+        ),
         "payload stringify arm missing or wrong:\n{out}"
     );
     assert!(
@@ -587,6 +591,7 @@ fn concrete_multi_field_enum_emits() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![TypeDef::Enum(def)],
@@ -647,8 +652,8 @@ fn concrete_multi_field_enum_emits() -> DResult<()> {
     assert!(
         out.contains(
             "MainShape::Rect(p0, p1) => format!(\n                \"Rect {} {}\",\n                \
-             IpeStringify::ipe_show(p0),\n                \
-             IpeStringify::ipe_show(p1)\n            )"
+             IpeStringify::ipe_argument(p0),\n                \
+             IpeStringify::ipe_argument(p1)\n            )"
         ),
         "multi-field stringify arm missing or wrong:\n{out}"
     );

@@ -1,10 +1,9 @@
 use super::{
-    BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, OutTarget, PackageFrontEnd,
-    RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
-    attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
-    bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
-    find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines, home_to_source_map,
-    io_err, run_version,
+    BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, FixVerdict, OutTarget,
+    PackageFrontEnd, Packaged, RuntimeContext, RuntimeEmit, apply_fixes_cmd,
+    attribute_canon_errors, attribute_post_link_error, bluegreen_enabled, build_held_into,
+    build_root_into, bundle_delivery, compile_prepared, create_source_root, emit_machine_error,
+    emit_permissions, frame_infer_error, gate_decoder_pipelines, home_to_source_map, run_version,
 };
 use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use std::num::NonZeroU8;
@@ -16,12 +15,15 @@ use crate::cargo_step::{
     BuildPosture, CargoBuild, CargoCrate, CargoOutput, CargoTarget, EmbeddedApp, TestRunKey,
     Verbosity, WasmArtifactRefusal,
 };
+use crate::consent_source::{Owner, ScannedModule};
 use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
-use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
+use crate::machine_output::MachineOutput;
+use crate::output_dir::{CopySource, EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
 use crate::project_root::{
     AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
 };
+use crate::remote_ingest::{IngestLimit, LocalRefusal, LocalSource};
 use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::style::TerminalSafe;
 use crate::verb::{CommandName, DevVerb, ReleaseVerb, Umbrella, Verb};
@@ -38,11 +40,13 @@ pub struct HelpRequest;
 
 /// Recognise a help request in `args` and, when found, print the matching page
 /// to stdout. Handles the top-level screen (no args, or a leading `--help` /
-/// `-h` / `help`) and every per-command page (`<cmd> --help` or `help <cmd>`).
+/// `-h` / `help`) and every per-command page (`<cmd> --help` or `help <cmd>`,
+/// grouped verbs included). `help` naming nothing known says so above the
+/// top-level screen.
 ///
-/// When `--json` accompanies the help flag the output is a stable JSON object
-/// (schema `"ipe.cli.help/1"`) rather than the human screen — both for the
-/// top-level grammar and for `<cmd> --help --json`. Human output remains the
+/// When `--json` accompanies the help flag the output is one envelope rather
+/// than the human screen: `ipe.cli.help/2` for the top-level grammar,
+/// `ipe.cli.help-command/1` for `<cmd> --help --json`. Human output remains the
 /// default; `--json` is explicit opt-in.
 ///
 /// Returns `Some(HelpRequest)` when help was printed (the caller returns `Ok`),
@@ -54,35 +58,16 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
     // No arguments, or a leading bare help token: the top-level screen.
     match args.split_first() {
         None => {
-            show_top_level_help();
+            show_top_level_help(None);
             return Some(HelpRequest);
         }
         Some((first, rest)) if is_help_flag(first) => {
-            // Detect `--json` in the remaining tokens.
-            let want_json = has_json(rest);
-            // Strip --json from the token list before looking for a command name.
-            let rest_no_json: Vec<&String> =
-                rest.iter().filter(|a| a.as_str() != "--json").collect();
-
-            if want_json {
-                // `--help --json [<cmd>]` / `help --json [<cmd>]`
-                let named_json = rest_no_json
-                    .first()
-                    .and_then(|c| help::command_json(c.as_str()));
-                let json = named_json.unwrap_or_else(help::help_json);
-                screen::emit_machine(screen::Stream::Stdout, &json);
-            } else {
-                // `help <name>` / `--help <name>`: that command's page, a
-                // group's subpage, or the top-level screen — in that order.
-                let named = rest_no_json.first().and_then(|c| {
-                    help::command(c.as_str(), &std::io::stdout())
-                        .or_else(|| help::group(c.as_str(), &std::io::stdout()))
-                });
-                match named {
-                    Some(page) => show_help_page(&page),
-                    None => show_top_level_help(),
-                }
-            }
+            let words: Vec<&str> = rest
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-') && *a != "help")
+                .collect();
+            answer_help_words(&words, has_json(rest));
             return Some(HelpRequest);
         }
         _ => {}
@@ -138,6 +123,39 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
     None
 }
 
+/// The help key `ipe help <first> <rest…>` names: `dev build` for a grouped
+/// verb, else `first`. `None` for a group followed by a non-member.
+fn help_key<'a>(first: &'a str, rest: &[&str]) -> Option<&'a str> {
+    match rest.first() {
+        Some(sub) if help::is_group(first) => help::group_member(first, sub).map(Verb::name),
+        _ => Some(first),
+    }
+}
+
+/// Answer `ipe help <words…>`: the named verb's, command's or group's page, the
+/// top-level screen for no words, and that screen under an "unknown command"
+/// line for words that name nothing.
+fn answer_help_words(words: &[&str], json: bool) {
+    let key = words
+        .split_first()
+        .and_then(|(first, rest)| help_key(first, rest));
+    if json {
+        let payload = key
+            .and_then(help::command_json)
+            .unwrap_or_else(help::help_json);
+        screen::emit_machine(screen::Stream::Stdout, &payload);
+        return;
+    }
+    let page = key.and_then(|k| {
+        help::command(k, &std::io::stdout()).or_else(|| help::group(k, &std::io::stdout()))
+    });
+    match page {
+        Some(page) => show_help_page(&page),
+        None if words.is_empty() => show_top_level_help(None),
+        None => show_top_level_help(Some(&words.join(" "))),
+    }
+}
+
 /// Print a rendered help page (already guttered and styled for stdout) in the
 /// screen frame on stdout.
 fn show_help_page(page: &str) {
@@ -147,9 +165,18 @@ fn show_help_page(page: &str) {
 }
 
 /// Print the top-level overview in the screen frame on stdout, closed by the
-/// bug footer.
-fn show_top_level_help() {
+/// bug footer. `unknown` is a name asked about that names nothing; it is
+/// reported above the overview with its nearest command.
+fn show_top_level_help(unknown: Option<&str>) {
     let mut out = screen::Screen::new(screen::Stream::Stdout);
+    if let Some(name) = unknown {
+        let attempted = TerminalSafe::sanitize(name);
+        out.guttered(&text::cli_unknown_command_line(&attempted).to_string());
+        if let Some(sugg) = nearest_command(attempted.as_str()) {
+            out.guttered(&text::cli_unknown_command_suggestion(&sugg).to_string());
+        }
+        out.guttered("");
+    }
     out.guttered(&help::top_level(&std::io::stdout()))
         .with_bug_footer();
     out.emit();
@@ -157,9 +184,18 @@ fn show_top_level_help() {
 
 /// Parse `argv` (excluding the program name) and run the requested command.
 ///
+/// The command runs on a [`crate::threads::ThreadRole::Compile`] thread, so
+/// every front-end pass it reaches has the declared compile stack.
+///
 /// # Errors
-/// Returns [`CliError`] on misuse, a compile failure, or a filesystem error.
+/// Returns [`CliError`] on misuse, a compile failure, or a filesystem error, and
+/// [`CliError::ThreadRefused`] when the OS refuses the command's thread.
 pub fn run_cli(args: &[String]) -> Result<(), CliError> {
+    crate::threads::run_compile(|| dispatch_argv(args))?
+}
+
+/// [`run_cli`] on the calling thread.
+fn dispatch_argv(args: &[String]) -> Result<(), CliError> {
     if intercept_help(args).is_some() {
         return Ok(());
     }
@@ -235,6 +271,59 @@ pub fn run_cli(args: &[String]) -> Result<(), CliError> {
     }
 }
 
+/// Report the failure of the `ipe` invocation `args` on stderr.
+///
+/// An invocation that asked for one machine format gets that format's error
+/// record, whichever stage refused it; every other gets the human error frame.
+pub fn report_failure(args: &[String], err: &CliError) {
+    match requested_machine_format(args) {
+        // The sentinel return says the record is written; the caller already
+        // exits non-zero.
+        Some(format) => {
+            let _ = emit_machine_error(format, command_of(args), err);
+        }
+        None => screen::report_error(err),
+    }
+}
+
+/// The one machine format `args` asked of `ipe` itself.
+///
+/// Arguments after `--` belong to the program being run. Asking for both
+/// formats is misuse, answered with the human page that says so.
+fn requested_machine_format(args: &[String]) -> Option<cli_args::OutputFormat> {
+    let own = args.split(|a| a == "--").next().unwrap_or_default();
+    let asks = |flag: &str| own.iter().any(|a| a == flag);
+    match (asks("--json"), asks("--plain")) {
+        (true, false) => Some(cli_args::OutputFormat::Json),
+        (false, true) => Some(cli_args::OutputFormat::Plain),
+        (true, true) | (false, false) => None,
+    }
+}
+
+/// The command a machine record names for the invocation `args`.
+fn command_of(args: &[String]) -> &'static str {
+    let Some((cmd, rest)) = args.split_first() else {
+        return "ipe";
+    };
+    match cmd.as_str() {
+        "--version" | "-V" => return "version",
+        "explain" => return "doc",
+        _ => {}
+    }
+    if let Some(umbrella) = Umbrella::from_name(cmd) {
+        return rest
+            .first()
+            .and_then(|sub| Verb::member(umbrella, sub))
+            .map_or_else(|| umbrella.name(), Verb::name);
+    }
+    GROUP_REQUIRED
+        .iter()
+        .map(|&(name, _)| name)
+        .find(|name| *name == cmd.as_str())
+        .or_else(|| help::handler(cmd).map(|(name, _)| name))
+        .unwrap_or("ipe")
+}
+
 /// The legacy verb names and the grouped forms each refusal names.
 ///
 /// A name here has no handler and no help page: typing it yields
@@ -301,7 +390,7 @@ fn group_required(attempted: &str, forms: &'static [Verb], tail: &[String]) -> C
 ///
 /// Whatever the verb's handler returns, with usage errors mapped to
 /// [`CliError::CommandUsage`].
-pub fn dispatch(verb: Verb, args: &[String]) -> Result<(), CliError> {
+fn dispatch(verb: Verb, args: &[String]) -> Result<(), CliError> {
     let result = match verb {
         Verb::Dev(DevVerb::Build) => run_build(args),
         Verb::Dev(DevVerb::Run) => run_run(args),
@@ -343,6 +432,7 @@ pub struct HeldBuild {
     snapshot: SourceSnapshot,
     shape: delivery::Shape,
     manifest_path: PathBuf,
+    program: super::ProgramEntry,
 }
 
 impl HeldBuild {
@@ -355,12 +445,14 @@ impl HeldBuild {
     pub fn read(root: ProjectRoot) -> Result<Self, CliError> {
         let snapshot = SourceSnapshot::read(&root, Limits::DEFAULT)?;
         let shape = built_shape(&root, &snapshot)?;
+        let program = super::ProgramEntry::of(root.manifest())?;
         let manifest_path = root.path().join(package_manifest::PACKAGE_IPE);
         Ok(Self {
             root,
             snapshot,
             shape,
             manifest_path,
+            program,
         })
     }
 
@@ -377,12 +469,21 @@ impl HeldBuild {
     ///
     /// Fixing consumes a held read, so the files are rewritten only for a
     /// project a caller has already read and judged; the returned read holds
-    /// the rewritten bytes and is the one to judge again and build.
+    /// the rewritten bytes and is the one to judge again and build. The fix
+    /// reports are status, so they go to stderr: a build's stdout carries only
+    /// its record.
     ///
     /// # Errors
     /// The refusals of [`apply_fixes_cmd`] and [`HeldBuild::read`].
     pub fn fixed(self) -> Result<Self, CliError> {
-        apply_fixes_cmd(&self.root, None, true, &mut crate::progress::Door::Stdout)?;
+        // What the fix leaves unfixed, the build that follows reports.
+        apply_fixes_cmd(
+            &self.root,
+            None,
+            true,
+            crate::screen::Stream::Stderr,
+            &mut crate::progress::Door::Stderr,
+        )?;
         Self::read(self.root)
     }
 
@@ -423,7 +524,7 @@ impl HeldBuild {
     /// The source set the held modules compile and infer as.
     #[must_use]
     pub fn sources(&self) -> super::PackageSourceSet {
-        super::PackageSourceSet::from_build_snapshot(&self.snapshot)
+        super::PackageSourceSet::from_build_snapshot(&self.snapshot, self.program.clone())
     }
 
     /// Emit the held program into `target` for `host`, returning the claimed crate directory.
@@ -490,13 +591,40 @@ pub fn build_root(arg: Option<&str>, verb: Verb) -> Result<ProjectRoot, CliError
     )?)
 }
 
+/// What the progress line says is being built: the path asked for, else the
+/// project's own name.
+pub fn build_label<'a>(
+    entry: Option<&'a str>,
+    name: &'a crate::package_name::PackageName,
+) -> &'a str {
+    entry.unwrap_or_else(|| name.as_str())
+}
+
+/// Print the version header and the `step` line for `label` to stderr.
+///
+/// A build, run or release calls it before its first slow step (dependency
+/// fetch, source read, capability inference), so the terminal answers at once.
+fn announce_step(step: &str, label: &str) {
+    style::print_command_header();
+    crate::screen::chatter(
+        crate::screen::Stream::Stderr,
+        crate::screen::Tone::Text,
+        &format!(
+            "{} {step} {label}",
+            style::outcome_glyph(style::Outcome::Step)
+        ),
+    );
+}
+
 /// `ipe dev watch [<dir>]` — rebuild and re-run on every source change
 /// (`crate::watch`). Never returns
 /// `Err` for a build failure (INV-3: a red build is logged, not fatal);
 /// only misuse / setup failures propagate.
 pub fn run_watch(rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_watch(rest)?;
-    let held = HeldBuild::read(build_root(args.entry.as_deref(), Verb::DEV_WATCH)?)?;
+    let root = build_root(args.entry.as_deref(), Verb::DEV_WATCH)?;
+    super::fetch_locked(&root, super::FetchingCommand::DevWatch)?;
+    let held = HeldBuild::read(root)?;
 
     // Validate the delivery grammar against the shape `main` pins: the `[shape]`
     // cross-check and the `[runtime] [host]` tail. `ipe dev watch` is a dev
@@ -546,11 +674,8 @@ pub fn run_watch(rest: &[String]) -> Result<(), CliError> {
     opts.reset_state = args.reset_state;
     opts.debugger = args.debugger;
     // Version header: human mode only (not quiet, not piped).
-    if !args.quiet {
-        use std::io::IsTerminal as _;
-        if std::io::stderr().is_terminal() {
-            style::print_command_header();
-        }
+    if !args.quiet && crate::progress::Door::Stderr.is_terminal() {
+        style::print_command_header();
     }
     watch::run(&opts)
 }
@@ -713,26 +838,6 @@ pub const fn admit_dev_run(delivery: delivery::Delivery) -> Result<(), delivery:
             Err(delivery::DeliveryError::ClientHostHasNoDevRun { delivery })
         }
         (Some(Runtime::Client), Host::Default) | (Some(Runtime::Served) | None, _) => Ok(()),
-    }
-}
-
-/// Route an entry argument to its `package.ipe`, when one governs it.
-///
-/// A directory must contain one, and a `.ipe` entry walks up the tree looking
-/// for one (returning no manifest — single-file mode — when none exists, and
-/// refusing one that fails the owner rule). A directory carrying only a legacy
-/// `ipe.toml` is a clear legacy-toml error.
-pub fn discover_manifest(entry_path: &Path) -> Result<Option<PathBuf>, CliError> {
-    if entry_path.is_dir() {
-        if let Some(manifest) = project::manifest_in_dir(entry_path) {
-            return Ok(Some(manifest));
-        }
-        if project::has_only_legacy_toml(entry_path) {
-            return Err(CliError::Usage(text::msg::legacy_toml_hint()));
-        }
-        Err(CliError::Usage(text::msg::watch_dir_no_manifest()))
-    } else {
-        find_manifest_for_ipe_file(entry_path)
     }
 }
 
@@ -1067,13 +1172,67 @@ fn admit_dev_build(
 // A linear pipeline (parse → discover manifest → acknowledge unsafe → resolve
 // target → emit → cargo build); the steps share enough locals that splitting
 // reads worse than the whole.
-/// The outcome of a successful `ipe dev build`, carrying the facts needed to render
-/// either a human progress line or a JSON success object.
-pub struct BuildSuccess {
-    /// The entry source file that was compiled.
-    entry: String,
-    /// The output directory holding the emitted Rust project.
-    out_dir: PathBuf,
+/// The outcome of a successful `ipe dev build`, carrying what its machine
+/// record reports.
+pub enum BuildSuccess {
+    /// A program was compiled, or packaged into a host bundle.
+    Compiled {
+        /// The entry source file that was compiled.
+        entry: String,
+        /// The output directory holding the emitted Rust project, or the root
+        /// of the packaged bundle.
+        out_dir: PathBuf,
+        /// The OS a packaged bundle is for, `None` for any other build.
+        bundle_os: Option<&'static str>,
+    },
+    /// `--emit-ir`: the pretty-printed lowered IR, the whole result.
+    Ir(String),
+}
+
+impl BuildSuccess {
+    /// The outcome of a build that packaged `entry` into a host bundle.
+    #[must_use]
+    pub fn bundled(entry: String, packaged: Packaged) -> Self {
+        Self::Compiled {
+            entry,
+            out_dir: packaged.root,
+            bundle_os: Some(packaged.os),
+        }
+    }
+
+    /// The machine success record of this build, `None` when `format` reports
+    /// none.
+    ///
+    /// `--json` is one envelope naming the entry and the output (or the IR).
+    /// `--plain` is one flush-left line, `<bundle>\t<os>`, for a packaged
+    /// bundle only.
+    #[must_use]
+    pub fn machine_record(&self, format: cli_args::OutputFormat) -> Option<String> {
+        match format {
+            cli_args::OutputFormat::Human => None,
+            cli_args::OutputFormat::Plain => match self {
+                Self::Compiled {
+                    out_dir,
+                    bundle_os: Some(os),
+                    ..
+                } => Some(format!("{}\t{os}\n", plain_field(out_dir))),
+                Self::Compiled {
+                    bundle_os: None, ..
+                }
+                | Self::Ir(_) => None,
+            },
+            cli_args::OutputFormat::Json => Some(build_record(self)),
+        }
+    }
+}
+
+/// `path` as one field of a `--plain` record: a control character becomes a
+/// space, so the record stays one line of the fields it names.
+fn plain_field(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1090,19 +1249,34 @@ pub fn run_build(rest: &[String]) -> Result<(), CliError> {
             emit_machine_error(format, Verb::DEV_BUILD.name(), &e)
         }),
         Ok(success) => {
-            if format == cli_args::OutputFormat::Json {
-                // Machine-readable success: one JSON object to stdout.
-                let json = serde_json::json!({
-                    "status": "ok",
-                    "entry": success.entry,
-                    "out": success.out_dir.to_string_lossy(),
-                });
-                screen::emit_machine(screen::Stream::Stdout, &format!("{json}\n"));
+            if let Some(record) = success.machine_record(format) {
+                screen::emit_machine(screen::Stream::Stdout, &record);
+            } else if let BuildSuccess::Ir(tree) = &success {
+                screen::emit_machine(screen::Stream::Stdout, tree);
             }
             // Human progress line already printed inside run_build_body.
             Ok(())
         }
     }
+}
+
+/// The `--json` record of a successful `ipe dev build`.
+fn build_record(success: &BuildSuccess) -> String {
+    use cli_args::json;
+    let (schema, payload) = match success {
+        BuildSuccess::Compiled { entry, out_dir, .. } => (
+            "ipe.cli.build/1",
+            json::object(&[
+                ("entry", json::string(entry)),
+                ("out", json::string(&out_dir.to_string_lossy())),
+            ]),
+        ),
+        BuildSuccess::Ir(tree) => (
+            "ipe.cli.emit-ir/1",
+            json::object(&[("ir", json::string(tree))]),
+        ),
+    };
+    MachineOutput::ok(schema, Verb::DEV_BUILD.name(), payload).render_json()
 }
 
 /// Inner implementation of `run_build`, format-agnostic on the success path.
@@ -1125,12 +1299,8 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             // file argument names one of its modules, never the default entry.
             let (root, file) =
                 analysis_root(&working_dir()?, args.entry.as_deref().map(Path::new))?;
-            let tree = emit_ir_text(&root, file.as_ref())?;
-            screen::emit_machine(screen::Stream::Stdout, &tree);
-            return Ok(BuildSuccess {
-                entry: args.entry.unwrap_or_else(|| ".".to_owned()),
-                out_dir: PathBuf::new(),
-            });
+            super::fetch_locked(&root, super::FetchingCommand::DevBuild)?;
+            return emit_ir_text(&root, file.as_ref()).map(BuildSuccess::Ir);
         }
         cli_args::BuildMode::Emit {
             out,
@@ -1148,11 +1318,28 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     // touches nothing.
     let static_plan = resolve_static_plan(cli_layer, root.manifest(), args.format)?;
 
+    // Human-friendly progress: the fetch, inference and compile+emit below are
+    // otherwise silent, so the banner and a start line come first and a done
+    // line closes the build. Shown only on an interactive terminal so piped /
+    // CI output stays clean; status goes to stderr (stdout carries data).
+    // Suppressed in quiet mode (only warnings/errors) and in JSON mode (machine
+    // output only — one JSON object to stdout at the end).
+    let show_progress = !args.quiet
+        && args.format != cli_args::OutputFormat::Json
+        && crate::progress::Door::Stderr.is_terminal();
+    if show_progress {
+        announce_step(
+            "building",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
+
     // `--fix` carries durable authorization: machine-applicable fixes are
     // applied non-interactively. They are written only for a build the
     // delivery refusals admit on the unfixed read, so a refused project is left
     // untouched; the rewritten project is then read and judged once more, and
     // that read is the one built.
+    super::fetch_locked(&root, super::FetchingCommand::DevBuild)?;
     let unfixed = HeldBuild::read(root)?;
     let admitted = admit_dev_build(
         &unfixed,
@@ -1177,37 +1364,19 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     let DevAdmission { delivery, route } = admitted;
     let manifest = held.root().manifest();
 
-    // Human-friendly progress: the compile+emit below is otherwise silent, so
-    // the banner and a start line come first and a done line
-    // closes the build. Shown only on an interactive terminal so piped / CI output
-    // stays clean; status goes to stderr (stdout carries data). Suppressed in
-    // quiet mode (only warnings/errors) and in JSON mode (machine output only —
-    // one JSON object to stdout at the end).
-    let show_progress = !args.quiet && args.format != cli_args::OutputFormat::Json && {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
-    if show_progress {
-        style::print_command_header();
-        crate::screen::chatter(
-            crate::screen::Stream::Stderr,
-            crate::screen::Tone::Text,
-            &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
-            ),
-        );
-    }
-
     let compile_target = match route {
         DevRoute::Bundle(host) => {
             // The bundle writes under the root `--out` names, as every dev build does.
             let output = resolve_output_root(out.as_deref(), manifest)?;
-            bundle_delivery(host, BundleFinish::Dev { output }, &held)?;
-            return Ok(BuildSuccess {
-                entry,
-                out_dir: PathBuf::new(),
-            });
+            let packaged = bundle_delivery(
+                host,
+                BundleFinish::Dev {
+                    held: &held,
+                    output,
+                },
+            )?;
+            packaged.announce(args.format);
+            return Ok(BuildSuccess::bundled(entry, packaged));
         }
         DevRoute::Compile(compile_target) => compile_target,
     };
@@ -1307,7 +1476,11 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             ),
         );
     }
-    Ok(BuildSuccess { entry, out_dir })
+    Ok(BuildSuccess::Compiled {
+        entry,
+        out_dir,
+        bundle_os: None,
+    })
 }
 
 /// How [`compile_and_finalize_native_build`] runs `cargo build`.
@@ -1566,10 +1739,13 @@ pub fn compile_and_finalize_native_build(
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
+    if !quiet {
+        announce_first_build(&artifacts, &target_dir, crate_dir);
+    }
     build.run()?;
 
     // Copy the just-built binary into a stable per-project location. With the
@@ -1589,6 +1765,23 @@ pub fn compile_and_finalize_native_build(
     Ok(artifact)
 }
 
+/// Say a build is a slow first one, when no dependency is compiled in
+/// `artifacts` yet.
+fn announce_first_build(
+    artifacts: &Path,
+    target_dir: &crate::target_dir::LinkableTargetDir,
+    crate_dir: &EmittedCrate,
+) {
+    let reuse = target_dir.is_dev_cache() && crate_dir.links_shared_runtime();
+    if let Some(notice) = crate::cargo_step::first_build_notice(artifacts, reuse) {
+        crate::screen::chatter(
+            crate::screen::Stream::Stderr,
+            crate::screen::Tone::Text,
+            notice,
+        );
+    }
+}
+
 /// Copy the freshly built native debug binary out of the (possibly shared)
 /// cargo target directory into `<project>/out/bin/<name>`, a stable path under
 /// the project the user can find and run regardless of `CARGO_TARGET_DIR`.
@@ -1606,27 +1799,35 @@ fn copy_native_artifact(
     manifest: Option<&project::ProjectManifest>,
 ) -> Result<PathBuf, CliError> {
     // LOCATE the built binary by its emitted crate identity (the hashed
-    // `<friendly>_<hash>` cargo actually produces); DELIVER it under the plain
+    // `<friendly>-<hash>` cargo actually produces); DELIVER it under the plain
     // friendly project name, so the user-facing artifact stays `out/bin/<name>`
     // regardless of the internal per-project identity hash.
     let bin_name = emitted_bin_filename(out_dir)?;
     let friendly = friendly_artifact_filename(manifest);
     let src = artifacts.join(&bin_name);
-    if !src.is_file() {
-        return Err(CliError::Usage(text::msg::build_binary_missing(
-            &src.display(),
-        )));
-    }
+    let source = CopySource::open(&src)?
+        .ok_or_else(|| CliError::Usage(text::msg::build_binary_missing(&src.display())))?;
     let dest = bin_dir.path_to(&friendly)?;
-    dest.copy_from(&src)?;
-    let dest = dest.path();
-    #[cfg(unix)]
-    set_executable(&dest)?;
-    Ok(dest)
+    dest.write_executable_from(source, io_bounded::RELEASE_APP_CAP)?;
+    Ok(dest.path())
+}
+
+/// The file a build wrote at `path`, opened as a copy source.
+///
+/// # Errors
+/// [`CliError::Io`] when absent; otherwise as [`CopySource::open`].
+fn built_source(path: &Path) -> Result<CopySource, CliError> {
+    CopySource::open(path)?.ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            path,
+            std::io::ErrorKind::NotFound.into(),
+        )
+    })
 }
 
 /// `ipe release eject [<dir>] --out <dir>` — emit a self-contained Rust Cargo project a
-/// user can `cargo build` with no `ipe` toolchain installed.
+/// user can build with no `ipe` toolchain installed.
 ///
 /// The escape hatch from the dependency-crate model: where `ipe dev build` emits a
 /// project that names the runtime as a path dependency (resolved by the
@@ -1634,21 +1835,24 @@ fn copy_native_artifact(
 /// it to only the modules the program reaches. The emitted `ipe_runtime/mod.rs`
 /// already declares `pub mod X;` for exactly the reached top-level modules, so
 /// [`build_emit_manifest`] copies only those source files. The result is a
-/// small, auditable, offline-buildable crate: pure, reviewable Rust with no
-/// external runtime path and no registry fetch.
+/// small, auditable crate: pure, reviewable Rust with no external runtime path.
+/// It ships the `Cargo.lock` of the pinned dependency set, so
+/// `cargo build --release --locked` fetches only crates ipe tested. Eject needs
+/// `cargo` to write that lock.
 ///
 /// Eject is native-only and FFI-free by contract:
-///   - A foreign-crate FFI binding would need external crates pulled from a
-///     registry, which the source-only, self-contained contract forbids — so an
-///     FFI-bearing program is a hard [`CliError::EjectUnsupported`] refusal
-///     rather than a tree that would not resolve offline.
+///   - A foreign-crate FFI binding would need external crates outside the
+///     pinned set and the runtime source eject vendors — so an FFI-bearing
+///     program is a hard [`CliError::EjectUnsupported`] refusal.
 ///   - a wasm target (the `web client` delivery, a `wasm` block, or a wasm
 ///     `IPE_TARGET`) is a distinct compilation axis with its own bundling
 ///     step; eject targets a plain-`cargo build` native crate.
 ///
 /// # Errors
-/// [`CliError::EjectUnsupported`] for an FFI-bearing program; the same
-/// pipeline / filesystem / runtime-resolution errors as [`build_project`].
+/// [`CliError::EjectUnsupported`] for an FFI-bearing program; a missing
+/// `cargo`; [`CliError::LockDrift`] when the derived lock disagrees with the
+/// pinned set; the same pipeline / filesystem / runtime-resolution errors as
+/// [`build_project`].
 pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_eject(rest)?;
     let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
@@ -1696,16 +1900,16 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
         RuntimeRemedy::WithRuntimeFlag,
     )?;
 
+    // Resolved before anything is claimed, so a missing toolchain leaves no tree.
+    let cargo = toolchain::require_cargo(toolchain::ToolIntent::Eject)?;
+
     // The ejected project is handed to the user, so it goes to a fresh
     // directory clear of the sources and of every tree ipe owns — never over
     // anything already there. It is claimed before the build, so the emit
     // adopts it and no ancestor is ever marked ipe-owned.
     let target = OutputRoot::fresh(&args.out, &ProjectPaths::from_manifest(manifest))?.claim()?;
 
-    let show_progress = {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
+    let show_progress = crate::progress::Door::Stderr.is_terminal();
     if show_progress {
         crate::screen::chatter(
             crate::screen::Stream::Stderr,
@@ -1718,13 +1922,29 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     }
 
     held.emit(
-        &EmitTarget::Claimed(target.owned().clone()),
+        // ipe never builds an ejected tree, so it carries no toolchain file.
+        &EmitTarget::Claimed {
+            dir: target.owned().clone(),
+            project: None,
+        },
         &runtime,
         &options,
         // An ejected tree is the served program.
         HostIntent::Served,
     )
     .map(drop)?;
+    target
+        .owned()
+        .path_to(".gitignore")?
+        .write(OWNER_GITIGNORE)?;
+    // The lock is part of the product: a tree that cannot be locked to the
+    // pinned set is never handed over.
+    let verbosity = if show_progress {
+        Verbosity::Progress
+    } else {
+        Verbosity::Quiet
+    };
+    crate::cargo_step::lock_handover(&cargo, target.owned(), verbosity)?;
     // From here on the tree is the user's: ipe drops its ownership marker so no
     // later ipe command treats the ejected project as disposable output.
     let out_dir = target.release_to_user()?;
@@ -1734,7 +1954,7 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Success,
             &format!(
-                "{} ejected → {} (self-contained; `cd {} && cargo build`)",
+                "{} ejected → {} (self-contained; `cd {} && cargo build --release --locked`)",
                 style::outcome_glyph(style::Outcome::Success),
                 out_dir.display(),
                 out_dir.display()
@@ -1744,6 +1964,9 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The `.gitignore` of an ejected project: cargo's build output stays out of its history.
+const OWNER_GITIGNORE: &[u8] = b"/target\n";
+
 /// The emit options `ipe release eject` builds with.
 ///
 /// Eject hands over a shipped project, so it is a release build. It forces the
@@ -1752,6 +1975,7 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
 /// source (`tree_shake_vendored = true`). Static/wasm options stay at their
 /// defaults — eject is the plain native standalone shape. It vendors the
 /// compiler's embedded runtime only ([`runtime_embed::RuntimeOrigin::Release`]).
+/// The tree is named after the project and carries none of ipe's build cache.
 pub(super) fn eject_options() -> BuildOptions {
     BuildOptions {
         intent: Verb::RELEASE_EJECT.intent(),
@@ -1850,6 +2074,7 @@ pub fn run_release_body(rest: &[String]) -> Result<(), CliError> {
     // OS-permission derivation and stop, before any compile.
     if let Some(platform) = args.emit_permissions.as_deref() {
         let root = build_root(args.entry.as_deref(), Verb::RELEASE_BUILD)?;
+        super::fetch_locked(&root, super::FetchingCommand::ReleaseBuild)?;
         return emit_permissions(platform, &root, Verb::RELEASE_BUILD.name());
     }
 
@@ -1874,6 +2099,15 @@ impl ReleasePurpose {
         match self {
             Self::Build => Verb::RELEASE_BUILD,
             Self::Run => Verb::RELEASE_RUN,
+        }
+    }
+
+    /// The fetching command this purpose runs as.
+    #[must_use]
+    pub const fn fetching(self) -> super::FetchingCommand {
+        match self {
+            Self::Build => super::FetchingCommand::ReleaseBuild,
+            Self::Run => super::FetchingCommand::ReleaseRun,
         }
     }
 }
@@ -1913,7 +2147,15 @@ pub fn release_pipeline(
 ) -> Result<ReleaseOutput, CliError> {
     let verb = purpose.verb();
     let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
-    let held = HeldBuild::read(build_root(args.entry.as_deref(), verb)?)?;
+    let root = build_root(args.entry.as_deref(), verb)?;
+    if args.format != cli_args::OutputFormat::Json && crate::progress::Door::Stderr.is_terminal() {
+        announce_step(
+            "checking capabilities of",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
+    super::fetch_locked(&root, purpose.fetching())?;
+    let held = HeldBuild::read(root)?;
     let manifest = held.root().manifest();
 
     // The trust-boundary consent gates, applied BEFORE any emit, cargo build,
@@ -1941,9 +2183,11 @@ pub fn release_pipeline(
             None
         }
     };
-    // One member's release, from its planned delivery to its artifact.
-    let release_one =
-        |plan: crate::delivery_set::PlannedDelivery| -> Result<ReleaseOutput, CliError> {
+    // One member's release, from its planned delivery to its artifact. Every
+    // route that succeeds names what it delivered, so none can end unreported.
+    let build_one =
+        |plan: crate::delivery_set::PlannedDelivery|
+         -> Result<(ReleaseOutput, ReleasedArtifact), CliError> {
             let member_delivery = plan.delivery();
             if let (ReleasePurpose::Run, Some(target)) = (
                 purpose,
@@ -1956,11 +2200,7 @@ pub fn release_pipeline(
             let flag = args.target.or_else(|| plan.release_triple());
             // The database driver a release profile's socket allowances follow: the
             // one the emit links, read from the same build shape.
-            let driver = SettingsSource::discovered(
-                Some((manifest, held.manifest_path())),
-                HostIntent::Served,
-            )
-            .db_driver();
+            let driver = manifest.driver;
             let route = release_route(member_delivery)
                 .map_err(|e| CliError::Usage(text::msg::command_refusal(&verb, &e)))?;
             let host = match route {
@@ -1976,16 +2216,20 @@ pub fn release_pipeline(
                 )?;
                 let member = resolve_output_root(args.out.as_deref(), manifest)?
                     .release_member(&plan.slug()?);
-                bundle_delivery(
+                let packaged = bundle_delivery(
                     host,
                     BundleFinish::Release {
                         judged: &release,
                         driver,
                         member,
                     },
-                    &held,
                 )?;
-                return Ok(ReleaseOutput::Distributable);
+                packaged.announce(args.format);
+                let artifact = ReleasedArtifact {
+                    path: packaged.root,
+                    target: packaged.os,
+                };
+                return Ok((ReleaseOutput::Distributable, artifact));
             }
 
             // Every target source is judged before the member is claimed.
@@ -2045,10 +2289,7 @@ pub fn release_pipeline(
                     RuntimeRemedy::WithRuntimeFlag,
                 )?;
 
-                let show_progress = {
-                    use std::io::IsTerminal as _;
-                    std::io::stderr().is_terminal()
-                };
+                let show_progress = crate::progress::Door::Stderr.is_terminal();
                 if show_progress {
                     crate::screen::chatter(
                         crate::screen::Stream::Stderr,
@@ -2071,18 +2312,11 @@ pub fn release_pipeline(
                     &crate::bundle_www::BundleHome::Release(member),
                     BuildPosture::Release,
                 )?;
-                if show_progress {
-                    crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} released → {}/",
-                            style::outcome_glyph(style::Outcome::Success),
-                            www.display()
-                        ),
-                    );
-                }
-                return Ok(ReleaseOutput::Distributable);
+                let artifact = ReleasedArtifact {
+                    path: www,
+                    target: CargoTarget::WasmBrowser.triple().unwrap_or_default(),
+                };
+                return Ok((ReleaseOutput::Distributable, artifact));
             }
 
             // Native path: the triple the judgment derived, which is the triple the
@@ -2130,10 +2364,7 @@ pub fn release_pipeline(
                 RuntimeRemedy::WithRuntimeFlag,
             )?;
 
-            let show_progress = {
-                use std::io::IsTerminal as _;
-                std::io::stderr().is_terminal()
-            };
+            let show_progress = crate::progress::Door::Stderr.is_terminal();
 
             if !run_sandbox::is_native_bearing(&resolved.union()) {
                 // Pure-native path: emit and build a plain release binary.
@@ -2181,42 +2412,32 @@ pub fn release_pipeline(
                 )?;
 
                 // Cargo names the built binary after the emitted crate IDENTITY (the
-                // path-uniquified `<friendly>_<hash>`), so the artifact is LOCATED by that
+                // path-uniquified `<friendly>-<hash>`), so the artifact is LOCATED by that
                 // identity; it is delivered under the plain FRIENDLY name so the hash the
                 // crate carries only to own a unique shared-target slot never leaks into a
                 // distributed filename.
                 let bin_name = emitted_bin_filename(crate_dir.path())?;
                 let bin_path = artifacts.join(&bin_name);
-                if !bin_path.is_file() {
-                    return Err(CliError::Usage(text::msg::release_binary_missing(
-                        &bin_path.display(),
-                    )));
-                }
+                let source = CopySource::open(&bin_path)?.ok_or_else(|| {
+                    CliError::Usage(text::msg::release_binary_missing(&bin_path.display()))
+                })?;
                 // Copy the binary from the cargo target dir into the member root so the
                 // artifact lands at a predictable path regardless of CARGO_TARGET_DIR.
                 let dest = member
                     .claim()?
                     .path_to(friendly_artifact_filename(Some(manifest)))?;
-                dest.copy_from(&bin_path)?;
+                dest.write_executable_from(source, io_bounded::RELEASE_APP_CAP)?;
                 let dest = dest.path();
-                #[cfg(unix)]
-                set_executable(&dest)?;
-                if show_progress {
-                    crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} released → {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            dest.display()
-                        ),
-                    );
-                }
                 let profile = run_sandbox::build_profile(resolved, driver)?;
-                return Ok(ReleaseOutput::PureNative {
+                let artifact = ReleasedArtifact {
+                    path: dest.clone(),
+                    target: triple.as_str(),
+                };
+                let output = ReleaseOutput::PureNative {
                     binary: dest,
                     profile,
-                });
+                };
+                return Ok((output, artifact));
             }
 
             // Native-bearing path: jailed bundle. The wrapper builds only from the
@@ -2332,26 +2553,28 @@ pub fn release_pipeline(
                 cli_args::ReleaseMode::Embed => {
                     // Single-file embed: copy only the wrapper (app + profile baked in).
                     let dest = bundle_dir.path_to(RELEASE_WRAPPER)?;
-                    dest.copy_from(&wrapper_src)?;
-                    let dest = dest.path();
-                    #[cfg(unix)]
-                    set_executable(&dest)?;
-                    dest
+                    dest.write_executable_from(
+                        built_source(&wrapper_src)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
+                    dest.path()
                 }
                 cli_args::ReleaseMode::Bundle => {
                     // Bundle: wrapper + app + profile as siblings.
                     let wrapper_dest = bundle_dir.path_to(RELEASE_WRAPPER)?;
                     let app_dest = bundle_dir.path_to(RELEASE_APP)?;
-                    bundle_dir
-                        .path_to(RELEASE_PROFILE)?
-                        .copy_from(&profile_src)?;
-                    wrapper_dest.copy_from(&wrapper_src)?;
-                    app_dest.copy_from(&app_binary)?;
-                    #[cfg(unix)]
-                    {
-                        set_executable(&wrapper_dest.path())?;
-                        set_executable(&app_dest.path())?;
-                    }
+                    bundle_dir.path_to(RELEASE_PROFILE)?.write_from(
+                        built_source(&profile_src)?,
+                        io_bounded::RELEASE_PROFILE_CAP,
+                    )?;
+                    wrapper_dest.write_executable_from(
+                        built_source(&wrapper_src)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
+                    app_dest.write_executable_from(
+                        built_source(&app_binary)?,
+                        io_bounded::RELEASE_APP_CAP,
+                    )?;
                     bundle_dir.path().to_path_buf()
                 }
             };
@@ -2365,31 +2588,27 @@ pub fn release_pipeline(
                     screen::Stream::Stderr,
                     &release_bundle_report(&artifact, &cap_names, args.mode),
                 );
-                match args.mode {
-                    cli_args::ReleaseMode::Embed => crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            text::release_embedded(&artifact.display())
-                        ),
-                    ),
-                    cli_args::ReleaseMode::Bundle => crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            text::release_bundled(&artifact.display())
-                        ),
-                    ),
-                }
+                let note = match args.mode {
+                    cli_args::ReleaseMode::Embed => text::release_embedded(),
+                    cli_args::ReleaseMode::Bundle => text::release_bundled(),
+                };
+                screen::chatter(screen::Stream::Stderr, screen::Tone::Text, note);
             }
-            Ok(match args.mode {
+            let released = ReleasedArtifact {
+                path: artifact.clone(),
+                target: triple.as_str(),
+            };
+            let output = match args.mode {
                 cli_args::ReleaseMode::Embed => ReleaseOutput::Embedded(artifact),
                 cli_args::ReleaseMode::Bundle => ReleaseOutput::Bundle(artifact),
-            })
+            };
+            Ok((output, released))
+        };
+    let release_one =
+        |plan: crate::delivery_set::PlannedDelivery| -> Result<ReleaseOutput, CliError> {
+            let (output, artifact) = build_one(plan)?;
+            report_released(purpose, args.format, &artifact)?;
+            Ok(output)
         };
 
     match (&args.delivery, purpose) {
@@ -2406,7 +2625,13 @@ pub fn release_pipeline(
                 crate::delivery_set::ReleaseOutcome::Incomplete { built, mut failed } => {
                     let last = failed.pop();
                     for (_, refusal) in &failed {
-                        screen::report_error(refusal);
+                        if args.format == cli_args::OutputFormat::Human {
+                            screen::report_error(refusal);
+                        } else {
+                            // Writes the record; the marker it returns has
+                            // nothing left to render.
+                            let _ = emit_machine_error(args.format, verb.name(), refusal);
+                        }
                     }
                     last.map_or(Ok(ReleaseOutput::Declared(built)), |(_, refusal)| {
                         Err(refusal)
@@ -2453,6 +2678,132 @@ fn planned_release(
         .map_err(|e| CliError::Usage(text::msg::command_refusal(&verb, &e)))
 }
 
+/// What one release member delivered, as its success report names it.
+struct ReleasedArtifact {
+    /// The delivered file, or the directory holding the delivery.
+    path: PathBuf,
+    /// The target triple, or the OS of a host bundle.
+    target: &'static str,
+}
+
+/// The `--json` success schema of `ipe release build`.
+const RELEASE_SCHEMA: &str = "ipe.cli.release-build/1";
+
+/// Name a released artifact.
+///
+/// `release build` reports its path, size and target in the layout `format`
+/// asks for; `release run` notes the path on a terminal before executing it.
+fn report_released(
+    purpose: ReleasePurpose,
+    format: cli_args::OutputFormat,
+    artifact: &ReleasedArtifact,
+) -> Result<(), CliError> {
+    let glyph = style::outcome_glyph(style::Outcome::Success);
+    match purpose {
+        ReleasePurpose::Run => {
+            if crate::progress::Door::Stderr.is_terminal() {
+                screen::chatter(
+                    screen::Stream::Stderr,
+                    screen::Tone::Success,
+                    &format!("{glyph} released → {}", artifact.path.display()),
+                );
+            }
+        }
+        ReleasePurpose::Build => {
+            let bytes = artifact_tree_bytes(&artifact.path, ARTIFACT_ENTRY_CEILING)?;
+            let record = release_record(format, &artifact.path, bytes, artifact.target);
+            if let Some(record) = record {
+                screen::emit_machine(screen::Stream::Stdout, &record);
+            } else {
+                screen::chatter(
+                    screen::Stream::Stderr,
+                    screen::Tone::Success,
+                    &format!(
+                        "{glyph} released → {} ({}, {})",
+                        artifact.path.display(),
+                        format_artifact_size(bytes),
+                        artifact.target
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The machine success record of one released artifact, `None` for the human
+/// layout.
+///
+/// `--plain` is one flush-left line, `<artifact>\t<bytes>\t<target>`; a
+/// control character in the path becomes a space, so the line stays one record.
+/// `--json` is one envelope per artifact.
+#[must_use]
+pub fn release_record(
+    format: cli_args::OutputFormat,
+    artifact: &Path,
+    bytes: u64,
+    target: &str,
+) -> Option<String> {
+    let path = artifact.to_string_lossy();
+    match format {
+        cli_args::OutputFormat::Human => None,
+        cli_args::OutputFormat::Plain => {
+            Some(format!("{}\t{bytes}\t{target}\n", plain_field(artifact)))
+        }
+        cli_args::OutputFormat::Json => {
+            let payload = cli_args::json::object(&[
+                ("artifact", cli_args::json::string(&path)),
+                ("size", bytes.to_string()),
+                ("target", cli_args::json::string(target)),
+            ]);
+            let name = Verb::RELEASE_BUILD.name();
+            Some(MachineOutput::ok(RELEASE_SCHEMA, name, payload).render_json())
+        }
+    }
+}
+
+/// Entries [`artifact_tree_bytes`] visits below an artifact before it refuses.
+const ARTIFACT_ENTRY_CEILING: u64 = 100_000;
+
+/// The bytes of the regular files at or below `root`.
+///
+/// A symbolic link is neither followed nor counted.
+///
+/// # Errors
+/// [`CliError::Io`] when an entry cannot be read;
+/// [`CliError::LocalLimitExceeded`] past `ceiling` entries.
+pub fn artifact_tree_bytes(root: &Path, ceiling: u64) -> Result<u64, CliError> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen: u64 = 0;
+    let mut total: u64 = 0;
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            for entry in fs::read_dir(&path)
+                .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?
+            {
+                seen = seen.saturating_add(1);
+                if seen > ceiling {
+                    return Err(CliError::LocalLimitExceeded(LocalRefusal {
+                        source: LocalSource::ArtifactTree,
+                        limit: IngestLimit::Entries(ceiling),
+                        name: None,
+                    }));
+                }
+                pending.push(
+                    entry
+                        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// The human-readable post-build report for a native-bearing release bundle:
 /// link kind, artifact path, and the enforced capability model.
 pub fn release_bundle_report(
@@ -2476,27 +2827,6 @@ pub fn release_bundle_report(
         let _ = writeln!(body, "capabilities: {}", capabilities.join(", "));
     }
     style::frame(&style::gutter(&body))
-}
-
-/// Set the executable bit on a file (Unix only; no-op on other platforms).
-///
-/// # Errors
-///
-/// [`CliError::Io`] when the permission cannot be set.
-#[cfg(unix)]
-pub fn set_executable(path: &Path) -> Result<(), CliError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta = std::fs::metadata(path).map_err(|e| CliError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let mut perms = meta.permissions();
-    let mode = perms.mode() | 0o111;
-    perms.set_mode(mode);
-    std::fs::set_permissions(path, perms).map_err(|e| CliError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })
 }
 
 /// Bytes one [`read_progress_chunk`] call reads before it ends the chunk
@@ -2588,7 +2918,7 @@ pub fn runtime_context_for_message() -> RuntimeContext {
 pub fn artifact_size_bytes(path: &Path) -> Result<u64, CliError> {
     fs::metadata(path)
         .map(|m| m.len())
-        .map_err(|e| io_err(path, e))
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, path, e))
 }
 
 /// Render a byte count as a human size that is ACCURATE for any nonzero file:
@@ -2614,12 +2944,13 @@ pub fn format_artifact_size(bytes: u64) -> String {
 /// canonical spelling of this version; `ipe_backend_rust::project`'s
 /// `wasm_bindgen_version_matches_the_runtime_pin` test fails the build the
 /// instant this constant drifts from it.
-const WASM_BINDGEN_VERSION: &str = "0.2.126";
+pub const WASM_BINDGEN_VERSION: &str = "0.2.126";
 
 /// Run the three post-emit bundle steps for the `web client` delivery:
 /// 1. `cargo build --target wasm32-unknown-unknown` in `posture`'s profile
 ///    (THE SEAL cross-target)
-/// 2. `wasm-bindgen` CLI — emits the JS glue + `www/pkg/ipe_app_bg.wasm`
+/// 2. `wasm-bindgen` CLI — emits the JS glue + module under `www/pkg/`, named
+///    [`ipe_backend_rust::BROWSER_BUNDLE_NAME`] whatever the crate's module name
 /// 3. `wasm-opt -Oz` — a release bundle only; silently skipped when not on PATH
 ///
 /// Both tools run under [`crate::remote_ingest::WASM_TOOL_LIMITS`].
@@ -2687,10 +3018,10 @@ fn bundle_wasm_with<T>(
     // itself raises is already fail-closed).
     let target_dir =
         crate::target_dir::LinkableTargetDir::for_crate(cargo_bin.path(), posture, out_dir, None)?;
-    // Every crate's browser module is uplifted to the same `ipe_app.wasm` of a
-    // build directory other projects may share: the directory is held from
+    // A crate's browser module is named after its per-project package name, so
+    // no other project's build writes it; the directory is still held from
     // before cargo writes the module until wasm-bindgen has read it, so no
-    // other build replaces the module in between.
+    // concurrent build of this same crate replaces the module in between.
     let held = target_dir.hold()?;
     let build = CargoBuild {
         cargo: &cargo_bin,
@@ -2743,10 +3074,10 @@ impl<'a> WasmTools<'a> {
 }
 
 /// The bundle `wasm-bindgen` writes into `www/pkg/`.
-const WASM_BUNDLE_FILE: &str = "ipe_app_bg.wasm";
+const WASM_BUNDLE_FILE: &str = ipe_backend_rust::BROWSER_BUNDLE_MODULE_FILE;
 
 /// The sibling `wasm-opt` writes to; it replaces the bundle only once `wasm-opt` succeeds.
-const WASM_OPT_STAGED_FILE: &str = ".ipe_app_bg.wasm.opt-tmp";
+const WASM_OPT_STAGED_FILE: &str = ".bundle_bg.wasm.opt-tmp";
 
 /// Why `wasm-opt` left the bundle unoptimised.
 enum WasmOptSkip {
@@ -2787,6 +3118,7 @@ fn bundle_wasm_pkg(
 }
 
 /// [`bundle_wasm_pkg`], publishing the finished `www/` through `publish`.
+#[allow(clippy::too_many_lines)] // one linear bundle pipeline, each step consuming the last
 fn bundle_wasm_pkg_with<T>(
     crate_dir: &OwnedDir,
     wasm_path: &Path,
@@ -2795,7 +3127,7 @@ fn bundle_wasm_pkg_with<T>(
     into: impl FnOnce() -> Result<OwnedDir, CliError>,
     publish: impl FnOnce(&OwnedDir, &OwnedDir) -> Result<(PathBuf, T), CliError>,
 ) -> Result<(PathBuf, T), CliError> {
-    use crate::remote_ingest::{LocalSource, RunError, run_local};
+    use crate::remote_ingest::{RunError, run_local};
     // `wasm-bindgen` and `wasm-opt` write into `www/pkg/` by path, so it is
     // rebuilt empty under the owned crate: a symlink at any level is refused and
     // nothing planted inside it can redirect their writes. Each tool's writes
@@ -2814,7 +3146,8 @@ fn bundle_wasm_pkg_with<T>(
     bindgen
         .arg(wasm_path)
         .args(["--target", "web", "--no-typescript", "--out-dir"])
-        .arg(&pkg_dir);
+        .arg(&pkg_dir)
+        .args(["--out-name", ipe_backend_rust::BROWSER_BUNDLE_NAME]);
     let bound = run_local(bindgen, ceiling, LocalSource::WasmTool).map_err(|e| match e {
         // Resolved, then gone by the spawn: still the missing tool by name,
         // never an I/O error that reads as a missing source file.
@@ -2873,11 +3206,17 @@ fn bundle_wasm_pkg_with<T>(
         // The staged file is removed on every outcome, after the crate is
         // proven still owned: nothing `wasm-opt` wrote outlives this step.
         let kept = prove_pkg().and_then(|()| {
-            if skipped.is_none() {
-                bundle.copy_from(&staged.path())
-            } else {
-                Ok(())
+            if skipped.is_some() {
+                return Ok(());
             }
+            let source = staged.open_source()?.ok_or_else(|| {
+                CliError::io(
+                    crate::PathRole::BuildOutput,
+                    &staged.path(),
+                    std::io::ErrorKind::NotFound.into(),
+                )
+            })?;
+            bundle.write_from(source, io_bounded::RELEASE_APP_CAP)
         });
         staged.remove()?;
         kept?;
@@ -3358,10 +3697,16 @@ pub fn render_session_trace(path: &Path, text: &str) -> String {
 /// read or is not UTF-8 (kind `InvalidData`).
 pub fn load_session_trace(trace: &TraceFile) -> Result<String, CliError> {
     let text = match trace {
-        TraceFile::Named(path) => io_bounded::read_user_named(path, io_bounded::SESSION_TRACE_CAP)?,
-        TraceFile::Recorded(path) => {
-            io_bounded::read_leaf_capped(path, io_bounded::SESSION_TRACE_READ_CAP)?
-        }
+        TraceFile::Named(path) => io_bounded::read_user_named(
+            crate::PathRole::NamedInput,
+            path,
+            io_bounded::SESSION_TRACE_CAP,
+        )?,
+        TraceFile::Recorded(path) => io_bounded::read_leaf_capped(
+            crate::PathRole::BuildOutput,
+            path,
+            io_bounded::SESSION_TRACE_READ_CAP,
+        )?,
     };
     Ok(render_session_trace(trace.path(), &text))
 }
@@ -3375,15 +3720,17 @@ pub fn load_session_trace(trace: &TraceFile) -> Result<String, CliError> {
 /// As [`load_session_trace`]; [`CliError::Io`] when stdout cannot be written.
 pub fn show_session_trace(trace: &TraceFile) -> Result<(), CliError> {
     use std::io::Write as _;
-    let path = trace.path();
     let rendered = load_session_trace(trace)?;
     let mut stdout = crate::progress::Door::Stdout;
     stdout
         .write_all(rendered.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
+        .map_err(|source| {
+            CliError::io(
+                crate::PathRole::Stream,
+                std::path::Path::new("<stdout>"),
+                source,
+            )
         })
 }
 
@@ -3444,10 +3791,24 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // module the embedded wasmtime path runs; `--target wasm` was refused at
     // parse).
     let target_flag = args.target;
-    let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
 
     // --- Step 1: ipe compile → emit the Rust project ---
     let root = build_root(args.entry.as_deref(), Verb::DEV_RUN)?;
+    // Human-friendly progress: the fetch, inference and compile+emit below are
+    // otherwise silent, so the banner and the running step come first. On a
+    // terminal only (piped / CI output stays clean); to stderr, so stdout
+    // carries only the program's own output. The cargo build that follows
+    // streams its own progress; the exec that ends `ipe dev run` leaves no room
+    // for a settled "done" line, so the run just starts producing the program's
+    // output. Suppressed when `--quiet` is set.
+    let show_progress = !args.quiet && crate::progress::Door::Stderr.is_terminal();
+    if show_progress {
+        announce_step(
+            "building",
+            build_label(args.entry.as_deref(), &root.manifest().name),
+        );
+    }
+    super::fetch_locked(&root, super::FetchingCommand::DevRun)?;
 
     let wants_static = cli_layer.static_build == Some(true);
 
@@ -3478,29 +3839,6 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // any compile or cargo work — rather than building fully and only then
     // failing on the raw-mode syscall inside the built binary.
     gate_terminal(Verb::DEV_RUN.name(), delivery.shape())?;
-
-    // Human-friendly progress: the compile+emit below is otherwise silent, so
-    // the banner and the running step come first. On a
-    // terminal only (piped / CI output stays clean); to stderr, so stdout carries
-    // only the program's own output. The cargo build that follows streams its own
-    // progress; the exec that ends `ipe dev run` leaves no room for a settled "done"
-    // line, so the run just starts producing the program's output. Suppressed
-    // when `--quiet` is set.
-    let show_progress = !args.quiet && {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
-    if show_progress {
-        style::print_command_header();
-        crate::screen::chatter(
-            crate::screen::Stream::Stderr,
-            crate::screen::Tone::Text,
-            &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
-            ),
-        );
-    }
 
     // A `web client` delivery derives the browser target, and `ipe dev run`
     // then builds and bundles it (no native binary to exec). `--target wasi`
@@ -3641,6 +3979,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             // the target) — then run it.
             let module = bundle_wasi(crate_dir.dir(), BuildPosture::Dev)?;
             let working_tree = std::env::current_dir().map_err(|e| CliError::Io {
+                role: crate::PathRole::WorkingDir,
                 path: PathBuf::from("."),
                 source: e,
             })?;
@@ -3688,10 +4027,13 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(args.quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
+    if !args.quiet {
+        announce_first_build(&artifacts, &target_dir, &crate_dir);
+    }
     build.run()?;
 
     // --- Step 3: exec the emitted binary, forwarding args and exit code ---
@@ -3717,6 +4059,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             ipe_runtime_rust::system::NamedFds::default(),
         );
         Err(CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: bin,
             source: err,
         })
@@ -3732,6 +4075,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             crate::remote_ingest::InheritedInput::Terminal,
         )
         .map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: bin,
             source: e.into(),
         })?;
@@ -3833,6 +4177,7 @@ fn run_release_output(
 ) -> Result<(), CliError> {
     let working_tree = || {
         std::env::current_dir().map_err(|e| CliError::Io {
+            role: crate::PathRole::WorkingDir,
             path: PathBuf::from("."),
             source: e,
         })
@@ -3873,25 +4218,29 @@ fn run_release_output(
                 &dir.join(RELEASE_PROFILE),
                 &dir.join(RELEASE_APP),
             )?;
+            let tree = working_tree()?;
             let tmp = run_sandbox::make_scoped_tmp()?;
+            hand_ending_to_jail();
             Err(run_sandbox::exec_verified_jailed(
-                &verified,
-                tmp.path(),
-                &working_tree()?,
-                app_args,
+                &verified, tmp, &tree, app_args,
             ))
         }
         ReleaseOutput::PureNative { binary, profile } => {
+            let tree = working_tree()?;
             let tmp = run_sandbox::make_scoped_tmp()?;
+            hand_ending_to_jail();
             Err(run_sandbox::exec_jailed(
-                &profile,
-                tmp.path(),
-                &working_tree()?,
-                &binary,
-                app_args,
+                &profile, tmp, &tree, &binary, app_args,
             ))
         }
     }
+}
+
+/// Hand how the CLI ends to the run jail about to start: it outlives the
+/// jailed app to remove the run's scratch, then ends as the app ended.
+fn hand_ending_to_jail() {
+    #[cfg(unix)]
+    crate::terminate::hand_ending_to_child();
 }
 
 /// The embed-mode wrapper's argv for `app_args`: every app argument sits
@@ -3914,6 +4263,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
             ipe_runtime_rust::system::NamedFds::default(),
         );
         Err(CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: program.to_path_buf(),
             source: err,
         })
@@ -3928,6 +4278,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
             crate::remote_ingest::InheritedInput::Terminal,
         )
         .map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: program.to_path_buf(),
             source: e.into(),
         })?;
@@ -3945,11 +4296,12 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
 ///
 /// The `[package] name` lets `ipe dev run` / `ipe release run` / `ipe test` locate the correct
 /// built binary — cargo names the binary artifact after the crate, so this is
-/// the per-project path-uniquified identity (`<friendly>_<hash>`), NOT the
-/// user-facing friendly name. The name must be a quoted plain file name
-/// (letters, digits, `_`, `-`) under `[package]`, so it joins onto a target
-/// directory as one path component. For a user-facing artifact filename or
-/// message use [`friendly_artifact_name`], which never carries the hash.
+/// the per-project path-uniquified identity (`<friendly>-<hash>`), NOT the
+/// user-facing friendly name. The name must be a quoted kebab-case package
+/// name ([`ipe_backend_rust::CargoPackageName::parse`]) under `[package]`, so
+/// it joins onto a target directory as one path component and is exactly the
+/// bin name cargo builds without a `non_kebab_case_bins` warning. For a
+/// user-facing artifact filename or message use [`friendly_artifact_name`], which never carries the hash.
 ///
 /// # Errors
 ///
@@ -3960,6 +4312,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
 pub fn emitted_bin_name(crate_dir: &Path) -> Result<String, CliError> {
     let manifest = crate_dir.join("Cargo.toml");
     let source = crate::io_bounded::read_named_in(
+        crate::PathRole::BuildOutput,
         crate_dir,
         &["Cargo.toml"],
         crate::io_bounded::MANIFEST_CAP,
@@ -3974,14 +4327,9 @@ pub fn emitted_bin_name(crate_dir: &Path) -> Result<String, CliError> {
 }
 
 /// The `[package] name` of an emitted `Cargo.toml`, when it is one quoted
-/// plain file name.
+/// kebab-case package name.
 fn emitted_package_name(manifest: &str) -> Option<&str> {
-    let plain = |value: &str| {
-        !value.is_empty()
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    };
+    let plain = |value: &str| ipe_backend_rust::CargoPackageName::parse(value).is_ok();
     let mut in_package = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -4029,9 +4377,8 @@ pub fn emitted_bin_filename(crate_dir: &Path) -> Result<String, CliError> {
 /// The user-facing artifact name for a project — the plain (sanitized) friendly
 /// name, NEVER carrying the crate-identity hash. Used for a distributed artifact
 /// filename or a "built X" message, so the hash the emitted crate uses to own a
-/// unique shared-target slot stays internal. A single-file (no-manifest) build
-/// has no project name and falls back to `"ipe-app"`, matching the emitted
-/// single-file default.
+/// unique shared-target slot stays internal. Handed no manifest, it is the
+/// default emitted name, `"ipe-app"`.
 fn friendly_artifact_name(manifest: Option<&project::ProjectManifest>) -> String {
     manifest.map_or_else(
         || ipe_backend_rust::SINGLE_FILE_CRATE_NAME.to_owned(),
@@ -4065,16 +4412,34 @@ pub const fn run_explain(_rest: &[String]) -> Result<(), CliError> {
 /// `ipe fix <path>` — apply machine-applicable fixes to the source file.
 /// Default is interactive per-edit confirmation;
 /// `--yes` is durable authorization to apply every machine-applicable edit.
+///
+/// # Errors
+/// Every refusal of [`run_fix_in`] over the current directory.
 pub fn run_fix(rest: &[String]) -> Result<(), CliError> {
+    run_fix_in(&working_dir()?, rest)
+}
+
+/// [`run_fix`] with `cwd` as the current directory.
+///
+/// # Errors
+/// [`CliError::CheckFailed`] while the named file still has an error; every
+/// refusal of argument parsing, [`analysis_root`] and [`apply_fixes_cmd`].
+pub(super) fn run_fix_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_fix(rest)?;
-    let (root, file) = analysis_root(&working_dir()?, Some(Path::new(&args.entry)))?;
-    apply_fixes_cmd(
+    let (root, file) = analysis_root(cwd, Some(Path::new(&args.entry)))?;
+    let verdict = apply_fixes_cmd(
         &root,
         file.as_ref(),
         args.auto,
+        crate::screen::Stream::Stdout,
         &mut crate::progress::Door::Stdout,
     )?;
-    Ok(())
+    match verdict {
+        FixVerdict::Clean => Ok(()),
+        FixVerdict::Unfixed => Err(CliError::CheckFailed(crate::text::msg::fix_unfixed(
+            &args.entry,
+        ))),
+    }
 }
 
 // ===========================================================================
@@ -4135,12 +4500,26 @@ fn ranked_names(
     universe: impl IntoIterator<Item = &'static str>,
     cap: NonZeroU8,
 ) -> Vec<&'static str> {
+    ranked_targets(
+        attempted,
+        universe.into_iter().map(|name| (name, name)),
+        cap,
+    )
+}
+
+/// [`ranked_names`] over `(spelling, target)` pairs: the targets whose nearest
+/// spelling the ranker finds near `attempted`.
+fn ranked_targets(
+    attempted: &str,
+    universe: impl IntoIterator<Item = (&'static str, &'static str)>,
+    cap: NonZeroU8,
+) -> Vec<&'static str> {
     let Ok(query) = suggest::Query::parse(attempted, suggest::Shape::Flat) else {
         return Vec::new();
     };
     let spellings = universe
         .into_iter()
-        .map(|text| suggest::Spelling { text, target: text });
+        .map(|(text, target)| suggest::Spelling { text, target });
     let policy = suggest::Policy {
         cap: suggest::Cap::new(cap),
         threshold: suggest::Threshold::Relative,
@@ -4152,11 +4531,12 @@ fn ranked_names(
         .collect()
 }
 
-/// The known command nearest `attempted` — the "maybe ...?" hint for a
-/// mistyped command. `None` when nothing is close enough, so a wildly
-/// different token gets only the help screen, not a misleading guess.
+/// The invocation (the words after `ipe`) nearest `attempted` — the "maybe
+/// ...?" hint for a mistyped command, grouped verbs included (`dev build`).
+/// `None` when nothing is close enough, so a wildly different token gets only
+/// the help screen, not a misleading guess.
 pub fn nearest_command(attempted: &str) -> Option<&'static str> {
-    ranked_names(attempted, help::command_names(), NonZeroU8::MIN)
+    ranked_targets(attempted, help::command_spellings(), NonZeroU8::MIN)
         .into_iter()
         .next()
 }
@@ -4208,7 +4588,9 @@ pub fn capabilities_including_served_widgets(
     entry_file: ipe_db::SourceFile,
     program: &ipe_ir::Program,
 ) -> std::collections::BTreeSet<ipe_ir::Capability> {
-    let mut caps = ipe_lower::program_capabilities(program);
+    // The guard drops at the end of the statement, before the widget walk
+    // re-enters the database.
+    let mut caps = ipe_lower::program_capabilities(program, &ipe_db::Db::interner(db).lock());
     if program_constructs_a_widget(db, root, entry_file) {
         caps.insert(ipe_ir::Capability::CustomElement);
     }
@@ -4385,7 +4767,13 @@ pub struct JudgedRelease<'h> {
     consented: ConsentedCapabilities,
 }
 
-impl JudgedRelease<'_> {
+impl<'h> JudgedRelease<'h> {
+    /// The held build the consent gates judged.
+    #[must_use]
+    pub const fn held(&self) -> &'h HeldBuild {
+        self.held
+    }
+
     /// The capabilities the consent gates admitted.
     #[must_use]
     pub const fn consented(&self) -> &ConsentedCapabilities {
@@ -4464,7 +4852,7 @@ pub fn consent_on(
 ///
 /// Judges the program's resolved capabilities, and — only when the disclosed
 /// `unsafe` capability is present — surfaces the risk and requires consent
-/// (a `[capabilities] accept = ["unsafe"]` manifest token, or an interactive
+/// (the `accepts = [ Unsafe ]` manifest field, or an interactive
 /// `y`). A non-interactive build without pre-acceptance fails closed
 /// (`IPE-S0001`); it never blocks on a prompt. A program with no `.Unsafe` import is untouched.
 ///
@@ -4480,8 +4868,9 @@ fn acknowledge_unsafe_imports(
     if !resolved.inferred.contains(&ipe_ir::Capability::Unsafe) {
         return Ok(());
     }
+    let scanned = own_sources(held);
     let via =
-        unsafe_ack::unsafe_modules_in_sources(own_sources(held).into_iter().map(|(_, src)| src));
+        unsafe_ack::unsafe_modules_in_sources(scanned.iter().map(|(module, src)| (module, *src)));
     let manifest_accept = &manifest.capabilities_accept;
     let mut stdin = std::io::stdin().lock();
     let mut stderr = crate::progress::Door::Stderr;
@@ -4526,9 +4915,7 @@ fn gate_web_consent(
     // un-attributable, never dropped.
     let named_sources = own_sources(held);
     let provenance = web_consent::WebAxisProvenance::from_sources(
-        named_sources
-            .iter()
-            .map(|(name, src)| (name.as_str(), *src)),
+        named_sources.iter().map(|(module, src)| (module, *src)),
     );
     web_consent::gate(
         &resolved.inferred,
@@ -4573,24 +4960,34 @@ fn gate_native_ffi_consent(
     // as un-attributable, never dropped.
     let named_sources = own_sources(held);
     let provenance = native_ffi_consent::NativeCrossingProvenance::from_sources(
-        named_sources
-            .iter()
-            .map(|(name, src)| (name.as_str(), *src)),
+        named_sources.iter().map(|(module, src)| (module, *src)),
     );
     native_ffi_consent::gate(&resolved.inferred, &manifest.capabilities, &provenance)
 }
 
-/// The `src/` modules `held` read, each named by its dotted module path, for a consent gate's provenance scan.
+/// The `src/` and dependency modules `held` read, each named by its dotted module path and owning package, for a consent gate's provenance scan.
 ///
 /// The scan judges the text the build compiles: the held read, never a second
 /// read of the tree, so a module swapped after the read is neither scanned nor
-/// built.
-pub fn own_sources(held: &HeldBuild) -> Vec<(String, &str)> {
+/// built. A dependency module is scanned like the project's own, so a
+/// capability a library reaches is attributed to the library module that
+/// reaches it.
+pub fn own_sources(held: &HeldBuild) -> Vec<(ScannedModule, &str)> {
     held.snapshot()
         .modules()
         .iter()
-        .filter(|(_, module)| module.origin() == SourceOrigin::Own(SourceDir::Src))
-        .map(|(path, module)| (path.join("."), module.text()))
+        .filter_map(|(path, module)| {
+            let owner = match (module.dep_scope(), module.origin()) {
+                (Some(scope), _) => Owner::Dependency(scope.package),
+                (None, SourceOrigin::Own(SourceDir::Src)) => Owner::Project,
+                (None, _) => return None,
+            };
+            let scanned = ScannedModule {
+                module: path.join("."),
+                owner,
+            };
+            Some((scanned, module.text()))
+        })
         .collect()
 }
 
@@ -4689,7 +5086,8 @@ pub fn front_check(root: &ProjectRoot) -> Result<(), CliError> {
 /// # Errors
 /// [`CliError::Io`] when the current directory cannot be read.
 pub fn working_dir() -> Result<PathBuf, CliError> {
-    std::env::current_dir().map_err(|e| io_err(Path::new("."), e))
+    std::env::current_dir()
+        .map_err(|e| CliError::io(crate::PathRole::WorkingDir, Path::new("."), e))
 }
 
 /// Resolve the project an analysis command runs over, and split off its file argument.
@@ -4823,6 +5221,7 @@ pub fn entry_modules(entries: &EntrySet) -> Vec<&[String]> {
 /// The refusal for a module the snapshot does not hold, naming the file it would lie at.
 pub fn module_missing(root: &ProjectRoot, dir: SourceDir, module: &[String]) -> CliError {
     CliError::Io {
+        role: crate::PathRole::Project,
         path: root
             .path()
             .join(dir.name())
@@ -4844,14 +5243,15 @@ pub struct SnapshotRoot {
 /// The compiler root over `modules`, each keeping the origin the snapshot gave it.
 ///
 /// A stdlib module is the embedded stdlib and an FFI interface module is an
-/// FFI interface; every other module is the project's own.
+/// FFI interface; every other module is the project's own, a dependency
+/// module judged by the scope [`crate::source_snapshot::package_scopes`] gives it.
 pub fn snapshot_root(modules: &BTreeMap<ModulePath, SnapshotModule>) -> SnapshotRoot {
     let mut sources = BTreeMap::new();
     let mut stdlib = std::collections::BTreeSet::new();
     let mut ffi_injected = std::collections::BTreeSet::new();
     for (module, held) in modules {
         match held.origin() {
-            SourceOrigin::Own(_) => {}
+            SourceOrigin::Own(_) | SourceOrigin::Dependency => {}
             SourceOrigin::Stdlib => {
                 stdlib.insert(module.clone());
             }
@@ -4864,7 +5264,8 @@ pub fn snapshot_root(modules: &BTreeMap<ModulePath, SnapshotModule>) -> Snapshot
             (held.path().to_path_buf(), held.text().to_owned()),
         );
     }
-    let db = ipe_db::IpeDatabase::new();
+    let mut db = ipe_db::IpeDatabase::new();
+    db.set_package_scopes(crate::source_snapshot::package_scopes(modules));
     let source_root = create_source_root(&db, &sources, &stdlib, &ffi_injected);
     SnapshotRoot {
         db,
@@ -4929,25 +5330,68 @@ pub fn typecheck_stage_target(target: &AnalysisTarget<'_>) -> Result<(), CliErro
 
 /// Judge every entry `target` names through the build front end short of emit.
 ///
-/// Each graph runs [`ipe_db::admit_entry`] under its entry's role, so a
-/// program this accepts has passed every settings-free stage `ipe dev build`
-/// runs: link, type-check, the decoder-direction gate, lowering, and, for a
-/// program root, the entry rule emit refuses a program with no `main` by
-/// (`IPE-L0136`). Libraries are judged the same way, short of the entry rule.
+/// A program root runs [`ipe_db::admit_built_program`]: every settings-free
+/// stage `ipe dev build` runs (link, type-check, the decoder-direction gate,
+/// lowering, the entry rule) and the refusals of the target it is judged for.
+/// The program `ipe dev build` builds is judged for its [`configured_target`],
+/// every other program and the test program natively. A library module runs
+/// [`ipe_db::admit_entry`], short of the entry rule.
 ///
 /// # Errors
 /// [`CliError::Pipeline`] carrying the first compiler diagnostic; every
-/// refusal of [`analysis_graphs`].
+/// refusal of [`analysis_graphs`] and [`configured_target`].
 pub fn lowering_check_target(target: &AnalysisTarget<'_>) -> Result<(), CliError> {
+    let (AnalysisTarget::Project { root, .. } | AnalysisTarget::Module { root, .. }) = *target;
+    let base = BuildOptions::from_env()?;
     crate::threads::run_compile(|| {
-        for graph in analysis_graphs(target)? {
-            let role = graph.role;
+        let built = root.manifest().resolved_entry()?;
+        for (key, graph) in entry_graphs(target)? {
+            match graph.role {
+                ipe_db::EntryRole::ProgramRoot => {}
+                role @ ipe_db::EntryRole::Module => {
+                    graph.run_attributed(graph.entry_path(), |db, root, file| {
+                        ipe_db::admit_entry(db, root, file, role).map(|_| ())
+                    })?;
+                    continue;
+                }
+            }
+            let mut settings = super::build_pipeline::served_dev_settings(root, &base);
+            settings.target = match graph.sources.get(&graph.entry_module_path) {
+                Some((_, main)) if key.is_program(&built) => configured_target(root, main)?,
+                _ => ipe_ir::Target::Native,
+            };
+            let config = ipe_db::BuildConfig::new(&graph.db, settings);
             graph.run_attributed(graph.entry_path(), |db, root, file| {
-                ipe_db::admit_entry(db, root, file, role).map(|_| ())
+                ipe_db::admit_built_program(db, root, file, config)
             })?;
         }
         Ok(())
     })?
+}
+
+/// The target the manifest and environment configure for the program whose
+/// entry text is `main`.
+///
+/// A `wasm` block admits only the browser build, and so does a sole `client`
+/// delivery. Otherwise `IPE_TARGET` names the target. A project declaring
+/// several deliveries has no one configured delivery, so it is judged by
+/// `IPE_TARGET` or natively; each `ipe dev build` judges the delivery it names.
+///
+/// # Errors
+/// A delivery the manifest cannot declare for `main`'s shape, or an
+/// `IPE_TARGET` that names no target.
+fn configured_target(root: &ProjectRoot, main: &str) -> Result<ipe_ir::Target, CliError> {
+    if root.manifest().wasm.implies_wasm_target() {
+        return Ok(ipe_ir::Target::WasmClient);
+    }
+    let shape = EntryMain::of(main).delivery_shape();
+    let declared = root.manifest().delivery.declared(shape)?;
+    let verb = Verb::DEV_BUILD.name();
+    let sole = declared.sole_dev_delivery(verb, None, |_| true, verb);
+    if sole.is_ok_and(|delivery| delivery.runtime() == Some(delivery::Runtime::Client)) {
+        return Ok(ipe_ir::Target::WasmClient);
+    }
+    Ok(CompileTarget::of_triple(build_plan::env_target()?).ir_target())
 }
 
 /// A whole-graph stage query: [`typecheck_query`].
@@ -5261,11 +5705,19 @@ mod held_crate_tests {
         )
     }
 
-    /// The `wasm-bindgen` stub body that writes the bundle into its `--out-dir`.
-    const WRITE_BUNDLE: &str = "touch \"$6/ipe_app_bg.wasm\"";
+    /// The `wasm-bindgen` stub body that writes the bundle into its `--out-dir`
+    /// under its `--out-name`.
+    const WRITE_BUNDLE: &str = "touch \"$6/$8_bg.wasm\"";
 
     /// The `wasm-bindgen` stub body that writes a bundle holding [`ORIGINAL`].
-    const WRITE_ORIGINAL: &str = "printf original > \"$6/ipe_app_bg.wasm\"";
+    const WRITE_ORIGINAL: &str = "printf original > \"$6/$8_bg.wasm\"";
+
+    /// The `wasm-bindgen` stub body that names its output as the real tool
+    /// does: after the `--out-name` it is given, else after its input module.
+    const WRITE_NAMED_LIKE_WASM_BINDGEN: &str = "name=$(basename \"$1\" .wasm); prev=; \
+        for a in \"$@\"; do \
+        [ \"$prev\" = --out-name ] && name=$a; [ \"$prev\" = --out-dir ] && out=$a; prev=$a; \
+        done; touch \"$out/${name}_bg.wasm\" \"$out/${name}.js\"";
 
     /// The bytes [`WRITE_ORIGINAL`] writes.
     const ORIGINAL: &[u8] = b"original";
@@ -5468,6 +5920,44 @@ mod held_crate_tests {
         let (base, crate_dir) = scratch("opt-swap");
         let bundled = bundle_with(&base, &crate_dir, WRITE_BUNDLE, &swap(&crate_dir));
         assert!(replaced(&bundled), "got {bundled:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A module named after its crate's own package name is bundled under the
+    /// one fixed name the boot script loads, never under the module's name.
+    #[test]
+    fn a_uniquely_named_module_bundles_under_the_fixed_bundle_name() {
+        let (base, crate_dir) = scratch("wasm-out-name");
+        let www = crate_dir.path().join("www");
+        std::fs::create_dir_all(&www).expect("crate www");
+        std::fs::write(www.join("index.html"), b"<html>").expect("crate index.html");
+        let bindgen = stub(&base, "wasm-bindgen", WRITE_NAMED_LIKE_WASM_BINDGEN);
+        let opt = stub(&base, "wasm-opt", "exit 0");
+        let published = bundle_wasm_pkg(
+            &crate_dir,
+            &base.join("my_app_0123abcd.wasm"),
+            &WasmTools {
+                bindgen: &bindgen,
+                opt: Some(&opt),
+            },
+            WASM_TOOL_LIMITS,
+            || OwnedDir::claim(&base.join("out")),
+        );
+        let pkg = crate_dir.path().join("www").join("pkg");
+        assert!(
+            published.is_ok()
+                && pkg
+                    .join(ipe_backend_rust::BROWSER_BUNDLE_MODULE_FILE)
+                    .is_file()
+                && pkg
+                    .join(ipe_backend_rust::BROWSER_BUNDLE_GLUE_FILE)
+                    .is_file(),
+            "the bundle carries the fixed name the boot script loads, got {published:?}"
+        );
+        assert!(
+            !pkg.join("my_app_0123abcd_bg.wasm").exists(),
+            "the bundle is never named after the crate's module"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6094,9 +6584,17 @@ mod help_on_misuse_tests {
             super::emitted_bin_name(dir.path())
         };
         assert_eq!(
-            named("[package]\nname = \"shop_ab12-cd\"\n").expect("plain name"),
-            "shop_ab12-cd"
+            named("[package]\nname = \"shop-ab12cd34\"\n").expect("plain name"),
+            "shop-ab12cd34"
         );
+        // A name cargo lints as `non_kebab_case_bins` is no emitted identity.
+        for non_kebab in ["shop_ab12-cd", "Shop-ab12", "shop--ab12", "-shop", "1shop"] {
+            let got = named(&format!("[package]\nname = \"{non_kebab}\"\n"));
+            assert!(
+                matches!(got, Err(CliError::Usage(_))),
+                "{non_kebab:?} is not a kebab-case package name: {got:?}"
+            );
+        }
         assert_eq!(
             named("[dependencies]\nname = \"dep\"\n[package]\nname = \"app\"\n")
                 .expect("package name"),
@@ -6307,7 +6805,10 @@ mod parsed_manifest_tests {
         let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
         let emitted = held
             .emit(
-                &EmitTarget::Claimed(crate_dir),
+                &EmitTarget::Claimed {
+                    dir: crate_dir,
+                    project: None,
+                },
                 &runtime,
                 &BuildOptions {
                     runtime_emit: RuntimeEmit::Linked,
@@ -6381,7 +6882,10 @@ mod parsed_manifest_tests {
         let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
         let emitted = held
             .emit(
-                &EmitTarget::Claimed(crate_dir),
+                &EmitTarget::Claimed {
+                    dir: crate_dir,
+                    project: None,
+                },
                 &crate::runtime_embed::RuntimeSource::Embedded,
                 &BuildOptions {
                     target: ipe_ir::Target::WasmClient,
@@ -6459,10 +6963,14 @@ mod parsed_manifest_tests {
         base: &std::path::Path,
     ) -> Result<super::EmittedCrate, crate::CliError> {
         let runtime = crate::runtime_embed::RuntimeSource::Embedded;
-        std::fs::create_dir_all(base).map_err(|e| crate::io_err(base, e))?;
+        std::fs::create_dir_all(base)
+            .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, base, e))?;
         let crate_dir = OwnedDir::claim(&base.join("crate"))?;
         held.emit(
-            &EmitTarget::Claimed(crate_dir),
+            &EmitTarget::Claimed {
+                dir: crate_dir,
+                project: None,
+            },
             &runtime,
             &BuildOptions {
                 runtime_emit: RuntimeEmit::Linked,

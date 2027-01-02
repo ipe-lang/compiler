@@ -7,8 +7,10 @@
 //! (`wasm-bindgen-test-runner` + `chromedriver`): no other runner has a DOM.
 //!
 //! A children swap keeps each live node its new markup repeats by `ipe-id`
-//! and tag (`dom::keep`): a focused field keeps its value and selection, and a
-//! changed tag builds a new node.
+//! and tag (`dom::keep`): a focused field keeps its node and selection, and
+//! its value while the user's edit is unanswered or the view leaves it
+//! uncontrolled; otherwise the view's value is written. A changed tag builds a
+//! new node.
 //!
 //! Each test paints into its own element below the body, never the body
 //! itself, which holds the runner's own report.
@@ -24,7 +26,8 @@ use std::collections::HashMap;
 
 use ipe_runtime_rust::dom::diff::{AUTOFOCUS_SPENT_GLOBAL, Patch};
 use ipe_runtime_rust::wasm::{
-    QueuedCause, apply_frame, paint_first, replace_children_html, write_patched_attr,
+    QueuedCause, apply_frame, install_edit_record, paint_first, replace_children_html,
+    write_patched_attr,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::*;
@@ -716,5 +719,181 @@ fn an_unfocused_marked_unchecked_field_is_rebuilt() {
         "a marked field is the view's, not the user's"
     );
     assert!(!after.checked(), "the view's unticked state wins");
+    root.remove();
+}
+
+/// A focused controlled field whose edit is answered is the view's: the swap
+/// that answers a submit keeps its node, focus and caret, and writes the
+/// view's value over the text the user submitted.
+#[wasm_bindgen_test]
+fn a_focused_answered_field_takes_the_views_value_in_a_swap() {
+    let doc = document();
+    assert!(doc.is_some(), "run_in_browser must provide a document");
+    let Some(doc) = doc else { return };
+    let root = view(
+        &doc,
+        "kva",
+        r#"<input ipe-id="kva_0_input" id="kva-field" value="">"#,
+    );
+    assert!(root.is_some(), "the view must attach");
+    let Some(root) = root else { return };
+    let field =
+        by_id(&doc, "kva-field").and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    assert!(field.is_some(), "the field must attach");
+    let Some(field) = field else { return };
+    assert!(focus_on(&doc, "kva-field"));
+    field.set_value("submitted");
+    let swap = [patch(
+        "kva",
+        Some(r#"<input ipe-id="kva_0_input" id="kva-field" value="">"#),
+        &[],
+    )];
+    apply_frame(&doc, &swap, None, &QueuedCause::default());
+    let now = by_id(&doc, "kva-field");
+    assert!(
+        now.is_some_and(|now| same_object(&now, field.as_ref())),
+        "the focused field stays the same node"
+    );
+    assert_eq!(
+        field.value(),
+        "",
+        "the view's value wins once the edit is answered"
+    );
+    assert_eq!(focused_id(&doc), "kva-field");
+    root.remove();
+}
+
+/// A focused `textarea` the view owns takes the view's text as its value.
+#[wasm_bindgen_test]
+fn a_focused_answered_textarea_takes_the_views_text_in_a_swap() {
+    let doc = document();
+    assert!(doc.is_some(), "run_in_browser must provide a document");
+    let Some(doc) = doc else { return };
+    let root = view(
+        &doc,
+        "kvt",
+        r#"<textarea ipe-id="kvt_0_textarea" id="kvt-area">old</textarea>"#,
+    );
+    assert!(root.is_some(), "the view must attach");
+    let Some(root) = root else { return };
+    let area =
+        by_id(&doc, "kvt-area").and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok());
+    assert!(area.is_some(), "the textarea must attach");
+    let Some(area) = area else { return };
+    assert!(focus_on(&doc, "kvt-area"));
+    area.set_value("typed");
+    let swap = [patch(
+        "kvt",
+        Some(r#"<textarea ipe-id="kvt_0_textarea" id="kvt-area">new</textarea>"#),
+        &[],
+    )];
+    apply_frame(&doc, &swap, None, &QueuedCause::default());
+    assert!(
+        by_id(&doc, "kvt-area").is_some_and(|now| same_object(&now, area.as_ref())),
+        "the focused textarea stays the same node"
+    );
+    assert_eq!(area.value(), "new");
+    assert_eq!(area.text_content().as_deref(), Some("new"));
+    root.remove();
+}
+
+/// A focused box whose view now says unticked carries only the controlled
+/// marker: the view owns it, so it keeps its node and is unticked.
+#[wasm_bindgen_test]
+fn a_focused_answered_box_takes_the_views_state_in_a_swap() {
+    let doc = document();
+    assert!(doc.is_some(), "run_in_browser must provide a document");
+    let Some(doc) = doc else { return };
+    let root = view(
+        &doc,
+        "kvb",
+        r#"<input ipe-id="kvb_0_input" id="kvb-box" type="checkbox" ipe-controlled="">"#,
+    );
+    assert!(root.is_some(), "the view must attach");
+    let Some(root) = root else { return };
+    let field =
+        by_id(&doc, "kvb-box").and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    assert!(field.is_some(), "the box must attach");
+    let Some(field) = field else { return };
+    assert!(focus_on(&doc, "kvb-box"));
+    field.set_checked(true);
+    let swap = [patch(
+        "kvb",
+        Some(r#"<input ipe-id="kvb_0_input" id="kvb-box" type="checkbox" ipe-controlled="">"#),
+        &[],
+    )];
+    apply_frame(&doc, &swap, None, &QueuedCause::default());
+    assert!(
+        by_id(&doc, "kvb-box").is_some_and(|now| same_object(&now, field.as_ref())),
+        "the focused box stays the same node"
+    );
+    assert!(!field.checked(), "the view's unticked state wins");
+    root.remove();
+}
+
+/// An edit no Msg has carried is the user's while the user is in the field:
+/// neither the swap nor the attribute patch writes the view's value over it.
+/// Leaving the field releases it to the view.
+#[wasm_bindgen_test]
+fn a_focused_unanswered_edit_holds_against_the_swap_and_the_patch() {
+    let doc = document();
+    assert!(doc.is_some(), "run_in_browser must provide a document");
+    let Some(doc) = doc else { return };
+    assert!(
+        install_edit_record(&doc).is_ok(),
+        "the edit record must install"
+    );
+    let root = view(
+        &doc,
+        "kvu",
+        r#"<div ipe-id="kvu_0_div"><input ipe-id="kvu_0_div_0_input" id="kvu-field" value=""></div>"#,
+    );
+    assert!(root.is_some(), "the view must attach");
+    let Some(root) = root else { return };
+    let field =
+        by_id(&doc, "kvu-field").and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    assert!(field.is_some(), "the field must attach");
+    let Some(field) = field else { return };
+    assert!(focus_on(&doc, "kvu-field"));
+    field.set_value("typing");
+    let edit = web_sys::Event::new("input");
+    assert!(edit.is_ok(), "the input event must build");
+    let Ok(edit) = edit else { return };
+    assert!(field.dispatch_event(&edit).is_ok());
+    let swap = [patch(
+        "kvu_0_div",
+        Some(r#"<input ipe-id="kvu_0_div_0_input" id="kvu-field" value="">"#),
+        &[],
+    )];
+    apply_frame(&doc, &swap, None, &QueuedCause::default());
+    assert!(
+        by_id(&doc, "kvu-field").is_some_and(|now| same_object(&now, field.as_ref())),
+        "the focused field stays the same node"
+    );
+    assert_eq!(
+        field.value(),
+        "typing",
+        "the swap keeps the unanswered edit"
+    );
+    let attrs = [patch("kvu_0_div_0_input", None, &[("value", Some("view"))])];
+    apply_frame(&doc, &attrs, None, &QueuedCause::default());
+    assert_eq!(
+        field.value(),
+        "typing",
+        "the patch keeps the unanswered edit"
+    );
+    assert!(field.blur().is_ok());
+    let rebuilt = [patch(
+        "kvu_0_div",
+        Some(r#"<input ipe-id="kvu_0_div_0_input" id="kvu-field" value="view">"#),
+        &[],
+    )];
+    apply_frame(&doc, &rebuilt, None, &QueuedCause::default());
+    let after =
+        by_id(&doc, "kvu-field").and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    assert!(
+        after.is_some_and(|after| after.value() == "view"),
+        "an edit left behind is the view's"
+    );
     root.remove();
 }

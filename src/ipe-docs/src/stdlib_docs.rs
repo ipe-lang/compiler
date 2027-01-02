@@ -108,6 +108,14 @@ pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
     let short = ipe_intern::stdlib_short_name(dotted).to_owned();
     let scanned = Scanned::of(source);
     let module_doc = extract_module_header(&scanned).map(|doc| doc.body);
+    let derived = ipe_kernels::DERIVED_MEMBERS
+        .iter()
+        .filter(|member| member.module == dotted)
+        .map(|member| ExportDoc {
+            name: member.name.to_owned(),
+            signature: Some(format!("{} : {}", member.name, member.signature)),
+            doc: Some(member.doc.to_owned()),
+        });
     let exports = extract_exports(&scanned)
         .into_iter()
         .map(|export| ExportDoc {
@@ -115,6 +123,7 @@ pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
             signature: export.signature,
             doc: export.doc.map(|doc| doc.body),
         })
+        .chain(derived)
         .collect();
     ModuleDoc {
         dotted: dotted.to_owned(),
@@ -183,6 +192,50 @@ impl<'s> Scanned<'s> {
             blocks: ipe_parse::try_leading_blocks(source),
         }
     }
+}
+
+/// The declaration starting at byte `start` of `source`, on one line.
+///
+/// The declaration is its first line and every following line that is blank or
+/// indented, with comments dropped and each whitespace run one space. String
+/// and char literals are dropped too, so this reads type declarations, which
+/// hold none. `None` when `start` is past `source` or no code follows it.
+#[must_use]
+pub fn declaration_block(source: &str, start: usize) -> Option<String> {
+    block_at(&code_only(source), start)
+}
+
+/// Every top-level declaration `source` heads, by name, each on one line as
+/// [`declaration_block`] reads it: a value's annotation, or a type's whole
+/// declaration.
+#[must_use]
+pub fn declarations(source: &str) -> std::collections::HashMap<String, String> {
+    let code = code_only(source);
+    let mut found = std::collections::HashMap::new();
+    let mut offset = 0;
+    for line in code.split_inclusive('\n') {
+        if let Some((name, _)) = declaration_head(line.trim_end_matches(['\n', '\r']))
+            && !found.contains_key(&name)
+            && let Some(block) = block_at(&code, offset)
+        {
+            found.insert(name, block);
+        }
+        offset += line.len();
+    }
+    found
+}
+
+/// [`declaration_block`] over text already reduced by [`code_only`].
+fn block_at(code: &str, start: usize) -> Option<String> {
+    let block: String = code
+        .get(start..)?
+        .split_inclusive('\n')
+        .enumerate()
+        .take_while(|(index, line)| *index == 0 || line.starts_with(char::is_whitespace))
+        .map(|(_, line)| line)
+        .collect();
+    let folded = block.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!folded.is_empty()).then_some(folded)
 }
 
 /// `source` with every byte the lexer reads as a comment, a string or a char
@@ -475,8 +528,8 @@ fn declaration_head(line: &str) -> Option<(String, Option<String>)> {
 enum LineDocRule {
     /// The module header: every comment line of the block.
     Header,
-    /// A declaration: the block's lines below its last section rule, when the
-    /// first of them that is not a directive opens with `-- |`.
+    /// A declaration: the block's lines from the first one below its last
+    /// section rule that opens with `-- |`; lines above are ordinary comments.
     Declaration,
 }
 
@@ -511,18 +564,15 @@ fn leading_doc(
                 .iter()
                 .rposition(|(_, text)| is_section_rule(text))
                 .map_or(0, |at| at + 1);
-            comments.get(below_rule..).unwrap_or(&[])
+            let below = comments.get(below_rule..).unwrap_or(&[]);
+            let opens = below
+                .iter()
+                .position(|(_, text)| text.starts_with("-- |"))?;
+            below.get(opens..).unwrap_or(&[])
         }
     };
     let from = admitted.iter().position(|(_, text)| !is_directive(text))?;
     let body = admitted.get(from..).unwrap_or(&[]);
-    if matches!(rule, LineDocRule::Declaration)
-        && !body
-            .first()
-            .is_some_and(|(_, text)| text.starts_with("-- |"))
-    {
-        return None;
-    }
     let to = body
         .iter()
         .position(|(_, text)| is_directive(text))
@@ -798,6 +848,38 @@ foo n = n
         assert_eq!(foo.doc.as_deref(), Some("First line.\nSecond line."));
     }
 
+    /// Ordinary comment lines, a titled section header included, may sit above
+    /// a declaration's `-- |` doc; they are not part of it.
+    #[test]
+    fn a_line_doc_opens_at_its_marker_below_ordinary_comments() {
+        let src = "\
+module Ipe.Demo exposing (foo, bar)
+
+-- ── Titled section ──
+-- Notes for whoever edits this section.
+-- | Adds one.
+-- Wraps on overflow.
+foo : Int -> Int
+foo n = n + 1
+
+-- Only an ordinary comment.
+bar : Int
+bar = 1
+";
+        let m = extract_module_doc("Ipe.Demo", src);
+        let doc_of = |name: &str| {
+            m.exports
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.doc.clone())
+        };
+        assert_eq!(
+            doc_of("foo").as_deref(),
+            Some("Adds one.\nWraps on overflow.")
+        );
+        assert_eq!(doc_of("bar"), None);
+    }
+
     #[test]
     fn section_rule_breaks_doc_run() {
         let src = "\
@@ -914,6 +996,22 @@ make = { size = 1 }
             shade.signature, None,
             "a type export has no value signature"
         );
+    }
+
+    /// A member the compiler derives is an export of its module's page, though
+    /// no source declares it, and of no other module.
+    #[test]
+    fn a_derived_member_is_an_export_of_its_module() {
+        let source = "module Ipe.Codec exposing (x)\n\n\nx : Int\nx =\n    1\n";
+        let names = |dotted: &str| -> Vec<String> {
+            extract_module_doc(dotted, source)
+                .exports
+                .into_iter()
+                .map(|export| export.name)
+                .collect()
+        };
+        assert_eq!(names("Ipe.Codec"), ["x", "auto"]);
+        assert_eq!(names("Ipe.Demo"), ["x"]);
     }
 
     #[test]
@@ -1134,5 +1232,29 @@ thing = 1
             code_only("a = \"x\" -- c\n"),
             format!("a ={}\n", " ".repeat(9))
         );
+    }
+
+    /// A declaration block is the declaration's own code: its comments dropped,
+    /// ended by the next top-level line, `None` where no code starts.
+    #[test]
+    fn a_declaration_block_stops_at_the_next_declaration() {
+        let src = "type T\n    = A -- one\n\n    | B Int\n\n\n-- | Next.\nx : Int\n";
+        assert_eq!(
+            declaration_block(src, 0).as_deref(),
+            Some("type T = A | B Int")
+        );
+        assert_eq!(declaration_block(src, src.len()), None);
+        assert_eq!(declaration_block(src, src.len() + 1), None);
+    }
+
+    /// Each head maps to its annotation or whole type declaration; a commented
+    /// head is not one.
+    #[test]
+    fn declarations_are_read_by_name() {
+        let src = "{-\nghost : Int\n-}\ntype T\n    = A\n\n\nx : Int\nx =\n    1\n";
+        let found = declarations(src);
+        assert_eq!(found.get("T").map(String::as_str), Some("type T = A"));
+        assert_eq!(found.get("x").map(String::as_str), Some("x : Int"));
+        assert_eq!(found.get("ghost"), None);
     }
 }

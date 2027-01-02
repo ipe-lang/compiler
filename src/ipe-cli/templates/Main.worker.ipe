@@ -31,7 +31,7 @@ update msg model =
                     model.ticks + 1
             in
             ( { ticks = next }
-            , Task.attempt (\_result -> Logged) (Io.println ("tick " ++ String.fromInt next))
+            , Task.attempt (\_result -> Logged) (Io.println <| "tick " ++ String.fromInt next)
             )
 
         Logged ->

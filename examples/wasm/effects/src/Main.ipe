@@ -9,6 +9,7 @@ module Main exposing (main)
 --
 -- The WebSocket client has its own example (`examples/wasm/websocket`).
 
+import Ipe.Error as Error exposing (Error)
 import Ipe.Http as Http
 import Ipe.Log as Log
 import Ipe.PubSub as PubSub
@@ -89,7 +90,7 @@ update msg model =
                     ( { model | lastLog = "logged (see devtools console)" }, Cmd.none )
 
                 Err e ->
-                    ( { model | lastLog = "log failed: " ++ errorToString e }, Cmd.none )
+                    ( { model | lastLog = "log failed: " ++ Error.toString e }, Cmd.none )
 
         RollDice ->
             ( model, Cmd.perform (Random.int 1 6) GotDice )
@@ -113,7 +114,7 @@ update msg model =
                     ( { model | lastPing = "published to " ++ String.fromInt n ++ " subscriber(s)" }, Cmd.none )
 
                 Err e ->
-                    ( { model | lastPing = "publish failed: " ++ errorToString e }, Cmd.none )
+                    ( { model | lastPing = "publish failed: " ++ Error.toString e }, Cmd.none )
 
         GotPing payload ->
             ( { model | pings = model.pings + 1, lastPing = "received: " ++ payload }, Cmd.none )
@@ -126,7 +127,7 @@ update msg model =
                     )
 
                 Err e ->
-                    ( { model | fetchStatus = "bad URL: " ++ errorToString e }, Cmd.none )
+                    ( { model | fetchStatus = "bad URL: " ++ Error.toString e }, Cmd.none )
 
         GotFetch result ->
             case result of
@@ -134,7 +135,7 @@ update msg model =
                     ( { model | fetchStatus = summary }, Cmd.none )
 
                 Err e ->
-                    ( { model | fetchStatus = "fetch failed: " ++ errorToString e }, Cmd.none )
+                    ( { model | fetchStatus = "fetch failed: " ++ Error.toString e }, Cmd.none )
 
 
 subscriptions : Model -> Sub Msg

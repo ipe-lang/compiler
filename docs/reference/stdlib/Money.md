@@ -4,15 +4,12 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Money — currency-typed Money on `Ipe.Decimal`.
+Ipe.Money — amounts of money that carry their currency.
 
-`Money` carries both magnitude and ISO-4217 currency code in one typed
-value.  The `Money` / `Currency` ADTs and the pure combinators (arithmetic,
-comparison, percent, `currencyCode`, `parseCurrency`) live here as Ipê
-source; the currency-property table, formatter, fair-split `allocate`, and
-FX rate registry route through the guarded `Money_*` runtime kernels via
-point-free `Kernel.kernel` aliases (each wrapper converts its `Currency` arg to
-an ISO 4217 code first, since the kernels take the code as a `String`).
+A `Money` value holds a `Decimal` amount and an ISO 4217 currency together,
+so an amount cannot be read without knowing its currency. The module offers
+arithmetic, comparison, percentages, formatting, splitting an amount fairly
+with `allocate`, and exchange rates you register yourself.
 
 ## `Money`
 
@@ -74,7 +71,8 @@ add : Money -> Money -> Result Error Money
 
 Add two Money values. Returns `Err` when the currencies differ — a
 mismatch is a typed error, not a silent wrong value. Convert both to a
-common currency first (via `Money.convert`) if needed.
+common currency first (via `Money.convert`) if needed. A sum outside the
+`Decimal` range stops the program with a typed error.
 
 ## `sub`
 
@@ -84,7 +82,8 @@ sub : Money -> Money -> Result Error Money
 
 Subtract two Money values. Returns `Err` when the currencies differ — a
 mismatch is a typed error, not a silent wrong value. Convert both to a
-common currency first (via `Money.convert`) if needed.
+common currency first (via `Money.convert`) if needed. A difference outside
+the `Decimal` range stops the program with a typed error.
 
 ## `mul`
 
@@ -92,7 +91,8 @@ common currency first (via `Money.convert`) if needed.
 mul : Decimal -> Money -> Money
 ```
 
-Multiply by a scalar (Decimal). Currency carries through.
+Multiply by a scalar (Decimal). Currency carries through. A product outside
+the `Decimal` range stops the program with a typed error.
 
 ## `allocate`
 
@@ -100,17 +100,19 @@ Multiply by a scalar (Decimal). Currency carries through.
 allocate : Int -> Money -> List Money
 ```
 
-Allocate a Money value across N parts as evenly as possible, with any
-residue distributed toward zero (positive totals step up, negative totals
-step down) so the returned parts sum to the input exactly.
+Allocate a Money value across N parts as evenly as possible, so the
+returned parts sum to the input exactly. The parts differ by at most one minor
+unit: the first ones take the residue (positive totals step up, negative totals
+step down). Digits below the currency's minor unit go to the first part.
 
-Returns [] when parts <= 0, and (via the kernel's guard) when parts exceeds
-100k or the amount overflows — the cap prevents a caller-controlled `parts`
-from exhausting memory / the call stack.
+Returns [] when parts <= 0. More than 100000 parts, or a part outside the
+`Decimal` range, stops the program with a typed error.
 
-  allocate 3 ($100.00)  -> [$33.34, $33.33, $33.33]
-  allocate 3 (-$1.00)   -> [-$0.34, -$0.33, -$0.33]
-  allocate 0 ($100.00)  -> []
+```text
+allocate 3 ($100.00)  -> [$33.34, $33.33, $33.33]
+allocate 3 (-$1.00)   -> [-$0.34, -$0.33, -$0.33]
+allocate 0 ($100.00)  -> []
+```
 
 ## `sumOf`
 
@@ -219,7 +221,10 @@ half-away-from-zero rounding as `format`.
 toMinor : Money -> Int
 ```
 
-Integer-cents representation, for DB persistence.
+Integer-cents representation, for DB persistence. Exact: an amount with
+digits below the currency's minor unit, or a result outside the `Int` range,
+stops the program with a typed error. After `mul` or a percentage, round
+with `Decimal.roundHalfUp` first.
 
 ## `percentOf`
 
@@ -301,7 +306,8 @@ setRate : Currency -> Currency -> Decimal -> Result Error ()
 ```
 
 Register an FX rate. Rejects a non-positive rate; auto-registers the
-inverse so consumers need not set both directions.
+inverse, rounded to 16 decimal places, so consumers need not set both
+directions. An inverse that rounds to zero is not registered.
 
 ## `getRate`
 

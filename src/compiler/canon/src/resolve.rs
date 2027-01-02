@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
-use ipe_diagnostics::suggest::{Cap, Hit, Policy, Query, Shape, Spelling, Threshold, rank};
+use ipe_diagnostics::nesting::{TYPE_DEPTH_LIMIT, TYPE_LEVELS_PER_ARROW};
+use ipe_diagnostics::suggest::{
+    Cap, Distance, Hit, Policy, Query, Shape, Spelling, Threshold, rank,
+};
 use ipe_diagnostics::{
-    AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
-    CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic, EditTarget,
-    ImportedAs, Located, LookedIn, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
-    ModuleSpace, NameError, ParseError, SealRejection, SortedNames, Span, StdlibReach, TypeError,
+    AliasExpansionKind, AliasRowFault, AssertedCallRefusal, Candidates, CmdSubShapeMismatch,
+    CodecAutoRejection, CtorWithheld, CustomElementRefusal, CustomElementShape, DResult,
+    Diagnostic, EditTarget, ExposedFault, ImportedAs, Located, LookedIn, ModuleFile,
+    ModulePlacementReason, ModulePlacementRejection, ModuleSpace, NameError, ParseError,
+    SealRejection, SortedNames, Span, StdlibReach, TypeError,
 };
 use ipe_intern::{Interner, STDLIB_ROOT, Symbol, SynthStem};
 use ipe_kernels::{
@@ -26,11 +30,13 @@ use crate::env::{
     AbsentQualifier, ClaimForm, CmdOrSub, CtorHome, CtorIdentity, Env, ImportAliases, KernelModule,
     KernelTypeExport, ModuleIdentity, QualifierClaim, TeaShape, VarHome,
 };
+use crate::form_fields;
 use crate::name_index::{BinderSite, DeclHome, NameIndex, NameSink, Target};
 use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
-    Resolved, Tier, TypeTarget as ScopeType, ValueIdentity,
+    Resolved, Scope, Tier, TypeTarget as ScopeType, ValueIdentity,
 };
+use crate::stdlib_exports::{Namespace, sole_unimported_exporter, unimported_value_exporters};
 use ctor_clause::{
     CtorFilter, CtorOffer, JudgedCtors, Withheld, exposed_ctor_filter, judge_ctor_clause,
 };
@@ -39,11 +45,14 @@ use ctor_clause::{
 ///
 /// Every resolution point records the occurrence it resolved into `names` as
 /// it resolves it, so the index and the canonical module come from one pass.
-struct ResolveCx<'a> {
+pub struct ResolveCx<'a> {
     /// The build's symbol table.
-    interner: &'a mut Interner,
+    pub interner: &'a mut Interner,
     /// The recorder of every resolved name occurrence.
-    names: &'a mut NameSink,
+    pub names: &'a mut NameSink,
+    /// The module's next synthetic span, shared by every rewrite so no two
+    /// synthesised nodes of one module take the same span.
+    pub syn_next: u32,
 }
 
 /// The most `did you mean` names attached to an unresolved name, so a wall of
@@ -172,9 +181,8 @@ pub fn is_user_type_declaration_forbidden(name: &str) -> bool {
 /// plain nor a known non-plain builtin) is accepted at THIS layer: its
 /// transitive payload types are not visible in the canonicaliser's type context
 /// (only alias BODIES are, and those are already expanded before reaching here).
-/// The generated per-type seal codec re-derives and re-verifies each concrete
-/// field, so an ADT that would carry a non-plain field is caught here and can
-/// never reach codegen with an untyped seam.
+/// Lowering judges those payloads at each `CustomElement.node` reference, so an
+/// ADT that carries a non-plain field is refused before codegen.
 fn boundary_seal_rejection(ty: &canon::Type, interner: &Interner) -> Option<SealRejection> {
     match ty {
         // The seal is monomorphic and concrete: a type variable has no single
@@ -213,8 +221,8 @@ fn boundary_seal_rejection(ty: &canon::Type, interner: &Interner) -> Option<Seal
                     Some(SealRejection::NotProvenPlain)
                 }
                 // A plain primitive crosses the seam. A user-declared ADT
-                // reference is accepted at this layer (its payloads are
-                // re-verified by the generated codec later).
+                // reference is accepted at this layer: lowering judges its
+                // variant payloads at each `CustomElement.node` reference.
                 Some(SealClass::Plain | SealClass::SealedHandle | SealClass::Opaque) | None => None,
             }
         }
@@ -318,6 +326,10 @@ const STDLIB_DEFINABLE_CARRIER_TYPES: &[&str] = &[
     "Key",
     "Mac",
     "Digest",
+    "Aad",
+    "Ciphertext",
+    "PublicKey",
+    "Signature",
     // Opaque validated e-mail address (`Ipe.Email`). Same pattern as `Key`.
     "EmailAddress",
     // Opaque BCP-47 locale handle (`Ipe.Locale`). Same pattern as `Key`.
@@ -855,7 +867,7 @@ fn canonicalise_module_refusing(
             // only — never intern on this path). An unrelated import
             // (`Rust.Firestore` against the project's own modules) is beyond the
             // edit-distance ceiling, so it yields none rather than the whole list.
-            let sugg = ranked_names(&name, Shape::Dotted, catalog.paths());
+            let sugg = module_suggestions(&name, catalog.paths());
             // Canon sees the module graph, not the directories it was read
             // from; the front end that read the sources records those.
             let space = ModuleSpace::Sources {
@@ -1013,7 +1025,7 @@ fn canonicalise_module_refusing(
     )?;
 
     // Build the export surface from the module's own `exposing (…)` clause.
-    let exports = build_module_exports(
+    let (exports, export_refusals) = build_module_exports(
         &home,
         m,
         &env,
@@ -1021,7 +1033,10 @@ fn canonicalise_module_refusing(
         &kernel_aliases,
         &own_aliases,
         interner,
-    );
+    )?;
+    for refused in export_refusals {
+        refusals.check(&mut module_errors, Err(refused))?;
+    }
 
     // IPE-N0033 (ADR 0005): a Program importing any `Ipe.Tea.*` shape is a
     // contradiction. Skip stdlib origins — the embedded `Ipe.Web.Head` /
@@ -2073,7 +2088,7 @@ fn reject_unknown_ipe_import_with_candidates(
             continue;
         }
         let name = path_to_dot_string(interner, dep_path);
-        let sugg = ranked_names(&name, Shape::Dotted, catalog.paths());
+        let sugg = module_suggestions(&name, catalog.paths());
         return Err(Diagnostic::Name {
             span: import.name.span,
             msg: NameError::ModuleNotFound {
@@ -2708,7 +2723,7 @@ mod ctor_clause {
     }
 
     /// Why a constructor clause is refused.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Withheld<'offer> {
         /// The type is exported without constructors.
         Abstract,
@@ -2781,7 +2796,23 @@ fn judge_import_ctors(
         Ok(judged) => return Ok(judged),
         Err(withheld) => withheld,
     };
-    let why = match withheld {
+    let why = ctor_withheld(withheld, interner)?;
+    Err(Diagnostic::Name {
+        span,
+        msg: NameError::CtorNotExposed {
+            module: path_to_dot_string(interner, module),
+            type_name: name_str(interner, type_name)?,
+            why: Box::new(why),
+        },
+    })
+}
+
+/// The diagnostic form of a refused constructor clause.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+fn ctor_withheld(withheld: Withheld<'_>, interner: &Interner) -> DResult<CtorWithheld> {
+    Ok(match withheld {
         Withheld::Abstract => CtorWithheld::Abstract,
         Withheld::Alias => CtorWithheld::Alias,
         Withheld::Opaque => CtorWithheld::Opaque,
@@ -2793,14 +2824,6 @@ fn judge_import_ctors(
                 offered.iter().copied(),
                 interner,
             )),
-        },
-    };
-    Err(Diagnostic::Name {
-        span,
-        msg: NameError::CtorNotExposed {
-            module: path_to_dot_string(interner, module),
-            type_name: name_str(interner, type_name)?,
-            why: Box::new(why),
         },
     })
 }
@@ -3282,7 +3305,11 @@ fn canonicalise_with_env(
     // it lowers as its kernel at every call site — so it is skipped here, exactly
     // as a kernel-qualifier member is never a compiled def.
     let mut defs = Vec::with_capacity(m.values.len() + synth_ctor_defs.len());
-    let mut cx = ResolveCx { interner, names };
+    let mut cx = ResolveCx {
+        interner,
+        names,
+        syn_next: SYN_SPAN_BASE,
+    };
     for v in &m.values {
         if kernel_aliases.contains_key(&v.value.name.value) {
             continue;
@@ -3870,12 +3897,14 @@ fn build_codec_auto_context(
     // Qualifiers bound to `Ipe.Codec`: any spelling a source module owns whose
     // path is exactly `["Ipe", "Codec"]`. A compiled-source stdlib module is a
     // build dep, so its import owns its spellings like a user module.
-    let ipe_seg = interner.intern("Ipe")?;
-    let codec_seg = interner.intern("Codec")?;
-    let codec_path = [ipe_seg, codec_seg];
+    let codec_path = ipe_kernels::CODEC_AUTO
+        .module
+        .split('.')
+        .map(|segment| interner.intern(segment))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut qualifiers: BTreeSet<Symbol> = BTreeSet::new();
     for (qual, path) in source_qualifier_homes(env) {
-        if path.as_slice() == codec_path {
+        if path.as_slice() == codec_path.as_slice() {
             qualifiers.insert(qual);
         }
     }
@@ -4008,6 +4037,7 @@ fn canonicalise_codec_auto(
     span: Span,
     env: &Env,
     interner: &mut Interner,
+    syn_next: &mut u32,
 ) -> DResult<Option<canon::Expr_>> {
     let src::Expr_::VarQual(qualifier, member) = &callee.value else {
         return Ok(None);
@@ -4015,7 +4045,7 @@ fn canonicalise_codec_auto(
     if env.codec_auto.qualifiers.is_empty() || !env.codec_auto.qualifiers.contains(qualifier) {
         return Ok(None);
     }
-    if interner.resolve(*member) != Some("auto") {
+    if interner.resolve(*member) != Some(ipe_kernels::CODEC_AUTO.name) {
         return Ok(None);
     }
 
@@ -4043,10 +4073,12 @@ fn canonicalise_codec_auto(
     // Every synthesised node therefore needs its OWN span — sharing the call span
     // across the many nodes the derive mints would collapse them to one region
     // entry and mislower. `SynSpan` hands out fresh, unique spans in a high byte
-    // range that no real source offset reaches, seeded from the call site so two
-    // `auto` calls in one module never overlap.
-    let mut sg = SynSpan::seeded(span);
-    derive_record_codec("", fields, &mut sg, env, interner).map(Some)
+    // range that no real source offset reaches, drawn from the module's one
+    // counter so no two rewrites overlap.
+    let mut sg = SynSpan::resume(*syn_next, span);
+    let node = derive_record_codec("", fields, &mut sg, env, interner)?;
+    *syn_next = sg.finish()?;
+    Ok(Some(node))
 }
 
 /// A generator of unique synthetic spans for the nodes a canon rewrite mints.
@@ -4055,9 +4087,9 @@ fn canonicalise_codec_auto(
 /// synthesised nodes sharing a span collide (only one type survives) and lower
 /// then reads the wrong arrow shape. Each fresh span is a distinct, zero-content
 /// byte range placed above `SYN_SPAN_BASE` — beyond any real file's length — so
-/// it cannot alias a source span. A per-call seed keeps distinct `auto` sites in
-/// disjoint ranges.
-struct SynSpan {
+/// it cannot alias a source span. One counter per module keeps every rewrite's
+/// spans disjoint.
+pub struct SynSpan {
     next: u32,
     /// The real call-site span, used only as the location of a fail-closed
     /// diagnostic (synthetic node spans are content-free and point at nothing).
@@ -4069,25 +4101,35 @@ struct SynSpan {
 const SYN_SPAN_BASE: u32 = 0xF000_0000;
 
 impl SynSpan {
-    const fn seeded(call: Span) -> Self {
-        // Offset each call site into its own sub-range (bounded stride, saturating
-        // so it can never wrap below the base) to keep multiple derives disjoint.
-        let seed = SYN_SPAN_BASE.saturating_add((call.lo & 0x000F_FFFF).saturating_mul(64));
-        Self {
-            next: seed,
-            diag: call,
-        }
+    /// Continue the module's counter for the rewrite at `call`.
+    pub const fn resume(next: u32, call: Span) -> Self {
+        Self { next, diag: call }
     }
 
     /// A fresh unique span. Content-free (`[n, n]`); its only role is to be a
     /// distinct region key.
-    const fn fresh(&mut self) -> Span {
+    pub const fn fresh(&mut self) -> Span {
         let n = self.next;
-        // Saturating: an exhausted generator reuses the ceiling rather than
-        // wrapping into the source range — a pathological many-node module would
-        // mislower, but that is unreachable in practice and stays above the base.
+        // Saturating, so an exhausted range never wraps into source offsets;
+        // [`Self::finish`] then refuses the rewrite.
         self.next = self.next.saturating_add(1);
         Span::new(n, n)
+    }
+
+    /// The counter to hand back to the module.
+    ///
+    /// # Errors
+    ///
+    /// [`Diagnostic::CompilerBug`] when the synthetic range is exhausted, so a
+    /// repeated span never reaches inference.
+    pub fn finish(&self) -> DResult<u32> {
+        if self.next == u32::MAX {
+            return Err(Diagnostic::CompilerBug {
+                where_: "canon.synthetic_spans",
+                detail: "the module's synthetic span range is exhausted".to_owned(),
+            });
+        }
+        Ok(self.next)
     }
 }
 
@@ -4637,6 +4679,17 @@ fn call_expr(f: canon::Expr, args: Vec<canon::Expr>, span: Span) -> canon::Expr 
     Located::new(span, canon::Expr_::Call(Box::new(f), args))
 }
 
+/// Whether the constructor of a record of `fields` fields is deeper than
+/// [`TYPE_DEPTH_LIMIT`] whatever its field types: one arrow per field, plus the
+/// record itself.
+fn record_ctor_exceeds_type_depth(fields: usize) -> bool {
+    u16::try_from(fields)
+        .unwrap_or(u16::MAX)
+        .saturating_mul(TYPE_LEVELS_PER_ARROW)
+        .saturating_add(1)
+        > TYPE_DEPTH_LIMIT
+}
+
 #[allow(clippy::too_many_arguments)] // qualifier paths threaded through the resolution context
 fn synthesize_record_alias_ctors(
     m: &src::Module,
@@ -4728,6 +4781,13 @@ fn synthesize_record_alias_ctors(
             .iter()
             .any(|(_, t)| field_type_nonderivable(interner, t))
         {
+            continue;
+        }
+
+        // Width gate: a constructor is one arrow per field over the record, so
+        // past the type-depth ceiling it can never be typed. Declining keeps the
+        // alias usable as a type at any width.
+        if record_ctor_exceeds_type_depth(can_fields.len()) {
             continue;
         }
 
@@ -5245,11 +5305,14 @@ fn export_declared_builtins(
 }
 
 /// Build a [`crate::ModuleExports`] from the module's own declarations filtered
-/// by its `exposing (…)` clause.
+/// by its `exposing (…)` clause, with one refusal per item that exports nothing.
 ///
-/// Only names declared in THIS module are considered as exportable; re-exporting
-/// an imported name is not yet supported (and would require a separate pass after
-/// imports are resolved, which the current design defers to a later milestone).
+/// A module exports only what it declares (plus the reserved builtin types it
+/// fronts). Every listed item either lands in the exports or is refused at its
+/// own span; none is skipped.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
 fn build_module_exports(
     home: &[Symbol],
     m: &src::Module,
@@ -5257,8 +5320,9 @@ fn build_module_exports(
     synth_ctor_names: &BTreeSet<Symbol>,
     kernel_aliases: &BTreeMap<Symbol, KernelAlias>,
     own_aliases: &BTreeMap<Symbol, crate::ExportedAlias>,
-    interner: &Interner,
-) -> crate::ModuleExports {
+    interner: &mut Interner,
+) -> DResult<(crate::ModuleExports, Vec<Diagnostic>)> {
+    let mut refused = Vec::new();
     let mut exports = crate::ModuleExports {
         path: home.to_owned(),
         ..crate::ModuleExports::default()
@@ -5271,16 +5335,14 @@ fn build_module_exports(
         .iter()
         .map(|u| (u.value.name.value, u.value.vars.len()))
         .collect();
-    let own_union = |params: usize| crate::ExportedType::Union {
-        home: home.to_owned(),
-        params,
-    };
 
     match &m.exposing.value {
         src::Exposing::All => {
             exports.values = own_values;
             for (&type_name, &params) in &own_types {
-                exports.types.insert(type_name, own_union(params));
+                exports
+                    .types
+                    .insert(type_name, own_union_export(home, params));
                 for ctor_home in local_ctors(env) {
                     if ctor_home.type_name == type_name {
                         exports.ctors.insert(ctor_home.name, ctor_home.clone());
@@ -5302,51 +5364,17 @@ fn build_module_exports(
             }
         }
         src::Exposing::List(items) => {
+            let fold = ExportFold {
+                home,
+                m,
+                env,
+                synth_ctor_names,
+                own_aliases,
+                own_values,
+            };
             for item in items {
-                match &item.value {
-                    src::Exposed::Value(name) => {
-                        if own_values.contains(name) {
-                            exports.values.insert(*name);
-                        }
-                    }
-                    src::Exposed::Type(type_name, privacy) => {
-                        if let Some(&params) = own_types.get(type_name) {
-                            exports.types.insert(*type_name, own_union(params));
-                            let filter = exposed_ctor_filter(privacy);
-                            if !matches!(filter, CtorFilter::None) {
-                                for ctor_home in local_ctors(env) {
-                                    if ctor_home.type_name == *type_name
-                                        && filter.admits(ctor_home.name)
-                                    {
-                                        exports.ctors.insert(ctor_home.name, ctor_home.clone());
-                                    }
-                                }
-                            }
-                        } else if let Some((resolved, row)) = interner
-                            .resolve(*type_name)
-                            .and_then(|n| BuiltinType::of_bare_name(n).map(|row| (n, row)))
-                        {
-                            // A compiled-source stdlib module re-exports a reserved
-                            // builtin TYPE it does not (and, for `Attribute` et al.,
-                            // may not) declare as a source ADT — e.g. `Ipe.Path
-                            // exposing (Path)`, `Ipe.Html.Attributes exposing
-                            // (Attribute)`. Record it so an importer's `exposing
-                            // (T)` resolves instead of failing `NameNotExposed`; no
-                            // constructors (a builtin carrier has none at source).
-                            exports.types.insert(
-                                *type_name,
-                                builtin_export(env, *type_name, resolved, row, home, interner),
-                            );
-                        } else if let Some(resolved) = own_aliases.get(type_name) {
-                            exports.aliases.insert(*type_name, resolved.clone());
-                            // Exposing a record alias also exposes its
-                            // value-level auto-constructor, when one was
-                            // synthesized (function-field aliases are gated out).
-                            if synth_ctor_names.contains(type_name) {
-                                exports.values.insert(*type_name);
-                            }
-                        }
-                    }
+                if let Some(error) = fold.export_item(item, &mut exports, interner)? {
+                    refused.push(error);
                 }
             }
         }
@@ -5379,7 +5407,230 @@ fn build_module_exports(
         }
     }
 
-    exports
+    Ok((exports, refused))
+}
+
+/// The exported form of a union `home` declares with `params` type parameters.
+fn own_union_export(home: &[Symbol], params: usize) -> crate::ExportedType {
+    crate::ExportedType::Union {
+        home: home.to_owned(),
+        params,
+    }
+}
+
+/// The declarations an explicit `exposing (…)` list is judged against.
+struct ExportFold<'a> {
+    home: &'a [Symbol],
+    m: &'a src::Module,
+    env: &'a Env,
+    synth_ctor_names: &'a BTreeSet<Symbol>,
+    own_aliases: &'a BTreeMap<Symbol, crate::ExportedAlias>,
+    own_values: BTreeSet<Symbol>,
+}
+
+impl ExportFold<'_> {
+    /// Add `item`'s binding to `exports`, or return the refusal of an item that
+    /// names nothing this module can export (IPE-N0062).
+    ///
+    /// A `foreign` declaration is consumed by the FFI lift before canon; listing
+    /// its name exports nothing here and is accepted.
+    ///
+    /// # Errors
+    /// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+    fn export_item(
+        &self,
+        item: &Located<src::Exposed>,
+        exports: &mut crate::ModuleExports,
+        interner: &mut Interner,
+    ) -> DResult<Option<Diagnostic>> {
+        let (name, fault) = match &item.value {
+            src::Exposed::Value(name) => {
+                if self.own_values.contains(name) {
+                    exports.values.insert(*name);
+                    return Ok(None);
+                }
+                if self.is_foreign(*name) {
+                    return Ok(None);
+                }
+                (*name, self.value_fault(*name, interner))
+            }
+            src::Exposed::Type(type_name, privacy) => {
+                match self.export_type(*type_name, privacy, exports, interner)? {
+                    None => return Ok(None),
+                    Some(fault) => (*type_name, fault),
+                }
+            }
+        };
+        Ok(Some(Diagnostic::Name {
+            span: item.span,
+            msg: NameError::ExposedUnknown {
+                name: name_str(interner, name)?,
+                fault: Box::new(fault),
+            },
+        }))
+    }
+
+    /// The [`Self::export_item`] arm for an upper-case item: `None` once its
+    /// binding is in `exports`, else why it has none.
+    fn export_type(
+        &self,
+        type_name: Symbol,
+        privacy: &src::Privacy,
+        exports: &mut crate::ModuleExports,
+        interner: &mut Interner,
+    ) -> DResult<Option<ExposedFault>> {
+        let union = self
+            .m
+            .unions
+            .iter()
+            .find(|u| u.value.name.value == type_name);
+        if let Some(union) = union {
+            let declared =
+                CtorOffer::Ctors(union.value.ctors.iter().map(|c| c.value.name).collect());
+            if let Some(fault) = export_clause_fault(privacy, &declared, interner)? {
+                return Ok(Some(fault));
+            }
+            exports.types.insert(
+                type_name,
+                own_union_export(self.home, union.value.vars.len()),
+            );
+            let filter = exposed_ctor_filter(privacy);
+            if !matches!(filter, CtorFilter::None) {
+                for ctor_home in local_ctors(self.env) {
+                    if ctor_home.type_name == type_name && filter.admits(ctor_home.name) {
+                        exports.ctors.insert(ctor_home.name, ctor_home.clone());
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        // A compiled-source stdlib module fronts a reserved builtin TYPE it does
+        // not (and, for `Attribute` et al., may not) declare as a source ADT —
+        // e.g. `Ipe.Path exposing (Path)`. Recording it lets an importer's
+        // `exposing (T)` resolve.
+        let builtin = interner
+            .resolve(type_name)
+            .and_then(|n| BuiltinType::of_bare_name(n).map(|row| (n, row)))
+            .map(|(resolved, row)| {
+                let export =
+                    builtin_export(self.env, type_name, resolved, row, self.home, interner);
+                (row, export)
+            });
+        if let Some((row, export)) = builtin {
+            let offer = builtin_ctor_offer(row, interner)?;
+            if let Some(fault) = export_clause_fault(privacy, &offer, interner)? {
+                return Ok(Some(fault));
+            }
+            exports.types.insert(type_name, export);
+            return Ok(None);
+        }
+        if self
+            .m
+            .aliases
+            .iter()
+            .any(|a| a.value.name.value == type_name)
+        {
+            if let Some(fault) = export_clause_fault(privacy, &CtorOffer::Alias, interner)? {
+                return Ok(Some(fault));
+            }
+            // An alias that failed to resolve is already refused at its
+            // declaration.
+            if let Some(resolved) = self.own_aliases.get(&type_name) {
+                exports.aliases.insert(type_name, resolved.clone());
+                // Exposing a record alias also exposes its value-level
+                // auto-constructor, when one was synthesized (function-field
+                // aliases are gated out).
+                if self.synth_ctor_names.contains(&type_name) {
+                    exports.values.insert(type_name);
+                }
+            }
+            return Ok(None);
+        }
+        if self.is_foreign(type_name) {
+            return Ok(None);
+        }
+        Ok(Some(self.type_fault(type_name, interner)?))
+    }
+
+    /// Whether a `foreign` declaration spells `name`.
+    fn is_foreign(&self, name: Symbol) -> bool {
+        self.m.foreigns.iter().any(|f| f.value.name.value == name)
+    }
+
+    /// Why the lower-case item `name` exports nothing.
+    fn value_fault(&self, name: Symbol, interner: &Interner) -> ExposedFault {
+        if let Some(from) = imported_from(&self.env.module_scope.expr, name, interner) {
+            return ExposedFault::Imported { from };
+        }
+        let declared = self.own_values.iter().copied();
+        ExposedFault::Absent {
+            suggestions: Candidates::hints(suggestions(name, Shape::Flat, declared, interner)),
+        }
+    }
+
+    /// Why the upper-case item `name` exports nothing.
+    fn type_fault(&self, name: Symbol, interner: &Interner) -> DResult<ExposedFault> {
+        let owner = self
+            .m
+            .unions
+            .iter()
+            .find(|u| u.value.ctors.iter().any(|c| c.value.name == name));
+        if let Some(owner) = owner {
+            return Ok(ExposedFault::Constructor {
+                type_name: name_str(interner, owner.value.name.value)?,
+            });
+        }
+        if let Some(from) = imported_from(&self.env.module_scope.ty, name, interner)
+            .or_else(|| imported_from(&self.env.module_scope.expr, name, interner))
+        {
+            return Ok(ExposedFault::Imported { from });
+        }
+        let declared = self
+            .m
+            .unions
+            .iter()
+            .map(|u| u.value.name.value)
+            .chain(self.m.aliases.iter().map(|a| a.value.name.value));
+        Ok(ExposedFault::Absent {
+            suggestions: Candidates::hints(suggestions(name, Shape::Flat, declared, interner)),
+        })
+    }
+}
+
+/// The module an import brought bare `name` from, if one did; the first by
+/// dotted name when several did.
+fn imported_from<T>(scope: &Scope<T>, name: Symbol, interner: &Interner) -> Option<Box<str>> {
+    let dotted = |importers: &BTreeSet<Vec<Symbol>>| {
+        importers
+            .iter()
+            .map(|path| path_to_dot_string(interner, path))
+            .min()
+    };
+    // An ambient binding is in every module without an import, so there is no
+    // module to name for it.
+    match scope.resolve(name) {
+        Resolved::Found(_, Tier::Local | Tier::Ambient) | Resolved::Missing => None,
+        Resolved::Found(origin, Tier::Explicit | Tier::Open) => dotted(&origin.importers),
+        Resolved::Ambiguous { importers } => dotted(&importers),
+    }
+}
+
+/// Why a `module` line's constructor clause asks `declared` for more than it
+/// has, if it does.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+fn export_clause_fault(
+    privacy: &src::Privacy,
+    declared: &CtorOffer,
+    interner: &Interner,
+) -> DResult<Option<ExposedFault>> {
+    match judge_ctor_clause(privacy, declared) {
+        Ok(_) => Ok(None),
+        Err(withheld) => Ok(Some(ExposedFault::Constructors(ctor_withheld(
+            withheld, interner,
+        )?))),
+    }
 }
 
 /// Build a dot-joined module path string from interned symbols for use in
@@ -5669,6 +5920,68 @@ fn bind_pattern_names(p: &src::Pattern, env: &mut Env, names: &mut NameSink) {
             names.record(span, Target::Local(site));
         }
     });
+}
+
+/// Refuse a `let` pattern binding a name `env` already holds as a local: one
+/// bound earlier in this `let`, or by an enclosing function scope.
+fn reject_let_rebinding(p: &src::Pattern, env: &Env, interner: &Interner) -> DResult<()> {
+    let mut rebound: Option<(Symbol, Span, BinderSite)> = None;
+    visit_binders(p, true, &mut |name, span, binds| {
+        if binds && rebound.is_none() {
+            rebound = env.lookup_local(name).map(|first| (name, span, first));
+        }
+    });
+    match rebound {
+        None => Ok(()),
+        Some((name, span, first)) => Err(Diagnostic::Name {
+            span,
+            msg: NameError::LetRebinding {
+                name: name_str(interner, name)?,
+                first: first.location().unwrap_or(Span::DUMMY),
+            },
+        }),
+    }
+}
+
+/// `err` as [`NameError::LetUsedBeforeBound`] when it reports a missing value
+/// that `pending` (the failing `let` binding and those after it) binds;
+/// otherwise `err` unchanged.
+fn used_before_bound(
+    err: Diagnostic,
+    pending: &[src::LetBinding],
+    interner: &Interner,
+) -> Diagnostic {
+    match err {
+        Diagnostic::Name {
+            span,
+            msg:
+                NameError::ValueNotFound {
+                    name,
+                    suggestions,
+                    exporters,
+                },
+        } => {
+            let wanted = interner.lookup(&name);
+            let mut bound = None;
+            for b in pending {
+                visit_binders(&b.pat, true, &mut |symbol, at, binds| {
+                    if binds && bound.is_none() && wanted == Some(symbol) {
+                        bound = Some(at);
+                    }
+                });
+            }
+            let msg = match bound {
+                Some(bound) => NameError::LetUsedBeforeBound { name, bound },
+                None => NameError::ValueNotFound {
+                    name,
+                    suggestions,
+                    exporters,
+                },
+            };
+            Diagnostic::Name { span, msg }
+        }
+        other => other,
+    }
 }
 
 /// Visit every binder of a pattern with its name, its span, and whether it binds.
@@ -6002,7 +6315,7 @@ fn canonicalise_pattern(
 
 /// Canonicalise an expression, resolving every name.
 #[allow(clippy::too_many_lines)] // one arm per source expression form
-fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
+pub fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
     let span = e.span;
     let node = match &e.value {
         src::Expr_::Int(n) => canon::Expr_::Int(n.value()),
@@ -6015,11 +6328,15 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
         src::Expr_::VarQual(qual, name) => resolve_qual_var(*qual, *name, span, env, cx)?,
         src::Expr_::TaskAndThen => resolve_task_and_then(span, env, cx.interner)?,
         src::Expr_::Call(f, args) => {
-            if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
+            if let Some(node) = form_fields::canonicalise_call(f, args, span, env, cx)? {
+                node
+            } else if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
                 node
             } else if let Some(node) = canonicalise_asserted_call(f, args, span, env, cx)? {
                 node
-            } else if let Some(node) = canonicalise_codec_auto(f, args, span, env, cx.interner)? {
+            } else if let Some(node) =
+                canonicalise_codec_auto(f, args, span, env, cx.interner, &mut cx.syn_next)?
+            {
                 node
             } else {
                 let callee = canonicalise_expr(f, env, cx)?;
@@ -6071,11 +6388,18 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
             // name becomes a local for the bindings that follow and for the
             // `in` body. This matches the non-recursive nested-`Let` the lowerer
             // emits, so a self- or forward-reference resolves to an outer name or
-            // fails cleanly (`ValueNotFound`) rather than miscompiling.
+            // is refused rather than miscompiled. A binding never rebinds a
+            // local already in scope.
             let mut let_env = env.clone();
             let mut can_bindings = Vec::with_capacity(bindings.len());
-            for b in bindings {
-                let can_body = canonicalise_expr(&b.body, &let_env, cx)?;
+            for (index, b) in bindings.iter().enumerate() {
+                let can_body = match canonicalise_expr(&b.body, &let_env, cx) {
+                    Ok(can_body) => can_body,
+                    Err(err) => {
+                        let pending = bindings.get(index..).unwrap_or_default();
+                        return Err(used_before_bound(err, pending, cx.interner));
+                    }
+                };
                 // The binder's value is resolved against the scope so far; then
                 // every variable it introduces (a plain name, or each leaf of a
                 // tuple / record destructure) becomes a local for the bindings
@@ -6083,8 +6407,10 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
                 // canonicalised against the enclosing env (consistent with how
                 // `case` arms and lambda parameters resolve their patterns).
                 reject_duplicate_pattern_binders(&b.pat, cx.interner)?;
+                reject_let_rebinding(&b.pat, &let_env, cx.interner)?;
                 let can_pat = canonicalise_pattern(&b.pat, &let_env, cx)?;
                 bind_pattern_names(&b.pat, &mut let_env, cx.names);
+                form_fields::note_record_binding(b, &mut let_env);
                 can_bindings.push(canon::LetBinding {
                     pat: can_pat,
                     body: can_body,
@@ -6165,20 +6491,34 @@ fn canonicalise_fields(
     let mut seen: BTreeMap<Symbol, Span> = BTreeMap::new();
     let mut can_fields = Vec::with_capacity(fields.len());
     for (name, value) in fields {
-        if let Some(first) = seen.get(&name.value) {
-            return Err(Diagnostic::Name {
-                span: name.span,
-                msg: NameError::DuplicateValue {
-                    name: name_str(cx.interner, name.value)?,
-                    first: *first,
-                },
-            });
-        }
-        seen.insert(name.value, name.span);
+        reject_duplicate_label(&mut seen, name, cx.interner)?;
         let can_value = canonicalise_expr(value, env, cx)?;
         can_fields.push((name.value, can_value));
     }
     Ok(can_fields)
+}
+
+/// Note the record label `name` in `seen`.
+///
+/// # Errors
+///
+/// [`NameError::DuplicateValue`] at the second writing of a label.
+pub fn reject_duplicate_label(
+    seen: &mut BTreeMap<Symbol, Span>,
+    name: &Located<Symbol>,
+    interner: &Interner,
+) -> DResult<()> {
+    if let Some(first) = seen.get(&name.value) {
+        return Err(Diagnostic::Name {
+            span: name.span,
+            msg: NameError::DuplicateValue {
+                name: name_str(interner, name.value)?,
+                first: *first,
+            },
+        });
+    }
+    seen.insert(name.value, name.span);
+    Ok(())
 }
 
 /// Resolve a bare name: a lexical binder first, then the expression
@@ -6208,7 +6548,7 @@ fn resolve_var(
             ExprTarget::Value(home) => {
                 let declared_in = bare_declaring_module(origin, tier, env);
                 record_value(cx.names, span, name, home, declared_in);
-                var_home_to_expr(name, home)
+                var_home_to_expr(name, home, span, cx.interner)?
             }
         }),
         Resolved::Ambiguous { importers } => {
@@ -6224,7 +6564,7 @@ fn resolve_var(
 /// A value of this module is declared here. An imported one is declared in the
 /// one source module it was imported from; a value two modules bring in, or one
 /// from a kernel module or the ambient prelude, has no single Ipê declaration.
-fn bare_declaring_module<'o>(
+pub fn bare_declaring_module<'o>(
     origin: &'o Origin<ExprTarget>,
     tier: Tier,
     env: &'o Env,
@@ -6250,7 +6590,7 @@ fn bare_declaring_module<'o>(
 }
 
 /// The source module a qualifier spelling resolves into, when it is an Ipê module.
-fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
+pub fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
     env.import_scope
         .qualifier_owner
         .get(&qualifier)
@@ -6266,7 +6606,7 @@ fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]>
 /// kernel takes it as the declaration of its alias. A module-level table never
 /// holds a lexical binder, so a [`VarHome::Local`] there carries no site and is
 /// not recorded.
-fn record_value(
+pub fn record_value(
     names: &mut NameSink,
     span: Span,
     name: Symbol,
@@ -6316,8 +6656,18 @@ fn ctor_expr(ctor: &CtorHome) -> canon::Expr_ {
 /// Map a resolved [`VarHome`] to its canonical [`canon::Expr_`] form, total over
 /// every variant so a lexical binder and every ladder tier share one lowering
 /// rule.
-fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
-    match home {
+///
+/// # Errors
+///
+/// IPE-N0056 for `Ipe.Ui.Form.fields`, which has no value to denote.
+fn var_home_to_expr(
+    name: Symbol,
+    home: &VarHome,
+    span: Span,
+    interner: &Interner,
+) -> DResult<canon::Expr_> {
+    form_fields::reject_value_use(name, home, span, interner)?;
+    Ok(match home {
         VarHome::Local => canon::Expr_::VarLocal(name),
         VarHome::TopLevel(module) => canon::Expr_::VarTopLevel {
             module: module.clone(),
@@ -6335,7 +6685,7 @@ fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
             module: *module,
             name: *name,
         },
-    }
+    })
 }
 
 /// Build the ordinary `IPE-N0001` [`NameError::ValueNotFound`] for a bare name.
@@ -6353,6 +6703,7 @@ fn value_not_found(
     Ok(Diagnostic::Name {
         span,
         msg: NameError::ValueNotFound {
+            exporters: unimported_value_exporters(&name_s, env, interner),
             suggestions: Candidates::at(
                 EditTarget::whole(span, &name_s),
                 suggestions(
@@ -6393,9 +6744,8 @@ fn reject_bare_reserved_constructor(
         return Some(Diagnostic::Name {
             span,
             msg: NameError::AssertedCallMalformed {
-                detail: "`Rust.Ffi.call` is not a value — it must be applied directly \
-                         to a string-literal Rust path"
-                    .into(),
+                callee: crate::asserted::AssertedCallee::Call,
+                cause: AssertedCallRefusal::BareReference,
             },
         });
     }
@@ -6737,7 +7087,7 @@ fn resolve_qual_var(
     if let Some(home) = members.get(&name) {
         let declared_in = qualifier_declaring_module(qualifier, env);
         record_value(cx.names, span, name, home, declared_in);
-        return Ok(var_home_to_expr(name, home));
+        return var_home_to_expr(name, home, span, cx.interner);
     }
     // The qualifier resolves via qual_vars but the member is not a value.
     // Check qual_ctors — needed for compiled-source ADT constructors accessed
@@ -6752,6 +7102,7 @@ fn resolve_qual_var(
     Err(Diagnostic::Name {
         span,
         msg: NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(&member, Namespace::Value, env, cx.interner),
             module: name_str(cx.interner, qualifier)?,
             suggestions: Candidates::at(
                 token.and_then(|t| EditTarget::suffix(t, &member)),
@@ -6801,20 +7152,44 @@ fn canonicalise_binops(
 
     let basics = cx.interner.intern("Basics")?;
 
-    // Canonicalise every operand once, left to right, into a front-poppable
-    // queue; parse each operator into the closed set.
-    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(pairs.len() + 1);
-    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
-    for (operand, op) in pairs {
-        operands.push_back(canonicalise_expr(operand, env, cx)?);
+    let mut parsed = Vec::with_capacity(pairs.len());
+    for (_, op) in pairs {
         let text = resolve_or_bug(cx.interner, op.value, "ipe_canon::canonicalise_binops")?;
         let bin_op = BinOp::from_text(text).ok_or_else(|| Diagnostic::CompilerBug {
             where_: "ipe_canon::canonicalise_binops",
             detail: format!("operator `{text}` is outside the closed operator set"),
         })?;
-        ops.push_back(Located::new(op.span, bin_op));
+        parsed.push(Located::new(op.span, bin_op));
     }
-    operands.push_back(canonicalise_expr(final_, env, cx)?);
+    // `record |> Form.fields` is one call, matched on the source operands before
+    // either side is canonicalised as a value.
+    let pipes = form_fields::single_operand_pipes(&parsed)?;
+
+    // Canonicalise every operand once, left to right, into a front-poppable
+    // queue, keeping the operator that follows each.
+    let sources: Vec<&src::Expr> = pairs
+        .iter()
+        .map(|(operand, _)| operand)
+        .chain(std::iter::once(final_))
+        .collect();
+    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(sources.len());
+    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
+    let mut index = 0;
+    while let Some(&source) = sources.get(index) {
+        let folded = match (pipes.get(&index), sources.get(index + 1)) {
+            (Some(&op), Some(&next)) => form_fields::canonicalise_pipe(source, op, next, env, cx)?,
+            _ => None,
+        };
+        let (operand, last) = match folded {
+            Some(call) => (call, index + 1),
+            None => (canonicalise_expr(source, env, cx)?, index),
+        };
+        operands.push_back(operand);
+        if let Some(&op) = parsed.get(last) {
+            ops.push_back(op);
+        }
+        index = last + 1;
+    }
 
     let left = operands
         .pop_front()
@@ -6881,13 +7256,15 @@ fn resolve_or_bug<'a>(
 
 /// A binder the compiler wraps around user sub-expressions, with its site.
 #[derive(Clone, Copy, Debug)]
-enum SiteBinder {
+pub enum SiteBinder {
     /// The parameter of a `>>` or `<<` desugaring over the operator's span.
     Compose(Span),
     /// The record parameter of a derived record codec.
     CodecRecord(Span),
     /// The binder of a codec encoder or decoder projection.
     CodecProjection(Span),
+    /// The binder of one field, by position, of a `Form.fields` call.
+    FormField(Span, usize),
 }
 
 impl SiteBinder {
@@ -6900,6 +7277,9 @@ impl SiteBinder {
             Self::CodecRecord(site) => format!("{}{}", SynthStem::CodecRecord.text(), site.lo),
             Self::CodecProjection(site) => {
                 format!("{}{}", SynthStem::CodecProjection.text(), site.lo)
+            }
+            Self::FormField(site, index) => {
+                format!("{}{}_{index}", SynthStem::FormField.text(), site.lo)
             }
         }
     }
@@ -6917,7 +7297,7 @@ impl SiteBinder {
 /// [`Diagnostic::CompilerBug`] when no free name exists within the bound
 /// the visible bindings imply (unreachable: each taken candidate is a
 /// distinct bound name), or when the interner is full.
-fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
+pub fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
     let taken = |interner: &Interner, name: &str| {
         interner.lookup(name).is_some_and(|sym| {
             env.locals.contains_key(&sym)
@@ -7000,8 +7380,10 @@ fn combine_binop(
                 });
             }
             let fn_sym = interner.intern(func)?;
+            // The head stands on the operator: a region of its own, so the
+            // call's result type never overwrites the head's instance.
             let callee = Located::new(
-                span,
+                op.span,
                 canon::Expr_::VarTopLevel {
                     module: module_path,
                     name: fn_sym,
@@ -7278,6 +7660,7 @@ fn kernel_type_export<'a>(
     Err(Diagnostic::Name {
         span: ctx.ann_span,
         msg: NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(name_s, Namespace::Type, env, ctx.interner),
             module: name_str(ctx.interner, qualifier)?,
             member: name_s.into(),
             suggestions: Candidates::hints(ranked_names(
@@ -7403,6 +7786,7 @@ fn unexported_qualified_type(
             suggestions,
         },
         Unexported::Undeclared => NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(name_s, Namespace::Type, ctx.env, ctx.interner),
             module,
             member: name_s.into(),
             suggestions,
@@ -8342,10 +8726,11 @@ fn canonicalise_asserted_call(
     let Some(which) = crate::asserted::classify_asserted_callee(callee, cx.interner) else {
         return Ok(None);
     };
-    let malformed = |detail: String| Diagnostic::Name {
+    let malformed = |cause: AssertedCallRefusal| Diagnostic::Name {
         span,
         msg: NameError::AssertedCallMalformed {
-            detail: detail.into_boxed_str(),
+            callee: which,
+            cause,
         },
     };
     // Each spelling consumes its own leading string literals as the path; any
@@ -8353,26 +8738,14 @@ fn canonicalise_asserted_call(
     let path_arity = crate::asserted::path_arg_count(which);
     if args.len() < path_arity {
         return Err(malformed(match which {
-            crate::asserted::AssertedCallee::Call => {
-                "it is applied to no arguments — the first argument must be the \
-                 string-literal Rust path"
-                    .to_owned()
-            }
-            crate::asserted::AssertedCallee::RustFn => {
-                "`Rust.fn` takes exactly two string literals: the crate and the item \
-                 path (`Rust.fn \"sha2\" \"Sha256::digest\"`)"
-                    .to_owned()
-            }
-            crate::asserted::AssertedCallee::RustConst => {
-                "`Rust.const` takes exactly two string literals: the crate and the item \
-                 path (`Rust.const \"std\" \"f64::consts::PI\"`)"
-                    .to_owned()
-            }
+            crate::asserted::AssertedCallee::Call => AssertedCallRefusal::NoArguments,
+            crate::asserted::AssertedCallee::RustFn
+            | crate::asserted::AssertedCallee::RustConst => AssertedCallRefusal::PathArity,
         }));
     }
     let (path_args, value_args) = args.split_at(path_arity);
     let path = crate::asserted::read_asserted_path(which, callee.span, path_args)
-        .map_err(|(_, detail)| malformed(detail))?;
+        .map_err(|(_, cause)| malformed(cause))?;
     // A native constant reads through its own generated definition (a bare
     // value), distinct from the `Rust.fn` forwarder even at an identical path.
     let def_name = match which {
@@ -8402,18 +8775,14 @@ fn canonicalise_asserted_call(
             (ModuleIdentity::Source(_) | ModuleIdentity::Kernel(_), _) => true,
         });
     if foreign_ffi {
-        return Err(malformed(format!(
-            "`Ffi` names another module here, so `{raw_path}` has no asserted \
-             binding — a native binding resolves through the generated `Rust.Ffi` \
-             module, which no other import may spell `Ffi`"
-        )));
+        return Err(malformed(AssertedCallRefusal::ForeignFfiQualifier {
+            path: raw_path.into(),
+        }));
     }
     let target = resolve_qual_var(ffi_qualifier, def_sym, span, env, cx).map_err(|_| {
-        malformed(format!(
-            "no asserted binding exists for `{raw_path}` — a native binding needs \
-             `import Rust.Ffi` (unaliased), the target crate installed via `ipe rust \
-             add`, and a top-level annotated definition whose whole body is this call"
-        ))
+        malformed(AssertedCallRefusal::NoBinding {
+            path: raw_path.into(),
+        })
     })?;
     if value_args.is_empty() {
         return Ok(Some(target));
@@ -8421,11 +8790,7 @@ fn canonicalise_asserted_call(
     // A native constant is a bare value read — it is never applied to
     // arguments, so any trailing value argument is a misuse, refused here.
     if matches!(which, crate::asserted::AssertedCallee::RustConst) {
-        return Err(malformed(
-            "`Rust.const` reads a bare native constant and takes no value arguments — \
-             it is applied to none"
-                .to_owned(),
-        ));
+        return Err(malformed(AssertedCallRefusal::ConstTakesArguments));
     }
     let mut can_args = Vec::with_capacity(value_args.len());
     for a in value_args {
@@ -8869,6 +9234,24 @@ fn ranked_names<'a>(
         .collect()
 }
 
+/// The `did you mean` modules for an `import` that names none.
+///
+/// A module with more segments than were typed is reached by its trailing
+/// segments alone, so the leading ones are a guess: it is offered only within
+/// one edit of what was typed (`List` for `Ipe.List`), never on a loose
+/// likeness of one segment (`Migrations` for `Ipe.Browser.Vibration`).
+pub fn module_suggestions<'a>(
+    typed: &str,
+    modules: impl Iterator<Item = &'a str>,
+) -> Box<[Hit<Box<str>>]> {
+    let segments = |name: &str| name.split('.').count();
+    let wanted = segments(typed);
+    ranked_names(typed, Shape::Dotted, modules)
+        .into_iter()
+        .filter(|hit| segments(hit.target()) <= wanted || hit.distance() <= Distance::ONE_EDIT)
+        .collect()
+}
+
 /// The interned symbol for the empty string (symbol id 0 is never guaranteed,
 /// so we cannot hardcode it). Used only on the unreachable unnamed-type path.
 const fn name_zero() -> Symbol {
@@ -9044,7 +9427,7 @@ mod alias_ctor_gate_tests {
     fn syn_span_hands_out_unique_high_spans() {
         // Every synthesised node must get its OWN region key; two calls never
         // collide, and every span sits above the source range.
-        let mut sg = SynSpan::seeded(Span::new(10, 20));
+        let mut sg = SynSpan::resume(SYN_SPAN_BASE, Span::new(10, 20));
         let a = sg.fresh();
         let b = sg.fresh();
         assert_ne!(a, b, "fresh spans must be distinct");
@@ -9055,6 +9438,19 @@ mod alias_ctor_gate_tests {
         assert!(b.lo > a.lo, "spans advance monotonically");
         // The diagnostic span is the real call site, not a synthetic one.
         assert_eq!(sg.diag, Span::new(10, 20));
+    }
+
+    #[test]
+    fn syn_span_counter_carries_across_rewrites_and_refuses_exhaustion() -> DResult<()> {
+        let mut first = SynSpan::resume(SYN_SPAN_BASE, Span::new(1, 2));
+        let a = first.fresh();
+        let mut second = SynSpan::resume(first.finish()?, Span::new(1, 2));
+        assert!(second.fresh().lo > a.lo, "one counter serves both rewrites");
+
+        let mut last = SynSpan::resume(u32::MAX - 1, Span::new(1, 2));
+        let _ = last.fresh();
+        assert!(last.finish().is_err(), "an exhausted range is refused");
+        Ok(())
     }
 
     #[test]

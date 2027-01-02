@@ -1,0 +1,32 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+import Ipe.Tuple as Tuple
+
+
+-- A stored function read passed through `Tuple.first`: its declared `a`
+-- binds to a function, which no generic Rust parameter can carry, so `ipe`
+-- refuses the call before the result reaches the direct function slot of
+-- `List.filter`.
+
+
+type alias Cfg =
+    { keep : Int -> Bool
+    }
+
+
+cfg : Cfg
+cfg =
+    { keep = \n -> n > 1
+    }
+
+
+viaTupleFirst : Cfg -> Int
+viaTupleFirst c =
+    List.length (List.filter (Tuple.first ( c.keep, 0 )) [ 1, 2, 3, 4 ])
+
+
+main =
+    Io.println (String.fromInt (viaTupleFirst cfg))

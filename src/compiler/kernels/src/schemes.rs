@@ -5,7 +5,7 @@
 //! rank-1 polymorphic (over [`TyShape::Var`]). Constants are named by their
 //! curried signature, and one constant serves every row with that spine.
 
-use crate::{BuiltinTag, FieldTag, HTTP_RESPONSE, RowTailShape, TyShape};
+use crate::{BuiltinTag, FieldTag, HTTP_BYTES_RESPONSE, HTTP_RESPONSE, RowTailShape, TyShape};
 
 /// Whether a kernel's type scheme is backed end to end, and if not, where its
 /// reference is refused.
@@ -64,8 +64,6 @@ pub const STRING_TO_STRING_TO_STRING: TyShape = TyShape::Fun(&STRING, &STRING_TO
 pub const STRING_TO_STRING_TO_BOOL: TyShape = TyShape::Fun(&STRING, &STRING_TO_BOOL);
 pub const STRING_TO_STRING_TO_STRING_TO_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_STRING_TO_STRING);
-pub const STRING_TO_STRING_TO_STRING_TO_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_STRING_TO_BOOL);
 pub const BYTES_TO_INT: TyShape = TyShape::Fun(&BYTES, &INT);
 pub const BYTES_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &BOOL);
 pub const BYTES_TO_STRING: TyShape = TyShape::Fun(&BYTES, &STRING);
@@ -650,6 +648,27 @@ pub const HTTP_METHOD: TyShape = TyShape::Con(BuiltinTag::HttpMethod, &[]);
 pub const CRYPTO_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoKey, &[]);
 pub const CRYPTO_MAC: TyShape = TyShape::Con(BuiltinTag::CryptoMac, &[]);
 pub const CRYPTO_DIGEST: TyShape = TyShape::Con(BuiltinTag::CryptoDigest, &[]);
+pub const CRYPTO_AAD: TyShape = TyShape::Con(BuiltinTag::CryptoAad, &[]);
+pub const CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::CryptoCiphertext, &[]);
+pub const CRYPTO_PUBLIC_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoPublicKey, &[]);
+pub const CRYPTO_SIGNATURE: TyShape = TyShape::Con(BuiltinTag::CryptoSignature, &[]);
+pub const RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Con(BuiltinTag::Result, &[ERROR, CRYPTO_PUBLIC_KEY]);
+pub const STRING_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&STRING, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_RESULT_ERR_CRYPTO_PUBLIC_KEY: TyShape =
+    TyShape::Fun(&BYTES, &RESULT_ERR_CRYPTO_PUBLIC_KEY);
+pub const BYTES_TO_CRYPTO_SIGNATURE: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE);
+const CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&CRYPTO_SIGNATURE, &BOOL);
+const BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &CRYPTO_SIGNATURE_TO_BOOL);
+const CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_DIGEST, &CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape =
+    TyShape::Fun(&CRYPTO_PUBLIC_KEY, &BYTES_TO_CRYPTO_SIGNATURE_TO_BOOL);
+pub const CRYPTO_PUBLIC_KEY_TO_CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL: TyShape = TyShape::Fun(
+    &CRYPTO_PUBLIC_KEY,
+    &CRYPTO_DIGEST_TO_CRYPTO_SIGNATURE_TO_BOOL,
+);
 pub const EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::EmailAddress, &[]);
 pub const CLAIMS: TyShape = TyShape::Con(BuiltinTag::Claims, &[]);
 // The nullary config-tag ADTs, returned by their constructor kernels.
@@ -1148,16 +1167,16 @@ pub const CONFIG_DECODE: TyShape = TyShape::Fun(&STRING, &DEC_A_TO_RESULT_ERR_A)
 // Config `loadFromFile : String -> Decoder a -> Task a`.
 pub const DEC_A_TO_TASK_A: TyShape = TyShape::Fun(&DEC_A, &TASK_A);
 pub const CONFIG_LOAD: TyShape = TyShape::Fun(&PATH, &DEC_A_TO_TASK_A);
-// Config `keyValuePairs : Decoder a -> Decoder (List (String, a))`.
+// `keyValuePairs : Decoder a -> Decoder (List (String, a))`.
 pub const TUPLE_STRING_A: TyShape = TyShape::Tuple(&[STRING, A]);
 pub const LIST_TUPLE_STRING_A: TyShape = TyShape::Con(BuiltinTag::List, &[TUPLE_STRING_A]);
 pub const DEC_LIST_TUPLE_STRING_A: TyShape =
     TyShape::Con(BuiltinTag::Decoder, &[LIST_TUPLE_STRING_A]);
-pub const CONFIG_KVP: TyShape = TyShape::Fun(&DEC_A, &DEC_LIST_TUPLE_STRING_A);
-// Config `dict : Decoder a -> Decoder (Dict String a)`.
+pub const DEC_KVP: TyShape = TyShape::Fun(&DEC_A, &DEC_LIST_TUPLE_STRING_A);
+// `dict : Decoder a -> Decoder (Dict String a)`.
 pub const DICT_STRING_A: TyShape = TyShape::Con(BuiltinTag::Dict, &[STRING, A]);
 pub const DEC_DICT_STRING_A: TyShape = TyShape::Con(BuiltinTag::Decoder, &[DICT_STRING_A]);
-pub const CONFIG_DICT: TyShape = TyShape::Fun(&DEC_A, &DEC_DICT_STRING_A);
+pub const DEC_DICT: TyShape = TyShape::Fun(&DEC_A, &DEC_DICT_STRING_A);
 // Db.Decode extras.
 // `Db.Decode.money : String -> Decoder (Decimal, String)`.
 pub const TUPLE_DECIMAL_STRING: TyShape = TyShape::Tuple(&[DECIMAL, STRING]);
@@ -1189,6 +1208,7 @@ pub const LIST_TUPLE_STRING_VALUE: TyShape = TyShape::Con(BuiltinTag::List, &[TU
 pub const JSON_ENC_OBJECT: TyShape = TyShape::Fun(&LIST_TUPLE_STRING_VALUE, &JSON_VALUE);
 pub const VALUE_TO_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &STRING);
 pub const JSON_ENC_ENCODE: TyShape = TyShape::Fun(&INT, &VALUE_TO_STRING);
+pub const VALUE_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&JSON_VALUE, &RESULT_ERR_STRING);
 
 // ── Error ADT family. ──
 pub const STRING_TO_ERROR: TyShape = TyShape::Fun(&STRING, &ERROR);
@@ -1321,6 +1341,7 @@ pub const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRY
 pub const BYTES_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&BYTES, &MAYBE_CRYPTO_KEY);
 pub const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
 pub const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
+pub const CRYPTO_MAC_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_MAC, &BYTES);
 pub const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
 pub const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC: TyShape =
     TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC);
@@ -1336,12 +1357,30 @@ pub const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC_TO_BOOL: TyShape =
     TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC_TO_BOOL);
 pub const STRING_TO_STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &STRING_TO_CRYPTO_KEY);
 pub const STRING_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_STRING);
-pub const CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&CRYPTO_KEY, &STRING_TO_RESULT_ERR_STRING);
+// AEAD: `Key -> Aad -> Bytes -> Task Error Ciphertext` and
+// `Key -> Aad -> Ciphertext -> Result Error Bytes`.
+pub const BYTES_TO_CRYPTO_AAD: TyShape = TyShape::Fun(&BYTES, &CRYPTO_AAD);
+pub const MAYBE_CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::Maybe, &[CRYPTO_CIPHERTEXT]);
+pub const BYTES_TO_MAYBE_CRYPTO_CIPHERTEXT: TyShape =
+    TyShape::Fun(&BYTES, &MAYBE_CRYPTO_CIPHERTEXT);
+pub const CRYPTO_CIPHERTEXT_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_CIPHERTEXT, &BYTES);
+pub const TASK_CRYPTO_CIPHERTEXT: TyShape = TyShape::Con(BuiltinTag::Task, &[CRYPTO_CIPHERTEXT]);
+pub const BYTES_TO_TASK_CRYPTO_CIPHERTEXT: TyShape = TyShape::Fun(&BYTES, &TASK_CRYPTO_CIPHERTEXT);
+pub const AAD_TO_BYTES_TO_TASK_CIPHERTEXT: TyShape =
+    TyShape::Fun(&CRYPTO_AAD, &BYTES_TO_TASK_CRYPTO_CIPHERTEXT);
+pub const CRYPTO_KEY_TO_AAD_TO_BYTES_TO_TASK_CIPHERTEXT: TyShape =
+    TyShape::Fun(&CRYPTO_KEY, &AAD_TO_BYTES_TO_TASK_CIPHERTEXT);
+pub const RESULT_ERR_BYTES: TyShape = TyShape::Con(BuiltinTag::Result, &[ERROR, BYTES]);
+pub const CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_CIPHERTEXT, &RESULT_ERR_BYTES);
+pub const AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_AAD, &CIPHERTEXT_TO_RESULT_ERR_BYTES);
+pub const CRYPTO_KEY_TO_AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
+    TyShape::Fun(&CRYPTO_KEY, &AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES);
 // Crypto/Jwt `String -> String -> Result Error String`.
 pub const STRING_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_STRING);
-// Crypto.randomBytes / randomToken : Int -> Task String.
+// Crypto.randomToken : Int -> Task String.
 pub const INT_TO_TASK_STRING_LEAF: TyShape = TyShape::Fun(&INT, &TASK_STRING);
 // EmailAddress.
 pub const MAYBE_EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::Maybe, &[EMAIL_ADDRESS]);
@@ -1360,14 +1399,17 @@ pub const RESULT_AUTH_ERROR_DICT_SS: TyShape =
 pub const AUTH_VERIFY_TOKEN: TyShape =
     TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &RESULT_AUTH_ERROR_DICT_SS));
 pub const STRING_TO_RESULT_ERR_BOOL: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_BOOL);
-pub const STRING_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_BOOL);
+// Auth passwords cross as `Secret`; a stored hash stays a `String`.
+pub const SECRET_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_STRING);
+pub const SECRET_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
+    TyShape::Fun(&SECRET, &STRING_TO_RESULT_ERR_BOOL);
+pub const SECRET_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_UNIT);
 pub const INT_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&INT, &RESULT_ERR_STRING);
-pub const STRING_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&STRING, &INT_TO_RESULT_ERR_STRING);
-pub const DB_TO_STRING_TO_STRING_TO_TASK_INT: TyShape = TyShape::Fun(
+pub const SECRET_TO_INT_TO_RESULT_ERR_STRING: TyShape =
+    TyShape::Fun(&SECRET, &INT_TO_RESULT_ERR_STRING);
+pub const DB_TO_STRING_TO_SECRET_TO_TASK_INT: TyShape = TyShape::Fun(
     &DB,
-    &TyShape::Fun(&STRING, &TyShape::Fun(&STRING, &TASK_INT)),
+    &TyShape::Fun(&STRING, &TyShape::Fun(&SECRET, &TASK_INT)),
 );
 pub const DB_TO_INT_TO_STRING_TO_TASK_UNIT: TyShape =
     TyShape::Fun(&DB, &TyShape::Fun(&INT, &TyShape::Fun(&STRING, &TASK_UNIT)));
@@ -1477,6 +1519,8 @@ pub const RESULT_ERROR_COOKIE: TyShape = TyShape::Con(BuiltinTag::Result, &[ERRO
 pub const STRING_TO_STRING_TO_RESULT_COOKIE: TyShape =
     TyShape::Fun(&STRING, &TyShape::Fun(&STRING, &RESULT_ERROR_COOKIE));
 pub const REQ_TO_STRING: TyShape = TyShape::Fun(&SERVER_REQUEST, &STRING);
+pub const REQ_TO_RESULT_STRING: TyShape = TyShape::Fun(&SERVER_REQUEST, &RESULT_ERR_STRING);
+pub const REQ_TO_BYTES: TyShape = TyShape::Fun(&SERVER_REQUEST, &BYTES);
 pub const STRING_TO_REQ_TO_MAYBE_STRING: TyShape =
     TyShape::Fun(&STRING, &TyShape::Fun(&SERVER_REQUEST, &MAYBE_STRING));
 // Jwt builder.
@@ -2127,7 +2171,7 @@ pub const DURATION: TyShape = TyShape::Con(BuiltinTag::Duration, &[]);
 // redirects — NOT alphabetical order.
 pub const HTTP_REQUEST: TyShape = TyShape::Record {
     fields: &[
-        (FieldTag::HttpBody, &STRING),
+        (FieldTag::HttpBody, &BYTES),
         (FieldTag::HttpHeaders, &LIST_TUPLE_STRING_STRING),
         (FieldTag::HttpMethod, &HTTP_METHOD),
         (FieldTag::HttpUrl, &STRING),
@@ -2410,6 +2454,9 @@ pub const HTTP_GET: TyShape = TyShape::Fun(&URL, &TASK_HTTP_RESPONSE);
 pub const STRING_TO_TASK_HTTP_RESPONSE: TyShape = TyShape::Fun(&STRING, &TASK_HTTP_RESPONSE);
 pub const HTTP_POST: TyShape = TyShape::Fun(&URL, &STRING_TO_TASK_HTTP_RESPONSE);
 pub const HTTP_DO_REQUEST: TyShape = TyShape::Fun(&HTTP_REQUEST, &TASK_HTTP_RESPONSE);
+pub const TASK_HTTP_BYTES_RESPONSE: TyShape =
+    TyShape::Con(BuiltinTag::Task, &[HTTP_BYTES_RESPONSE]);
+pub const HTTP_DO_REQUEST_BYTES: TyShape = TyShape::Fun(&HTTP_REQUEST, &TASK_HTTP_BYTES_RESPONSE);
 pub const RESULT_ERROR_HTTP_REQUEST: TyShape =
     TyShape::Con(BuiltinTag::Result, &[ERROR, HTTP_REQUEST]);
 pub const HTTP_DEFAULT_REQUEST: TyShape = TyShape::Fun(&URL, &RESULT_ERROR_HTTP_REQUEST);
@@ -2421,6 +2468,7 @@ pub const HTTP_WITH_TIMEOUT: TyShape = TyShape::Fun(&DURATION, &HTTP_REQUEST_TO_
 pub const HTTP_WITH_REDIRECTS: TyShape =
     TyShape::Fun(&REDIRECT_POLICY, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const HTTP_WITH_BODY: TyShape = TyShape::Fun(&STRING, &HTTP_REQUEST_TO_HTTP_REQUEST);
+pub const HTTP_WITH_BODY_BYTES: TyShape = TyShape::Fun(&BYTES, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const STRING_TO_HTTP_REQUEST_TO_HTTP_REQUEST: TyShape =
     TyShape::Fun(&STRING, &HTTP_REQUEST_TO_HTTP_REQUEST);
 pub const HTTP_WITH_HEADER: TyShape =

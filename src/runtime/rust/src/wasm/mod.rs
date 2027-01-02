@@ -44,7 +44,8 @@ use crate::dom::{
         chain_from_ancestry, drop_answers, landing, settle_due,
     },
     keep::{
-        AUTHORITY_ATTRS, CONTROLLED_ATTR, Control, Field, Keep, Marker, is_authority_attr, keep,
+        AUTHORITY_ATTRS, CONTROLLED_ATTR, Control, Edit, Field, Keep, Marker, Owner,
+        is_authority_attr, keep, owner,
     },
 };
 use crate::frames::{EscapedPopups, PageAuthority};
@@ -196,9 +197,15 @@ pub fn run_start<E: std::fmt::Display + 'static>(task: IpeTask<E, ()>) {
 /// the update→diff→patch loop locally. Session stores do not exist client-side;
 /// `init` receives a `WebReq` synthesised from `location` + `document.cookie`.
 ///
+/// `base` is the mount base the build resolved (`""` for the root); the mount
+/// parses it once and refuses to start on a base that does not parse, so
+/// `req.path` and every page link are relative to the base the bundle is
+/// served at.
+///
 /// For routed apps (`Web.tea { …, routes, notFound }` with a `page` field in
 /// the Model) see [`wasm_app_routed`].
 pub fn wasm_app<E, Model, Msg, FInit, FUpdate, FView, FSubs>(
+    base: &'static str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -214,7 +221,7 @@ where
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
     Box::pin(async move {
-        match mount_app(init, update, view, subscriptions) {
+        match mount_app(base, init, update, view, subscriptions) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("MountFailed", &e);
@@ -242,7 +249,10 @@ where
 /// view are deterministic). A non-empty diff is a determinism violation — logged
 /// as a classified warning and the DOM is patched to the client's view
 /// (production fallback, never a white-screen).
+///
+/// `base` is the mount base the build resolved, parsed as [`wasm_app`] does.
 pub fn wasm_adopt_app<E, Model, Msg, FUpdate, FView, FSubs>(
+    base: &'static str,
     model: Model,
     update: FUpdate,
     view: FView,
@@ -257,7 +267,7 @@ where
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
     Box::pin(async move {
-        match adopt_app(model, update, view, subscriptions) {
+        match adopt_app(base, model, update, view, subscriptions) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("AdoptFailed", &e);
@@ -300,11 +310,9 @@ pub struct RoutedPages<Page, FSetPage, FPageOf, FRender> {
 /// `init` receives a `WebReq` synthesised from `location` + cookies, the same
 /// shape `wasm_app` uses.
 ///
-/// Divergence: a routed wasm app is served at the root only. Until the base
-/// path reaches the wasm client, a path below a base is matched with the base
-/// still on it: it enters `notFound`, or the page a pattern with a leading
-/// `:param` segment builds from the base segment (`/:slug` at `/app` enters
-/// `slug = "app"`).
+/// `base` is the mount base the build resolved, parsed as [`wasm_app`] does:
+/// the address bar's path is matched below it, a path outside it enters
+/// `notFound`, and every committed URL is the page's route under it.
 pub fn wasm_app_routed<
     E,
     Model,
@@ -318,6 +326,7 @@ pub fn wasm_app_routed<
     FPageOf,
     FRender,
 >(
+    base: &'static str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -339,7 +348,7 @@ where
         + 'static,
 {
     Box::pin(async move {
-        match mount_app_routed(init, update, view, subscriptions, pages) {
+        match mount_app_routed(base, init, update, view, subscriptions, pages) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("MountFailed", &e);
@@ -539,6 +548,104 @@ thread_local! {
     static FRAME_TOKEN: Cell<u64> = const { Cell::new(0) };
     /// The drop check the newest frame armed, if any; taken by its one drop.
     static FOCUS_PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
+    /// The connected fields the user has edited since a queued Msg last carried
+    /// their value to `update`, each once.
+    static EDITED: RefCell<Vec<web_sys::Element>> = const { RefCell::new(Vec::new()) };
+    /// One-time guard for the edit record's listener.
+    static EDIT_RECORD_INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Install the capture listener that records every field edit, bound handler
+/// or not, once per tab. Capture phase, so an edit is recorded before the
+/// delegated listener queues the Msg that carries it.
+///
+/// # Errors
+///
+/// [`MountRefusal::Listener`] when the browser refuses the listener.
+pub fn install_edit_record(document: &web_sys::Document) -> Result<(), MountRefusal> {
+    if EDIT_RECORD_INSTALLED.with(Cell::get) {
+        return Ok(());
+    }
+    let closure = Closure::<dyn Fn(web_sys::Event)>::new(|ev: web_sys::Event| {
+        if let Some(target) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        {
+            record_edit(&target);
+        }
+    });
+    document
+        .add_event_listener_with_callback_and_bool("input", closure.as_ref().unchecked_ref(), true)
+        .map_err(|e| listener_refusal("input", &e))?;
+    // The recording listener lives for the whole tab lifetime.
+    closure.forget();
+    EDIT_RECORD_INSTALLED.with(|c| c.set(true));
+    Ok(())
+}
+
+/// Record the user's edit of `target` when it is a field. The record holds
+/// connected nodes only, each once, so it is bounded by the document's fields.
+fn record_edit(target: &web_sys::Element) {
+    if Field::parse(&target.local_name()).is_none() {
+        return;
+    }
+    EDITED.with(|edited| {
+        let mut edited = edited.borrow_mut();
+        edited.retain(|el| el.is_connected());
+        if !edited.contains(target) {
+            edited.push(target.clone());
+        }
+    });
+}
+
+/// Answer the recorded edits of the fields whose values a queued Msg of a
+/// `name` event on `target` carries to `update`: an `input` or `change`
+/// carries its target field, a `submit` every field of its form. The render
+/// that folds the Msg answers them.
+fn answer_carried(name: &str, target: Option<&web_sys::Element>) {
+    let Some(target) = target else {
+        return;
+    };
+    match name {
+        "input" | "change" => EDITED.with(|edited| edited.borrow_mut().retain(|el| el != target)),
+        "submit" => {
+            let Some(form) = target.dyn_ref::<web_sys::HtmlFormElement>() else {
+                return;
+            };
+            EDITED.with(|edited| {
+                edited
+                    .borrow_mut()
+                    .retain(|el| form_of(el).as_ref() != Some(form));
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The form the field `el` belongs to, by its `form` owner.
+fn form_of(el: &web_sys::Element) -> Option<web_sys::HtmlFormElement> {
+    if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+        input.form()
+    } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+        area.form()
+    } else {
+        el.dyn_ref::<web_sys::HtmlSelectElement>()
+            .and_then(web_sys::HtmlSelectElement::form)
+    }
+}
+
+/// Whether the user's edit of the live field `el` is unanswered: the user is
+/// in it (`focused`) and no queued Msg has carried its last edit. As in
+/// `client.js`, an edit no event carries holds the field while the user is in
+/// it and is released on leaving it, so a render that answers nothing holds
+/// no field for good.
+fn users_edit(el: &web_sys::Element, focused: Option<&web_sys::Element>) -> Edit {
+    let recorded = EDITED.with(|edited| edited.borrow().contains(el));
+    if recorded && focused == Some(el) {
+        Edit::Unanswered
+    } else {
+        Edit::Answered
+    }
 }
 
 /// A drop check a frame armed after its synchronous check.
@@ -738,6 +845,7 @@ where
 }
 
 fn mount_app<Model, Msg, FInit, FUpdate, FView, FSubs>(
+    base: &str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -751,17 +859,18 @@ where
     FView: Fn(Model) -> Html<Msg> + 'static,
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
+    let base = crate::web::route::mount_base(base)?;
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
-    let (req, _pathname) = synthesize_req(&document)?;
+    let (req, _located) = synthesize_req(&document, base.to_decoded())?;
     let (model, cmd0) = init(req);
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
     // One renderer: the DOM starts as exactly the bytes the render sink
     // produces, so every later `diff` runs against known ground truth.
-    let marks = client_marks();
+    let marks = client_marks(base.encoded());
     paint_first(
         &document,
         &body,
@@ -805,6 +914,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     // The first paint parsed markup, not the attribute-patch path, so deliver each `CustomElement.node`'s decoded down-state PROPERTY once here.
@@ -833,6 +943,7 @@ where
 /// logged as a classified warning. Production always falls back to a full
 /// diff-and-replace via the normal update loop, never white-screens.
 fn adopt_app<Model, Msg, FUpdate, FView, FSubs>(
+    base: &str,
     model: Model,
     update: FUpdate,
     view: FView,
@@ -845,18 +956,19 @@ where
     FView: Fn(Model) -> Html<Msg> + 'static,
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
+    let base = crate::web::route::mount_base(base)?;
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
 
     // Dev-mode empty-first-diff assertion: the self-diff of `tree` must be empty
     // (the virtual tree IS the diff engine's ground truth; any non-empty result
     // means the ipe-id assignment is non-deterministic — a determinism
     // violation). Log a warning and continue: production falls back to a full
     // diff-and-replace on the first real update, never white-screens.
-    let marks = client_marks();
+    let marks = client_marks(base.encoded());
     {
         use crate::dom::diff::diff;
         let self_patches = diff(&tree, &tree, &RenderCtx::Client(&marks));
@@ -905,6 +1017,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     // Adopt does NOT repaint (the server DOM is trusted), so the widget's `state`
@@ -924,6 +1037,7 @@ where
 /// 2. A `popstate` listener is installed so back/forward navigation enters the
 ///    URL (running its entry Cmd).
 fn mount_app_routed<Model, Msg, Page, FInit, FUpdate, FView, FSubs, FSetPage, FPageOf, FRender>(
+    base: &str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -943,7 +1057,7 @@ where
     FRender: Fn(&Page) -> Result<crate::web::route::RoutePath, crate::web::route::RenderRefusal>
         + 'static,
 {
-    use crate::web::route::{DecodedPath, check_route_table, enter_located, navigate, page_url};
+    use crate::web::route::{check_route_table, enter_located, mount_base, navigate, page_url};
 
     let RoutedPages {
         routes,
@@ -956,16 +1070,17 @@ where
     // A malformed literal in the route table fails the mount loudly, with the
     // same refusal the server's `web_app_routed` starts with.
     check_route_table(&routes).map_err(MountRefusal::RouteTable)?;
-    // The client is served at the root: the empty base strips nothing, and
-    // adds nothing to a page's browser path.
-    let base = DecodedPath::parse("").map_err(MountRefusal::BasePath)?;
-    let url_base = crate::encoding::MountBase::root().encoded();
+    // The base the build resolved: it is stripped from every address-bar path
+    // and joined to every page's browser path.
+    let mount = mount_base(base)?;
+    let url_base = mount.encoded();
+    let base = mount.to_decoded().clone();
 
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
-    let (req, pathname) = synthesize_req(&document)?;
-    let initial = crate::web::route::located(pathname.as_deref(), &base);
+    // One located value: `req.path` and the entered page read the same one.
+    let (req, initial) = synthesize_req(&document, &base)?;
 
     // Seed the model from `init`, then enter the current URL so the `page`
     // field reflects the browser's address bar before the first render. This
@@ -980,8 +1095,8 @@ where
     let cmd0 = IpeCmd::Batch(vec![init_cmd, entry_cmd]);
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
-    let marks = client_marks();
+    stamp_view(&mut tree);
+    let marks = client_marks(url_base.clone());
     paint_first(
         &document,
         &body,
@@ -1052,6 +1167,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     attach_page_link_listener(&body, &app, base.clone())?;
@@ -1254,16 +1370,21 @@ fn listener_refusal(event: &'static str, error: &JsValue) -> MountRefusal {
 }
 
 /// Rebuild the row-poly `req` record from the browser environment, beside the
-/// address bar's pathname, `None` when the platform cannot report it.
+/// address bar's pathname located below `base`.
 ///
-/// A router locates that report through [`crate::web::route::located`], so an
-/// unreported pathname is `Unreadable` and never enters the root page; the
-/// `req` then carries the empty path.
-fn synthesize_req(document: &web_sys::Document) -> Result<(WebReq, Option<String>), MountRefusal> {
+/// The pathname is located through [`crate::web::route::located`], so an
+/// unreported one is `Unreadable` and never enters the root page, and
+/// `req.path` is [`crate::web::route::client_req_path`] of that same located
+/// value: base-relative, as the server hands it, and empty for a miss.
+fn synthesize_req(
+    document: &web_sys::Document,
+    base: &crate::web::route::DecodedPath,
+) -> Result<(WebReq, crate::web::route::LocatedPath), MountRefusal> {
     let window = web_sys::window().ok_or(MountRefusal::NoWindow)?;
     let loc = window.location();
     let pathname = loc.pathname().ok();
-    let path = pathname.clone().unwrap_or_default();
+    let located = crate::web::route::located(pathname.as_deref(), base);
+    let path = crate::web::route::client_req_path(pathname.as_deref(), &located);
     let query = loc.search().unwrap_or_default();
     let raw_query = query.strip_prefix('?').unwrap_or(&query).to_owned();
 
@@ -1286,7 +1407,7 @@ fn synthesize_req(document: &web_sys::Document) -> Result<(WebReq, Option<String
         headers: crate::dict::IpeDict::new(),
         cookies,
     };
-    Ok((req, pathname))
+    Ok((req, located))
 }
 
 /// What a trusted delegated event says of the user.
@@ -1438,7 +1559,7 @@ where
         .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
     let args = decode_event_args(name, ev, target.as_ref());
     let source = listener_source(name, Arrival::of(ev));
-    dispatch(app, target, source, |el, ipe_id| {
+    let queued = dispatch(app, target.clone(), source, |el, ipe_id| {
         if name == "submit" {
             ev.prevent_default();
             let fd = collect_form_data(el);
@@ -1447,6 +1568,9 @@ where
             app.index.borrow().resolve(ipe_id, name, &args)
         }
     });
+    if queued {
+        answer_carried(name, target.as_ref());
+    }
 }
 
 /// The source of a Msg a listener resolved under `wire`, read as the event
@@ -1469,13 +1593,15 @@ fn listener_source(wire: &str, arrival: Arrival) -> Source {
 }
 
 /// Climb from `target` to the nearest `ipe-id` ancestor whose handler
-/// `resolve` turns into a Msg, and queue that Msg with `source`.
+/// `resolve` turns into a Msg, and queue that Msg with `source`; whether a Msg
+/// was queued.
 fn dispatch<Model, Msg>(
     app: &Rc<App<Model, Msg>>,
     target: Option<web_sys::Element>,
     source: Source,
     resolve: impl Fn(&web_sys::Element, &str) -> Option<Msg>,
-) where
+) -> bool
+where
     Model: Clone + 'static,
     Msg: Clone + 'static,
 {
@@ -1485,10 +1611,11 @@ fn dispatch<Model, Msg>(
             && let Some(msg) = resolve(&el, &ipe_id)
         {
             enqueue(app, msg, source);
-            return;
+            return true;
         }
         cur = el.parent_element();
     }
+    false
 }
 
 /// Wire-event args per shape (mirrors the SSE wire): checkbox/radio →
@@ -1826,35 +1953,40 @@ fn attr_write<'v>(key: &str, value: Option<&'v str>) -> AttrWrite<'v> {
     value.map_or(AttrWrite::Remove, AttrWrite::Set)
 }
 
-/// The marks of the page this client shows: the authority its location
+/// The marks of the page this client shows: its [`client_page`], and `base`,
+/// the mount base its entry parsed, for page links.
+fn client_marks(base: crate::encoding::EncodedBase) -> ClientMarks {
+    let (page, popups) = client_page();
+    ClientMarks { page, base, popups }
+}
+
+/// The frame marks of the page this client shows: the authority its location
 /// names, `Unknown` when there is no window or the host does not parse.
 /// Popups never leave a trusted frame's sandbox here: a browser-built page
 /// has no served `Cross-Origin-Opener-Policy` to bind them.
-fn client_marks() -> ClientMarks {
-    client_marks_of(web_sys::window().and_then(|window| window.location().host().ok()))
+fn client_page() -> (PageAuthority, EscapedPopups) {
+    page_of(web_sys::window().and_then(|window| window.location().host().ok()))
 }
 
-/// The client marks of a page whose location host is `host`.
-fn client_marks_of(host: Option<String>) -> ClientMarks {
-    ClientMarks {
-        page: host.map_or(PageAuthority::Unknown, |host| {
-            PageAuthority::of_location_host(&host)
-        }),
-        popups: EscapedPopups::Dropped,
-    }
+/// The frame marks of a page whose location host is `host`.
+fn page_of(host: Option<String>) -> (PageAuthority, EscapedPopups) {
+    let page = host.map_or(PageAuthority::Unknown, |host| {
+        PageAuthority::of_location_host(&host)
+    });
+    (page, EscapedPopups::Dropped)
 }
 
 /// The ordered frame writes that patch the live frame `el` by `delta`, under
 /// the program's frame policy and this client's marks.
 fn frame_plan(el: &web_sys::Element, delta: &[(&str, Option<&str>)]) -> Vec<FrameWrite> {
-    let marks = client_marks();
+    let (page, popups) = client_page();
     plan_frame_patch(
         &el.local_name(),
         delta,
         |key| el.get_attribute(key),
         crate::frames::policy(),
-        &marks.page,
-        marks.popups,
+        &page,
+        popups,
     )
 }
 
@@ -1879,7 +2011,7 @@ const FRAME_SELECTOR: &str = "iframe, embed, object, frame";
 /// each gets the grant its target earns ([`fence_frame`]), and an `embed`,
 /// `object` or `frame` loading anything but a trusted origin is removed.
 fn fence_frames(frames: &web_sys::NodeList) -> Result<(), &'static str> {
-    let marks = client_marks();
+    let (page, popups) = client_page();
     for i in 0..frames.length() {
         let Some(element) = frames
             .item(i)
@@ -1891,8 +2023,8 @@ fn fence_frames(frames: &web_sys::NodeList) -> Result<(), &'static str> {
             &element.local_name(),
             |key| element.get_attribute(key),
             crate::frames::policy(),
-            &marks.page,
-            marks.popups,
+            &page,
+            popups,
         ) {
             FrameFence::Remove => element.remove(),
             FrameFence::Write(writes) => {
@@ -2031,7 +2163,9 @@ struct SwapPair {
 /// markup repeats below a kept parent.
 ///
 /// Each pair is walked once and a kept node is taken from its parent's
-/// children at most once, so the walk is bounded by the live tree's size.
+/// children at most once, so the walk is bounded by the live tree's size. A
+/// kept `select` the view owns takes the view's selection once its options
+/// stand below it.
 fn swap_keeping(
     live: &web_sys::Node,
     parsed: &web_sys::Node,
@@ -2042,8 +2176,12 @@ fn swap_keeping(
         parsed: parsed.clone(),
         in_field: false,
     }];
+    let mut selects = Vec::new();
     while let Some(pair) = pending.pop() {
-        swap_children(&pair, focused, &mut pending)?;
+        swap_children(&pair, focused, &mut pending, &mut selects)?;
+    }
+    for select in &selects {
+        write_view_selection(select);
     }
     Ok(())
 }
@@ -2082,7 +2220,9 @@ fn control_of(field: Field, el: &web_sys::Element) -> Control {
 }
 
 /// Write `pair.live`'s children to `pair.parsed`'s, keeping each live child
-/// [`keep`] admits and queueing it to have its own children written.
+/// [`keep`] admits and queueing it to have its own children written. A kept
+/// field the view owns takes the view's value; a `select` among them is
+/// queued on `selects`.
 ///
 /// A kept node already in place is never moved: the children the new markup
 /// drops leave first, and each child is then inserted only where it does not
@@ -2091,6 +2231,7 @@ fn swap_children(
     pair: &SwapPair,
     focused: Option<&web_sys::Element>,
     pending: &mut Vec<SwapPair>,
+    selects: &mut Vec<web_sys::Element>,
 ) -> Result<(), &'static str> {
     let old = children_of(&pair.live);
     let mut by_key: HashMap<(String, String), VecDeque<usize>> = HashMap::new();
@@ -2110,24 +2251,31 @@ fn swap_children(
             placed.push(new);
             continue;
         };
-        let kept = keep(&live.local_name(), focused == Some(live), |field| {
-            control_of(field, markup)
-        });
+        let kept = keep(
+            &live.local_name(),
+            focused == Some(live),
+            || users_edit(live, focused),
+            |field| control_of(field, markup),
+        );
         let in_field = match kept {
             Keep::Rebuild => {
                 placed.push(new);
                 continue;
             }
             Keep::Node => pair.in_field,
-            Keep::Field(_) => true,
+            Keep::Field(_, Owner::User) => true,
+            Keep::Field(_, Owner::View) => false,
         };
         write_kept_attrs(live, markup, in_field)?;
+        if let Keep::Field(field, Owner::View) = kept {
+            write_view_value(field, live, markup, selects);
+        }
         if let Some(slot) = taken.get_mut(index) {
             *slot = true;
         }
         let live: web_sys::Node = live.clone().into();
-        // A kept `textarea`'s text is its value, which the user owns.
-        if kept != Keep::Field(Field::Textarea) {
+        // A kept `textarea`'s text is its value: the user's, or written above.
+        if !matches!(kept, Keep::Field(Field::Textarea, _)) {
             pending.push(SwapPair {
                 live: live.clone(),
                 parsed: new,
@@ -2154,6 +2302,76 @@ fn swap_children(
         }
     }
     Ok(())
+}
+
+/// Write the view's value, read from the new markup `markup`, into the kept
+/// field `live` the view owns; its node, focus and caret stay. A value the
+/// field already shows is left alone, so its caret and any composition stand.
+/// A `select` is queued on `selects`: its options are swapped below it after
+/// this.
+fn write_view_value(
+    field: Field,
+    live: &web_sys::Element,
+    markup: &web_sys::Element,
+    selects: &mut Vec<web_sys::Element>,
+) {
+    match field {
+        Field::Input => {
+            let Some(input) = live.dyn_ref::<web_sys::HtmlInputElement>() else {
+                return;
+            };
+            let ty = input.type_();
+            if ty == "checkbox" || ty == "radio" {
+                let checked = markup.has_attribute("checked");
+                if input.checked() != checked {
+                    input.set_checked(checked);
+                }
+            } else if ty != "file" {
+                let value = markup.get_attribute("value").unwrap_or_default();
+                if input.value() != value {
+                    input.set_value(&value);
+                }
+            }
+        }
+        Field::Textarea => {
+            let Some(area) = live.dyn_ref::<web_sys::HtmlTextAreaElement>() else {
+                return;
+            };
+            let text = markup.text_content().unwrap_or_default();
+            if area.value() != text {
+                area.set_value(&text);
+            }
+            // Written after the value, so a field the user never edited does
+            // not reset its caret to an equal text.
+            if live.text_content().as_deref() != Some(text.as_str()) {
+                let _ = area.set_default_value(&text);
+            }
+        }
+        Field::Select => selects.push(live.clone()),
+    }
+}
+
+/// Select in the kept `select` `live` the view owns exactly the options its
+/// markup marks `selected`. A single select left with none falls back to its
+/// first option, as a fresh parse of the markup does.
+fn write_view_selection(live: &web_sys::Element) {
+    let Ok(options) = live.query_selector_all("option") else {
+        return;
+    };
+    let key = JsValue::from_str("selected");
+    for i in 0..options.length() {
+        let Some(option) = options.item(i) else {
+            continue;
+        };
+        let Some(option) = option.dyn_ref::<web_sys::Element>() else {
+            continue;
+        };
+        let wanted = option.has_attribute("selected");
+        let shown = js_sys::Reflect::get(option, &key).is_ok_and(|v| v.as_bool() == Some(wanted));
+        if !shown {
+            let _ = js_sys::Reflect::set(option, &key, &JsValue::from_bool(wanted));
+        }
+    }
 }
 
 /// The attribute names `el` carries.
@@ -2270,6 +2488,13 @@ fn fragment_target(document: &web_sys::Document) -> Option<web_sys::Element> {
     })
 }
 
+/// Stamps a view's `ipe-id`s and writes its `Ipe.Ui` style blocks. Every tree
+/// the sink paints or diffs passes here, so no two of them differ in either.
+fn stamp_view<Msg>(tree: &mut Html<Msg>) {
+    assign_ipe_ids(tree, ROOT_IPE_ID);
+    crate::web::style_inject::apply_style_injections(tree);
+}
+
 /// The view of one model with the page URL that model's page has.
 ///
 /// Both halves come from the same model in [`render_frame`], so a committed
@@ -2289,7 +2514,7 @@ fn render_frame<Model, Msg>(app: &App<Model, Msg>, model: Model) -> Frame<Msg> {
             (router.url_of)(&model)
         });
     let mut tree = (app.view)(model);
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
     Frame { tree, url }
 }
 
@@ -2414,6 +2639,13 @@ pub fn apply_frame(
                 replace_children_html(document, &el, html);
             }
             let tag = el.local_name();
+            // An authority attribute the patch writes means the view controls
+            // the field; the user still owns it while the edit is unanswered.
+            let users = Field::parse(&tag).is_some()
+                && owner(
+                    users_edit(&el, document.active_element().as_ref()),
+                    Control::Controlled,
+                ) == Owner::User;
             let delta: Vec<(&str, Option<&str>)> = p
                 .attrs
                 .iter()
@@ -2424,7 +2656,7 @@ pub fn apply_frame(
                 write_frame_plan(&el, &frame_plan(&el, &delta));
             }
             for (k, v) in &p.attrs {
-                if frame_patch_key(&tag, k).is_some() {
+                if frame_patch_key(&tag, k).is_some() || (users && is_authority_attr(k)) {
                     continue;
                 }
                 // `CustomElement.node` down-state: on a compiler-generated `ipe-ce-*` node the
@@ -2769,6 +3001,23 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    fn a_stamped_view_carries_its_style_blocks() {
+        let mut tree: Html<()> = Html::HElement(
+            "button".to_owned(),
+            vec![crate::html::Attribute::Marker(
+                crate::html::RuntimeMarker::PcRules,
+                "h|color: red".to_owned(),
+            )],
+            Vec::new(),
+        );
+        stamp_view(&mut tree);
+        let out = crate::html::render_html(&tree);
+        assert!(out.contains("<style"), "{out}");
+        assert!(out.contains(":hover"), "{out}");
+        assert!(!out.contains("data-ipe-pc-rules"), "{out}");
+    }
+
+    #[wasm_bindgen_test]
     fn an_ipe_id_selector_cannot_leave_its_string() {
         assert_eq!(ipe_id_selector("r_0_1"), r#"[ipe-id="r_0_1"]"#);
         assert_eq!(
@@ -2800,7 +3049,7 @@ mod tests {
         delta: &[(&str, Option<&str>)],
         policy: &crate::frames::FramePolicy,
     ) -> Vec<FrameWrite> {
-        let marks = client_marks_of(Some("other.example".to_owned()));
+        let (page, popups) = page_of(Some("other.example".to_owned()));
         plan_frame_patch(
             tag,
             delta,
@@ -2810,8 +3059,8 @@ mod tests {
                     .map(|(_, v)| (*v).to_owned())
             },
             policy,
-            &marks.page,
-            marks.popups,
+            &page,
+            popups,
         )
     }
 
@@ -2889,14 +3138,14 @@ mod tests {
         let page = crate::inbound_authority::Authority::parse("app.example:8443")
             .expect("a well-formed vector");
         assert_eq!(
-            client_marks_of(Some("app.example:8443".to_owned())).page,
+            page_of(Some("app.example:8443".to_owned())).0,
             PageAuthority::Known(page)
         );
         for host in [None, Some(String::new()), Some("app.example.".to_owned())] {
-            assert_eq!(client_marks_of(host).page, PageAuthority::Unknown);
+            assert_eq!(page_of(host).0, PageAuthority::Unknown);
         }
         if web_sys::window().is_none() {
-            assert_eq!(client_marks().page, PageAuthority::Unknown);
+            assert_eq!(client_page().0, PageAuthority::Unknown);
         }
     }
 
@@ -2942,9 +3191,9 @@ mod tests {
     #[allow(clippy::expect_used)] // every vector is well-formed
     fn wasm_popups_are_always_dropped() {
         for host in [None, Some("other.example".to_owned())] {
-            assert_eq!(client_marks_of(host).popups, EscapedPopups::Dropped);
+            assert_eq!(page_of(host).1, EscapedPopups::Dropped);
         }
-        assert_eq!(client_marks().popups, EscapedPopups::Dropped);
+        assert_eq!(client_page().1, EscapedPopups::Dropped);
         let policy = crate::frames::policy_of(&["https://frames.example"], &[])
             .expect("a well-formed vector");
         let escape = Some("allow-popups allow-popups-to-escape-sandbox");

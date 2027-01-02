@@ -1,4 +1,4 @@
-//! Model-admissibility gate for `Ipe.Web` / `Ipe.Tui` / `Ipe.WebView`
+//! Model-admissibility gate for `Ipe.Tea.Web` / `Ipe.Tea.Tui` / `web desktop`
 //! app-entry kernels.
 //!
 //! The app entry threads a **Model** state type through `init` / `update` /
@@ -88,6 +88,30 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
     fn_param_ty(update_e, 0)
 }
 
+/// Gate the role types of an app entry of shape `app`: its Model, read off
+/// `view_e`, and its Msg, read off `update_e`, when the shape bounds one
+/// ([`AppShape::gates_msg`]).
+///
+/// # Errors
+///
+/// As [`check_admissible_model`] and [`check_admissible_msg`].
+pub fn check_app_roles(
+    ctx: &EmitCtx,
+    view_e: &Expr,
+    update_e: &Expr,
+    app: AppShape,
+) -> DResult<()> {
+    if let Some(model_ty) = model_ty_of_view(view_e) {
+        check_admissible_model(ctx, model_ty, app)?;
+    }
+    if app.gates_msg()
+        && let Some(msg_ty) = msg_ty_of_update(update_e)
+    {
+        check_admissible_msg(ctx, msg_ty, app)?;
+    }
+    Ok(())
+}
+
 /// Gate the Msg type of an app entry against the runtime's derivable bound.
 ///
 /// All three app shapes (`Web`, `Tui`, `Webview`) require their Msg to be
@@ -95,15 +119,16 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
 /// any "derivable" type, which covers the `Send + Sync + Debug + 'static`
 /// required by `web_app` and `Clone + Send + 'static` required by `tui_app` /
 /// `webview_app`. The predicate used is always [`ir_type_is_derivable`] (NOT
-/// serde) — Msg is never persisted, so `Html`-carrying Msg variants are
-/// **accepted** (Html derives Clone+Debug+PartialEq) while Cmd/Sub/Task/
-/// Decoder/function-carrying variants are rejected.
+/// serde): no app entry bounds `Msg` by serde (the `--debugger` codec is picked
+/// from the types), so `Html`- or `Secret`-carrying Msg variants are
+/// **accepted** while Cmd/Sub/Task/Decoder/function-carrying variants are
+/// rejected.
 ///
 /// On failure returns [`Diagnostic::Lower`] carrying [`LowerError::
 /// InadmissibleAppMsg`] (`IPE-L0125`) with the offending variant/field and leaf
 /// kind. The IR carries no spans at emit, so the span is [`Span::DUMMY`] and
 /// the message is self-contained.
-pub fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DResult<()> {
+fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DResult<()> {
     // Msg admissibility is always derivable (Clone + Debug + PartialEq),
     // regardless of the app shape. Web needs Send+Sync+Debug+'static;
     // Tui/Webview need Clone+Send+'static. The derivable predicate is strictly
@@ -140,7 +165,7 @@ pub fn check_admissible_msg(ctx: &EmitCtx, msg_ty: &IrType, app: AppShape) -> DR
 /// The IR carries no spans at emit, so the span is [`Span::DUMMY`] and the
 /// message is self-contained (precedent: the backend's `Span::DUMMY` `Name`
 /// diagnostics). Normal plain-data Models pass unchanged.
-pub fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -> DResult<()> {
+fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -> DResult<()> {
     let ok = match app {
         AppShape::Web => ir_type_is_serde(model_ty, &|home, name| ctx.enum_is_serde(home, name)),
         AppShape::Tui | AppShape::WebView | AppShape::Cli => {
@@ -159,6 +184,24 @@ pub fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -
             app,
             field: field.into_boxed_str(),
             leaf,
+        },
+    })
+}
+
+/// Gate a decoding form handler's argument type `form_ty`.
+///
+/// The runtime form entries decode the submitted form into it, so they bound it
+/// by `DeserializeOwned`; a value with no serde encoding (a `Secret`) is refused
+/// here with `IPE-L0167` instead of failing the emitted crate's build.
+pub fn check_decodable_form(ctx: &EmitCtx, form_ty: &IrType) -> DResult<()> {
+    if admissible(ctx, form_ty, AppShape::Web) {
+        return Ok(());
+    }
+    let (field, _) = blame(ctx, form_ty, AppShape::Web);
+    Err(Diagnostic::Lower {
+        span: Span::DUMMY,
+        msg: LowerError::FormTypeNotDecodable {
+            field: field.into_boxed_str(),
         },
     })
 }
@@ -214,7 +257,7 @@ fn leaf_of_bounded(ctx: &EmitCtx, ty: &IrType, app: AppShape, fuel: u32) -> Mode
         IrType::Cmd(_) => ModelLeaf::Command,
         IrType::Sub(_) => ModelLeaf::Subscription,
         IrType::Task(_) => ModelLeaf::Task,
-        IrType::Decoder(_) => ModelLeaf::Decoder,
+        IrType::Decoder { .. } => ModelLeaf::Decoder,
         IrType::Ui { .. } | IrType::UiPlain(_) => ModelLeaf::ViewValue,
         // Transparent carriers: descend into the first non-admissible child.
         IrType::Maybe(e) | IrType::List(e) | IrType::Set(e) => leaf_of_bounded(ctx, e, app, next),
@@ -295,6 +338,10 @@ fn leaf_of_bounded(ctx: &EmitCtx, ty: &IrType, app: AppShape, fuel: u32) -> Mode
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is not serde — a transient runtime value, not a session datum.
         | IrType::Locale

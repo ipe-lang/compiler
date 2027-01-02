@@ -1,14 +1,12 @@
 -- | Ipe.Browser.Geolocation — read the device's location over `Ipe.Ffi.Js` ports.
 --
--- A first-party proof of the per-capability web mechanism spanning BOTH port
--- directions: an outbound `JsCmd` requests a position (one-shot or a continuous
--- watch), and an inbound `JsMsg` carries the reply — a decoded `Coords` or one of
--- three enumerated denials. Both cross the same seal codec and fail-closed port
--- discipline as every other port; there is no second transport.
+-- An outbound `JsCmd` requests a position (one-shot or a continuous watch),
+-- and an inbound `JsMsg` carries the reply — a decoded `Coords` or one of
+-- three enumerated denials.
 --
--- Importing this reserved `Ipe.Browser.<Api>` module discloses
--- `js-port:geolocation` (import-derived, keyed on the canonical path, alias-immune);
--- only the top-level app's `[capabilities] accepts` set can grant it.
+-- Importing this module makes the program need the `js-port:geolocation`
+-- capability, which only the application can grant, in `capabilities.accepts`
+-- in `package.ipe`.
 --
 -- The two layers:
 --
@@ -18,11 +16,11 @@
 --   * this module is the high-level layer: `current` / `watch` / `stopWatching`
 --     with sane defaults, and `positions` — the inbound subscription that folds
 --     the narrow `JsMsg` into a typed `Result Error Coords`. The inbound `case`
---     is EXHAUSTIVE over `Position` / `Denied` / `Unavailable` / `Timeout`: a host
+--     is exhaustive over `Position` / `Denied` / `Unavailable` / `Timeout`: a host
 --     permission denial becomes a typed `Err`, never a silently dropped variant.
 --
--- `current` returns a `Task Error Coords` via the correlated port→Task bridge.
--- `watch` / `stopWatching` remain `Cmd`-shaped (streaming, not one-shot).
+-- `current` returns a `Task Error Coords`. `watch` / `stopWatching` remain
+-- `Cmd`-shaped (streaming, not one-shot).
 module Ipe.Browser.Geolocation exposing
     ( Coords
     , current
@@ -48,12 +46,14 @@ type alias Coords =
 
 -- | `current` — request the device's location ONCE, as a `Task Error Coords`.
 --
--- Uses the correlated port→Task bridge (`Js.request`) with sane defaults (low
+-- Uses the
+-- returned `Task` (`Js.request`) with sane defaults (low
 -- accuracy, no deadline, a fresh fix). The reply — a `Coords` or a typed denial —
 -- resolves the `Task` directly; no companion subscription is needed.
 --
 -- Importing this module discloses `js-port:geolocation`; the app must grant it
--- with `accepts = [ JsPort Geolocation ]` under [capabilities] in package.ipe.
+-- with `accepts = [ JsPort Geolocation ]` in the
+-- `capabilities` record of `package.ipe`.
 current : Task Error Coords
 current =
     Internals.requestOne (Internals.Current Internals.defaults)
@@ -91,7 +91,7 @@ stopWatching =
 --
 -- The decoder IS the security gate: every inbound value runs through the total,
 -- bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
--- dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+-- dropped whole. A decoded `JsMsg` is folded into a
 -- `Result Error Coords` — a `Position` becomes `Ok`, and each of the three denial
 -- variants becomes a typed `Err`, so no denial can be silently swallowed.
 positions : (Result Error Coords -> msg) -> Sub.Sub msg

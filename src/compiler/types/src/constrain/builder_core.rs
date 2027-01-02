@@ -73,6 +73,7 @@ impl<'a> Builder<'a> {
             record_updates: Vec::new(),
             routed_web_checks: Vec::new(),
             route_witness_checks: Vec::new(),
+            form_handler_checks: Vec::new(),
             wildcard_any_return_bodies: BTreeMap::new(),
             wildcard_any_return_bindings: BTreeSet::new(),
             wildcard_any_use_results: Vec::new(),
@@ -232,6 +233,7 @@ impl<'a> Builder<'a> {
             record_updates: builder.record_updates,
             routed_web_checks: builder.routed_web_checks,
             route_witness_checks: builder.route_witness_checks,
+            form_handler_checks: builder.form_handler_checks,
             typed_rigids: builder.typed_rigids,
             scheme_apps: builder.scheme_apps,
             super_vars: builder.super_vars,
@@ -437,6 +439,7 @@ impl<'a> Builder<'a> {
         &mut self,
         local: &BTreeMap<Symbol, VarId>,
         func: Symbol,
+        op_span: Span,
         lhs: &canon::Expr,
         rhs: &canon::Expr,
     ) -> DResult<VarId> {
@@ -452,6 +455,8 @@ impl<'a> Builder<'a> {
                 detail: "interned operator symbol did not resolve".to_owned(),
             })?;
         let class = classify_binop(func_name);
+        let detached_minus =
+            func_name == "sub" && lhs.span.hi < op_span.lo && op_span.hi == rhs.span.lo;
         let lv = self.constrain_expr(local, lhs)?;
         let rv = self.constrain_expr(local, rhs)?;
         match class {
@@ -461,7 +466,11 @@ impl<'a> Builder<'a> {
                 // type; an all-variable use (`x + x`) leaves it generic, carrying
                 // the operator's obligation so generalisation emits the bound.
                 let s = self.super_var(bounds, lhs.span)?;
-                self.eq(lhs.span, lv, s)?;
+                if detached_minus {
+                    self.eq_detached_minus(lhs.span, lv, s)?;
+                } else {
+                    self.eq(lhs.span, lv, s)?;
+                }
                 self.eq(rhs.span, rv, s)?;
                 Ok(s)
             }
@@ -589,6 +598,20 @@ impl<'a> Builder<'a> {
     pub fn eq(&mut self, span: Span, lhs: VarId, rhs: VarId) -> DResult<()> {
         let home = self.home()?;
         self.eq_at(home, span, lhs, rhs);
+        Ok(())
+    }
+
+    /// Constrain the left operand of a `x -y` subtraction, so a failure can
+    /// name the negative argument the writer meant.
+    fn eq_detached_minus(&mut self, span: Span, lhs: VarId, rhs: VarId) -> DResult<()> {
+        let home = self.home()?;
+        self.constraints.push(Constraint {
+            span,
+            lhs,
+            rhs,
+            home,
+            origin: ConstraintOrigin::DetachedMinus,
+        });
         Ok(())
     }
 

@@ -8,16 +8,21 @@ use super::{
     runtime_context_for_message, working_dir, write_emitted_project,
 };
 use crate::cargo_step::{CargoOutput, CargoTarget, TestRunKey, Verbosity};
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, RelativeLeaf};
 use crate::output_dir::{
     EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths, ReleaseMember,
 };
 use crate::project_root::{
-    AnalysisTarget, EntrySet, FileArg, ProjectRoot, SourceDir, WholeProject,
+    AnalysisTarget, EntrySet, FileArg, ProjectRoot, RootArg, SourceDir, WholeProject,
 };
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
-use crate::source_snapshot::{BuildRole, Limits, SourceOrigin, SourceSnapshot, TestView};
+use crate::screen::{Screen, Stream, Tone};
+use crate::source_snapshot::{
+    BuildRole, ClosureModules, Limits, SourceOrigin, SourceSnapshot, TestView, is_test_entry_module,
+};
+use crate::style::{GUTTER, TerminalSafe};
 use crate::verb::Verb;
 use crate::{
     Applicability, BTreeMap, Diagnostic, HelpLine, Interner, Path, PathBuf, Suggestion, Write,
@@ -61,10 +66,14 @@ pub use crate::delivery_set::BundleHost;
 /// resolved (`--out`, else the default). A release bundle writes them under
 /// its own release member root (`release/<slug>/`), carried with the consent
 /// witness, so a release bundle without a member place has no representation.
-/// Neither place is created until a product is written.
+/// Neither place is created until a product is written. The posture also
+/// carries the one held build the bundle is made from, so a release cannot be
+/// packaged from a build other than the judged one.
 pub enum BundleFinish<'a> {
     /// `ipe dev build`: a debug bundle under `output`.
     Dev {
+        /// The held build being bundled.
+        held: &'a HeldBuild,
         /// The output root the build resolved.
         output: OutputRoot,
     },
@@ -80,6 +89,14 @@ pub enum BundleFinish<'a> {
 }
 
 impl<'a> BundleFinish<'a> {
+    /// The held build this bundle is made from.
+    const fn held(&self) -> &'a HeldBuild {
+        match self {
+            Self::Dev { held, .. } => held,
+            Self::Release { judged, .. } => judged.held(),
+        }
+    }
+
     /// The native build posture this bundle's binary is finished in.
     const fn native(&self) -> NativeFinish<'a> {
         match self {
@@ -103,7 +120,7 @@ impl<'a> BundleFinish<'a> {
     /// claimed when the crate is written.
     fn crate_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::Rust])),
             Self::Release { member, .. } => EmitTarget::Member(member.area(OutputArea::Rust)),
         }
     }
@@ -112,7 +129,7 @@ impl<'a> BundleFinish<'a> {
     /// or the member, claimed when the crate is written.
     fn shell_target(&self) -> EmitTarget {
         match self {
-            Self::Dev { output } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
+            Self::Dev { output, .. } => EmitTarget::Area(output.area(&[OutputArea::ClientShell])),
             Self::Release { member, .. } => {
                 EmitTarget::Member(member.area(OutputArea::ClientShell))
             }
@@ -123,7 +140,7 @@ impl<'a> BundleFinish<'a> {
     /// root or the member.
     fn dist_dir(&self) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Dist]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Dist]),
             Self::Release { member, .. } => member.area(OutputArea::Dist).claim(),
         }
     }
@@ -138,7 +155,7 @@ impl<'a> BundleFinish<'a> {
     /// As [`ReleaseMember::claim_parent`] and [`ReleaseMember::path`].
     fn wasm_root(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Dev { output } => Ok(output.path().to_path_buf()),
+            Self::Dev { output, .. } => Ok(output.path().to_path_buf()),
             Self::Release { member, .. } => {
                 member.claim_parent()?;
                 member.path()
@@ -153,7 +170,7 @@ impl<'a> BundleFinish<'a> {
     /// `release/<web client slug>/rust/www/` under the root it was handed.
     fn wasm_crate(&self, project: &ProjectPaths) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Dev { output } => output.claim_area(&[OutputArea::Rust]),
+            Self::Dev { output, .. } => output.claim_area(&[OutputArea::Rust]),
             Self::Release { member, .. } => {
                 let slug =
                     crate::delivery_set::PlannedDelivery::release(MOBILE_BUNDLE_DELIVERY, None)
@@ -193,15 +210,11 @@ impl<'a> BundleFinish<'a> {
 /// A [`pack::desktop::DesktopRefusal`] / [`pack::mobile::MobileRefusal`] wrapped
 /// as [`CliError::Usage`] when the app's shape/target does not fit the host;
 /// the underlying build's errors; [`CliError::Io`] on any filesystem failure.
-pub fn bundle_delivery(
-    host: BundleHost,
-    finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<(), CliError> {
+pub fn bundle_delivery(host: BundleHost, finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     match host {
-        BundleHost::Desktop => pack_desktop(finish, held),
-        BundleHost::ClientDesktop => pack_client_desktop(finish, held),
-        BundleHost::Mobile(os) => pack_mobile(os, finish, held),
+        BundleHost::Desktop => pack_desktop(finish),
+        BundleHost::ClientDesktop => pack_client_desktop(finish),
+        BundleHost::Mobile(os) => pack_mobile(os, finish),
     }
 }
 
@@ -211,23 +224,6 @@ pub fn bundle_delivery(
 // validation) that must fire BEFORE any cargo build or I/O. They accept only
 // typed values already parsed from the manifest, so they are exercisable in
 // unit tests without a real project on disk.
-
-/// Classify an app's [`pack::desktop::AppShape`] from its manifest-declared
-/// shape (when present) or from `built`, the shape the built program's `main`
-/// pins (when absent).
-#[must_use]
-pub const fn classify_desktop_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> pack::desktop::AppShape {
-    match declared {
-        Some(project::EntryShape::Web) => pack::desktop::AppShape::Web,
-        Some(project::EntryShape::WebView) => pack::desktop::AppShape::WebView,
-        Some(project::EntryShape::Terminal) => pack::desktop::AppShape::Terminal,
-        Some(project::EntryShape::Program) => pack::desktop::AppShape::Program,
-        None => desktop_app_shape(built),
-    }
-}
 
 /// The desktop app shape a classified `main` shape packages as.
 pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShape {
@@ -242,8 +238,8 @@ pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShap
     }
 }
 
-/// Gate the desktop bundle's app shape: refuse any shape that is not a
-/// webview-capable `Web` or `WebView` app.
+/// Gate the desktop bundle's app shape: refuse any shape that is not a `Web`
+/// app.
 ///
 /// This is the principle-1 fail-closed gate that fires BEFORE any cargo build.
 /// It delegates to [`pack::desktop::require_webview`], which is the single
@@ -252,28 +248,18 @@ pub const fn desktop_app_shape(shape: delivery::Shape) -> pack::desktop::AppShap
 /// # Errors
 /// [`CliError::Usage`] wrapping [`pack::desktop::DesktopRefusal`] when the
 /// shape is not webview-capable.
-pub fn validate_desktop_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> Result<(), CliError> {
-    let shape = classify_desktop_shape(declared, built);
-    pack::desktop::require_webview(shape)
+pub fn validate_desktop_shape(built: delivery::Shape) -> Result<(), CliError> {
+    pack::desktop::require_webview(desktop_app_shape(built))
         .map_err(|r| CliError::Usage(crate::text::Message::relay(&r)))
 }
 
-/// Build the [`pack::mobile::WebSpaCapability`] from the manifest's declared
-/// shape (when present) or from `built`, the shape the built program's `main`
-/// pins (when absent).
+/// Build the [`pack::mobile::WebSpaCapability`] from `built`, the shape the
+/// built program's `main` pins.
 #[must_use]
-pub fn classify_mobile_spa_cap(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> pack::mobile::WebSpaCapability {
-    let shape_is_web = declared.map_or_else(
-        || built == delivery::Shape::Web,
-        |s| s == project::EntryShape::Web,
-    );
-    pack::mobile::WebSpaCapability { shape_is_web }
+pub fn classify_mobile_spa_cap(built: delivery::Shape) -> pack::mobile::WebSpaCapability {
+    pack::mobile::WebSpaCapability {
+        shape_is_web: built == delivery::Shape::Web,
+    }
 }
 
 /// Gate the mobile bundle's web-SPA capability: refuse any shape that is not a
@@ -289,11 +275,8 @@ pub fn classify_mobile_spa_cap(
 /// # Errors
 /// [`CliError::Usage`] wrapping [`pack::mobile::MobileRefusal`] when the
 /// shape is not a `Web` app.
-pub fn validate_mobile_shape(
-    declared: Option<project::EntryShape>,
-    built: delivery::Shape,
-) -> Result<(), CliError> {
-    let cap = classify_mobile_spa_cap(declared, built);
+pub fn validate_mobile_shape(built: delivery::Shape) -> Result<(), CliError> {
+    let cap = classify_mobile_spa_cap(built);
     pack::mobile::require_web_spa(cap).map_err(|r| CliError::Usage(crate::text::Message::relay(&r)))
 }
 
@@ -310,7 +293,7 @@ pub fn validate_mobile_pack(
     manifest: &project::ProjectManifest,
     built: delivery::Shape,
 ) -> Result<(), CliError> {
-    validate_mobile_shape(manifest.default_program().and_then(|p| p.shape), built)?;
+    validate_mobile_shape(built)?;
     manifest
         .mobile_push()
         .map_err(|project::PushUnconfigured| {
@@ -379,7 +362,7 @@ pub fn validate_client_desktop_pack(
     manifest: &project::ProjectManifest,
     built: delivery::Shape,
 ) -> Result<ipe_runtime_rust::app_data::StorageKey, CliError> {
-    validate_mobile_shape(manifest.default_program().and_then(|p| p.shape), built)?;
+    validate_mobile_shape(built)?;
     // Read through the pin the pack later builds from, so the refusal and the
     // pack judge one reading of the manifest.
     let pin = pack::mobile::ManifestPin::of(manifest);
@@ -411,6 +394,18 @@ fn client_desktop_bundle_id(manifest: &project::ProjectManifest) -> project::Bun
         .unwrap_or_else(|| project::BundleId::derived(manifest.name.as_str()))
 }
 
+/// The manifest's `icon`, read beneath the project `root` before any of it is packed.
+///
+/// # Errors
+/// As [`crate::pwa_icon::PackIcon::read`].
+fn read_pack_icon(
+    root: &Path,
+    icon: Option<&Path>,
+) -> Result<Option<crate::pwa_icon::PackIcon>, CliError> {
+    icon.map(|path| crate::pwa_icon::PackIcon::read(root, path))
+        .transpose()
+}
+
 /// The summary a packed desktop bundle prints: what was packed, where, the
 /// webview runtime note and, off Linux, the runner note.
 fn desktop_summary(name: &str, os: pack::desktop::DesktopOs, root: &Path) -> String {
@@ -433,6 +428,41 @@ fn desktop_summary(name: &str, os: pack::desktop::DesktopOs, root: &Path) -> Str
         );
     }
     body
+}
+
+/// A materialised host bundle and the summary a person reads about it.
+///
+/// Assembly prints nothing: the caller decides whether the summary is shown, so
+/// a machine-format command never carries a human screen.
+#[derive(Debug)]
+pub struct Packaged {
+    /// The bundle's root on disk.
+    pub root: PathBuf,
+    /// The OS the bundle is packed for.
+    pub os: &'static str,
+    /// What was packed, where, and what is left to finish it.
+    pub summary: String,
+}
+
+impl Packaged {
+    /// The summary shown in `format`, `None` in a machine layout, which
+    /// reports the bundle as a record instead.
+    #[must_use]
+    pub fn human_summary(&self, format: crate::cli_args::OutputFormat) -> Option<&str> {
+        match format {
+            crate::cli_args::OutputFormat::Human => Some(&self.summary),
+            crate::cli_args::OutputFormat::Plain | crate::cli_args::OutputFormat::Json => None,
+        }
+    }
+
+    /// Show the summary, in the human layout only.
+    pub fn announce(&self, format: crate::cli_args::OutputFormat) {
+        if let Some(summary) = self.human_summary(format) {
+            crate::screen::Screen::new(crate::screen::Stream::Stdout)
+                .line(crate::screen::Tone::Text, summary)
+                .emit();
+        }
+    }
 }
 
 // ── Assembly seam ─────────────────────────────────────────────────────────────
@@ -487,7 +517,7 @@ impl GatedClientDesktop<'_> {
     ///
     /// # Errors
     /// As [`BundleAssembler::assemble_client_desktop`].
-    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<Packaged, CliError> {
         self.assembler
             .assemble_client_desktop(os, &self.storage_key)
     }
@@ -500,7 +530,7 @@ impl GatedDesktop<'_> {
     /// # Errors
     /// Build/emit errors from the underlying compile; [`CliError::Io`] on any
     /// filesystem failure while materialising the bundle.
-    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<Packaged, CliError> {
         self.assembler.assemble_desktop(os, self.webview)
     }
 
@@ -521,17 +551,17 @@ impl GatedMobile<'_> {
     /// # Errors
     /// The wasm build's own errors; [`CliError::Io`] on any filesystem failure
     /// while collecting the bundle or materialising the shell.
-    pub fn assemble(self, os: pack::mobile::MobileOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::mobile::MobileOs) -> Result<Packaged, CliError> {
         self.0.assemble_mobile(os)
     }
 }
 
 impl<'a> BundleAssembler<'a> {
-    /// Construct an assembler for the held build `held` finished in `finish`.
+    /// Construct an assembler for the build `finish` holds.
     /// Private: a runnable assembler is reachable only through a gate witness.
-    const fn new(held: &'a HeldBuild, finish: BundleFinish<'a>) -> Self {
+    const fn new(finish: BundleFinish<'a>) -> Self {
         Self {
-            held,
+            held: finish.held(),
             profile: finish.profile(),
             finish,
         }
@@ -550,16 +580,9 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`] when
     /// the shape is not webview-capable.
-    pub fn gate_desktop(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedDesktop<'a>, CliError> {
-        let declared = held
-            .root()
-            .manifest()
-            .default_program()
-            .and_then(|p| p.shape);
-        validate_desktop_shape(declared, held.shape())?;
+    pub fn gate_desktop(finish: BundleFinish<'a>) -> Result<GatedDesktop<'a>, CliError> {
+        let held = finish.held();
+        validate_desktop_shape(held.shape())?;
         // The desktop packager ships the `web desktop` delivery, so the gate
         // that admitted the shape mints its webview proof.
         let delivery::HostIntent::WebView(webview) =
@@ -574,7 +597,7 @@ impl<'a> BundleAssembler<'a> {
             )));
         };
         Ok(GatedDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             webview,
         })
     }
@@ -588,12 +611,10 @@ impl<'a> BundleAssembler<'a> {
     /// [`CliError::Usage`] wrapping a [`pack::mobile::MobileRefusal`] when
     /// the shape is not a wasm-enabled `Web` app, or when the project accepts
     /// push but names no `delivery.mobile.push`.
-    pub fn gate_mobile(
-        held: &'a HeldBuild,
-        finish: BundleFinish<'a>,
-    ) -> Result<GatedMobile<'a>, CliError> {
+    pub fn gate_mobile(finish: BundleFinish<'a>) -> Result<GatedMobile<'a>, CliError> {
+        let held = finish.held();
         validate_mobile_pack(held.root().manifest(), held.shape())?;
-        Ok(GatedMobile(Self::new(held, finish)))
+        Ok(GatedMobile(Self::new(finish)))
     }
 
     /// Run the client-desktop gate ([`validate_client_desktop_pack`]) and,
@@ -603,12 +624,12 @@ impl<'a> BundleAssembler<'a> {
     /// # Errors
     /// As [`validate_client_desktop_pack`].
     pub fn gate_client_desktop(
-        held: &'a HeldBuild,
         finish: BundleFinish<'a>,
     ) -> Result<GatedClientDesktop<'a>, CliError> {
+        let held = finish.held();
         let storage_key = validate_client_desktop_pack(held.root().manifest(), held.shape())?;
         Ok(GatedClientDesktop {
-            assembler: Self::new(held, finish),
+            assembler: Self::new(finish),
             storage_key,
         })
     }
@@ -657,7 +678,7 @@ impl<'a> BundleAssembler<'a> {
         &self,
         os: pack::desktop::DesktopOs,
         webview: delivery::WebViewProof,
-    ) -> Result<(), CliError> {
+    ) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let identity = pack::desktop::BundleIdentity::new(
             manifest.name.as_str(),
@@ -672,6 +693,7 @@ impl<'a> BundleAssembler<'a> {
         let icon = manifest.icon.as_deref();
 
         let layout = pack::desktop::layout(os, &identity, accepts, icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         // Emit + compile the project to a binary. A webview app carries the
         // system webview as a dynamic dependency, so this is a plain
@@ -707,20 +729,16 @@ impl<'a> BundleAssembler<'a> {
         // posture names, then materialise (Linux) or describe (macOS/Windows).
         let bin_name = emitted_bin_filename(crate_dir.path())?;
         let binary = artifacts.join(&bin_name);
-        if !binary.is_file() {
-            return Err(CliError::ProjectRefused(text::msg::app_binary_missing(
-                &binary.display(),
-            )));
-        }
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
+        let bundle_root = pack::desktop::materialise(&layout, &binary, icon.as_ref(), &dist)?;
 
-        let body = desktop_summary(manifest.name.as_str(), os, &bundle_root);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(crate::screen::Tone::Text, &body)
-            .emit();
-        Ok(())
+        let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
+        Ok(Packaged {
+            root: bundle_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 
     /// Build the wasm SPA, collect its `www/` tree, generate the mobile shell
@@ -736,7 +754,7 @@ impl<'a> BundleAssembler<'a> {
     /// [`pack::mobile::MobileRefusal::ManifestChanged`] when a pinned manifest
     /// field changed during the build; [`CliError::Io`] on any filesystem failure
     /// while collecting the bundle or materialising the shell.
-    fn assemble_mobile(&self, os: pack::mobile::MobileOs) -> Result<(), CliError> {
+    fn assemble_mobile(&self, os: pack::mobile::MobileOs) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let pin = pack::mobile::ManifestPin::of(manifest);
         let shell = pack::mobile::ShellIdentity::of(manifest);
@@ -761,23 +779,23 @@ impl<'a> BundleAssembler<'a> {
             .map_err(|e| CliError::Usage(crate::text::Message::relay(&e)))?;
 
         let layout = pack::mobile::layout(os, self.profile, &shell, &pin, &bundle, icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let shell_root = pack::mobile::materialise(&layout, icon, &dist)?;
+        let shell_root = pack::mobile::materialise(&layout, icon.as_ref(), &dist)?;
 
         let note = mobile_release_note(os);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!(
-                    "packaged `{}` for {} → {}\n  {note}",
-                    manifest.name,
-                    os.as_str(),
-                    shell_root.display()
-                ),
-            )
-            .emit();
-        Ok(())
+        let summary = format!(
+            "packaged `{}` for {} → {}\n  {note}",
+            manifest.name,
+            os.as_str(),
+            shell_root.display()
+        );
+        Ok(Packaged {
+            root: shell_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 
     /// The runtime the desktop shell crate links and the floor its `main`
@@ -828,7 +846,7 @@ impl<'a> BundleAssembler<'a> {
         &self,
         os: pack::desktop::DesktopOs,
         storage_key: &ipe_runtime_rust::app_data::StorageKey,
-    ) -> Result<(), CliError> {
+    ) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let pin = pack::mobile::ManifestPin::of(manifest);
         let (swaps, header) = client_desktop_policy(&pin, os)?;
@@ -853,11 +871,15 @@ impl<'a> BundleAssembler<'a> {
             .map_err(backend_invariant_err)?;
         let crate_dir = write_emitted_project(
             &emitted,
-            &crate::output_dir::EmitTarget::Claimed(shell_dir),
+            &crate::output_dir::EmitTarget::Claimed {
+                dir: shell_dir,
+                project: Some(project),
+            },
             &runtime,
             None,
             false,
             floor,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )?;
 
         let identity = pack::desktop::BundleIdentity::new(
@@ -871,6 +893,7 @@ impl<'a> BundleAssembler<'a> {
         );
         let icon = manifest.icon.as_deref();
         let layout = pack::desktop::layout(os, &identity, pin.accepts(), icon)?;
+        let icon = read_pack_icon(&manifest.root, icon)?;
 
         let cargo_bin = toolchain::require_cargo(toolchain::ToolIntent::Build)?;
         let finish = self.finish.native();
@@ -893,19 +916,15 @@ impl<'a> BundleAssembler<'a> {
         let artifacts = build.artifact_dir();
         build.run()?;
         let binary = artifacts.join(emitted_bin_filename(crate_dir.path())?);
-        if !binary.is_file() {
-            return Err(CliError::ProjectRefused(text::msg::app_binary_missing(
-                &binary.display(),
-            )));
-        }
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
-        let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
-        let body = desktop_summary(manifest.name.as_str(), os, &bundle_root);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(crate::screen::Tone::Text, &body)
-            .emit();
-        Ok(())
+        let bundle_root = pack::desktop::materialise(&layout, &binary, icon.as_ref(), &dist)?;
+        let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
+        Ok(Packaged {
+            root: bundle_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 }
 
@@ -1003,7 +1022,7 @@ fn mobile_release_note(os: pack::mobile::MobileOs) -> String {
 /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`];
 /// build/emit errors from the underlying compile; [`CliError::Io`] on any
 /// filesystem failure while materialising the bundle.
-pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), CliError> {
+pub fn pack_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     // The desktop bundle is the host OS's webview-native app; the delivery
     // grammar carries no per-OS override (a cross-OS artifact is finished on that
     // OS's own runner), so the packager always targets this host's OS.
@@ -1019,7 +1038,7 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), Cl
     // naming its shape. The witness constructor runs the gate and is the only
     // way to obtain a runnable assembler — assembling an ungated shape has no
     // representation.
-    BundleAssembler::gate_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_desktop(finish)?.assemble(os)
 }
 
 /// `build|release web client <os> [<path>]` — build the client-wasm SPA and lay out
@@ -1044,8 +1063,7 @@ pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), Cl
 pub fn pack_mobile(
     os: pack::mobile::MobileOs,
     finish: BundleFinish<'_>,
-    held: &HeldBuild,
-) -> Result<(), CliError> {
+) -> Result<Packaged, CliError> {
     // Gate the app's web-delivery capability BEFORE any build: it must be a
     // wasm-enabled `Web` SPA. A declared non-`Web` shape, or a `Web` app with the
     // `[wasm]` mode off, is refused up front (naming exactly what is missing). An
@@ -1056,7 +1074,7 @@ pub fn pack_mobile(
     // name rather than silently packaging a terminal or script app as an SPA.
     // The witness constructor runs the gate and is the only way to obtain a
     // runnable assembler — assembling an ungated shape has no representation.
-    BundleAssembler::gate_mobile(held, finish)?.assemble(os)
+    BundleAssembler::gate_mobile(finish)?.assemble(os)
 }
 
 /// `build|release web client desktop [<path>]` — build the client-wasm SPA
@@ -1071,10 +1089,10 @@ pub fn pack_mobile(
 /// [`CliError::ProjectRefused`] wrapping a [`pack::desktop::DesktopRefusal`] on
 /// a host that is not a desktop; the refusals of [`validate_client_desktop_pack`]
 /// and [`BundleAssembler::assemble_client_desktop`].
-pub fn pack_client_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), CliError> {
+pub fn pack_client_desktop(finish: BundleFinish<'_>) -> Result<Packaged, CliError> {
     let os = pack::desktop::resolve_os(None)
         .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
-    BundleAssembler::gate_client_desktop(held, finish)?.assemble(os)
+    BundleAssembler::gate_client_desktop(finish)?.assemble(os)
 }
 
 /// The delivery the mobile bundle build is re-invoked with: the browser
@@ -1114,6 +1132,7 @@ pub fn build_wasm_for_mobile(
     let status =
         run_inherited(build, InheritedRole::SelfBuild, InheritedInput::Terminal).map_err(|e| {
             CliError::Io {
+                role: crate::PathRole::Tool,
                 path: exe,
                 source: e.into(),
             }
@@ -1334,27 +1353,27 @@ pub fn run_validate_entry(rest: &[String]) -> Result<(), CliError> {
 ///
 /// 1. **Schema** — validate the entry via [`index::validate_entry_file`] (the same
 ///    parser `validate-entry` uses); reject on any malformation.
-/// 2. **New versions** — compare against the baseline entry at
-///    `<index-root>/packages/<name>.toml` (if it exists) and identify every
-///    `[[version]]` that is not already in the baseline. When there is no baseline,
-///    all versions are audited. A PR normally adds exactly one new version.
-/// 3. **Fetch + verify** — for each new version, `git`-fetch the source at the
-///    pinned revision and verify the fetched tree's `sha256` equals the entry's pin
-///    via [`resolve::fetch_and_verify_index_version`] (verify-before-trust; a
+/// 2. **New version** — compare against the baseline entry at
+///    `<index-root>/packages/<name>.toml` (if it exists). The submission adds
+///    exactly one `[[version]]`, above every published one; with no baseline it
+///    holds exactly one.
+/// 3. **Fetch + verify** — `git`-fetch the new version's source at the pinned
+///    revision and verify the fetched tree's `sha256` equals the entry's pin via
+///    [`resolve::fetch_and_verify_index_version`] (verify-before-trust; a
 ///    mismatch is [`CliError::HashMismatch`], never a warning).
 /// 4. **Audit** — run the full [`audit::run_audit`] gate (Tier-1 provenance,
 ///    capability consistency, enforced semver, supply-chain; Tier-2 for
-///    native-bearing packages) on each verified source tree. Reject on the first
+///    native-bearing packages) on the verified source tree. Reject on the first
 ///    failing check.
 ///
-/// Exits 0 with a per-version passing summary only when ALL steps pass for ALL new
-/// versions. Any failure is a typed [`CliError`] + non-zero exit; no step is
-/// warn-and-pass.
+/// Exits 0 with a passing summary only when ALL steps pass. Any failure is a
+/// typed [`CliError`] + non-zero exit; no step is warn-and-pass.
 ///
 /// # Errors
 /// [`CliError::Usage`] when no entry file is given; [`CliError::Usage`] on
-/// argument misuse; [`CliError::Resolve`] / [`CliError::Io`] on a schema or read
-/// failure; [`CliError::HashMismatch`] on an integrity mismatch; and
+/// argument misuse; [`CliError::ProjectRefused`] when the entry does not add
+/// exactly one version; [`CliError::Resolve`] / [`CliError::Io`] on a schema or
+/// read failure; [`CliError::HashMismatch`] on an integrity mismatch; and
 /// [`CliError::PackageAudit`] when a Tier-1 check rejects a version.
 pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
     let AuditEntryArgs {
@@ -1381,41 +1400,19 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
         index::read_entry_lookup(&index_root, submitted.name.as_str()).require_present()?;
 
     // Structural prechecks (no fetch): version-count ceiling, per-version
-    // immutability against the baseline, and source continuity (anti-squat). This
-    // is the authoritative wall (ADR 0007) — it enforces these even for an entry
-    // hand-edited around the author-side `ipe publish`, which an attacker opening
-    // the index PR directly would bypass.
-    index::admission_precheck(&submitted, baseline.as_ref(), attested_actor.as_ref())?;
+    // immutability against the baseline, source continuity (anti-squat), and
+    // exactly one new version. This is the authoritative wall (ADR 0007) — it
+    // enforces these even for an entry hand-edited around the author-side
+    // `ipe publish`, which an attacker opening the index PR directly would bypass.
+    let new_version =
+        index::admission_precheck(&submitted, baseline.as_ref(), attested_actor.as_ref())?;
 
-    let baseline_by_version: std::collections::BTreeMap<
-        &crate::published_version::PublishedVersion,
-        &index::EntryVersion,
-    > = baseline
-        .as_ref()
-        .map(|e| e.versions.iter().map(|v| (&v.version, v)).collect())
-        .unwrap_or_default();
-
-    // The new versions are those present in the submitted entry but absent from
-    // the baseline. A PR normally adds exactly one. Each is fetched, hash-verified,
-    // and audited below; an existing-number row is only the immutability check above.
-    let new_versions: Vec<&index::EntryVersion> = submitted
-        .versions
-        .iter()
-        .filter(|v| !baseline_by_version.contains_key(&v.version))
-        .collect();
-
-    if new_versions.is_empty() {
-        return Err(CliError::Usage(text::msg::audit_entry_nothing_new(
-            &submitted.name,
-        )));
-    }
-
-    // Steps 3 and 4 for every new version, in a private scratch directory under
-    // the standard per-user cache root (the write-boundary from PRINCIPLES.md).
-    let passing = certify_versions(
+    // Steps 3 and 4, in a private scratch directory under the standard per-user
+    // cache root (the write-boundary from PRINCIPLES.md).
+    let certified = certify_version(
         &resolve::default_cache_base()?,
         &submitted.name,
-        &new_versions,
+        new_version,
         &crate::remote_ingest::PACKAGE_SOURCE,
         |checkout, version| {
             // Step 4 — audit: run the full Tier-1 (+ Tier-2 where applicable) gate on
@@ -1431,12 +1428,10 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
         },
     )?;
 
-    // All new versions passed — print the certified summary.
-    let versions_list = passing.join(", ");
+    // The new version passed — print the certified summary.
     let body = format!(
-        "audit-entry: {} — {} new version(s) certified: {versions_list}",
-        submitted.name,
-        passing.len()
+        "audit-entry: {} — 1 new version(s) certified: {certified}",
+        submitted.name
     );
     crate::screen::Screen::new(crate::screen::Stream::Stdout)
         .line(crate::screen::Tone::Text, &body)
@@ -1444,9 +1439,8 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Fetch, hash-verify and `audit` each of `versions` of `name`, held to `budget`,
-/// in one private scratch directory under `cache_base`; returns the certified
-/// versions.
+/// Fetch, hash-verify and `audit` `version` of `name`, held to `budget`, in a
+/// private scratch directory under `cache_base`; returns the certified version.
 ///
 /// The directory is unpredictably named, created exclusively with owner-only
 /// access, and removed on every return — a fetch refusal, a hash mismatch or an
@@ -1455,37 +1449,28 @@ pub fn run_audit_entry(rest: &[String]) -> Result<(), CliError> {
 /// # Errors
 /// [`CliError::Io`] when the scratch directory cannot be created; the first
 /// fetch, verify or `audit` error otherwise.
-pub fn certify_versions(
+pub fn certify_version(
     cache_base: &Path,
     name: &crate::package_name::PackageName,
-    versions: &[&index::EntryVersion],
+    version: &index::EntryVersion,
     budget: &crate::remote_ingest::FetchBudget,
-    mut audit: impl FnMut(&Path, &index::EntryVersion) -> Result<(), CliError>,
-) -> Result<Vec<String>, CliError> {
+    audit: impl FnOnce(&Path, &index::EntryVersion) -> Result<(), CliError>,
+) -> Result<String, CliError> {
     let parent = cache_base.join("ipe");
     let scratch =
         scratch::ScratchDir::new_under(&parent, "audit-entry").map_err(|source| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: parent,
             source,
         })?;
-    versions
-        .iter()
-        .map(|version| {
-            // Step 3 — fetch + verify: git-fetch the source at the pinned revision
-            // and assert the fetched tree's sha256 equals the index pin. A
-            // mismatch is a CliError::HashMismatch — the fetched bytes are not the
-            // source the publisher registered, so nothing derived from them is
-            // trusted.
-            let checkout = resolve::fetch_and_verify_index_version_within(
-                scratch.path(),
-                name,
-                version,
-                budget,
-            )?;
-            audit(&checkout, version)?;
-            Ok(version.version.to_string())
-        })
-        .collect()
+    // Step 3 — fetch + verify: git-fetch the source at the pinned revision and
+    // assert the fetched tree's sha256 equals the index pin. A mismatch is a
+    // CliError::HashMismatch — the fetched bytes are not the source the publisher
+    // registered, so nothing derived from them is trusted.
+    let checkout =
+        resolve::fetch_and_verify_index_version_within(scratch.path(), name, version, budget)?;
+    audit(&checkout, version)?;
+    Ok(version.version.to_string())
 }
 
 /// Run the full package audit on the verified `checkout` of `version` of the
@@ -1548,7 +1533,8 @@ pub fn admit_against_audit(
             actual: audited.digest().as_str().to_owned(),
         });
     }
-    audited.refuse_other_capabilities(&version.capabilities)
+    audited.refuse_other_capabilities(&version.capabilities)?;
+    audited.refuse_other_deps(&version.deps)
 }
 
 /// The parsed `ipe package audit-entry` invocation.
@@ -1663,6 +1649,11 @@ pub fn run_type_check_body(rest: &[String]) -> Result<(), CliError> {
 /// [`lowering_check_target`].
 pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_type_check(rest)?;
+    super::fetch_locked_at(
+        cwd,
+        args.entry.as_deref(),
+        super::FetchingCommand::TypeCheck,
+    )?;
     // Propagate any diagnostic raw; `run_type_check` routes it through the
     // resolved output format (the single machine-error boundary).
     typecheck_in(cwd, args.entry.as_deref())?;
@@ -1702,13 +1693,41 @@ pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
 /// A single `ipe verify` stage: run the underlying check over an optional
 /// `<path>` (the current project when `None`), returning its own error on
 /// failure.
-pub type VerifyStage = fn(Option<&str>) -> Result<(), CliError>;
+pub type VerifyStage = fn(Option<&str>) -> Result<StageVerdict, CliError>;
+
+/// How one `ipe verify` stage ended without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageVerdict {
+    /// The stage ran its check and the check held.
+    Passed,
+    /// The stage has nothing to check in this project.
+    Skipped(SkipReason),
+}
+
+/// Why `ipe verify` skipped a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The project is a library ([`EntrySet::Library`]), so there is no program
+    /// to build. The type-check stage still checks and lowers its modules.
+    LibraryBuildsNoProgram,
+}
+
+impl SkipReason {
+    /// The reason as the user reads it.
+    #[must_use]
+    pub const fn explain(self) -> &'static str {
+        match self {
+            Self::LibraryBuildsNoProgram => "a library builds no program",
+        }
+    }
+}
 
 /// The ordered stages `ipe verify` runs, each composing the same code path its
 /// standalone command uses. The order is the cheapest, most localised check
 /// first: a formatting scan reads source only; a type-check parses and infers
-/// but emits nothing; a build compiles all the way to an artifact; a test run
-/// exercises the project's `tests/Main.ipe` entry (when one exists).
+/// but emits nothing; a build compiles all the way to an artifact (skipped for a
+/// library, which has none); a test run exercises the project's
+/// `tests/Main.ipe` entry (when one exists).
 pub const VERIFY_STAGES: &[(&str, VerifyStage)] = &[
     ("format", verify_fmt),
     ("type-check", verify_check),
@@ -1718,23 +1737,39 @@ pub const VERIFY_STAGES: &[(&str, VerifyStage)] = &[
 
 /// Stage 1: the formatting scan — `ipe fmt --check` over `<path>` (the current
 /// directory when none is given), reporting unformatted files without rewriting.
-pub fn verify_fmt(path: Option<&str>) -> Result<(), CliError> {
+pub fn verify_fmt(path: Option<&str>) -> Result<StageVerdict, CliError> {
     let mut rest: Vec<String> = Vec::new();
     if let Some(p) = path {
         rest.push(p.to_owned());
     }
     rest.push("--check".to_owned());
-    fmt::run_fmt(&rest)
+    fmt::run_fmt(&rest)?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Stage 2: the type-check — the same source-graph pipeline as `ipe type-check`.
-pub fn verify_check(path: Option<&str>) -> Result<(), CliError> {
-    run_type_check(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())
+pub fn verify_check(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_type_check(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Stage 3: the build — the same compilation as `ipe dev build`.
-pub fn verify_build(path: Option<&str>) -> Result<(), CliError> {
-    run_build(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())
+///
+/// A library builds no program, so the stage is skipped for one. Only the
+/// project's resolved [`EntrySet`] decides that: a project with a program
+/// always builds.
+///
+/// # Errors
+/// Every refusal of [`analysis_root`] and [`run_build`].
+pub fn verify_build(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    let (root, _) = analysis_root(&working_dir()?, path.map(Path::new))?;
+    match root.entries() {
+        EntrySet::Library(_) => Ok(StageVerdict::Skipped(SkipReason::LibraryBuildsNoProgram)),
+        EntrySet::Programs(_) => {
+            run_build(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
+            Ok(StageVerdict::Passed)
+        }
+    }
 }
 
 /// The outcome of running a project's `tests/Main.ipe` entry.
@@ -1834,6 +1869,7 @@ pub fn run_project_tests_with(
     // concurrent verify runs cannot collide and an attacker cannot pre-seed the
     // path.
     let out_scratch = scratch::ScratchDir::new("ipe-verify-test").map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: PathBuf::from("ipe-verify-test"),
         source: e,
     })?;
@@ -1931,7 +1967,8 @@ pub fn build_and_run_test_entry(
         .or_else(|_| scratch::ScratchDir::new("ipe-test-run"))
         .map_err(|source| CliError::ScratchUnavailable { source })?;
     let bin = run_dir.path().join(&test_bin_name);
-    fs::copy(&compiled, &bin).map_err(|e| io_err(&compiled, e))?;
+    fs::copy(&compiled, &bin)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &compiled, e))?;
     verify_test_runner_key(&bin, &key, TEST_BINARY_SCAN_CEILING)?;
     drop(target.release());
 
@@ -1972,8 +2009,12 @@ pub fn verify_test_runner_key(
     key: &TestRunKey,
     ceiling: u64,
 ) -> Result<(), CliError> {
-    let file = fs::File::open(binary).map_err(|e| io_err(binary, e))?;
-    let len = file.metadata().map_err(|e| io_err(binary, e))?.len();
+    let file = fs::File::open(binary)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?
+        .len();
     if len > ceiling {
         return Err(CliError::FileTooLarge {
             path: binary.to_path_buf(),
@@ -1982,7 +2023,9 @@ pub fn verify_test_runner_key(
     }
     let marker = key.marker();
     let found = std::io::Read::take(file, len);
-    if contains_marker(found, marker.as_bytes()).map_err(|e| io_err(binary, e))? {
+    if contains_marker(found, marker.as_bytes())
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?
+    {
         Ok(())
     } else {
         Err(CliError::TestRunnerStale {
@@ -2064,7 +2107,7 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
     match fs::remove_file(&temp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(&temp, e)),
+        Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, &temp, e)),
     }
     let written = fs::OpenOptions::new()
         .write(true)
@@ -2074,7 +2117,7 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
         .and_then(|()| fs::rename(&temp, &slot));
     written.map_err(|e| {
         let _ = fs::remove_file(&temp);
-        io_err(&slot, e)
+        CliError::io(crate::PathRole::BuildOutput, &slot, e)
     })
 }
 
@@ -2087,22 +2130,35 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
 /// is larger than [`TEST_LOCK_CAP`].
 fn read_regular_entry(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, CliError> {
     let path = dir.join(name);
-    let entry = ipe_fs_open::EntryName::new(std::ffi::OsStr::new(name))
-        .ok_or_else(|| io_err(&path, std::io::ErrorKind::InvalidInput.into()))?;
-    let cap = ipe_fs_open::ByteCap::new(TEST_LOCK_CAP)
-        .ok_or_else(|| io_err(&path, std::io::ErrorKind::InvalidInput.into()))?;
+    let entry = ipe_fs_open::EntryName::new(std::ffi::OsStr::new(name)).ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            std::io::ErrorKind::InvalidInput.into(),
+        )
+    })?;
+    let cap = ipe_fs_open::ByteCap::new(TEST_LOCK_CAP).ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            std::io::ErrorKind::InvalidInput.into(),
+        )
+    })?;
     let opened = ipe_fs_open::HeldDir::open_root(dir).and_then(|held| held.open_regular(&entry));
     match opened {
-        Ok(file) => file
-            .read_bytes(cap)
-            .map(Some)
-            .map_err(|refusal| io_err(&path, refusal.into_io())),
+        Ok(file) => file.read_bytes(cap).map(Some).map_err(|refusal| {
+            CliError::io(crate::PathRole::BuildOutput, &path, refusal.into_io())
+        }),
         Err(
             ipe_fs_open::OpenRefusal::Absent
             | ipe_fs_open::OpenRefusal::Link
             | ipe_fs_open::OpenRefusal::NotRegular(_),
         ) => Ok(None),
-        Err(refusal) => Err(io_err(&path, refusal.into_io())),
+        Err(refusal) => Err(CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            refusal.into_io(),
+        )),
     }
 }
 
@@ -2135,6 +2191,7 @@ fn run_test_binary<S: Into<std::process::Stdio>>(
         test_binary_stdin(stdio),
     );
     ran.map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: bin,
         source: e.into(),
     })
@@ -2159,8 +2216,8 @@ const fn test_binary_stdin(stdio: TestStdio) -> InheritedInput {
 /// # Errors
 /// [`CliError::TestFailed`] when a test case fails; otherwise any build or
 /// toolchain error from compiling the runner.
-pub fn verify_test(path: Option<&str>) -> Result<(), CliError> {
-    run_project_tests(path).map(|_| ())
+pub fn verify_test(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_project_tests(path).map(|_| StageVerdict::Passed)
 }
 
 /// `ipe test [<path>]` — build and run the project's tests, with human-friendly
@@ -2180,6 +2237,7 @@ pub fn verify_test(path: Option<&str>) -> Result<(), CliError> {
 /// Otherwise any build or toolchain error from compiling the runner.
 pub fn run_test(rest: &[String]) -> Result<(), CliError> {
     let (path, format) = cli_args::single_positional_with_format(rest, "test")?;
+    super::fetch_locked_at(&working_dir()?, path, super::FetchingCommand::Test)?;
 
     if format == cli_args::OutputFormat::Json {
         return run_test_json(path);
@@ -2209,6 +2267,20 @@ pub fn run_test(rest: &[String]) -> Result<(), CliError> {
     }
 }
 
+/// Refuse a command run outside a project before it narrates any stage, so the
+/// missing `package.ipe` is not reported as a stage's failure. A file argument
+/// is left to the stages to judge.
+///
+/// # Errors
+/// Every refusal of [`ProjectRoot::resolve`], [`CliError::NoManifest`] first.
+fn require_project(path: Option<&str>) -> Result<(), CliError> {
+    let (root, file) = RootArg::of(&working_dir()?, path.map(Path::new));
+    if file.is_none() {
+        ProjectRoot::resolve(root)?;
+    }
+    Ok(())
+}
+
 /// The settled line of a test stage that ended in `err`.
 ///
 /// Only [`CliError::TestFailed`] (the runner ran and a case failed) reads as
@@ -2222,30 +2294,38 @@ pub const fn test_stage_failure(err: &CliError) -> &'static str {
     }
 }
 
-/// `ipe test --json`: run the tests and emit a compact verdict object to stdout.
+/// `ipe test --json`: run the tests and emit one `ipe.cli.test/1` envelope to
+/// stdout.
 ///
 /// The test binary's own human `N passed, M failed` summary is routed to stderr
 /// (via [`TestStdio::Quiet`]) so stdout carries exactly one JSON line a consumer
-/// can parse. A failing case still exits non-zero: the verdict object is written,
-/// then the already-emitted sentinel drives the exit without a second message.
+/// can parse. A failing case still exits non-zero: the record is written with
+/// status `error`, then the already-emitted sentinel drives the exit without a
+/// second message.
 pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
     use cli_args::json;
 
-    let verdict = |result: &str| json::object(&[("result", json::string(result))]);
+    let record = |status: MachineStatus, payload: &[(&str, String)]| {
+        emit_record(status, "ipe.cli.test/1", "test", json::object(payload));
+    };
+    let passed = |result: &str| record(MachineStatus::Ok, &[("result", json::string(result))]);
     match run_project_tests_with(&working_dir()?, path, TestStdio::Quiet) {
         Ok(TestOutcome::AllPassed) => {
-            json_line(&verdict("passed"));
+            passed("passed");
             Ok(())
         }
         Ok(TestOutcome::NoTestEntry) => {
-            json_line(&verdict("no-tests"));
+            passed("no-tests");
             Ok(())
         }
         Err(CliError::TestFailed { code }) => {
-            json_line(&json::object(&[
-                ("result", json::string("failed")),
-                ("exitCode", code.to_string()),
-            ]));
+            record(
+                MachineStatus::Error,
+                &[
+                    ("result", json::string("failed")),
+                    ("exitCode", code.to_string()),
+                ],
+            );
             Err(CliError::DiagnosticJsonEmitted)
         }
         // A build/toolchain error is not a test verdict — surface it as itself.
@@ -2256,7 +2336,8 @@ pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
 /// `ipe verify [<path>]` — the one-command project gate.
 ///
 /// Runs the project's checks in order — format, type-check, build, test —
-/// stopping at the first failure. Each stage composes the same code path its
+/// stopping at the first failure. A stage with nothing to check in this project
+/// is reported as skipped, with its reason ([`SkipReason`]). Each stage composes the same code path its
 /// standalone command uses, so `verify` is a faithful union of them, never a
 /// second implementation. `<path>` defaults to the current project.
 ///
@@ -2270,12 +2351,14 @@ pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
 /// the non-zero exit; a clean run exits 0.
 pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
     let (path, format) = cli_args::single_positional_with_format(rest, "verify")?;
+    require_project(path)?;
 
     if format == cli_args::OutputFormat::Json {
         return run_verify_json(path);
     }
 
     let total = VERIFY_STAGES.len();
+    let mut skipped: Vec<&str> = Vec::new();
 
     for (index, (name, stage)) in VERIFY_STAGES.iter().enumerate() {
         let step = index + 1;
@@ -2285,29 +2368,50 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
         // colour print.
         let line =
             progress::Stage::start(std::io::stdout(), format!("stage {step}/{total}: {name}"));
-        if let Err(err) = stage(path) {
-            line.failure(err.fault(), format!("stage {step}/{total}: {name} failed"));
-            // The stage ran correctly and reported a real failure — a gate
-            // result, not a misuse of `verify`. Rewrap it as [`VerifyFailed`] so
-            // the stage's own rendered report is shown alone, never the `verify`
-            // `--help` page a raw usage error would trigger.
-            return Err(CliError::VerifyFailed {
-                stage: name,
-                report: crate::style::TerminalSafe::sanitize(&err.to_string()),
-            });
+        match stage(path) {
+            Ok(StageVerdict::Passed) => {
+                line.success(format!("stage {step}/{total}: {name} passed"));
+            }
+            Ok(StageVerdict::Skipped(reason)) => {
+                skipped.push(name);
+                line.success(format!(
+                    "stage {step}/{total}: {name} skipped ({})",
+                    reason.explain()
+                ));
+            }
+            Err(err) => {
+                line.failure(err.fault(), format!("stage {step}/{total}: {name} failed"));
+                // The stage ran correctly and reported a real failure — a gate
+                // result, not a misuse of `verify`. Rewrap it as
+                // [`VerifyFailed`] so the stage's own rendered report is shown
+                // alone, never the `verify` `--help` page a raw usage error
+                // would trigger.
+                return Err(CliError::VerifyFailed {
+                    stage: name,
+                    report: crate::style::TerminalSafe::sanitize(&err.to_string()),
+                });
+            }
         }
-        line.success(format!("stage {step}/{total}: {name} passed"));
     }
 
     let summary = progress::Stage::start(std::io::stdout(), "gate");
-    summary.success(format!("all {total} stages passed"));
+    if skipped.is_empty() {
+        summary.success(format!("all {total} stages passed"));
+    } else {
+        summary.success(format!(
+            "{} of {total} stages passed, {} skipped",
+            total.saturating_sub(skipped.len()),
+            skipped.join(", ")
+        ));
+    }
     Ok(())
 }
 
-/// `ipe verify --json`: run the gate and emit a single compact verdict object to
-/// stdout — `{"result":"passed","stages":N}` on a clean run, or
-/// `{"result":"failed","stage":"<name>"}` at the first failing stage (then a
-/// non-zero exit via the already-emitted sentinel).
+/// `ipe verify --json`: run the gate and emit one `ipe.cli.verify/1` envelope to
+/// stdout. Its payload is `{"result":"passed","stages":N}` on a clean run (`N`
+/// the stages that passed, plus `"skipped":[{"stage":…,"reason":…}]` when any
+/// was), or `{"result":"failed","stage":"<name>"}` under status `error` at the
+/// first failing stage (then a non-zero exit via the already-emitted sentinel).
 ///
 /// Each stage runs in a machine-quiet form so stdout carries EXACTLY the verdict
 /// line: the type-check core prints nothing, the build banner and any stage
@@ -2322,40 +2426,61 @@ pub fn run_verify_json(path: Option<&str>) -> Result<(), CliError> {
         ("test", verify_test_quiet),
     ];
 
+    let record = |status: MachineStatus, payload: &[(&str, String)]| {
+        emit_record(status, "ipe.cli.verify/1", "verify", json::object(payload));
+    };
+    let mut passed = 0_usize;
+    let mut skipped: Vec<String> = Vec::new();
     for (name, stage) in stages {
-        if stage(path).is_err() {
-            json_line(&json::object(&[
-                ("result", json::string("failed")),
+        match stage(path) {
+            Ok(StageVerdict::Passed) => passed = passed.saturating_add(1),
+            Ok(StageVerdict::Skipped(reason)) => skipped.push(json::object(&[
                 ("stage", json::string(name)),
-            ]));
-            return Err(CliError::DiagnosticJsonEmitted);
+                ("reason", json::string(reason.explain())),
+            ])),
+            Err(_) => {
+                record(
+                    MachineStatus::Error,
+                    &[
+                        ("result", json::string("failed")),
+                        ("stage", json::string(name)),
+                    ],
+                );
+                return Err(CliError::DiagnosticJsonEmitted);
+            }
         }
     }
-    json_line(&json::object(&[
+    let mut verdict = vec![
         ("result", json::string("passed")),
-        ("stages", stages.len().to_string()),
-    ]));
+        ("stages", passed.to_string()),
+    ];
+    if !skipped.is_empty() {
+        verdict.push(("skipped", json::array(&skipped)));
+    }
+    record(MachineStatus::Ok, &verdict);
     Ok(())
 }
 
-/// Write one machine JSON object to stdout as its own line.
-fn json_line(object: &str) {
-    crate::screen::emit_machine(crate::screen::Stream::Stdout, &format!("{object}\n"));
+/// Write one machine record to stdout as its own line.
+fn emit_record(status: MachineStatus, schema: &str, command: &str, payload: String) {
+    let record = MachineOutput::report(status, schema, command, payload);
+    crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
 }
 
 /// The type-check stage in machine-quiet form: the same source-graph type-check
 /// as [`verify_check`], but through the non-printing core so stdout stays clean
 /// for the JSON verdict (a diagnostic still renders through the error channel).
-pub fn verify_check_quiet(path: Option<&str>) -> Result<(), CliError> {
-    typecheck_in(&working_dir()?, path)
+pub fn verify_check_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    typecheck_in(&working_dir()?, path)?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Judge what `arg` names in the project at `cwd`: when there is none, every
 /// program the project builds, then its test program over the test view.
 ///
-/// The judge is [`lowering_check_target`]: type inference and lowering, the
-/// settings-free stages `ipe dev build` runs, so a program lowering refuses is
-/// refused here too, under the same diagnostic code.
+/// The judge is [`lowering_check_target`]: the stages `ipe dev build` runs
+/// before emit, so a program the build's front end refuses is refused here too,
+/// under the same diagnostic code.
 ///
 /// # Errors
 /// Every refusal of [`analysis_root`], [`analysis_target`] and
@@ -2371,8 +2496,8 @@ pub fn typecheck_in(cwd: &Path, arg: Option<&str>) -> Result<(), CliError> {
 
 /// The test stage in machine-quiet form: the shared runner with the test
 /// binary's own summary routed to stderr, so stdout stays the JSON verdict alone.
-pub fn verify_test_quiet(path: Option<&str>) -> Result<(), CliError> {
-    run_project_tests_with(&working_dir()?, path, TestStdio::Quiet).map(|_| ())
+pub fn verify_test_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_project_tests_with(&working_dir()?, path, TestStdio::Quiet).map(|_| StageVerdict::Passed)
 }
 
 pub fn run_capabilities(rest: &[String]) -> Result<(), CliError> {
@@ -2900,9 +3025,9 @@ fn read_installer_tag(tag_file: Option<&mut crate::scratch::ScratchFile>) -> Opt
 ///
 /// Checks the latest published release, then installs it when a newer one is
 /// available (and confirmed). `--dry-run` shows what would run without touching
-/// anything; `--check` reports only and never installs; `--yes`/`-y` or a
-/// non-TTY stdout skips the prompt; `--plain`/`--json` emit machine output and
-/// never prompt. `--check --exit-code` signals 10 (available), 0 (up-to-date),
+/// anything; `--check` reports only and never installs; `--yes`/`-y` skips the
+/// prompt, and without it a non-TTY stdout refuses rather than installs;
+/// `--plain`/`--json` emit machine output and never prompt or install. `--check --exit-code` signals 10 (available), 0 (up-to-date),
 /// or 2 (feed unreachable) via the process exit code.
 ///
 /// The installer (`install.sh`) exits with code 2 when it finds no prebuilt
@@ -3042,12 +3167,7 @@ fn run_upgrade_binary(
 
     // --dry-run: show the installer command and stop — no version check needed.
     if dry_run {
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!("would run: {}", installer_command()),
-            )
-            .emit();
+        render_upgrade_dry_run(fmt);
         return Ok(());
     }
 
@@ -3134,16 +3254,17 @@ fn run_upgrade_binary(
     }
 
     // Available + not --check: confirm then install.
-    let stdout_is_tty = stdout.is_terminal();
-    let should_prompt = fmt == cli_args::OutputFormat::Human && stdout_is_tty && !yes;
-    let confirmed = if should_prompt {
-        use std::io::Write as _;
-        crate::screen::prompt(&format!("{}{} ", style::GUTTER, text::upgrade_confirm()));
-        let _ = crate::progress::Door::Stdout.flush();
-        crate::prompt_reply::read_stdin_yes_no().consents(true, false)
-    } else {
-        // Non-TTY stdout or --yes: treat as confirmed.
-        yes || !stdout_is_tty
+    let confirmed = match upgrade_consent(yes, stdout.is_terminal()) {
+        UpgradeConsent::Given => true,
+        UpgradeConsent::Ask => {
+            use std::io::Write as _;
+            crate::screen::prompt(&format!("{}{} ", style::GUTTER, text::upgrade_confirm()));
+            let _ = crate::progress::Door::Stdout.flush();
+            crate::prompt_reply::read_stdin_yes_no().consents(true, false)
+        }
+        UpgradeConsent::Refused => {
+            return Err(CliError::Usage(text::msg::upgrade_needs_yes()));
+        }
     };
 
     if !confirmed {
@@ -3163,6 +3284,26 @@ fn run_upgrade_binary(
     Ok(())
 }
 
+/// How `ipe upgrade` gets consent to run the remote installer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeConsent {
+    /// `--yes` was given.
+    Given,
+    /// A person is at the terminal: ask.
+    Ask,
+    /// No `--yes` and no terminal to ask on: refuse, never assume consent.
+    Refused,
+}
+
+/// The consent rule: only `--yes` or a terminal answer installs.
+const fn upgrade_consent(yes: bool, stdout_is_tty: bool) -> UpgradeConsent {
+    match (yes, stdout_is_tty) {
+        (true, _) => UpgradeConsent::Given,
+        (false, true) => UpgradeConsent::Ask,
+        (false, false) => UpgradeConsent::Refused,
+    }
+}
+
 /// After an up-to-date `ipe upgrade` in a project, one line when its `AGENTS.md` is not this ipe's guide.
 ///
 /// Read-only and silent outside a held project root, for a current guide, and
@@ -3174,7 +3315,8 @@ fn suggest_guide_refresh() {
     if crate::project::locate_project(&cwd).is_err() {
         return;
     }
-    let Ok(Some(dir)) = crate::output_dir::held::HeldDir::open(&cwd) else {
+    let Ok(Some(dir)) = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)
+    else {
         return;
     };
     let Some(line) = guide_suggestion(&crate::agents_guide::read_guide(&dir)) else {
@@ -3210,10 +3352,11 @@ fn guide_suggestion(status: &crate::agents_guide::GuideStatus) -> Option<text::M
 /// [`CliError::Io`] on a filesystem failure, the file left intact.
 fn run_upgrade_agents(format: cli_args::OutputFormat) -> Result<(), CliError> {
     use crate::agents_guide::{self as guide, Answer, GuideRefusal, Planned};
-    let cwd = std::env::current_dir().map_err(|e| io_err(Path::new("."), e))?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::io(crate::PathRole::WorkingDir, Path::new("."), e))?;
     crate::project::locate_project(&cwd)
         .map_err(|no| CliError::AgentsGuideRefused(GuideRefusal::OutsideProject(no)))?;
-    let dir = crate::output_dir::held::HeldDir::open(&cwd)?
+    let dir = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)?
         .ok_or(CliError::AgentsGuideRefused(GuideRefusal::ProjectUnheld))?;
     let outcome = match guide::plan(&dir).map_err(CliError::AgentsGuideRefused)? {
         Planned::Ready(plan) => guide::apply(&dir, plan)?,
@@ -3262,6 +3405,27 @@ fn render_upgrade_agents(
     }
 }
 
+/// Write what `ipe upgrade --dry-run` would run, in the asked format.
+fn render_upgrade_dry_run(format: cli_args::OutputFormat) {
+    use crate::screen::{Screen, Stream, Tone, emit_machine};
+    let command = installer_command();
+    match format {
+        cli_args::OutputFormat::Human => {
+            Screen::new(Stream::Stdout)
+                .line(Tone::Text, &format!("would run: {command}"))
+                .emit();
+        }
+        cli_args::OutputFormat::Plain => {
+            emit_machine(Stream::Stdout, &format!("{command}\n"));
+        }
+        cli_args::OutputFormat::Json => {
+            let payload = cli_args::json::object(&[("wouldRun", cli_args::json::string(&command))]);
+            let record = MachineOutput::ok("ipe.cli.upgrade-dry-run/1", "upgrade", payload);
+            emit_machine(Stream::Stdout, &record.render_json());
+        }
+    }
+}
+
 /// The human line of an `ipe upgrade --agents` outcome.
 fn upgrade_agents_human(outcome: &crate::agents_guide::UpgradeOutcome) -> text::Message {
     use crate::agents_guide::{FILE_NAME, UpgradeOutcome};
@@ -3289,7 +3453,7 @@ fn upgrade_agents_plain(outcome: &crate::agents_guide::UpgradeOutcome) -> String
     }
 }
 
-/// The `--json` object of an `ipe upgrade --agents` outcome.
+/// The `--json` record of an `ipe upgrade --agents` outcome.
 fn upgrade_agents_json(outcome: &crate::agents_guide::UpgradeOutcome) -> String {
     use crate::agents_guide::{FILE_NAME, UpgradeOutcome};
     let (tag, from, backup) = match outcome {
@@ -3305,7 +3469,7 @@ fn upgrade_agents_json(outcome: &crate::agents_guide::UpgradeOutcome) -> String 
         "backup": backup,
         "ipe": version_check::current_version().to_string(),
     });
-    format!("{object}\n")
+    MachineOutput::ok("ipe.cli.upgrade-agents/1", "upgrade", object.to_string()).render_json()
 }
 
 /// The installer hand-off `ipe upgrade` performs, as a shell command a user can run by hand.
@@ -3326,6 +3490,7 @@ fn download_installer() -> Result<crate::scratch::ScratchFile, CliError> {
     let budget = &remote_ingest::INSTALLER;
     let script =
         crate::scratch::ScratchFile::create("ipe-upgrade-installer").map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: std::path::PathBuf::from("ipe-upgrade-installer"),
             source: e,
         })?;
@@ -3342,7 +3507,11 @@ fn download_installer() -> Result<crate::scratch::ScratchFile, CliError> {
         .map_err(|e| match e {
             RunError::Spawn(e) => CliError::Usage(text::msg::upgrade_installer_launch_failed(&e)),
             RunError::Wait(e) => CliError::Usage(text::msg::upgrade_installer_wait_failed(&e)),
-            RunError::Measure(path, source) => CliError::Io { path, source },
+            RunError::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             RunError::Exceeded(refusal) => CliError::RemoteIngestExceeded(refusal),
             RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
             RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
@@ -3374,6 +3543,7 @@ fn read_installer_script(
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     use crate::remote_ingest::{self, CappedReadError};
     script.rewind().map_err(|source| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: script.path().to_path_buf(),
         source,
     })?;
@@ -3385,6 +3555,7 @@ fn read_installer_script(
     .map(Zeroizing::new)
     .map_err(|e| match e {
         CappedReadError::Io(source) => CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: script.path().to_path_buf(),
             source,
         },
@@ -3535,8 +3706,9 @@ pub const fn check_exit_code(action: &version_check::UpgradeAction) -> i32 {
 /// Render the upgrade status in `--plain` or `--json` format.
 ///
 /// `upgraded` is `true` when the installer was actually run this session,
-/// yielding `"action":"upgraded"` in JSON rather than `"checked"`.
-/// Neither format ever prompts.
+/// yielding `"action":"upgraded"` in JSON rather than `"checked"`. JSON is one
+/// `ipe.cli.upgrade/1` envelope, its status `error` when the feed is
+/// unreachable. Neither format ever prompts.
 pub fn render_upgrade(
     check: &version_check::VersionCheck,
     action: &version_check::UpgradeAction,
@@ -3581,7 +3753,14 @@ pub fn render_upgrade(
                 ),
                 ("action", cli_args::json::string(action_str)),
             ]);
-            format!("{obj}\n")
+            let reached = !matches!(action, version_check::UpgradeAction::Unreachable);
+            MachineOutput::report(
+                MachineStatus::of(reached),
+                "ipe.cli.upgrade/1",
+                "upgrade",
+                obj,
+            )
+            .render_json()
         }
         Plain => match action {
             version_check::UpgradeAction::UpToDate => format!("ipe {cur} up-to-date\n"),
@@ -3706,8 +3885,155 @@ pub fn infer_package_capabilities_of(
     package: &PackageSourceSet,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
     crate::threads::run_compile(|| {
-        infer_package_capabilities_in(&ipe_db::IpeDatabase::new(), package)
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(package.deps.scopes().clone());
+        infer_package_capabilities_in(&db, package)
     })?
+}
+
+/// A value of a package's public API, by dotted module path and name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApiValue {
+    /// The exposed module's dotted path.
+    pub module: String,
+    /// The value's name.
+    pub name: String,
+}
+
+impl std::fmt::Display for ApiValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.module, self.name)
+    }
+}
+
+/// The values the `exposed` modules of `package` export that reach a foreign call.
+///
+/// Each exposed module is linked as its own root: a link holds only the modules
+/// its root imports, so one root would miss an exposed module it does not import.
+///
+/// # Errors
+/// [`CliError::ThreadRefused`] when the OS refused the compile thread;
+/// [`CliError::Pipeline`] when a module does not canonicalise or link;
+/// [`CliError::Usage`] when an exposed module is not one of the set's sources.
+pub fn native_api(
+    package: &PackageSourceSet,
+    exposed: &[String],
+) -> Result<std::collections::BTreeSet<ApiValue>, CliError> {
+    with_sources(package, |db, root| {
+        let mut api = std::collections::BTreeSet::new();
+        for module in exposed {
+            let path: Vec<String> = module.split('.').map(str::to_owned).collect();
+            let linked = link_from(db, root, package, &path)?;
+            let Some(file) = root.files(db).get(&path).copied() else {
+                return Err(CliError::Usage(
+                    text::msg::internal_module_not_in_source_map(),
+                ));
+            };
+            let interface = ipe_db::module_interface(db, root, file)
+                .clone()
+                .map_err(|diag| CliError::Pipeline {
+                    file: PathBuf::from(module),
+                    src: String::new(),
+                    diag: Box::new(diag),
+                })?;
+            let reaching = ipe_canon::reach::foreign_reaching(&linked.module);
+            let interner = ipe_db::Db::interner(db).lock();
+            for (def, reaches) in linked.module.defs.iter().zip(reaching) {
+                let name = def.name().value;
+                if reaches
+                    && interface.path.as_slice() == def.home()
+                    && interface.values.contains(&name)
+                {
+                    api.insert(ApiValue {
+                        module: module.clone(),
+                        name: interner.resolve(name).unwrap_or("?").to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(api)
+    })
+}
+
+/// The values of `api` outside the entry closure of the test program `harness`.
+///
+/// `None` when the test entry module defines no `main`.
+///
+/// # Errors
+/// [`CliError::ThreadRefused`] when the OS refused the compile thread;
+/// [`CliError::Pipeline`] when a module does not canonicalise or link.
+pub fn unreached_api(
+    harness: &PackageSourceSet,
+    api: &std::collections::BTreeSet<ApiValue>,
+) -> Result<Option<std::collections::BTreeSet<ApiValue>>, CliError> {
+    with_sources(harness, |db, root| {
+        let program = link_from(db, root, harness, &["Main".to_owned()])?;
+        let linked = &program.module;
+        let interner = ipe_db::Db::interner(db).lock();
+        let roots = ipe_canon::reach::Roots::Entry;
+        // With no entry the closure would hold every def, covering everything.
+        if roots.entry_def(linked, &interner).is_none() {
+            return Ok(None);
+        }
+        let closure = ipe_canon::reach::EntryClosure::of(linked, &interner, roots);
+        let reached: std::collections::BTreeSet<ApiValue> = closure
+            .defs(linked)
+            .map(|def| ApiValue {
+                module: def
+                    .home()
+                    .iter()
+                    .map(|&segment| interner.resolve(segment).unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join("."),
+                name: interner.resolve(def.name().value).unwrap_or("?").to_owned(),
+            })
+            .collect();
+        drop(interner);
+        Ok(Some(api.difference(&reached).cloned().collect()))
+    })
+}
+
+/// Hand a database holding `package`'s sources to `read`, on a compile thread.
+fn with_sources<T: Send>(
+    package: &PackageSourceSet,
+    read: impl FnOnce(&ipe_db::IpeDatabase, ipe_db::SourceRoot) -> Result<T, CliError> + Send,
+) -> Result<T, CliError> {
+    crate::threads::run_compile(|| {
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(package.deps.scopes().clone());
+        let root = create_source_root(
+            &db,
+            &package.sources,
+            &package.injected,
+            &package.ffi_injected,
+        );
+        read(&db, root)
+    })?
+}
+
+/// Link `package`'s program from the module `entry`.
+fn link_from(
+    db: &ipe_db::IpeDatabase,
+    root: ipe_db::SourceRoot,
+    package: &PackageSourceSet,
+    entry: &[String],
+) -> Result<std::sync::Arc<ipe_db::LinkedProgram>, CliError> {
+    let (Some((path, src)), Some(file)) = (
+        package.sources.get(entry),
+        root.files(db).get(entry).copied(),
+    ) else {
+        return Err(CliError::Usage(
+            text::msg::internal_entry_not_in_source_map(),
+        ));
+    };
+    attribute_canon_errors(db, root, &package.sources, file, path, &package.looked_in)?;
+    ipe_db::linked_program(db, root, file)
+        .clone()
+        .map_err(|diag| CliError::Pipeline {
+            file: path.clone(),
+            src: src.clone(),
+            diag: Box::new(diag),
+        })
 }
 
 /// Every source a package's build and capability inference see, plus its entry modules.
@@ -3727,6 +4053,44 @@ pub struct PackageSourceSet {
     ffi_emit: Option<ipe_backend_rust::FfiEmit>,
     deps: project::CompiledDeps,
     looked_in: ipe_diagnostics::LookedIn,
+    program: Option<ProgramEntry>,
+}
+
+/// The module a build of the package emits `fn main` for.
+///
+/// Its identity comes from the manifest (or a test view's entry), never from a
+/// module's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramEntry {
+    module_path: Vec<String>,
+    exposed: bool,
+}
+
+impl ProgramEntry {
+    /// The program entry `manifest` names.
+    ///
+    /// # Errors
+    /// As [`project::ProjectManifest::resolved_entry`].
+    pub fn of(manifest: &project::ProjectManifest) -> Result<Self, CliError> {
+        let module_path = manifest.resolved_entry()?;
+        let exposed = manifest.exposed_modules.contains(&module_path.join("."));
+        Ok(Self {
+            module_path,
+            exposed,
+        })
+    }
+
+    /// Whether `module_path` is this program entry.
+    fn is(&self, module_path: &[String]) -> bool {
+        self.module_path == module_path
+    }
+
+    /// Whether `module_path` is lowered as the program a build compiles.
+    ///
+    /// An entry the package also exposes is public API, lowered whole.
+    fn lowers_as_program(&self, module_path: &[String]) -> bool {
+        !self.exposed && self.is(module_path)
+    }
 }
 
 /// The parts of a [`PackageSourceSet`] the compile core reads.
@@ -3761,25 +4125,93 @@ impl PackageSourceSet {
     pub fn read(manifest_path: &Path) -> Result<Self, CliError> {
         let manifest = project::parse_manifest(manifest_path)?;
         let (sources, entries, deps) = read_package_modules(&manifest)?;
-        Ok(Self::assemble(sources, entries, manifest_path, deps)?
+        Ok(Self::assemble(sources, entries, Some(&manifest), deps)?
             .searched_in(manifest_looked_in(&manifest)))
     }
 
     /// The source set of a captured package: its modules as the snapshot holds them, never re-read.
     ///
+    /// The FFI bindings are prepared over `catalog`, the caller's: no FFI cache
+    /// or sidecar file is read here.
+    ///
     /// # Errors
-    /// The FFI catalog errors of [`ffi::prepare_ffi`];
-    /// [`CliError::DependencyNotCompiled`] when the captured manifest declares
-    /// a dependency.
-    pub fn from_snapshot(snapshot: &project::PackageSnapshot) -> Result<Self, CliError> {
-        let deps = snapshot.manifest().compiled_dependencies()?;
-        Ok(Self::assemble(
-            snapshot.sources().clone(),
-            snapshot.modules().to_vec(),
-            &snapshot_manifest_path(snapshot),
-            deps,
-        )?
-        .searched_in(manifest_looked_in(snapshot.manifest())))
+    /// The FFI preparation errors of [`ffi::prepare`].
+    pub(crate) fn from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
+        catalog: &ffi::Catalog,
+    ) -> Result<Self, CliError> {
+        let mut sources = snapshot.sources().clone();
+        let mut entries = snapshot.modules().to_vec();
+        let deps = closure.join(&mut sources, &mut entries);
+        let program = Some(ProgramEntry::of(snapshot.manifest())?);
+        Ok(
+            Self::assemble_over(sources, entries, program, deps, |sources| {
+                ffi::prepare(sources, catalog)
+            })?
+            .searched_in(manifest_looked_in(snapshot.manifest())),
+        )
+    }
+
+    /// The source set of a captured package's own test program, `tests/Main.ipe`.
+    ///
+    /// `None` when the snapshot holds no `tests/Main.ipe`. The universe is the
+    /// one the test program is analysed over: `tests/Main.ipe` is `Main` (a
+    /// `src/Main.ipe` is left out), and every `src/` module and every other
+    /// `tests/` module joins it.
+    ///
+    /// # Errors
+    /// [`CliError::TestsModuleShadowed`] for a `tests/` helper whose module path
+    /// a `src/` module holds; the refusals of
+    /// [`project::PackageSnapshot::test_modules`] and of
+    /// [`PackageSourceSet::from_snapshot`].
+    pub(crate) fn harness_from_snapshot(
+        snapshot: &project::PackageSnapshot,
+        closure: &ClosureModules,
+        catalog: &ffi::Catalog,
+    ) -> Result<Option<Self>, CliError> {
+        let (test_modules, mut test_sources) = snapshot.test_modules()?;
+        if !test_modules
+            .iter()
+            .any(|m| is_test_entry_module(m.module_path()))
+        {
+            return Ok(None);
+        }
+        let mut sources = snapshot.sources().clone();
+        let mut entries: Vec<project::DiscoveredModule> = snapshot
+            .modules()
+            .iter()
+            .filter(|m| !is_test_entry_module(m.module_path()))
+            .cloned()
+            .collect();
+        for module in test_modules {
+            let path = module.module_path().to_vec();
+            let Some((test_file, text)) = test_sources.remove(&path) else {
+                continue;
+            };
+            if !is_test_entry_module(&path)
+                && let Some((src_file, _)) = sources.get(&path)
+            {
+                return Err(CliError::TestsModuleShadowed {
+                    test_file,
+                    src_file: src_file.clone(),
+                });
+            }
+            sources.insert(path, (test_file, text));
+            entries.push(module);
+        }
+        let deps = closure.join(&mut sources, &mut entries);
+        // The test program's entry is its own `Main`, as in a test view.
+        let program = Some(ProgramEntry {
+            module_path: vec!["Main".to_owned()],
+            exposed: false,
+        });
+        Ok(Some(
+            Self::assemble_over(sources, entries, program, deps, |sources| {
+                ffi::prepare(sources, catalog)
+            })?
+            .searched_in(TestView::DIR.looked_in()),
+        ))
     }
 
     /// The source set of the test program `view`: its universe as the snapshot holds it, never re-read.
@@ -3815,25 +4247,37 @@ impl PackageSourceSet {
             ffi_emit: view.ffi().emit.clone(),
             deps: view.compiled_deps().clone(),
             looked_in: TestView::DIR.looked_in(),
+            program: Some(ProgramEntry {
+                module_path: view.entry().clone(),
+                exposed: false,
+            }),
         }
     }
 
     /// The source set of the project build `snapshot` holds: its modules as read, never re-read.
     ///
-    /// Every `src/` module is an inference entry, then every injected stdlib
-    /// module, the order [`PackageSourceSet::assemble`] gives a read package.
+    /// Every `src/` module is an inference entry, then every dependency
+    /// module, then every injected stdlib module, the order
+    /// [`PackageSourceSet::assemble`] gives a read package. A dependency
+    /// module is lowered as a whole API, so every capability the library can
+    /// reach is disclosed, the ones the package never calls included.
     /// Nothing is injected or prepared again: the stdlib closure and the FFI
     /// preparation are the ones the snapshot was read with, so the build and
     /// capability inference bind the one catalog the snapshot read.
     #[must_use]
-    pub fn from_build_snapshot(snapshot: &SourceSnapshot) -> Self {
+    pub fn from_build_snapshot(snapshot: &SourceSnapshot, program: ProgramEntry) -> Self {
         let mut sources = BTreeMap::new();
         let mut injected = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
+        let mut dependencies = Vec::new();
         let mut stdlib = Vec::new();
         for (module, held) in snapshot.modules() {
             match held.origin().build_role() {
                 BuildRole::Entry => entries.push(project::DiscoveredModule::user(
+                    held.path().to_path_buf(),
+                    module.clone(),
+                )),
+                BuildRole::Dependency => dependencies.push(project::DiscoveredModule::dependency(
                     held.path().to_path_buf(),
                     module.clone(),
                 )),
@@ -3851,6 +4295,7 @@ impl PackageSourceSet {
                 (held.path().to_path_buf(), held.text().to_owned()),
             );
         }
+        entries.extend(dependencies);
         entries.extend(stdlib);
         Self {
             sources,
@@ -3860,31 +4305,48 @@ impl PackageSourceSet {
             ffi_emit: snapshot.ffi().emit.clone(),
             deps: snapshot.compiled_deps().clone(),
             looked_in: SourceDir::Src.looked_in(),
+            program: Some(program),
         }
     }
 
     /// Inject the compiled-source stdlib closure and the FFI interface modules into `sources`.
     ///
-    /// `blame_path` is the project manifest or entry file the FFI catalog
-    /// search walks up from; `deps` proves the dependencies were honored or
-    /// refused. The directories `sources` were read from stay unrecorded
+    /// `package` is the parsed manifest whose directory is the build's whole
+    /// FFI scope, `None` for a build with no manifest; `deps` proves the
+    /// dependencies were honored or refused. The directories `sources` were read from stay unrecorded
     /// until [`PackageSourceSet::searched_in`] names them.
     ///
     /// # Errors
     /// The FFI catalog errors of [`ffi::prepare_ffi`].
     pub fn assemble(
+        sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+        entries: Vec<project::DiscoveredModule>,
+        package: Option<&project::ProjectManifest>,
+        deps: project::CompiledDeps,
+    ) -> Result<Self, CliError> {
+        let program = package.map(ProgramEntry::of).transpose()?;
+        Self::assemble_over(sources, entries, program, deps, |sources| {
+            ffi::prepare_ffi(sources, package)
+        })
+    }
+
+    /// The one assembly of a source set: the stdlib closure, then the FFI seam `prepare_ffi_seam` injects.
+    fn assemble_over(
         mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
         mut entries: Vec<project::DiscoveredModule>,
-        blame_path: &Path,
+        program: Option<ProgramEntry>,
         deps: project::CompiledDeps,
+        prepare_ffi_seam: impl FnOnce(
+            &mut BTreeMap<Vec<String>, (PathBuf, String)>,
+        ) -> Result<ffi::FfiPrep, CliError>,
     ) -> Result<Self, CliError> {
         // `injected` is the driver's unforgeable record of which module paths
         // are trusted stdlib source, the only inputs that earn
         // `ModuleOrigin::EmbeddedStdlib`.
         let injected = project::inject_compiled_std_closure(&mut sources, &mut entries);
-        // The catalog-load, nominal-unification, interface-inject and
-        // emit-assemble sequence `watch` and `lsp` share.
-        let ffi = ffi::prepare_ffi(&mut sources, blame_path)?;
+        // The nominal-unification, interface-inject and emit-assemble sequence
+        // `watch` and `lsp` share.
+        let ffi = prepare_ffi_seam(&mut sources)?;
         Ok(Self {
             sources,
             entries,
@@ -3893,6 +4355,7 @@ impl PackageSourceSet {
             ffi_emit: ffi.emit,
             deps,
             looked_in: ipe_diagnostics::LookedIn::Unrecorded,
+            program,
         })
     }
 
@@ -3920,6 +4383,11 @@ impl PackageSourceSet {
     #[must_use]
     pub fn has_module(&self, module_path: &[String]) -> bool {
         self.sources.contains_key(module_path)
+    }
+
+    /// The proof the set's dependencies were honored, with the scope of every dependency module.
+    pub const fn compiled_deps(&self) -> &project::CompiledDeps {
+        &self.deps
     }
 
     /// The parts the compile core reads.
@@ -3964,6 +4432,7 @@ impl PackageSourceSet {
             ffi_emit: self.ffi_emit.clone(),
             deps: self.deps.clone(),
             looked_in: self.looked_in.clone(),
+            program: self.program.clone(),
         }
     }
 }
@@ -4055,6 +4524,19 @@ pub fn infer_on(
     source_root: ipe_db::SourceRoot,
     package: &PackageSourceSet,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
+    // A database whose scopes are not the set's would judge a dependency
+    // module as the project's own: refused before any query reads them.
+    if db.package_scopes() != Some(package.deps.scopes()) {
+        let module = package.entries.first();
+        return Err(CliError::Pipeline {
+            file: module.map(|m| m.path().to_path_buf()).unwrap_or_default(),
+            src: String::new(),
+            diag: Box::new(Diagnostic::CompilerBug {
+                where_: "ipe.infer_package_capabilities",
+                detail: "the database does not hold the package's dependency scopes".to_owned(),
+            }),
+        });
+    }
     // The fresh-name collision universe the build path sets: the identifier
     // words of every module in the root — a pure function of the source inputs,
     // so the lowering pools mint the same names whatever entries ran before on
@@ -4066,14 +4548,63 @@ pub fn infer_on(
     }
     ipe_db::Db::interner(db).lock().set_fresh_avoid(fresh_avoid);
 
-    // The fold consumes every entry (never short-circuits), so each entry is
+    // The fold consumes every selected entry (never short-circuits), so each is
     // lowered exactly once and the surfaced refusal is the most actionable one.
     aggregate_entry_inferences(
-        package
-            .entries
-            .iter()
-            .map(|m| (m.provenance(), infer_entry(db, source_root, package, m))),
+        entries_to_lower(db, source_root, package)
+            .into_iter()
+            .map(|(rank, m)| (rank, infer_entry(db, source_root, package, m))),
     )
+}
+
+/// The entries inference must lower, each with its rank, in entry order.
+///
+/// A whole-API lowering links every module of the root, so the entries that
+/// declare no `main` all lower the same program: the best-ranked one stands for
+/// them. The program entry, a package or dependency module declaring `main`
+/// (its `main` pins another shape), an unparsable module and a module with no
+/// source file are each lowered on their own. A stdlib `main` is a library
+/// export (`Ipe.Html.main` is an element), never a program's.
+fn entries_to_lower<'a>(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    package: &'a PackageSourceSet,
+) -> Vec<(EntryRank, &'a project::DiscoveredModule)> {
+    let program = package.program.as_ref();
+    let files = source_root.files(db);
+    let lowers_alone = |module: &project::DiscoveredModule| {
+        if program.is_some_and(|p| p.lowers_as_program(module.module_path())) {
+            return true;
+        }
+        let Some(file) = files.get(module.module_path()).copied() else {
+            return true;
+        };
+        let Ok(ast) = ipe_db::parse(db, file).clone() else {
+            return true;
+        };
+        if module.provenance() == project::ModuleProvenance::EmbeddedStdlib {
+            return false;
+        }
+        let main = ipe_db::Db::interner(db).lock().lookup("main");
+        main.is_some_and(|main| ast.values.iter().any(|v| v.value.name.value == main))
+    };
+    let ranked: Vec<(EntryRank, bool, &project::DiscoveredModule)> = package
+        .entries
+        .iter()
+        .map(|m| (EntryRank::of(m, program), lowers_alone(m), m))
+        .collect();
+    let representative = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, alone, _))| !alone)
+        .min_by_key(|(_, (rank, _, _))| *rank)
+        .map(|(index, _)| index);
+    ranked
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (_, alone, _))| *alone || Some(*index) == representative)
+        .map(|(_, (rank, _, module))| (rank, module))
+        .collect()
 }
 
 /// The listener the built program entry `entry` serves, read from its lowered program.
@@ -4091,12 +4622,9 @@ pub fn served_on(
     package: &PackageSourceSet,
     entry: &[String],
 ) -> Result<ipe_ir::ServedListener, CliError> {
+    let is_program = package.program.as_ref().is_some_and(|p| p.is(entry));
     let Some(module) = package.entries.iter().find(|m| {
-        m.module_path() == entry
-            && matches!(
-                m.provenance(),
-                project::ModuleProvenance::User(project::EntryRole::Main)
-            )
+        is_program && m.module_path() == entry && m.provenance() == project::ModuleProvenance::User
     }) else {
         return Ok(ipe_ir::ServedListener::NotServed);
     };
@@ -4132,23 +4660,39 @@ type EntryInference = Result<std::collections::BTreeSet<ipe_ir::Capability>, Cli
 
 /// How early an entry's refusal is surfaced when several entries fail.
 ///
-/// The user's `Main` first, then other user modules, then an injected stdlib
-/// module. A stdlib module failing to lower on its own is a compiler defect the
-/// author cannot act on, so a user diagnostic outranks it; it still refuses the
-/// package, because the stdlib is trusted to lower, not exempt from disclosure.
-const fn refusal_rank(provenance: project::ModuleProvenance) -> u8 {
-    match provenance {
-        project::ModuleProvenance::User(project::EntryRole::Main) => 0,
-        project::ModuleProvenance::User(project::EntryRole::Library) => 1,
-        project::ModuleProvenance::EmbeddedStdlib => 2,
+/// The program entry first, then other user modules, then a dependency module,
+/// then an injected stdlib module. A stdlib module failing to lower on its own
+/// is a compiler defect the author cannot act on, so a user diagnostic outranks
+/// it; it still refuses the package, because the stdlib is trusted to lower,
+/// not exempt from disclosure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryRank {
+    ProgramEntry,
+    UserModule,
+    Dependency,
+    Stdlib,
+}
+
+impl EntryRank {
+    fn of(module: &project::DiscoveredModule, program: Option<&ProgramEntry>) -> Self {
+        match module.provenance() {
+            project::ModuleProvenance::User
+                if program.is_some_and(|p| p.is(module.module_path())) =>
+            {
+                Self::ProgramEntry
+            }
+            project::ModuleProvenance::User => Self::UserModule,
+            project::ModuleProvenance::Dependency => Self::Dependency,
+            project::ModuleProvenance::EmbeddedStdlib => Self::Stdlib,
+        }
     }
 }
 
 /// Lower one package module and infer its capabilities.
 ///
-/// The program entry (`Main`) is lowered as the program a build compiles
-/// ([`ipe_db::lower_program`], the memo the build's emit reads); every other
-/// module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
+/// The program entry ([`ProgramEntry`]) is lowered as the program a build
+/// compiles ([`ipe_db::lower_program`], the memo the build's emit reads); every
+/// other module is lowered as a whole API ([`ipe_db::lower_package_api`]), so an
 /// exposed function its own `main`, if any, never calls still discloses its
 /// capabilities. A lowering failure is a refusal framed against the module that owns it; an
 /// entry with no source file in the root is a refusal too, never a skip.
@@ -4175,14 +4719,14 @@ fn infer_entry(
             }),
         });
     };
-    let lowered = match module.provenance() {
-        project::ModuleProvenance::User(project::EntryRole::Main) => {
-            ipe_db::lower_program(db, source_root, entry_file)
-        }
-        project::ModuleProvenance::User(project::EntryRole::Library)
-        | project::ModuleProvenance::EmbeddedStdlib => {
-            ipe_db::lower_package_api(db, source_root, entry_file)
-        }
+    let as_program = package
+        .program
+        .as_ref()
+        .is_some_and(|p| p.lowers_as_program(module.module_path()));
+    let lowered = if as_program {
+        ipe_db::lower_program(db, source_root, entry_file)
+    } else {
+        ipe_db::lower_package_api(db, source_root, entry_file)
     };
     match lowered {
         Ok(program) => Ok(package_reached_capabilities(
@@ -4289,24 +4833,23 @@ fn package_reached_capabilities(
 /// Fails closed: any refused entry refuses the whole package, since a union
 /// over only the entries that lowered would under-disclose the consumer's
 /// consent surface. An injected stdlib entry is folded under the same rule as
-/// a user entry; its provenance only lowers the precedence of its refusal (see
-/// [`refusal_rank`]), ties going to the first in entry order.
+/// a user entry; its [`EntryRank`] only sets the precedence of its refusal,
+/// ties going to the first in entry order.
 ///
 /// # Errors
 /// The selected entry refusal; [`CliError::Usage`] when there is no entry.
 fn aggregate_entry_inferences(
-    outcomes: impl IntoIterator<Item = (project::ModuleProvenance, EntryInference)>,
+    outcomes: impl IntoIterator<Item = (EntryRank, EntryInference)>,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
     let mut union: std::collections::BTreeSet<ipe_ir::Capability> =
         std::collections::BTreeSet::new();
-    let mut refusal: Option<(u8, CliError)> = None;
+    let mut refusal: Option<(EntryRank, CliError)> = None;
     let mut any_entry = false;
-    for (provenance, outcome) in outcomes {
+    for (rank, outcome) in outcomes {
         any_entry = true;
         match outcome {
             Ok(capabilities) => union.extend(capabilities),
             Err(err) => {
-                let rank = refusal_rank(provenance);
                 if refusal.as_ref().is_none_or(|(held, _)| rank < *held) {
                     refusal = Some((rank, err));
                 }
@@ -4573,6 +5116,29 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
+/// Whether the files `ipe fix` was pointed at still hold an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixVerdict {
+    /// Every one passes the check.
+    Clean,
+    /// At least one still has an error; its reason was reported.
+    Unfixed,
+}
+
+/// Report one `ipe fix` line about `entry` to `w`, framed for `stream`.
+fn fix_line<W: Write>(
+    w: &mut W,
+    stream: Stream,
+    tone: Tone,
+    entry: &Path,
+    text: &str,
+) -> Result<(), CliError> {
+    Screen::new(stream)
+        .line(tone, text)
+        .emit_chatter_into(w)
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))
+}
+
 /// The fix command/flow: diagnose what `file` names in `root` with the build's
 /// own resolution and apply the machine-applicable suggestions of its first
 /// diagnostic.
@@ -4588,7 +5154,7 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// `auto` (set by `--yes` / `--fix`) is durable authorization to apply every
 /// edit without prompting; otherwise each edit is confirmed interactively on
 /// stdin. The patch is never silent: every applied or skipped edit is reported
-/// on `w`. The patched text is re-checked by the same resolution before it
+/// on `w`, framed for `stream`. The patched text is re-checked by the same resolution before it
 /// replaces the file ([`judge_patch`]), and the file is replaced only while it
 /// still holds the bytes that were diagnosed.
 ///
@@ -4605,17 +5171,23 @@ pub fn apply_fixes_cmd<W: Write + Send>(
     root: &ProjectRoot,
     file: Option<&FileArg>,
     auto: bool,
+    stream: Stream,
     w: &mut W,
-) -> Result<(), CliError> {
+) -> Result<FixVerdict, CliError> {
     // A second graph over the same `src/` modules would re-diagnose bytes the
     // first graph already rewrote, so the fix judges the programs alone.
     let target = analysis_target(root, file, WholeProject::Programs)?;
     crate::threads::run_compile(|| {
-        let failed: Vec<CliError> = analysis_graphs(&target)?
-            .into_iter()
-            .filter_map(|graph| fix_entry(graph, auto, w).err())
-            .collect();
-        entries_outcome(failed, w)
+        let mut verdict = FixVerdict::Clean;
+        let mut failed: Vec<CliError> = Vec::new();
+        for graph in analysis_graphs(&target)? {
+            match fix_entry(graph, auto, stream, w) {
+                Ok(FixVerdict::Clean) => {}
+                Ok(FixVerdict::Unfixed) => verdict = FixVerdict::Unfixed,
+                Err(error) => failed.push(error),
+            }
+        }
+        entries_outcome(failed, stream, w).map(|()| verdict)
     })?
 }
 
@@ -4626,6 +5198,7 @@ pub fn apply_fixes_cmd<W: Write + Send>(
 /// entries were left unfixed when more than one was.
 pub(super) fn entries_outcome<W: Write>(
     mut failed: Vec<CliError>,
+    stream: Stream,
     w: &mut W,
 ) -> Result<(), CliError> {
     match failed.len() {
@@ -4633,12 +5206,15 @@ pub(super) fn entries_outcome<W: Write>(
         1 => failed.pop().map_or(Ok(()), Err),
         count => {
             for error in failed {
-                writeln!(w, "{}", text::msg::fix_entry_failed(&error)).map_err(|e| {
-                    CliError::Io {
+                // The refusal renders itself, so it is guttered, not re-toned.
+                Screen::new(stream)
+                    .guttered(&text::msg::fix_entry_failed(&error).to_string())
+                    .emit_chatter_into(w)
+                    .map_err(|e| CliError::Io {
+                        role: crate::PathRole::Stream,
                         path: PathBuf::from("<stdout>"),
                         source: e,
-                    }
-                })?;
+                    })?;
             }
             Err(CliError::ProjectRefused(text::msg::fix_entries_failed(
                 &count,
@@ -4648,48 +5224,51 @@ pub(super) fn entries_outcome<W: Write>(
 }
 
 /// Fix the entry of one source graph; every report names the entry's file.
-fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<(), CliError> {
+fn fix_entry<W: Write>(
+    mut graph: SourceGraph,
+    auto: bool,
+    stream: Stream,
+    w: &mut W,
+) -> Result<FixVerdict, CliError> {
     let blame_path = graph.entry_path().to_path_buf();
     let entry = blame_path.as_path();
-    let entry_real = fs::canonicalize(&blame_path).map_err(|e| io_err(&blame_path, e))?;
+    let entry_real = fs::canonicalize(&blame_path)
+        .map_err(|e| CliError::io(crate::PathRole::Entry, &blame_path, e))?;
     let source = graph.entry_file.text(&graph.db).clone();
     let first = run_fix_check(&graph, &blame_path, &entry_real)?;
-    let Some(diag) = answerable_diagnostic(first, &source, entry, w)? else {
-        return Ok(());
+    let diag = match answerable_diagnostic(first, &source, entry, stream, w)? {
+        Ok(diag) => diag,
+        Err(verdict) => return Ok(verdict),
     };
 
     let candidates = machine_applicable_suggestions(&diag);
     let selected = select_non_overlapping(candidates, source.len());
     if selected.is_empty() {
-        writeln!(
-            w,
+        let text = format!(
             "fix: no machine-applicable suggestions for {} [{}]",
             entry.display(),
             diag.code().as_str()
-        )
-        .map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        );
+        fix_line(w, stream, Tone::UserError, entry, &text)?;
+        return Ok(FixVerdict::Unfixed);
     }
-    let chosen = choose_edits(&source, &selected, entry, auto, w)?;
+    let chosen = choose_edits(&source, &selected, entry, auto, stream, w)?;
     if chosen.is_empty() {
-        writeln!(w, "fix: no edits applied").map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, "fix: no edits applied")?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     let Some(patched) = apply_fixes(&source, &chosen) else {
-        writeln!(
-            w,
-            "fix: internal span mismatch — file left unchanged (please report)"
-        )
-        .map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        let text = "fix: internal span mismatch — file left unchanged (please report)";
+        fix_line(w, stream, Tone::InternalError, entry, text)?;
+        return Ok(FixVerdict::Unfixed);
     };
 
     // Re-parse guard: refuse to keep a patch whose result no longer parses.
     let mut guard_interner = Interner::new();
     if ipe_parse::parse_module(&patched, &mut guard_interner).is_err() {
-        writeln!(w, "{PATCH_NO_LONGER_PARSES}").map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, PATCH_NO_LONGER_PARSES)?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     // Second gate: the patched text, re-checked in memory by the same
@@ -4697,28 +5276,30 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
     ipe_db::set_text_if_changed(&mut graph.db, graph.entry_file, &patched);
     let after = run_fix_check(&graph, &blame_path, &entry_real)?;
     if let Some(refusal) = patch_refusal(&diag, &chosen, &after) {
-        writeln!(w, "{refusal}").map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, &refusal)?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     let FixWrite::Applied(backup) = write_fix(entry, &entry_real, &source, &patched)? else {
-        writeln!(
-            w,
+        let text = format!(
             "fix: {} changed while it was being fixed — file left unchanged",
             entry.display()
-        )
-        .map_err(|e| io_err(entry, e))?;
-        return Ok(());
+        );
+        fix_line(w, stream, Tone::UserError, entry, &text)?;
+        return Ok(FixVerdict::Unfixed);
     };
-    writeln!(
-        w,
+    let applied = format!(
         "fix: applied {} edit(s) to {}",
         chosen.len(),
         entry.display()
-    )
-    .map_err(|e| io_err(entry, e))?;
-    writeln!(w, "fix: original kept at {}", backup.display()).map_err(|e| io_err(entry, e))?;
-    Ok(())
+    );
+    fix_line(w, stream, Tone::Success, entry, &applied)?;
+    let kept = format!("fix: original kept at {}", backup.display());
+    fix_line(w, stream, Tone::Aux, entry, &kept)?;
+    Ok(match after {
+        FixCheck::Clean => FixVerdict::Clean,
+        FixCheck::InEntry { .. } | FixCheck::Elsewhere { .. } => FixVerdict::Unfixed,
+    })
 }
 
 /// What writing one fix did.
@@ -4745,8 +5326,14 @@ enum FixWrite {
 fn write_fix(shown: &Path, real: &Path, source: &str, patched: &str) -> Result<FixWrite, CliError> {
     let parent_path = real.parent().unwrap_or(real);
     let leaf = RelativeLeaf::under(parent_path, real)?;
-    let parent = HeldDir::open_following(parent_path)?
-        .ok_or_else(|| io_err(parent_path, std::io::ErrorKind::NotFound.into()))?;
+    let parent =
+        HeldDir::open_following(parent_path, crate::PathRole::Project)?.ok_or_else(|| {
+            CliError::io(
+                crate::PathRole::Project,
+                parent_path,
+                std::io::ErrorKind::NotFound.into(),
+            )
+        })?;
     let name = leaf.leaf();
     let (now, id) = parent.read_file_capped_identified(name, crate::io_bounded::SOURCE_CAP)?;
     if now != source {
@@ -4773,7 +5360,7 @@ fn write_fix(shown: &Path, real: &Path, source: &str, patched: &str) -> Result<F
     }
 }
 
-/// The diagnostic `ipe fix` may answer from `check`, or `None` once it has said why there is none.
+/// The diagnostic `ipe fix` may answer from `check`, or the verdict once it has said why there is none.
 ///
 /// Only a diagnostic the fix target owns, framed against exactly the `source`
 /// that was diagnosed, is answerable.
@@ -4781,24 +5368,37 @@ fn answerable_diagnostic<W: Write>(
     check: FixCheck,
     source: &str,
     entry: &Path,
+    stream: Stream,
     w: &mut W,
-) -> Result<Option<Box<Diagnostic>>, CliError> {
-    let refusal = match check {
-        FixCheck::InEntry { src, diag } if src == source => return Ok(Some(diag)),
-        FixCheck::Clean => format!("fix: nothing to do — {} compiles cleanly", entry.display()),
-        FixCheck::InEntry { .. } => format!(
-            "fix: the diagnosed source is not {} — file left unchanged (please report)",
-            entry.display()
+) -> Result<Result<Box<Diagnostic>, FixVerdict>, CliError> {
+    let (verdict, tone, text) = match check {
+        FixCheck::InEntry { src, diag } if src == source => return Ok(Ok(diag)),
+        FixCheck::Clean => (
+            FixVerdict::Clean,
+            Tone::Success,
+            format!("fix: nothing to do — {} compiles cleanly", entry.display()),
         ),
-        FixCheck::Elsewhere { file, diag } => format!(
-            "fix: the first diagnostic [{}] is in {}, not {} — no edits applied",
-            diag.code().as_str(),
-            file.display(),
-            entry.display()
+        FixCheck::InEntry { .. } => (
+            FixVerdict::Unfixed,
+            Tone::InternalError,
+            format!(
+                "fix: the diagnosed source is not {} — file left unchanged (please report)",
+                entry.display()
+            ),
+        ),
+        FixCheck::Elsewhere { file, diag } => (
+            FixVerdict::Unfixed,
+            Tone::UserError,
+            format!(
+                "fix: the first diagnostic [{}] is in {}, not {} — no edits applied",
+                diag.code().as_str(),
+                file.display(),
+                entry.display()
+            ),
         ),
     };
-    writeln!(w, "{refusal}").map_err(|e| io_err(entry, e))?;
-    Ok(None)
+    fix_line(w, stream, tone, entry, &text)?;
+    Ok(Err(verdict))
 }
 
 /// The `selected` edits to apply: all of them under `auto`, else each one the user confirms.
@@ -4807,6 +5407,7 @@ fn choose_edits<W: Write>(
     selected: &[Suggestion],
     entry: &Path,
     auto: bool,
+    stream: Stream,
     w: &mut W,
 ) -> Result<Vec<Suggestion>, CliError> {
     let mut chosen: Vec<Suggestion> = Vec::new();
@@ -4816,23 +5417,27 @@ fn choose_edits<W: Write>(
         let original = source.get(lo..hi).unwrap_or("");
         let (line, col) = line_col(source, lo);
         if auto {
-            writeln!(
-                w,
+            let text = format!(
                 "fix: replacing `{original}` with `{}` at {}:{line}:{col}",
                 s.replacement,
                 entry.display()
-            )
-            .map_err(|e| io_err(entry, e))?;
+            );
+            fix_line(w, stream, Tone::Text, entry, &text)?;
             chosen.push(s.clone());
         } else {
-            write!(
-                w,
-                "Replace `{original}` with `{}` at {}:{line}:{col}? [y/N] ",
+            let question = format!(
+                "Replace `{original}` with `{}` at {}:{line}:{col}?",
                 s.replacement,
                 entry.display()
+            );
+            write!(
+                w,
+                "{GUTTER}{} [y/N] ",
+                TerminalSafe::sanitize(&question).as_str()
             )
-            .map_err(|e| io_err(entry, e))?;
-            w.flush().map_err(|e| io_err(entry, e))?;
+            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
+            w.flush()
+                .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
             if read_yes_no() {
                 chosen.push(s.clone());
             }
@@ -4887,17 +5492,10 @@ pub fn read_yes_no_default(default: bool) -> bool {
 /// The directory, beside a rewritten file, that holds ipe's backup copies.
 pub const BACKUP_DIR: &str = ".ipe-backup";
 
-pub fn io_err(path: &Path, source: std::io::Error) -> CliError {
-    CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-}
-
 /// Extract the source span from a diagnostic, returning [`ipe_diagnostics::Span::DUMMY`]
 /// for the span-less [`Diagnostic::CompilerBug`] variant.
 ///
-/// Used by the cross-module error-attribution path in [`compile_modules`] to
+/// Used by the cross-module error-attribution path of the compile pipeline to
 /// locate the source file that owns a diagnostic.
 pub const fn diag_span(d: &Diagnostic) -> ipe_diagnostics::Span {
     match d {
@@ -6162,163 +6760,68 @@ mod pack_gate_tests {
         }
     }
 
-    // ── Desktop gate refusals ─────────────────────────────────────────────────
+    // ── Desktop gate ──────────────────────────────────────────────────────────
 
-    /// A declared `Terminal` shape must be refused for desktop packaging — a
-    /// terminal app is not a webview-capable host.
+    /// Every built shape; [`is_web`]'s wildcard-free match forces a verdict on a
+    /// new one.
+    const BUILT_SHAPES: [delivery::Shape; 5] = [
+        delivery::Shape::Script,
+        delivery::Shape::Tui,
+        delivery::Shape::Cli,
+        delivery::Shape::Worker,
+        delivery::Shape::Web,
+    ];
+
+    /// Whether a bundle shell may pack `shape`.
+    const fn is_web(shape: delivery::Shape) -> bool {
+        match shape {
+            delivery::Shape::Web => true,
+            delivery::Shape::Script
+            | delivery::Shape::Tui
+            | delivery::Shape::Cli
+            | delivery::Shape::Worker => false,
+        }
+    }
+
+    /// A built `Web.tea` `main` packages as a desktop app.
     #[test]
-    fn desktop_gate_refuses_terminal_shape() {
-        let err =
-            validate_desktop_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script)
-                .expect_err("Terminal shape must be refused");
+    fn desktop_gate_admits_a_built_web_main() {
+        let verdict = validate_desktop_shape(delivery::Shape::Web);
         assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Terminal") || msg.contains("terminal"),
-            "refusal names the rejected shape: {msg}"
+            verdict.is_ok(),
+            "a `Web` main passes the desktop gate: {verdict:?}"
         );
     }
 
-    /// A declared `Program` shape must be refused for desktop packaging — a
-    /// plain program produces no desktop window.
+    /// Every other built shape has no window to wrap.
     #[test]
-    fn desktop_gate_refuses_program_shape() {
-        let err =
-            validate_desktop_shape(Some(project::EntryShape::Program), delivery::Shape::Script)
-                .expect_err("Program shape must be refused");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Program") || msg.contains("program"),
-            "refusal names the rejected shape: {msg}"
-        );
+    fn desktop_gate_refuses_every_non_web_built_shape() {
+        for shape in BUILT_SHAPES.into_iter().filter(|s| !is_web(*s)) {
+            let verdict = validate_desktop_shape(shape);
+            let named = desktop_app_shape(shape).as_str();
+            assert!(
+                matches!(&verdict, Err(CliError::Usage(msg)) if msg.contains(named)),
+                "{shape:?} is refused naming its shape: {verdict:?}"
+            );
+        }
     }
 
-    /// A declared `WebView` shape passes the desktop gate — the desktop
-    /// packager is the webview-native host.
+    // ── Mobile gate ───────────────────────────────────────────────────────────
+
+    /// A client bundle hosts a browser SPA, which only a `Web` `main` has.
     #[test]
-    fn desktop_gate_accepts_webview_shape() {
-        validate_desktop_shape(Some(project::EntryShape::WebView), delivery::Shape::Script)
-            .expect("WebView shape must pass the desktop gate");
-    }
-
-    /// A declared `Web` shape is refused for desktop packaging — `Web` is a
-    /// server/SPA shape, not a native-window shape; only `WebView` can be
-    /// desktop-bundled.
-    #[test]
-    fn desktop_gate_refuses_web_shape() {
-        let err = validate_desktop_shape(Some(project::EntryShape::Web), delivery::Shape::Script)
-            .expect_err("Web shape must be refused for desktop");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("web") || msg.contains("Web"),
-            "refusal names the rejected shape: {msg}"
-        );
-    }
-
-    // ── Desktop shape classification ──────────────────────────────────────────
-
-    /// `EntryShape::Terminal` classifies to `AppShape::Terminal`.
-    #[test]
-    fn classify_terminal_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Terminal);
-    }
-
-    /// `EntryShape::Program` classifies to `AppShape::Program`.
-    #[test]
-    fn classify_program_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::Program), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Program);
-    }
-
-    /// `EntryShape::WebView` classifies to `AppShape::WebView`.
-    #[test]
-    fn classify_webview_declared_shape() {
-        let shape =
-            classify_desktop_shape(Some(project::EntryShape::WebView), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::WebView);
-    }
-
-    /// With no declared shape, the shape the built program's `main` pins decides.
-    #[test]
-    fn classify_undeclared_shape_follows_the_built_program() {
-        assert_eq!(
-            classify_desktop_shape(None, delivery::Shape::Tui),
-            pack::desktop::AppShape::Terminal
-        );
-        assert_eq!(
-            classify_desktop_shape(None, delivery::Shape::Web),
-            pack::desktop::AppShape::WebView
-        );
-        assert!(classify_mobile_spa_cap(None, delivery::Shape::Web).shape_is_web);
-        assert!(!classify_mobile_spa_cap(None, delivery::Shape::Script).shape_is_web);
-    }
-
-    /// `EntryShape::Web` classifies to `AppShape::Web`.
-    #[test]
-    fn classify_web_declared_shape() {
-        let shape = classify_desktop_shape(Some(project::EntryShape::Web), delivery::Shape::Script);
-        assert_eq!(shape, pack::desktop::AppShape::Web);
-    }
-
-    // ── Mobile gate refusals ──────────────────────────────────────────────────
-
-    /// A declared non-`Web` shape must be refused for mobile packaging — the
-    /// mobile SPA shell only hosts `Web` apps.
-    #[test]
-    fn mobile_gate_refuses_terminal_shape() {
-        let err =
-            validate_mobile_shape(Some(project::EntryShape::Terminal), delivery::Shape::Script)
-                .expect_err("Terminal shape must be refused for mobile");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Terminal") || msg.contains("terminal") || msg.contains("Web"),
-            "refusal names the shape or the required type: {msg}"
-        );
-    }
-
-    /// A declared `Program` shape must be refused for mobile packaging.
-    #[test]
-    fn mobile_gate_refuses_program_shape() {
-        let err =
-            validate_mobile_shape(Some(project::EntryShape::Program), delivery::Shape::Script)
-                .expect_err("Program shape must be refused for mobile");
-        assert!(
-            matches!(&err, CliError::Usage(_)),
-            "expected Usage, got {err:?}"
-        );
-        let CliError::Usage(msg) = err else {
-            return;
-        };
-        assert!(
-            msg.contains("Program") || msg.contains("program") || msg.contains("Web"),
-            "refusal names the shape or the required type: {msg}"
-        );
+    fn mobile_gate_refuses_every_non_web_built_shape() {
+        for shape in BUILT_SHAPES {
+            let verdict = validate_mobile_shape(shape);
+            if is_web(shape) {
+                assert!(verdict.is_ok(), "{shape:?} passes: {verdict:?}");
+            } else {
+                assert!(
+                    matches!(&verdict, Err(CliError::Usage(msg)) if msg.contains("IPE-P0022")),
+                    "{shape:?} is refused: {verdict:?}"
+                );
+            }
+        }
     }
 
     // ── Mobile release note ─────────────────────────────────────────────────────
@@ -6344,26 +6847,6 @@ mod pack_gate_tests {
         assert!(!note.contains("gradlew"), "{note}");
         assert!(!note.contains("gradle wrapper"), "{note}");
     }
-
-    // ── Mobile capability classification ──────────────────────────────────────
-
-    /// A declared `Web` shape classifies as a web SPA.
-    #[test]
-    fn classify_mobile_cap_web() {
-        let cap = classify_mobile_spa_cap(Some(project::EntryShape::Web), delivery::Shape::Script);
-        assert!(cap.shape_is_web, "Web shape must set shape_is_web");
-    }
-
-    /// A declared `Terminal` shape is not a web SPA.
-    #[test]
-    fn classify_mobile_cap_terminal() {
-        let cap =
-            classify_mobile_spa_cap(Some(project::EntryShape::Terminal), delivery::Shape::Script);
-        assert!(
-            !cap.shape_is_web,
-            "Terminal shape must set shape_is_web=false"
-        );
-    }
 }
 
 // ── Capability-inference fold refusals ───────────────────────────────────────
@@ -6377,11 +6860,10 @@ mod capability_fold_tests {
     use ipe_ir::Capability;
     use std::collections::BTreeSet;
 
-    const MAIN: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Main);
-    const SIBLING: project::ModuleProvenance =
-        project::ModuleProvenance::User(project::EntryRole::Library);
-    const STDLIB: project::ModuleProvenance = project::ModuleProvenance::EmbeddedStdlib;
+    const MAIN: EntryRank = EntryRank::ProgramEntry;
+    const SIBLING: EntryRank = EntryRank::UserModule;
+    const STDLIB: EntryRank = EntryRank::Stdlib;
+    const DEPENDENCY: EntryRank = EntryRank::Dependency;
 
     fn set(capabilities: &[Capability]) -> BTreeSet<Capability> {
         capabilities.iter().copied().collect()
@@ -6425,7 +6907,7 @@ mod capability_fold_tests {
         );
     }
 
-    /// When several entries fail, the `Main` entry's refusal is surfaced.
+    /// When several entries fail, the program entry's refusal is surfaced.
     #[test]
     fn the_main_entry_refusal_is_preferred() {
         let verdict = aggregate_entry_inferences([
@@ -6459,6 +6941,40 @@ mod capability_fold_tests {
     fn a_user_refusal_is_preferred_over_a_stdlib_refusal() {
         let verdict = aggregate_entry_inferences([
             (STDLIB, refused("stdlib entry failed")),
+            (SIBLING, refused("sibling failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("sibling failed")),
+            "expected the user entry's refusal, got {verdict:?}"
+        );
+    }
+
+    /// A failed dependency entry refuses the package even when every user entry lowers.
+    #[test]
+    fn a_failed_dependency_entry_refuses_the_package() {
+        let verdict = aggregate_entry_inferences([
+            (MAIN, Ok(set(&[Capability::Network]))),
+            (DEPENDENCY, refused("dependency entry failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("dependency entry failed")),
+            "expected the dependency entry's refusal, got {verdict:?}"
+        );
+    }
+
+    /// A user refusal outranks a dependency's, and a dependency's outranks the stdlib's.
+    #[test]
+    fn a_dependency_refusal_ranks_between_user_and_stdlib() {
+        let verdict = aggregate_entry_inferences([
+            (STDLIB, refused("stdlib entry failed")),
+            (DEPENDENCY, refused("dependency entry failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("dependency entry failed")),
+            "expected the dependency entry's refusal, got {verdict:?}"
+        );
+        let verdict = aggregate_entry_inferences([
+            (DEPENDENCY, refused("dependency entry failed")),
             (SIBLING, refused("sibling failed")),
         ]);
         assert!(
@@ -6612,8 +7128,33 @@ mod admission_tests {
             .expect("valid pinned rev"),
             sha256,
             capabilities,
+            deps: index::IndexDeps::none(),
             signature: None,
         }
+    }
+
+    /// An entry whose recorded `deps` are not the audited manifest's is refused.
+    #[test]
+    fn admission_refuses_deps_other_than_the_audited_manifest() {
+        let declared = index::IndexDeps::for_test(&[("json-core", "^1.0")]).expect("deps parse");
+        let audited = audit::AuditedPackage::for_test_with_deps(
+            digest("a"),
+            BTreeSet::new(),
+            declared.clone(),
+        );
+        let mut honest = entry(digest("a"), BTreeSet::new());
+        honest.deps = declared;
+        assert!(
+            admit_against_audit(&honest, "p", &audited).is_ok(),
+            "control: the declared deps are admitted"
+        );
+        assert!(
+            matches!(
+                admit_against_audit(&entry(digest("a"), BTreeSet::new()), "p", &audited),
+                Err(CliError::PackageAudit(_))
+            ),
+            "an entry omitting a declared dependency is refused"
+        );
     }
 
     /// An entry whose recorded digest is not the audited tree's is refused.
@@ -6708,8 +7249,11 @@ main =
         let output =
             OutputRoot::resolve(None, &ProjectPaths::from_manifest(held.root().manifest()))
                 .expect("the default output root resolves");
-        let gated = BundleAssembler::gate_desktop(&held, BundleFinish::Dev { output })
-            .expect("a web app passes the desktop gate");
+        let gated = BundleAssembler::gate_desktop(BundleFinish::Dev {
+            held: &held,
+            output,
+        })
+        .expect("a web app passes the desktop gate");
         let out = ipe_test_temp::temp_root()
             .join(format!("ipe-desktop-packager-emit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
@@ -6889,6 +7433,17 @@ mod upgrade_agents_tests {
         }
     }
 
+    /// Only `--yes` or a terminal answer installs: no terminal and no `--yes`
+    /// refuses instead of assuming consent.
+    #[test]
+    fn upgrade_without_yes_or_terminal_is_refused() {
+        assert_eq!(upgrade_consent(false, false), UpgradeConsent::Refused);
+        assert_eq!(upgrade_consent(false, true), UpgradeConsent::Ask);
+        assert_eq!(upgrade_consent(true, false), UpgradeConsent::Given);
+        assert_eq!(upgrade_consent(true, true), UpgradeConsent::Given);
+        assert!(text::upgrade_needs_yes().contains("--yes"));
+    }
+
     /// Without `--agents` the flags keep their binary-upgrade meaning.
     #[test]
     fn binary_flags_parse_without_agents() {
@@ -6938,7 +7493,7 @@ mod upgrade_agents_tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("make scratch");
         std::fs::write(base.join(FILE_NAME), "my own notes\n").expect("plant the file");
-        let dir = crate::output_dir::held::HeldDir::open(&base)
+        let dir = crate::output_dir::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open scratch")
             .expect("scratch exists");
         let planned = guide::plan(&dir);
@@ -6959,8 +7514,13 @@ mod upgrade_agents_tests {
             upgrade_agents_plain(&outcome),
             "replaced .ipe-backup/AGENTS.md.bak\n"
         );
-        let json: serde_json::Value =
+        let record: serde_json::Value =
             serde_json::from_str(&upgrade_agents_json(&outcome)).expect("one JSON object");
+        assert_eq!(
+            record.get("schema"),
+            Some(&serde_json::Value::from("ipe.cli.upgrade-agents/1"))
+        );
+        let json = record.get("payload").expect("an enveloped record");
         assert_eq!(
             json.get("outcome"),
             Some(&serde_json::Value::from("replaced"))
@@ -7163,5 +7723,96 @@ mod fix_tests {
         assert_eq!(fs::read_to_string(&file).unwrap_or_default(), DIAGNOSED);
         assert_eq!(entries(&backups), usize::from(BACKUP_SLOTS));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod native_api_tests {
+    use super::*;
+
+    const INTERFACE: &str = "module Rust.Demo exposing (ping)\n\n\nping : Int -> Int\nping arg0 =\n    Ffi.binding \"demo_ping\" arg0\n";
+    const LIB: &str = "module Lib exposing (pinged, twice, double)\n\nimport Rust.Demo as Demo\n\n\npinged : Int -> Int\npinged n =\n    Demo.ping n\n\n\ntwice : Int -> Int\ntwice n =\n    pinged (pinged n)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n";
+
+    /// A source set of `Lib` over a binding interface, with `main` as `Main`.
+    fn set(main: &str) -> PackageSourceSet {
+        let mut sources = BTreeMap::new();
+        for (module, text) in [("Lib", LIB), ("Main", main)] {
+            sources.insert(
+                vec![module.to_owned()],
+                (PathBuf::from(format!("{module}.ipe")), text.to_owned()),
+            );
+        }
+        let mut set =
+            PackageSourceSet::assemble(sources, Vec::new(), None, project::CompiledDeps::none())
+                .expect("assemble the fixture");
+        let demo = vec!["Rust".to_owned(), "Demo".to_owned()];
+        set.sources.insert(
+            demo.clone(),
+            (PathBuf::from("Rust/Demo.ipe"), INTERFACE.to_owned()),
+        );
+        set.ffi_injected.insert(demo);
+        set
+    }
+
+    fn test_program(used: &str) -> String {
+        format!(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String\nimport Lib\n\n\nmain =\n    Io.println (String.fromInt (Lib.{used} 1))\n"
+        )
+    }
+
+    fn lib_api(set: &PackageSourceSet) -> std::collections::BTreeSet<ApiValue> {
+        native_api(set, &["Lib".to_owned()]).expect("read the exposed API")
+    }
+
+    /// Only the exposed values that reach a binding, through any chain, count.
+    #[test]
+    fn native_api_is_the_exposed_values_reaching_a_binding() {
+        let names: Vec<String> = lib_api(&set(&test_program("double")))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
+    }
+
+    /// An exposed module the first one does not import is still judged.
+    #[test]
+    fn native_api_covers_an_exposed_module_no_other_one_imports() {
+        let mut set = set(&test_program("double"));
+        set.sources.insert(
+            vec!["Alone".to_owned()],
+            (
+                PathBuf::from("Alone.ipe"),
+                "module Alone exposing (one)\n\n\none : Int\none =\n    1\n".to_owned(),
+            ),
+        );
+        let api = native_api(&set, &["Alone".to_owned(), "Lib".to_owned()])
+            .expect("read the exposed API");
+        let names: Vec<String> = api.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["Lib.pinged", "Lib.twice"]);
+    }
+
+    /// A test program missing a native value is refused, naming it and the fix.
+    #[test]
+    fn a_test_program_missing_a_native_value_is_refused_by_name() {
+        let harness = set(&test_program("pinged"));
+        let verdict = crate::audit::require_coverage(&lib_api(&harness), &harness);
+        assert!(
+            matches!(
+                &verdict,
+                Err(CliError::PackageAudit(r))
+                    if r.message.contains("`Lib.twice`")
+                        && !r.message.contains("`Lib.pinged`")
+                        && r.message.contains("tests/Main.ipe")
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    /// Reaching a value reaches every native value it calls.
+    #[test]
+    fn a_test_program_reaching_every_native_value_is_accepted() {
+        let harness = set(&test_program("twice"));
+        let verdict = crate::audit::require_coverage(&lib_api(&harness), &harness);
+        assert!(verdict.is_ok(), "{verdict:?}");
     }
 }

@@ -29,8 +29,13 @@ use crate::style::TerminalSafe;
 use ipe_sandbox::host_tool::{self, HostTool};
 
 mod build_rustc;
+mod project_pin;
 
 pub use build_rustc::{BuildRustc, RustcSource, RustcUnresolved};
+pub(crate) use project_pin::is_name as is_toolchain_name;
+pub use project_pin::{
+    CRATE_TOOLCHAIN_FILE, CrateToolchain, LEGACY_TOOLCHAIN_FILE, PinFault, PinFile,
+};
 
 /// A `cargo` executable resolved on the `PATH`.
 ///
@@ -70,6 +75,8 @@ pub enum ToolIntent {
     Test,
     /// `ipe dev watch` — rebuild and re-run on every source change.
     Watch,
+    /// `ipe release eject` — lock the handed-over project's dependencies.
+    Eject,
 }
 
 impl ToolIntent {
@@ -81,6 +88,7 @@ impl ToolIntent {
             Self::BundleWasm => "compile this program to a WebAssembly bundle",
             Self::Test => "compile and run this project's tests",
             Self::Watch => "rebuild and re-run this program as it changes",
+            Self::Eject => "lock the tested dependency set into the ejected project",
         }
     }
 }
@@ -421,6 +429,59 @@ impl From<RunError<LocalRefusal>> for RustcRunFailure {
     }
 }
 
+/// The directory a `rustc` probe runs in, always chosen by name.
+///
+/// A probe's directory decides which `rust-toolchain.toml` `rustup` reads, so a
+/// probe never runs in whatever directory the process happens to inherit.
+#[derive(Debug)]
+pub struct ProbeDir(ProbeRoot);
+
+/// Who chose a [`ProbeDir`].
+#[derive(Debug)]
+enum ProbeRoot {
+    /// The directory the operator invoked `ipe` from.
+    Operator(PathBuf),
+    /// A private scratch of the gate, which holds no toolchain file.
+    Gate(crate::scratch::ScratchDir),
+}
+
+impl ProbeDir {
+    /// The operator's own directory, whose toolchain pin a build of the
+    /// operator's project honours. `None` when it cannot be named.
+    #[must_use]
+    pub fn operator() -> Option<Self> {
+        std::env::current_dir()
+            .ok()
+            .map(|dir| Self(ProbeRoot::Operator(dir)))
+    }
+
+    /// A fresh gate scratch, for a probe made while a package is judged: no
+    /// file of the judged tree chooses the toolchain.
+    ///
+    /// # Errors
+    /// The refusal of [`crate::scratch::gate_scratch`].
+    pub fn gate() -> Result<Self, crate::CliError> {
+        crate::scratch::gate_scratch("ipe-rustc-probe")
+            .map(|scratch| Self(ProbeRoot::Gate(scratch)))
+    }
+
+    /// The directory the probe runs in.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match &self.0 {
+            ProbeRoot::Operator(dir) => dir,
+            ProbeRoot::Gate(scratch) => scratch.path(),
+        }
+    }
+}
+
+/// The `rustc` on the `PATH`, run in `dir`.
+fn probe_rustc_command(dir: &ProbeDir) -> Command {
+    let mut rustc = Command::new("rustc");
+    rustc.current_dir(dir.path());
+    rustc
+}
+
 /// Why the active toolchain's version could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustcQueryRefusal {
@@ -472,14 +533,20 @@ impl RustcVersion {
         })
     }
 
-    /// The version of the `rustc` on the `PATH`, queried once per process.
+    /// The version of the `rustc` on the `PATH` as resolved from `dir`, queried
+    /// once per process for each kind of [`ProbeDir`].
     ///
     /// # Errors
     /// The [`RustcQueryRefusal`] of the one query, returned again on every call.
-    pub fn active() -> Result<&'static Self, RustcQueryRefusal> {
-        static ACTIVE: OnceLock<Result<RustcVersion, RustcQueryRefusal>> = OnceLock::new();
-        ACTIVE
-            .get_or_init(|| Self::query(Command::new("rustc"), RUSTC_QUERY_LIMITS))
+    pub fn active(dir: &ProbeDir) -> Result<&'static Self, RustcQueryRefusal> {
+        static OPERATOR: OnceLock<Result<RustcVersion, RustcQueryRefusal>> = OnceLock::new();
+        static GATE: OnceLock<Result<RustcVersion, RustcQueryRefusal>> = OnceLock::new();
+        let cache = match dir.0 {
+            ProbeRoot::Operator(_) => &OPERATOR,
+            ProbeRoot::Gate(_) => &GATE,
+        };
+        cache
+            .get_or_init(|| Self::query(probe_rustc_command(dir), RUSTC_QUERY_LIMITS))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -769,6 +836,51 @@ fn unresolved_detail(why: &RustcUnresolved, required: RustRelease) -> String {
             "The Cargo configuration file {} sets `build.rustc` to something other than a path.",
             shown(file).as_str()
         ),
+        RustcUnresolved::ToolchainFileUnreadable { file, kind } => format!(
+            "The project's toolchain file {} cannot be read ({kind}).",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileNotAFile { file } => format!(
+            "The project's toolchain file {} is not a regular file.",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileTooLarge { file } => format!(
+            "The project's toolchain file {} is larger than Ipê reads.",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileMalformed { file, fault } => format!(
+            "The project's toolchain file {} {}.",
+            shown(file).as_str(),
+            fault.phrase()
+        ),
+        RustcUnresolved::ToolchainFileForeign {
+            file,
+            project: Some(project),
+        } => {
+            return format!(
+                "The build runs outside the project, under the toolchain file {}, which the \
+                 project at {} does not use, so a file outside the project would choose the \
+                 compiler.\n\
+                 Pin the project's toolchain with a `rust-toolchain.toml` in {}, remove that \
+                 file, or set `RUSTUP_TOOLCHAIN` (for example `RUSTUP_TOOLCHAIN={required}`), \
+                 then try again.",
+                shown(file).as_str(),
+                shown(project).as_str(),
+                shown(project).as_str()
+            );
+        }
+        RustcUnresolved::ToolchainFileForeign {
+            file,
+            project: None,
+        } => {
+            return format!(
+                "The package audit builds under the toolchain file {}, so a file the audit \
+                 does not own would choose its compiler.\n\
+                 Remove that file, or set `RUSTUP_TOOLCHAIN` (for example \
+                 `RUSTUP_TOOLCHAIN={required}`), then try again.",
+                shown(file).as_str()
+            );
+        }
     };
     format!(
         "{cause}\n\
@@ -897,14 +1009,20 @@ impl RustcSysroot {
         Ok(Self(path.to_path_buf()))
     }
 
-    /// The sysroot of the `rustc` on the `PATH`, queried once per process.
+    /// The sysroot of the `rustc` on the `PATH` as resolved from `dir`, queried
+    /// once per process for each kind of [`ProbeDir`].
     ///
     /// # Errors
     /// The [`RustcSysrootRefusal`] of the one query, returned again on every call.
-    pub fn active() -> Result<&'static Self, RustcSysrootRefusal> {
-        static ACTIVE: OnceLock<Result<RustcSysroot, RustcSysrootRefusal>> = OnceLock::new();
-        ACTIVE
-            .get_or_init(|| Self::query(Command::new("rustc"), RUSTC_QUERY_LIMITS))
+    pub fn active(dir: &ProbeDir) -> Result<&'static Self, RustcSysrootRefusal> {
+        static OPERATOR: OnceLock<Result<RustcSysroot, RustcSysrootRefusal>> = OnceLock::new();
+        static GATE: OnceLock<Result<RustcSysroot, RustcSysrootRefusal>> = OnceLock::new();
+        let cache = match dir.0 {
+            ProbeRoot::Operator(_) => &OPERATOR,
+            ProbeRoot::Gate(_) => &GATE,
+        };
+        cache
+            .get_or_init(|| Self::query(probe_rustc_command(dir), RUSTC_QUERY_LIMITS))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -1167,6 +1285,7 @@ mod tests {
             ToolIntent::BundleWasm,
             ToolIntent::Test,
             ToolIntent::Watch,
+            ToolIntent::Eject,
         ] {
             assert!(!intent.task_phrase().is_empty());
         }
@@ -1294,6 +1413,29 @@ mod tests {
         let Ok(version) = version else { return };
         assert_eq!(version.host(), "a-b-c");
         assert_eq!(version.release(), "1.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // a test temp path holds no `PATH` separator
+    fn the_gate_rustc_probe_runs_in_the_scratch_not_the_cwd() {
+        let stub = stub_rustc(
+            "probe_cwd",
+            "pwd -P > \"$0.cwd\"\nprintf 'rustc 1.0 (x)\\nhost: a-b-c\\nrelease: 1.0\\n'",
+        );
+        let probe = super::ProbeDir::gate();
+        assert!(probe.is_ok(), "{probe:?}");
+        let Ok(probe) = probe else { return };
+        let mut rustc = probe_rustc_command(&probe);
+        rustc.env("PATH", stub.path().expect("join the stub PATH"));
+        let version = RustcVersion::query(rustc, RUSTC_QUERY_LIMITS);
+        assert!(version.is_ok(), "{version:?}");
+
+        let recorded = std::fs::read_to_string(stub.dir().join("rustc.cwd"));
+        let recorded = recorded.ok().map(|dir| PathBuf::from(dir.trim_end()));
+        assert_eq!(recorded, std::fs::canonicalize(probe.path()).ok());
+        let inherited = std::env::current_dir().and_then(std::fs::canonicalize);
+        assert_ne!(recorded, inherited.ok());
     }
 
     #[cfg(unix)]

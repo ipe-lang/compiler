@@ -321,34 +321,30 @@ pub(crate) fn main_describe(
     string_join(" ".to_string(), vec![
         format!(
             "{}{}",
-            (s.clone()).host.clone(),
-            format!("{}{}", ":".to_string(), string_from_int((s.clone()).port))
+            (&s).host.clone(),
+            format!("{}{}", ":".to_string(), string_from_int((&s).port))
         ),
         format!(
             "{}{}",
             "workers=".to_string(),
-            string_from_int((s.clone()).workers)
+            string_from_int((&s).workers)
         ),
-        format!(
-            "{}{}",
-            "tls=".to_string(),
-            crate::main_on_off((s.clone()).tls)
-        ),
-        format!("{}{}", "log=".to_string(), (s.clone()).logLevel.clone()),
+        format!("{}{}", "tls=".to_string(), crate::main_on_off((&s).tls)),
+        format!("{}{}", "log=".to_string(), (&s).logLevel.clone()),
         format!(
             "{}{}",
             "timeout=".to_string(),
-            string_from_int((s.clone()).timeout)
+            string_from_int((&s).timeout)
         ),
         format!(
             "{}{}",
             "retries=".to_string(),
-            string_from_int((s.clone()).retries)
+            string_from_int((&s).retries)
         ),
         format!(
             "{}{}",
-            (s.clone()).region.clone(),
-            format!("{}{}", "/".to_string(), (s.clone()).zone.clone())
+            (&s).region.clone(),
+            format!("{}{}", "/".to_string(), (&s).zone.clone())
         ),
         format!("{}{}", "debug=".to_string(), crate::main_on_off((s).debug)),
     ])

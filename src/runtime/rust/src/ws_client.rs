@@ -760,7 +760,7 @@ where
         tokio_tungstenite::client_async_with_config(req, stream, Some(ws_config(ceiling)))
             .await
             .map_err(|e| WsFailure::of(&e))?;
-    start_socket(socket, ceiling, ping)
+    start_socket(&WS_CLIENT_NEXT_ID, socket, ceiling, ping)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1142,7 +1142,7 @@ where
         .unwrap_or(SocketEnd::CloseUnanswered)
 }
 
-/// The one task that owns socket `id`: it writes, reads, and tears down.
+/// The one task that owns a socket: it writes, reads, and tears down.
 ///
 /// Every way the socket ends leaves through the same exit: the reply to a
 /// close the peer sent is written, the socket is deregistered, the one event
@@ -1150,19 +1150,21 @@ where
 /// together. Nothing else ends the socket or reports it ended.
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_socket<S>(
-    id: i64,
     socket: tokio_tungstenite::WebSocketStream<S>,
     cmd_rx: tokio::sync::mpsc::Receiver<WsCmd>,
     frames: tokio::sync::broadcast::Sender<WsEvent>,
     closing: std::sync::Arc<tokio::sync::Notify>,
     ping: PingCadence,
-    registered: tokio::sync::oneshot::Receiver<()>,
+    registered: tokio::sync::oneshot::Receiver<i64>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     // The socket is registered before it can end, so its teardown always
-    // finds the entry it removes.
-    let _ = registered.await;
+    // finds the entry it removes. No id arrives only when it was never
+    // registered, which leaves nothing to tear down.
+    let Ok(id) = registered.await else {
+        return;
+    };
     let (mut write, mut read) = socket.split();
     let end = {
         let writer = run_writer(&mut write, cmd_rx, ping);
@@ -1197,14 +1199,15 @@ async fn run_socket<S>(
 }
 
 /// Start the task of an open `socket` whose messages are capped at `ceiling`,
-/// and register it; returns its id.
+/// and register it under the next id of `ids`; returns that id.
 ///
 /// # Errors
 ///
-/// [`WsFailure::TaskRefused`] when the task cannot start; nothing is
-/// registered and the socket is dropped.
+/// [`WsFailure::TaskRefused`] when the task cannot start; no id is allocated,
+/// nothing is registered and the socket is dropped.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_socket<S>(
+    ids: &AtomicI64,
     socket: tokio_tungstenite::WebSocketStream<S>,
     ceiling: usize,
     ping: PingCadence,
@@ -1212,7 +1215,6 @@ fn start_socket<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let id = WS_CLIENT_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<WsCmd>(1024);
     let (frames_tx, _) = tokio::sync::broadcast::channel::<WsEvent>(64);
     let closing = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -1221,7 +1223,6 @@ where
         "WebSocket socket",
         "socket I/O, which runs no Ipê code",
         run_socket(
-            id,
             socket,
             cmd_rx,
             frames_tx.clone(),
@@ -1231,6 +1232,7 @@ where
         ),
     )
     .map_err(|_| WsFailure::TaskRefused)?;
+    let id = ids.fetch_add(1, Ordering::Relaxed);
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(
         id,
         ClientEntry {
@@ -1240,7 +1242,7 @@ where
             ceiling,
         },
     );
-    let _ = registered_tx.send(());
+    let _ = registered_tx.send(id);
     Ok(id)
 }
 
@@ -2182,7 +2184,8 @@ mod tests {
                 .await
                 .ok()?;
         let peer = peer.await.ok()?.ok()?;
-        Some((start_socket(socket, ceiling, PingCadence::Off).ok()?, peer))
+        let id = start_socket(&WS_CLIENT_NEXT_ID, socket, ceiling, PingCadence::Off).ok()?;
+        Some((id, peer))
     }
 
     /// A stream whose writes fail once `broken` is set; reads pass through.
@@ -2350,6 +2353,28 @@ mod tests {
                 "WebSocket.send: no socket {id}"
             )))
         );
+    }
+
+    /// A socket whose task cannot start is refused and takes no id.
+    #[test]
+    fn a_refused_socket_start_allocates_no_id() {
+        let built = tokio::runtime::Builder::new_current_thread().build();
+        assert!(built.is_ok(), "{:?}", built.err());
+        let Ok(rt) = built else { return };
+        let (io, _peer) = tokio::io::duplex(64);
+        let socket = rt.block_on(tokio_tungstenite::WebSocketStream::from_raw_socket(
+            io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        ));
+        drop(rt);
+        let ids = AtomicI64::new(7);
+        let refused = start_socket(&ids, socket, 16, PingCadence::Off);
+        assert!(
+            matches!(refused, Err(WsFailure::TaskRefused)),
+            "no runtime runs on this thread"
+        );
+        assert_eq!(ids.load(Ordering::Relaxed), 7);
     }
 
     /// A send to a socket whose task has ended is refused as closed, never as

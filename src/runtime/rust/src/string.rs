@@ -40,6 +40,10 @@ pub fn string_to_upper(s: String) -> String {
 pub fn string_to_lower(s: String) -> String {
     s.to_lowercase()
 }
+/// `String.trim : String -> String`.
+///
+/// White space, here and in `trimStart`, `trimEnd` and `words`, is the Unicode
+/// `White_Space` property ([`char::is_whitespace`]).
 #[must_use]
 pub fn string_trim(s: String) -> String {
     s.trim().to_string()
@@ -50,31 +54,41 @@ pub fn string_trim(s: String) -> String {
 pub fn string_contains(sub: String, s: String) -> bool {
     s.contains(&sub)
 }
-/// `String.toInt : String -> Maybe Int`. Leading and trailing Unicode
-/// whitespace is trimmed before parsing (`str::trim` = the Unicode
-/// `White_Space` property), so `String.toInt " 42 " == Just 42`, consistent
-/// with `String.toFloat`. Interior whitespace or any non-digit content still
-/// fails: `String.toInt "4 2" == Nothing`.
+/// `String.toInt : String -> Maybe Int`. Strict: an optional `-` and then ASCII
+/// digits, nothing else. Surrounding whitespace and a leading `+` are
+/// `Nothing`; a caller that wants them trimmed composes `String.trim` itself.
 #[must_use]
 pub fn string_to_int(s: String) -> IpeMaybe<i64> {
-    match s.trim().parse::<i64>() {
+    // `i64::from_str` refuses whitespace already, but admits a leading `+`.
+    if s.starts_with('+') {
+        return IpeMaybe::Nothing;
+    }
+    match s.parse::<i64>() {
         Ok(v) => IpeMaybe::Just(v),
         Err(_) => IpeMaybe::Nothing,
     }
 }
-/// `String.toFloat : String -> Maybe Float`. Leading and trailing Unicode
-/// whitespace is trimmed before parsing (`str::trim` = the Unicode
-/// `White_Space` property), so `String.toFloat " 1.5 " == Just 1.5`, consistent
-/// with `String.toInt`.
+/// `String.toFloat : String -> Maybe Float`. Strict like `String.toInt`:
+/// surrounding whitespace and a leading `+` are `Nothing`. The one exception is
+/// `"+Inf"`, the spelling `String.fromFloat` writes for positive infinity, so
+/// every rendered float parses back.
 ///
-/// `f64::from_str` accepts only the standard decimal / scientific grammar,
-/// rejecting hex-float (`0x1p-2`) and underscore-digit-separator forms — these
-/// never round-trip from `String.fromFloat`, so they are deliberately refused.
+/// `f64::from_str` accepts the standard decimal / scientific grammar plus the
+/// non-finite words (`inf`, `infinity`, `nan`, any case) that
+/// `String.fromFloat` writes, and rejects hex-float (`0x1p-2`) and
+/// underscore-digit-separator forms. A finite number too large for `f64` would
+/// parse as infinity, so it is refused, as `string_to_int` refuses an integer
+/// that overflows.
 #[must_use]
 pub fn string_to_float(s: String) -> IpeMaybe<f64> {
-    match s.trim().parse::<f64>() {
-        Ok(v) => IpeMaybe::Just(v),
-        Err(_) => IpeMaybe::Nothing,
+    if s.starts_with('+') && s != "+Inf" {
+        return IpeMaybe::Nothing;
+    }
+    match s.parse::<f64>() {
+        // A digit means a finite number was written; the non-finite words have
+        // none.
+        Ok(v) if v.is_finite() || !s.bytes().any(|b| b.is_ascii_digit()) => IpeMaybe::Just(v),
+        Ok(_) | Err(_) => IpeMaybe::Nothing,
     }
 }
 /// `String.fromBool : Bool -> String` — the one canonical `Bool` rendering.
@@ -264,7 +278,8 @@ pub fn string_split(sep: String, s: String) -> Vec<String> {
         .map(std::string::ToString::to_string)
         .collect()
 }
-// Ipe.String.lines / .words — split on line breaks / runs of whitespace.
+// Ipe.String.lines / .words — split on line breaks / runs of white space (the
+// `String.trim` set).
 #[must_use]
 pub fn string_lines(s: String) -> Vec<String> {
     s.lines().map(std::string::ToString::to_string).collect()
@@ -632,34 +647,18 @@ pub fn string_all(pred: impl Fn(char) -> bool, s: String) -> bool {
     s.chars().all(pred)
 }
 
-/// `String.trimStart : String -> String`
-/// Removes leading Unicode whitespace (includes NBSP, various space categories,
-/// BOM — see `unicode_is_space`).
+/// `String.trimStart : String -> String` — drop leading white space, the same
+/// set as `String.trim`.
+#[must_use]
 pub fn string_trim_start(s: String) -> String {
-    s.trim_start_matches(unicode_is_space).to_string()
+    s.trim_start().to_string()
 }
 
-/// `String.trimEnd : String -> String`
-/// Removes trailing Unicode whitespace. Same whitespace set as `trimStart`.
+/// `String.trimEnd : String -> String` — drop trailing white space, the same
+/// set as `String.trim`.
+#[must_use]
 pub fn string_trim_end(s: String) -> String {
-    s.trim_end_matches(unicode_is_space).to_string()
-}
-
-/// Whitespace predicate: covers ASCII whitespace, NBSP (U+00A0), general-
-/// category Zs (U+2000–U+200A), line/paragraph separators (U+2028/U+2029),
-/// ideographic space (U+3000), and BOM (U+FEFF).
-fn unicode_is_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'  // ASCII whitespace + VT/FF
-        | '\u{00A0}'                                   // NBSP
-        | '\u{2000}'
-            ..='\u{200A}'                      // En quad … Hair space
-        | '\u{2028}'                                   // Line separator
-        | '\u{2029}'                                   // Paragraph separator
-        | '\u{3000}'                                   // Ideographic space
-        | '\u{FEFF}' // BOM / Zero-width NBSP
-    )
+    s.trim_end().to_string()
 }
 
 /// One character's default full case fold: itself, or its [`CASEFOLD`] mapping.
@@ -2336,6 +2335,9 @@ mod foreign {
         /// A streamed HTTP client response body.
         #[cfg(feature = "http_client")]
         ResponseStream,
+        /// An inbound server request body.
+        #[cfg(feature = "server")]
+        RequestBody,
         /// A child process's stdout and stderr captured together.
         CombinedOutput,
         /// A child process's stdout captured alone.
@@ -2358,6 +2360,8 @@ mod foreign {
                 Self::ResponseBody => "http: response body",
                 #[cfg(feature = "http_client")]
                 Self::ResponseStream => "http stream: response body",
+                #[cfg(feature = "server")]
+                Self::RequestBody => "http: request body",
                 Self::CombinedOutput => "process: output",
                 Self::Stdout => "process: stdout",
                 Self::Stderr => "process: stderr",
@@ -3323,6 +3327,25 @@ mod tests {
         assert_eq!(string_trim_end(String::new()), "");
     }
 
+    // `trim`, `trimStart`, `trimEnd` and `words` agree on white space for every
+    // character: a character one of them treats as space, all of them do.
+    #[test]
+    fn trim_family_and_words_share_one_white_space_set() {
+        for c in '\0'..=char::MAX {
+            let padded = format!("{c}x{c}");
+            let (start, end, both) = if c.is_whitespace() {
+                (format!("x{c}"), format!("{c}x"), "x".to_owned())
+            } else {
+                (padded.clone(), padded.clone(), padded.clone())
+            };
+            let code = u32::from(c);
+            assert_eq!(string_trim_start(padded.clone()), start, "U+{code:04X}");
+            assert_eq!(string_trim_end(padded.clone()), end, "U+{code:04X}");
+            assert_eq!(string_trim(padded.clone()), both, "U+{code:04X}");
+            assert_eq!(string_words(padded), vec![both], "U+{code:04X}");
+        }
+    }
+
     // string_split
     #[test]
     fn test_split_nonempty_sep() {
@@ -3357,8 +3380,7 @@ mod tests {
         assert_eq!(string_split(",".into(), "a,".into()), vec!["a", ""]);
     }
 
-    // string_to_int — leading/trailing Unicode whitespace is trimmed before
-    // parsing; interior whitespace or any non-digit content still fails.
+    // string_to_int — strict: an optional `-` then digits.
     #[test]
     fn test_to_int_plain() {
         assert!(matches!(string_to_int("42".into()), IpeMaybe::Just(42)));
@@ -3368,16 +3390,22 @@ mod tests {
         assert!(matches!(string_to_int("-5".into()), IpeMaybe::Just(-5)));
     }
     #[test]
-    fn test_to_int_trims_leading() {
-        assert!(matches!(string_to_int(" 42".into()), IpeMaybe::Just(42)));
+    fn to_int_rejects_surrounding_space() {
+        for input in [" 42", "42 ", " 42 ", "\t42", "42\n", "\u{a0}42"] {
+            assert!(
+                matches!(string_to_int(input.into()), IpeMaybe::Nothing),
+                "{input:?}"
+            );
+        }
     }
     #[test]
-    fn test_to_int_trims_trailing() {
-        assert!(matches!(string_to_int("42 ".into()), IpeMaybe::Just(42)));
-    }
-    #[test]
-    fn test_to_int_trims_both() {
-        assert!(matches!(string_to_int(" 42 ".into()), IpeMaybe::Just(42)));
+    fn to_int_rejects_plus() {
+        for input in ["+7", "+0", "+-7", "+"] {
+            assert!(
+                matches!(string_to_int(input.into()), IpeMaybe::Nothing),
+                "{input:?}"
+            );
+        }
     }
     #[test]
     fn test_to_int_interior_whitespace() {
@@ -3388,7 +3416,7 @@ mod tests {
         assert!(matches!(string_to_int("4x".into()), IpeMaybe::Nothing));
     }
 
-    // string_to_float — Unicode-whitespace trim
+    // string_to_float — strict, as `string_to_int`.
     // 1.5 and 1e3 are exactly representable IEEE 754 values; direct equality is correct.
     #[test]
     #[allow(clippy::float_cmp)]
@@ -3396,18 +3424,86 @@ mod tests {
         assert!(matches!(string_to_float("1.5".into()), IpeMaybe::Just(v) if v == 1.5));
     }
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn test_to_float_trimmed() {
-        assert!(matches!(string_to_float("  1.5\n".into()), IpeMaybe::Just(v) if v == 1.5));
+    fn to_float_rejects_surrounding_space() {
+        for input in [" 1.5", "1.5 ", "  1.5\n", " 1e3 "] {
+            assert!(
+                matches!(string_to_float(input.into()), IpeMaybe::Nothing),
+                "{input:?}"
+            );
+        }
+    }
+    #[test]
+    fn to_float_rejects_plus() {
+        for input in ["+1.5", "+0", "+inf", "+nan", "+Infinity", "+"] {
+            assert!(
+                matches!(string_to_float(input.into()), IpeMaybe::Nothing),
+                "{input:?}"
+            );
+        }
     }
     #[test]
     #[allow(clippy::float_cmp)]
     fn test_to_float_scientific() {
-        assert!(matches!(string_to_float(" 1e3 ".into()), IpeMaybe::Just(v) if v == 1000.0));
+        assert!(matches!(string_to_float("1e3".into()), IpeMaybe::Just(v) if v == 1000.0));
+        assert!(matches!(string_to_float("1e+3".into()), IpeMaybe::Just(v) if v == 1000.0));
+    }
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn to_float_parses_every_rendered_infinity() {
+        for f in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(string_to_float(string_from_float(f)), IpeMaybe::Just(v) if v == f),
+                "{f}"
+            );
+        }
     }
     #[test]
     fn test_to_float_garbage() {
         assert!(matches!(string_to_float("1.2.3".into()), IpeMaybe::Nothing));
+    }
+
+    /// The accepted spellings `ipe doc String.toInt` states, and the refused
+    /// ones.
+    #[test]
+    fn test_to_int_documented_spellings() {
+        assert!(matches!(string_to_int("-7".into()), IpeMaybe::Just(-7)));
+        for bad in [
+            "",
+            "-",
+            "- 7",
+            "+7",
+            " 7",
+            "0x1F",
+            "1_000",
+            "1.0",
+            "\u{661}",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert!(
+                matches!(string_to_int(bad.into()), IpeMaybe::Nothing),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A finite number too large for a `Float` is refused, not read as
+    /// infinity; the non-finite words `String.fromFloat` writes still read back.
+    #[test]
+    fn test_to_float_overflow_is_nothing() {
+        for bad in ["1e400", "-1e400", "0x1p-2", "1_000.0", "", " 1e3 ", "+1.5"] {
+            assert!(
+                matches!(string_to_float(bad.into()), IpeMaybe::Nothing),
+                "{bad:?}"
+            );
+        }
+        for word in ["+Inf", "-Inf", "infinity", "NaN"] {
+            assert!(
+                matches!(string_to_float(word.into()), IpeMaybe::Just(v) if !v.is_finite()),
+                "{word:?}"
+            );
+        }
+        assert!(matches!(string_to_float(".5".into()), IpeMaybe::Just(v) if v > 0.0));
     }
 
     // round-trip toList / fromList

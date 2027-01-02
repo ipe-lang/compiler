@@ -1417,7 +1417,7 @@ fn build_record(
     child: u16,
     generics: GenericScope,
 ) -> DResult<Doc> {
-    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty)?;
+    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty, generics)?;
     let mut field_docs = Vec::with_capacity(fields.len() + usize::from(is_server_response));
     for (sym, value) in fields {
         let field_ident = ctx.emit_member_ident(*sym)?;
@@ -1572,7 +1572,8 @@ fn build_task_seq(
     let rest_captures = free_vars(rest);
     let effect_rw = clone_targets_in_expr(effect.clone(), &rest_captures, &ctx.enum_variants);
     let effect_doc = build_doc(ctx, &effect_rw, indent, child, generics)?;
-    let rest_doc = build_doc(ctx, rest, indent, child, generics)?;
+    let rest_doc =
+        crate::emit_expr::in_closure_body(ctx, || build_doc(ctx, rest, indent, child, generics))?;
     // The continuation `Box::new(move |_| <brace-body>[rest])`: the closure body's
     // braces vanish when it fits flat and brace+break when it does not.
     let cont = Doc::concat(vec![
@@ -2224,6 +2225,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -3007,6 +3009,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -3621,6 +3624,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],
@@ -4007,6 +4011,7 @@ mod tests {
         let program = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![],

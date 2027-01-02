@@ -13,6 +13,7 @@
 //! Ranking entries against a free-text `ipe doc` term is
 //! [`crate::doc_search`]'s job; this module only holds and resolves them.
 
+use crate::text;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
@@ -121,7 +122,10 @@ impl DocsOverlay {
     /// The [`HeldDir::open`] refusal for a `docs` entry that exists but is not a
     /// directory ipe may hold (a link, a file).
     pub fn for_project(project: &Path) -> Result<Self, CliError> {
-        Ok(HeldDir::open(&project.join("docs"))?.map_or(Self::Embedded, Self::Project))
+        Ok(
+            HeldDir::open(&project.join("docs"), crate::PathRole::Project)?
+                .map_or(Self::Embedded, Self::Project),
+        )
     }
 }
 
@@ -169,9 +173,24 @@ impl OverlayBudget {
     }
 }
 
+/// The Markdown body of one lint rule's page, generated from its registry row.
+fn lint_rule_page(rule: &ipe_lint::RuleInfo) -> String {
+    let fix = match rule.fixability {
+        ipe_lint::Fixability::Fixable => text::msg::doc_lint_rule_fixable(),
+        ipe_lint::Fixability::NotFixable(reason) => text::msg::doc_lint_rule_not_fixable(&reason),
+    };
+    text::msg::doc_lint_rule_page(
+        &rule.summary,
+        &rule.default_severity.word(),
+        &fix,
+        &rule.name,
+    )
+    .to_string()
+}
+
 // == DocKind ==================================================================
 
-/// The eight documentation kinds. Each kind has its own lookup namespace.
+/// The nine documentation kinds. Each kind has its own lookup namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DocKind {
     /// A stdlib module (e.g. `Ipe.List`).
@@ -190,6 +209,8 @@ pub enum DocKind {
     Guide,
     /// A CLI subcommand (e.g. `build`).
     Cli,
+    /// A shipped `ipe lint` rule (e.g. `prefer-pipeline`).
+    Lint,
 }
 
 impl DocKind {
@@ -205,6 +226,7 @@ impl DocKind {
             Self::Topic => "topic",
             Self::Guide => "guide",
             Self::Cli => "cli",
+            Self::Lint => "lint",
         }
     }
 
@@ -221,6 +243,7 @@ impl DocKind {
             "topic" => Some(Self::Topic),
             "guide" => Some(Self::Guide),
             "cli" => Some(Self::Cli),
+            "lint" => Some(Self::Lint),
             _ => None,
         }
     }
@@ -265,6 +288,8 @@ pub struct DocBundle {
     /// Extra spellings that open an entry, per kind: alias -> canonical key.
     /// An alias is never listed; only the canonical key is an entry.
     aliases: BTreeMap<DocKind, BTreeMap<String, String>>,
+    /// The declaration line of each symbol that has one, by canonical key.
+    headings: BTreeMap<String, TerminalLine>,
 }
 
 impl DocBundle {
@@ -342,12 +367,28 @@ impl DocBundle {
             )?;
         }
 
+        // One page per shipped rule, so every `lint/<rule>` a finding prints
+        // opens and no rule can ship without a page.
+        for rule in ipe_lint::RULES {
+            insert_entry(
+                &mut maps,
+                DocKind::Lint,
+                rule.name.to_owned(),
+                TerminalLine::sanitize(rule.summary),
+                TerminalSafe::sanitize(&lint_rule_page(rule)),
+                None,
+            )?;
+        }
+
         // Always ingest from the compile-time embedded corpus first.  This
         // guarantees non-empty curated sections no matter the working directory.
         for ((_, kind), dir) in OVERLAY_KINDS.iter().zip(EMBEDDED_PAGES) {
             ingest_embedded_dir(dir, *kind, &mut maps)?;
         }
         ingest_embedded_assets(&EMBEDDED_ASSETS, &mut maps)?;
+        for (kind, alias, key) in PAGE_ALIASES {
+            insert_alias(&maps, &mut aliases, kind, alias, key)?;
+        }
 
         if let DocsOverlay::Project(root) = overlay {
             ingest_overlay(
@@ -357,7 +398,24 @@ impl DocBundle {
             )?;
         }
 
-        Ok(Self { maps, aliases })
+        Ok(Self {
+            maps,
+            aliases,
+            headings: BTreeMap::new(),
+        })
+    }
+
+    /// The same bundle, recording the declaration line of each named symbol.
+    #[must_use]
+    pub fn with_symbol_headings(mut self, headings: BTreeMap<String, TerminalLine>) -> Self {
+        self.headings = headings;
+        self
+    }
+
+    /// The declaration line of symbol `key`, when it has one.
+    #[must_use]
+    pub fn symbol_heading(&self, key: &str) -> Option<&TerminalLine> {
+        self.headings.get(key)
     }
 
     /// Build an empty bundle (for tests).
@@ -367,6 +425,7 @@ impl DocBundle {
         Self {
             maps: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            headings: BTreeMap::new(),
         }
     }
 
@@ -391,14 +450,29 @@ impl DocBundle {
             })
     }
 
-    /// The entry of `kind` that `key` opens: its own key, or an alias of it.
+    /// The entry of `kind` that `key` opens: its own key, else an alias of it.
     fn entry(&self, kind: DocKind, key: &str) -> Option<&DocEntry> {
-        let canonical = self
-            .aliases
-            .get(&kind)
-            .and_then(|m| m.get(key))
-            .map_or(key, String::as_str);
-        self.maps.get(&kind).and_then(|m| m.get(canonical))
+        let entries = self.maps.get(&kind)?;
+        entries.get(key).or_else(|| {
+            let canonical = self.aliases.get(&kind)?.get(key)?;
+            entries.get(canonical)
+        })
+    }
+
+    /// The curated page a bare `word` opens through [`PAGE_ALIASES`], unless
+    /// some entry's own key is that word.
+    #[must_use]
+    pub fn page_alias(&self, word: &str) -> Option<&DocEntry> {
+        let (kind, alias, _) = PAGE_ALIASES
+            .into_iter()
+            .find(|(_, alias, _)| alias.eq_ignore_ascii_case(word))?;
+        if self
+            .all_entries()
+            .any(|entry| entry.key.eq_ignore_ascii_case(word))
+        {
+            return None;
+        }
+        self.entry(kind, alias)
     }
 
     /// All entries across all kinds, in kind + key order.
@@ -509,7 +583,7 @@ impl BundleSource {
 /// A typed error produced during bundle build or reference resolution.
 #[derive(Debug)]
 pub enum BundleError {
-    /// A `kind:` prefix is not one of the eight known kinds.
+    /// A `kind:` prefix is not one of the nine known kinds.
     UnknownKind(String),
     /// A known kind has no entry for `key`.
     UnknownKey { kind: DocKind, key: String },
@@ -542,7 +616,7 @@ impl fmt::Display for BundleError {
             Self::UnknownKind(prefix) => write!(
                 f,
                 "unknown doc kind `{prefix}` \
-                 (want: module, symbol, diagnostic, construct, idiom, topic, guide, cli)"
+                 (want: module, symbol, diagnostic, construct, idiom, topic, guide, cli, lint)"
             ),
             Self::UnknownKey { kind, key } => {
                 write!(f, "no `{kind}` entry for key `{key}`")
@@ -762,7 +836,8 @@ fn read_overlay_page(
 /// Front-matter is `---\n...\n---\n` at the very start of the file. Only
 /// `key:` and `title:` fields are read; other fields are ignored. When
 /// front-matter is absent: key = slug, title = first `# ` heading (fallback:
-/// humanised slug), body = full file text.
+/// humanised slug), body = full file text. Either way the body drops its
+/// whole-line HTML comments.
 fn parse_markdown_file(
     slug: &str,
     raw: &str,
@@ -780,7 +855,7 @@ fn parse_markdown_file(
         (None, 0)
     };
 
-    let body = raw[body_start..].to_owned();
+    let body = ipe_docs::mirror::without_comment_lines(&raw[body_start..]);
 
     let mut fm_key: Option<String> = None;
     let mut fm_title: Option<String> = None;
@@ -901,6 +976,16 @@ pub const EMBEDDED_ASSETS: [(DocKind, &str, &str, &str); 1] = [(
     crate::agents_guide::GUIDE_TITLE,
     crate::agents_guide::ASSET,
 )];
+
+/// Other words a reader types for a curated page: `(kind, alias, key)`.
+///
+/// An alias opens its page as `<alias>` and `<kind>:<alias>`, and is never
+/// listed. A page whose own key is the alias keeps its name.
+pub const PAGE_ALIASES: [(DocKind, &str, &str); 3] = [
+    (DocKind::Guide, "getting started", "getting-started"),
+    (DocKind::Guide, "learn", "getting-started"),
+    (DocKind::Guide, "tutorial", "getting-started"),
+];
 
 /// Ingest each `assets` row as one entry.
 fn ingest_embedded_assets(
@@ -1142,7 +1227,9 @@ mod tests {
 
     /// Ingest the directory `dir` as `kind` overlay pages under the full overlay budget.
     fn ingest(dir: &Path, kind: DocKind, maps: &mut Maps) -> Result<(), BundleError> {
-        let held = HeldDir::open(dir).unwrap().unwrap();
+        let held = HeldDir::open(dir, crate::PathRole::Project)
+            .unwrap()
+            .unwrap();
         ingest_held_dir_additive(
             &held,
             kind,
@@ -1191,6 +1278,24 @@ mod tests {
             ),
             "{collided:?}"
         );
+    }
+
+    #[test]
+    fn a_project_page_keeps_a_name_a_page_alias_also_spells() {
+        let project = tempdir("overlay_guide_learn");
+        let guide = project.join("docs").join("guide");
+        fs::create_dir_all(&guide).unwrap();
+        fs::write(guide.join("learn.md"), "# Our own page\n").unwrap();
+        let bundle = project_bundle(&project).unwrap();
+        assert_eq!(
+            bundle
+                .resolve_qualified("guide:learn")
+                .map(|entry| entry.key.as_str())
+                .ok(),
+            Some("learn")
+        );
+        assert!(bundle.page_alias("learn").is_none());
+        assert!(bundle.page_alias("tutorial").is_some());
     }
 
     #[test]
@@ -1246,6 +1351,15 @@ mod tests {
             "{:?}",
             refused.err()
         );
+    }
+
+    #[test]
+    fn a_whole_line_html_comment_is_not_served() {
+        let raw = "# P\n<!-- region:r -->\nkept <!-- inline -->\n\
+                   ```html\n<!-- shown -->\n```\n<!-- endregion -->\n";
+        let want = "# P\nkept <!-- inline -->\n```html\n<!-- shown -->\n```\n";
+        let parsed = parse_markdown_file("p", raw, "p.md");
+        assert_eq!(parsed.ok().map(|page| page.body), Some(want.to_owned()));
     }
 
     #[test]
@@ -1501,7 +1615,9 @@ mod tests {
         fs::write(tmp.join("first.md"), "12345").unwrap();
         fs::write(tmp.join("second.md"), "67890").unwrap();
         fs::write(tmp.join("third.md"), "").unwrap();
-        let held = HeldDir::open(&tmp).unwrap().unwrap();
+        let held = HeldDir::open(&tmp, crate::PathRole::Project)
+            .unwrap()
+            .unwrap();
         ingest_held_dir_additive(
             &held,
             DocKind::Topic,

@@ -15,7 +15,8 @@
 #   4. Verifies in a clean batch Emacs that the mode loads, highlights and
 #      registers `ipe lsp` with Eglot; exits non-zero otherwise.
 #
-# Environment: IPE_EDITORS_REF (git ref a curl run fetches, default main),
+# Environment: IPE_EDITORS_REF (git ref of a curl run, default main; every file
+# comes from the one commit it names),
 # EMACSDIR (your Emacs directory, e.g. for `emacs --init-directory`),
 # DOOMDIR (Doom's private config directory), XDG_DATA_HOME, XDG_CONFIG_HOME.
 
@@ -34,13 +35,16 @@ if [ -n "$IPE_SRC_ROOT" ]; then
     . "$IPE_SRC_ROOT/editors/lib/ipe-editors.sh"
 else
     _lib="$(mktemp)" || exit 1
-    curl -fsSL "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
+    IPE_CURL_FLAGS="-fsSL --proto =https --tlsv1.2 --connect-timeout 30 --max-time 300 --max-filesize 16777216"
+    # shellcheck disable=SC2086
+    curl $IPE_CURL_FLAGS "https://raw.githubusercontent.com/ipe-lang/compiler/$IPE_EDITORS_REF/editors/lib/ipe-editors.sh" -o "$_lib" \
         || { rm -f "$_lib"; printf 'error: cannot download editors/lib/ipe-editors.sh\n' >&2; exit 1; }
     # shellcheck source=/dev/null
     . "$_lib"
     rm -f "$_lib"
 fi
 IPE_TAG="Emacs"
+ipe_pin_run "editors/emacs/configure.sh"
 
 # --- preflight ---------------------------------------------------------------
 need ipe "install the Ipê toolchain first: https://github.com/ipe-lang/compiler"

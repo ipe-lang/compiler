@@ -63,7 +63,7 @@ const INCLUDE: &str = "include!";
 /// Every admitted bind site: file, enclosing function, counted form, count.
 const ADMITTED: &[(&str, &str, &str, usize)] = &[
     // The one app listener; its address is a resolved `ListenHost`.
-    ("server.rs", "bind_app_listener", "TcpListener::bind", 1),
+    ("server.rs", "bind_under_posture", "TcpListener::bind", 1),
     // The control channel: a loopback address, re-checked `is_loopback`
     // before the bind.
     ("control.rs", "serve_control", "TcpListener::bind", 1),

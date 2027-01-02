@@ -30,7 +30,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// An artifact that has, at some point, passed its readiness probe.
@@ -184,6 +184,19 @@ pub enum RestartOutcome {
         broken: PathBuf,
         last_good_error: Option<String>,
     },
+    /// The new binary has no network surface and ran to its own exit inside
+    /// its alive-grace window: a finished program, not a broken one. Nothing
+    /// is running; the binary is kept as the last good one.
+    Exited { status: ExitStatus },
+}
+
+/// A candidate that passed its readiness gate.
+#[derive(Debug)]
+enum Ready {
+    /// The candidate is running.
+    Live(Child),
+    /// An alive-grace candidate exited on its own inside the window.
+    Exited(ExitStatus),
 }
 
 /// The state machine itself.
@@ -275,7 +288,7 @@ impl SupervisorState {
 
         // Spawn the candidate and await readiness.
         match await_ready(spawn(candidate_path), readiness, timeouts) {
-            Ok(child) => {
+            Ok(Ready::Live(child)) => {
                 *self = Self::Running {
                     child,
                     artifact: candidate_hash,
@@ -285,6 +298,12 @@ impl SupervisorState {
                 } else {
                     RestartOutcome::Spawned
                 };
+            }
+            Ok(Ready::Exited(status)) => {
+                *self = Self::NotRunning {
+                    last_good: Some(candidate_hash),
+                };
+                return RestartOutcome::Exited { status };
             }
             Err(_readiness_failed) => {
                 // Fall through to RespawnLastGood below.
@@ -323,13 +342,22 @@ impl SupervisorState {
 
         let last_good_path = last_good.artifact_path.clone();
         match await_ready(spawn(&last_good_path), readiness, timeouts) {
-            Ok(child) => {
+            Ok(Ready::Live(child)) => {
                 *self = Self::Running {
                     child,
                     artifact: last_good,
                 };
                 RestartOutcome::RespawnedLastGood {
                     broken: candidate_path.to_path_buf(),
+                }
+            }
+            Ok(Ready::Exited(status)) => {
+                *self = Self::NotRunning {
+                    last_good: Some(last_good),
+                };
+                RestartOutcome::NothingRunning {
+                    broken: candidate_path.to_path_buf(),
+                    last_good_error: Some(format!("the last-good binary exited: {status}")),
                 }
             }
             Err(e) => {
@@ -403,7 +431,14 @@ impl SupervisorState {
 
         // Spawn the NEW binary on its own internal port and await readiness —
         // WITHOUT stopping the old one first (they hold different ports).
-        match await_ready(spawn(candidate_path, internal_port), readiness, timeouts) {
+        // An overlapping candidate listens, so one that exits on its own never
+        // served: that is a readiness failure, never a finished program.
+        let ready = match await_ready(spawn(candidate_path, internal_port), readiness, timeouts) {
+            Ok(Ready::Live(child)) => Ok(child),
+            Ok(Ready::Exited(status)) => Err(format!("process exited before serving: {status}")),
+            Err(e) => Err(e),
+        };
+        match ready {
             Ok(new_child) => {
                 // The new binary is ready. Flip the proxy's upstream to it —
                 // this is the zero-drop cutover: the user-facing port has been
@@ -503,9 +538,11 @@ fn stop_gracefully(child: &mut Child, grace: Duration) {
 
 /// Poll `readiness` on a freshly spawned child until it passes or its budget elapses.
 ///
-/// Returns the live `Child` on success. On failure, the child (if it was
-/// spawned at all) is killed before returning — callers never have to
-/// remember to clean up a half-ready process.
+/// Returns the live `Child` on success. An alive-grace candidate that exits on
+/// its own inside its window ran to completion — it has no network surface to
+/// fail — so it returns [`Ready::Exited`] with its status, never a readiness
+/// failure. On failure, the child (if it was spawned at all) is killed before
+/// returning — callers never have to remember to clean up a half-ready process.
 ///
 /// Takes the spawn RESULT rather than a `Command`: how the child is forked
 /// (the parent-death floor, stdin, env) is the caller's factory's concern, and
@@ -515,7 +552,7 @@ fn await_ready(
     spawned: std::io::Result<Child>,
     readiness: ReadinessCheck,
     timeouts: RestartTimeouts,
-) -> Result<Child, String> {
+) -> Result<Ready, String> {
     let mut child = spawned.map_err(|e| format!("spawn failed: {e}"))?;
 
     // `AliveImmediate` (test-only): confirm the process is alive with a
@@ -540,7 +577,7 @@ fn await_ready(
                 }
             }
         }
-        return Ok(child);
+        return Ok(Ready::Live(child));
     }
 
     // `AliveGrace` uses its OWN budget (the grace window itself IS the
@@ -556,10 +593,13 @@ fn await_ready(
     let deadline = Instant::now() + budget;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
+            if matches!(readiness, ReadinessCheck::AliveGrace { .. }) {
+                return Ok(Ready::Exited(status));
+            }
             return Err(format!("process exited before becoming ready: {status}"));
         }
         if probe_once(&readiness) {
-            return Ok(child);
+            return Ok(Ready::Live(child));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -567,7 +607,7 @@ fn await_ready(
             // if the process is still alive at this point (the `try_wait`
             // above passed) it is considered ready.
             if is_alive_based_readiness(&readiness) {
-                return Ok(child);
+                return Ok(Ready::Live(child));
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -712,6 +752,61 @@ mod tests {
         assert!(matches!(outcome, RestartOutcome::Spawned), "{outcome:?}");
         assert!(state.is_running());
         state.shutdown(quick_timeouts());
+    }
+
+    /// A program with no network surface that runs to its own exit inside its
+    /// alive-grace window finished: it reports its exit status, keeps its
+    /// binary as the last good one, and is never a readiness failure.
+    #[cfg(unix)]
+    #[test]
+    fn an_alive_grace_candidate_that_exits_reports_its_exit_not_a_failed_probe() {
+        for (program, success) in [("/bin/true", true), ("/bin/false", false)] {
+            let mut state = SupervisorState::fresh();
+            let outcome = state.apply_green(
+                Path::new(program),
+                |path| Command::new(path).stdin(Stdio::null()).spawn(),
+                ReadinessCheck::AliveGrace {
+                    grace: Duration::from_secs(5),
+                },
+                quick_timeouts(),
+            );
+            assert!(
+                matches!(&outcome, RestartOutcome::Exited { status } if status.success() == success),
+                "{program}: {outcome:?}"
+            );
+            assert!(
+                matches!(
+                    &state,
+                    SupervisorState::NotRunning { last_good: Some(good) }
+                        if good.artifact_path == Path::new(program)
+                ),
+                "{program}: the finished binary is the last good one"
+            );
+        }
+    }
+
+    /// An overlapping candidate that exits before serving is a readiness
+    /// failure, never a finished program.
+    #[cfg(unix)]
+    #[test]
+    fn an_overlapping_candidate_that_exits_is_a_readiness_failure() {
+        let mut state = SupervisorState::fresh();
+        let mut cut = false;
+        let outcome = state.apply_green_behind_proxy(
+            Path::new("/bin/true"),
+            1,
+            |path, _port| Command::new(path).stdin(Stdio::null()).spawn(),
+            ReadinessCheck::AliveGrace {
+                grace: Duration::from_secs(5),
+            },
+            quick_timeouts(),
+            |_| cut = true,
+        );
+        assert!(
+            matches!(outcome, RestartOutcome::NothingRunning { .. }),
+            "{outcome:?}"
+        );
+        assert!(!cut, "nothing is cut over to a candidate that never served");
     }
 
     #[cfg(unix)]

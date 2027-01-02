@@ -1,0 +1,21 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.String as String
+
+-- `Crypto.hmacSha1` over a typed `Key` and `Crypto.macToBytes` over its tag
+-- type-check; the tag reads as `Bytes`.
+tagLength : Crypto.Key -> Int
+tagLength key =
+    Bytes.length (Crypto.macToBytes (Crypto.hmacSha1 key (Bytes.fromString "message")))
+
+main : Task ()
+main =
+    case Crypto.keyFromString "12345678901234567890" of
+        Just key ->
+            Io.println (String.fromInt (tagLength key))
+
+        Nothing ->
+            Io.println "empty key rejected at the boundary"

@@ -302,6 +302,7 @@ fn error_response(status: axum::http::StatusCode, msg: &str) -> axum::response::
 async fn forward(
     client: &reqwest::Client,
     upstream: &str,
+    method: crate::http_method::HttpMethod,
     req: axum::extract::Request,
 ) -> axum::response::Response {
     // Strip the mount prefix: `/_ipe/console` → `/`, `/_ipe/console/x` → `/x`.
@@ -315,7 +316,6 @@ async fn forward(
         .unwrap_or_default();
     let url = format!("{upstream}{rest}{query}");
 
-    let method = req.method().clone();
     let headers = req.headers().clone();
     let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY).await {
         Ok(b) => b,
@@ -327,7 +327,7 @@ async fn forward(
         }
     };
 
-    let mut rb = client.request(method, &url);
+    let mut rb = client.request(crate::http_client::method_to_reqwest(method), &url);
     for (name, value) in headers.iter() {
         if is_hop_by_hop(name) {
             continue;
@@ -382,6 +382,14 @@ async fn forward(
 /// somehow isn't initialised (can't happen once mounted, but degrade rather
 /// than panic).
 async fn proxy_entry(req: axum::extract::Request) -> axum::response::Response {
+    // The method is the listener's parse; a request without one is refused.
+    let url = match crate::server::strict_url(req.extensions().get()) {
+        Ok(url) => url,
+        Err(rejection) => return rejection.refused(),
+    };
+    let Some(method) = url.method().routable() else {
+        return crate::server::RequestRejection::MethodNotImplemented.refused();
+    };
     // Per-request auth, defense-in-depth. The PRIMARY enforcement is the
     // outermost `observability::track` middleware, which routes every
     // `/_ipe/console*` request through `console::gate_blocked` (production →
@@ -396,7 +404,7 @@ async fn proxy_entry(req: axum::extract::Request) -> axum::response::Response {
         return blocked;
     }
     match PROXY.get() {
-        Some(state) => forward(&state.client, &state.upstream, req).await,
+        Some(state) => forward(&state.client, &state.upstream, method, req).await,
         None => error_response(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "console proxy not initialised",
@@ -887,7 +895,13 @@ mod tests {
 
         let client = reqwest::Client::new();
         let upstream = format!("http://127.0.0.1:{port}");
-        let resp = forward(&client, &upstream, req).await;
+        let resp = forward(
+            &client,
+            &upstream,
+            crate::http_method::HttpMethod::Post,
+            req,
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -934,7 +948,13 @@ mod tests {
 
         let client = reqwest::Client::new();
         let upstream = format!("http://127.0.0.1:{port}");
-        let resp = forward(&client, &upstream, req).await;
+        let resp = forward(
+            &client,
+            &upstream,
+            crate::http_method::HttpMethod::Post,
+            req,
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
 
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -1007,7 +1027,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("build req");
 
-        let resp = forward(&client, &upstream, req).await;
+        let resp = forward(&client, &upstream, crate::http_method::HttpMethod::Get, req).await;
         // The 307 is relayed to the caller, NOT followed.
         assert_eq!(resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
@@ -1015,6 +1035,20 @@ mod tests {
             0,
             "proxy followed the redirect instead of relaying it"
         );
+    }
+
+    /// A request that did not pass the listener's parse is refused, never
+    /// forwarded on a second reading of its method.
+    #[tokio::test]
+    #[allow(clippy::expect_used)] // test: a fixed request builds
+    async fn a_request_without_the_listener_parse_is_never_proxied() {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/_ipe/console/_ipe/event")
+            .body(axum::body::Body::empty())
+            .expect("build req");
+        let resp = super::proxy_entry(req).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     // The bare mount path `/_ipe/console` (no trailing slash) maps to the
@@ -1044,7 +1078,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let upstream = format!("http://127.0.0.1:{port}");
-        let resp = forward(&client, &upstream, req).await;
+        let resp = forward(&client, &upstream, crate::http_method::HttpMethod::Get, req).await;
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .expect("read resp body");

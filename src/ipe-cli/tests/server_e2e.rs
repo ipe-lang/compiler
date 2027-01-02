@@ -9,7 +9,7 @@
 //! Each test:
 //!
 //! 1. Writes a Ipê program to a fresh temp dir.
-//! 2. Compiles it through `ipe::build` (full pipeline: parse → canon → types →
+//! 2. Compiles it through `ipe::build_project` (full pipeline: parse → canon → types →
 //!    lower → emit Rust).
 //! 3. Builds the emitted Cargo project with `e2e_support::build_rust_binary` — the
 //!    global `~/.cargo/config.toml` shared target is used so dependencies
@@ -259,11 +259,12 @@ fn spawn_and_wait_ready_with_env(
 
 /// Ipê server that echoes the POST body verbatim.
 ///
-/// Route: `POST /echo` → body `Server.body req`
+/// Route: `POST /echo` → the text `Server.body req` reads
 const IPE_POST_ECHO_PROGRAM: &str = r#"module Main exposing (main)
 
 import Ipe.Http.Server as Server
 import Ipe.Maybe
+import Ipe.Result
 import Ipe.String
 import Ipe.System
 import Ipe.Task
@@ -272,7 +273,7 @@ main =
     let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
     in
     Server.listen port
-        [ Server.post "/echo" (\req -> Task.succeed (Server.text (Server.body req)))
+        [ Server.post "/echo" (\req -> Task.succeed (Server.text (Result.withDefault "?" (Server.body req))))
         ]
 "#;
 

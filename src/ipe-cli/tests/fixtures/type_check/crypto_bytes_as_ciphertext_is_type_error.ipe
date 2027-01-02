@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: stored `Bytes` become a `Ciphertext` only through
+-- `ciphertextFromBytes`.
+
+unseal : Crypto.Key -> Crypto.Aad -> Bytes -> Result Error Bytes
+unseal key aad stored =
+    Crypto.aesGcmDecrypt key aad stored
+
+main : Task ()
+main =
+    Io.println "unreachable"

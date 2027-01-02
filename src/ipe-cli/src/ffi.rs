@@ -20,27 +20,30 @@ use ipe_ffi::driver::{CargoDep, CrateName, CrateSpec, FfiCache, InstalledCrate};
 use ipe_ffi::pkginfo::FeatureName;
 use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind, HeldDir, OpenRefusal};
 
-use crate::CliError;
 use crate::io_bounded::{FFI_CACHE_CAP, MANIFEST_CAP, SMALL_FILE_CAP, refusal_error};
 use crate::owner_trust::{self, TrustedCache};
+use crate::project::ProjectManifest;
 use crate::remote_ingest::{
     CHILD_STDERR_MAX_BYTES, ChildStderr, FFI_INSPECT_LIMITS, LocalCeiling, LocalRefusal,
     LocalSource, RunError, run_local,
 };
 use crate::text;
-
-/// The project manifest that bounds the upward cache-discovery walk.
-const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
+use crate::wrapper_manifest::{DEFAULT_BUILD_SCRIPT, ManifestRefusal, WrapperManifest};
+use crate::{CliError, PathRole};
 
 /// The most entries one source-tree read lists, across every level, before it is refused.
 const TREE_ENTRY_CAP: EntryCap = EntryCap::from_nonzero(NonZeroU32::MIN.saturating_add(65_535));
 
 /// `result` with absence as `None`; every other refusal is the error for `path`.
-fn absent_as_none<T>(result: Result<T, OpenRefusal>, path: &Path) -> Result<Option<T>, CliError> {
+fn absent_as_none<T>(
+    role: PathRole,
+    result: Result<T, OpenRefusal>,
+    path: &Path,
+) -> Result<Option<T>, CliError> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(OpenRefusal::Absent) => Ok(None),
-        Err(refusal) => Err(refusal_error(path, refusal)),
+        Err(refusal) => Err(refusal_error(role, path, refusal)),
     }
 }
 
@@ -59,8 +62,12 @@ pub(crate) fn joined(dir: &Path, below: &[&str]) -> PathBuf {
 /// # Errors
 /// The [`refusal_error`] of a level that is a link, not a directory, or not
 /// openable.
-pub fn open_project_dir(dir: &Path, below: &[&str]) -> Result<Option<HeldDir>, CliError> {
-    absent_as_none(open_levels(dir, below), &joined(dir, below))
+pub fn open_project_dir(
+    role: PathRole,
+    dir: &Path,
+    below: &[&str],
+) -> Result<Option<HeldDir>, CliError> {
+    absent_as_none(role, open_levels(dir, below), &joined(dir, below))
 }
 
 /// `dir` opened as named, then each of `below` from its parent's handle without following a link.
@@ -81,6 +88,7 @@ fn open_levels(dir: &Path, below: &[&str]) -> Result<HeldDir, OpenRefusal> {
 /// The [`refusal_error`] of a link, a non-regular entry, a denied open, a
 /// read past `cap`, or a read failure.
 pub fn read_held_file(
+    role: PathRole,
     dir: &HeldDir,
     dir_path: &Path,
     name: &str,
@@ -89,7 +97,7 @@ pub fn read_held_file(
     let read = EntryName::parse(OsStr::new(name))
         .and_then(|entry| dir.open_regular(&entry))
         .and_then(|file| file.read_utf8(cap));
-    absent_as_none(read, &dir_path.join(name))
+    absent_as_none(role, read, &dir_path.join(name))
 }
 
 /// Read the regular file `name` in the directory `below` spells under `dir`.
@@ -99,13 +107,14 @@ pub fn read_held_file(
 /// # Errors
 /// As [`open_project_dir`] and [`read_held_file`].
 pub fn read_project_file(
+    role: PathRole,
     dir: &Path,
     below: &[&str],
     name: &str,
     cap: ByteCap,
 ) -> Result<Option<String>, CliError> {
-    open_project_dir(dir, below)?.map_or(Ok(None), |held| {
-        read_held_file(&held, &joined(dir, below), name, cap)
+    open_project_dir(role, dir, below)?.map_or(Ok(None), |held| {
+        read_held_file(role, &held, &joined(dir, below), name, cap)
     })
 }
 
@@ -116,13 +125,14 @@ pub fn read_project_file(
 /// # Errors
 /// The [`refusal_error`] of a failure other than absence.
 pub fn held_entry_kind(
+    role: PathRole,
     dir: &HeldDir,
     dir_path: &Path,
     name: &str,
 ) -> Result<Option<FileKind>, CliError> {
     EntryName::parse(OsStr::new(name))
         .and_then(|entry| dir.kind_of(&entry))
-        .map_err(|refusal| refusal_error(&dir_path.join(name), refusal))
+        .map_err(|refusal| refusal_error(role, &dir_path.join(name), refusal))
 }
 
 /// Which entries a [`read_source_tree`] takes.
@@ -132,6 +142,8 @@ pub struct TreeSelect {
     pub keep: fn(&OsStr) -> bool,
     /// Whether a directory of this name is walked.
     pub descend: fn(&OsStr) -> bool,
+    /// The name of a directory directly under the top that is not walked.
+    pub skip_at_top: Option<&'static str>,
 }
 
 /// How a [`read_source_tree`] treats an entry it cannot read as source.
@@ -167,6 +179,7 @@ enum Level {
 /// [`Unreadable::Refuse`], the [`refusal_error`] of the first selected entry
 /// that is a link, not regular, or unreadable.
 pub fn read_source_tree(
+    role: PathRole,
     top: HeldDir,
     top_path: &Path,
     select: TreeSelect,
@@ -175,7 +188,7 @@ pub fn read_source_tree(
 ) -> Result<Vec<(PathBuf, String)>, CliError> {
     let refused = |path: &Path, refusal: OpenRefusal| -> Result<(), CliError> {
         match unreadable {
-            Unreadable::Refuse => Err(refusal_error(path, refusal)),
+            Unreadable::Refuse => Err(refusal_error(role, path, refusal)),
             Unreadable::Skip => Ok(()),
         }
     };
@@ -183,6 +196,7 @@ pub fn read_source_tree(
     let mut listed: u32 = 0;
     let mut pending: Vec<(Level, PathBuf)> = vec![(Level::Top(top), top_path.to_path_buf())];
     while let Some((level, dir_path)) = pending.pop() {
+        let at_top = matches!(level, Level::Top(_));
         let opened = match level {
             Level::Top(dir) => Ok(dir),
             Level::Below(parent, name) => parent.child_dir(&name),
@@ -194,7 +208,8 @@ pub fn read_source_tree(
                 continue;
             }
         };
-        let over_budget = || refusal_error(&dir_path, OpenRefusal::TooManyEntries(TREE_ENTRY_CAP));
+        let over_budget =
+            || refusal_error(role, &dir_path, OpenRefusal::TooManyEntries(TREE_ENTRY_CAP));
         let listing_cap =
             EntryCap::new(TREE_ENTRY_CAP.get().saturating_sub(listed)).ok_or_else(over_budget)?;
         let entries = match dir.entries(listing_cap) {
@@ -207,7 +222,11 @@ pub fn read_source_tree(
         };
         listed = listed.saturating_add(u32::try_from(entries.len()).unwrap_or(u32::MAX));
         for (name, kind) in entries {
-            let walked = (select.descend)(name.as_os_str());
+            let skipped = at_top
+                && select
+                    .skip_at_top
+                    .is_some_and(|skip| name.as_os_str() == OsStr::new(skip));
+            let walked = !skipped && (select.descend)(name.as_os_str());
             let kept = (select.keep)(name.as_os_str());
             let path = dir_path.join(name.as_os_str());
             match kind {
@@ -238,19 +257,12 @@ pub fn read_source_tree(
     Ok(files)
 }
 
-/// Whether `name` is a Rust source file name.
-fn is_rust_source(name: &OsStr) -> bool {
-    Path::new(name).extension() == Some(OsStr::new("rs"))
-}
-
-/// Whether `name` is not a Cargo build-output directory.
-///
-/// A built wrapper's `target/` holds its dependencies' source, not the
-/// author's Rust, and would swamp the scan (the manifest already refuses
-/// those dependencies). The author surface is `src/`, `build.rs`, and any
-/// sibling module files.
-fn is_not_build_output(name: &OsStr) -> bool {
-    name != OsStr::new("target")
+/// Whether `name` is a Rust source file name, in any case: a case-insensitive
+/// filesystem loads `x.RS` for `mod x;`.
+pub(crate) fn is_rust_source(name: &OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
 /// Whether `name` is an Ipê source file name.
@@ -258,66 +270,34 @@ fn is_ipe_source(name: &OsStr) -> bool {
     Path::new(name).extension() == Some(OsStr::new("ipe"))
 }
 
-/// Whether `name` is an FFI binding file name.
-fn is_binding_source(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.ends_with("_bindings.rs"))
-}
-
 /// Every directory is walked.
 const fn every_dir(_name: &OsStr) -> bool {
     true
 }
 
-/// The Rust a wrapper crate's author wrote: every `.rs`, `target/` not walked.
+/// The Rust a wrapper crate's author wrote: every `.rs` outside the top-level
+/// `target/`, whose build output is not reachable from a crate root below the
+/// wrapper directory once `#[path]` and `include!` are refused.
 const WRAPPER_SOURCES: TreeSelect = TreeSelect {
     keep: is_rust_source,
-    descend: is_not_build_output,
+    descend: every_dir,
+    skip_at_top: Some("target"),
+};
+
+/// Every `.rs` of a wrapper compiling a crate root in its own directory, where
+/// `mod target;` reaches into `target/`.
+const WRAPPER_SOURCES_WITH_TARGET: TreeSelect = TreeSelect {
+    keep: is_rust_source,
+    descend: every_dir,
+    skip_at_top: None,
 };
 
 /// Every `.ipe` source under a project's `src`.
 const IPE_SOURCES: TreeSelect = TreeSelect {
     keep: is_ipe_source,
     descend: every_dir,
+    skip_at_top: None,
 };
-
-/// Every `_bindings.rs` under an FFI cache.
-pub const BINDING_SOURCES: TreeSelect = TreeSelect {
-    keep: is_binding_source,
-    descend: every_dir,
-};
-
-/// Walk up from `start` looking for an FFI artifact cache, bounded at the
-/// nearest `package.ipe` project root.
-///
-/// Never walks above the nearest `package.ipe`, so a planted ancestor cache
-/// outside the project cannot be discovered. A found cache is held open
-/// through no-follow handles once every component below the directory it was
-/// found in passed the owner rule (see [`owner_trust::open_cache`]); one
-/// reached through a link, or writable by another user, is REFUSED, not
-/// loaded, since its `_bindings.rs` compiles unsandboxed into the crate.
-///
-/// # Errors
-///
-/// [`CliError::TrustRefused`] when a discovered cache fails the ownership check;
-/// [`CliError::Io`] when a component cannot be opened.
-pub fn find_cache_root(start: &Path) -> Result<Option<TrustedCache>, CliError> {
-    let mut dir = if start.is_dir() {
-        Some(start)
-    } else {
-        start.parent()
-    };
-    while let Some(d) = dir {
-        if let Some(cache) = owner_trust::open_cache(d)? {
-            return Ok(Some(cache));
-        }
-        // Stop at the project root: do not walk above the nearest package.ipe.
-        if d.join(PROJECT_MANIFEST).is_file() {
-            return Ok(None);
-        }
-        dir = d.parent();
-    }
-    Ok(None)
-}
 
 /// Whether a build can link Rust FFI: an installed crate catalog makes its
 /// `Rust.*` interfaces reachable from the program.
@@ -329,37 +309,28 @@ pub enum FfiPresence {
     Present,
 }
 
-/// The catalog of the cache one discovery walk up from `blame_path` finds, admitted against its project's `package.ipe`.
+/// The catalog of the cache in `package`'s own directory, admitted against its `package.ipe`.
 ///
-/// Empty when no cache exists. The declared set is read from the nearest
-/// `package.ipe` at or above the directory the cache is anchored in; a cache
-/// no `package.ipe` governs declares nothing, so any crate it holds is refused.
+/// The FFI scope is the parsed manifest's root and nothing else: no directory
+/// above or below it is searched, so a cache elsewhere on the path is never
+/// read and `package.ipe` is not read again. A build with no manifest has no
+/// FFI scope, so its catalog is empty.
 ///
 /// # Errors
 /// [`CliError::TrustRefused`] relaying the catalog loader's diagnostic (a
 /// tampered or half-written cache is refused, never silently skipped), or
-/// refusing a cache entry that fails the owner rule; as [`project_rust_ffi`];
-/// [`CliError::ProjectRefused`] for a cached crate `package.ipe` does not declare.
-fn load_located_catalog(blame_path: &Path) -> Result<Catalog, CliError> {
-    let Some(cache) = find_cache_root(blame_path)? else {
-        return load_catalog(None, &crate::project::RustFfi::default(), blame_path);
+/// refusing a cache entry that fails the owner rule; as
+/// [`refuse_sidecar_rust_ffi`]; [`CliError::ProjectRefused`] for a cached crate
+/// `package.ipe` does not declare.
+fn load_package_catalog(package: Option<&ProjectManifest>) -> Result<Catalog, CliError> {
+    let Some(package) = package else {
+        return load_catalog(None, &crate::project::RustFfi::default(), Path::new(""));
     };
-    let anchor = cache
-        .path()
-        .ancestors()
-        .nth(ipe_ffi::driver::FFI_CACHE_COMPONENTS.len())
-        .unwrap_or_else(|| cache.path());
-    let governed = anchor
-        .ancestors()
-        .find(|dir| crate::project::manifest_in_dir(dir).is_some());
-    let declared = match governed {
-        Some(project_root) => (
-            project_rust_ffi(project_root)?.unwrap_or_default(),
-            project_root,
-        ),
-        None => (crate::project::RustFfi::default(), anchor),
-    };
-    load_catalog(Some(&cache), &declared.0, declared.1)
+    let cache = owner_trust::open_cache(&package.root)?;
+    if cache.is_some() {
+        refuse_sidecar_rust_ffi(&package.root)?;
+    }
+    load_catalog(cache.as_ref(), &package.rust_ffi, &package.root)
 }
 
 /// The crates a project's `package.ipe` admits into its FFI cache.
@@ -386,11 +357,10 @@ impl DeclaredFfi {
                     .and_then(|pkg| ipe_ffi::driver::FfiSlug::of(&pkg).ok())
             })
             .collect();
-        let wrapper = rust_ffi.wrapper.as_ref().and_then(|wrapper| {
-            ipe_ffi::pkginfo::WrapperCratePath::parse(wrapper.path().as_str())
-                .and_then(|path| path.jail(project_root))
-                .ok()
-        });
+        let wrapper = rust_ffi
+            .wrapper
+            .as_ref()
+            .and_then(|wrapper| wrapper.path().crate_path().jail(project_root).ok());
         Self { slugs, wrapper }
     }
 
@@ -413,12 +383,13 @@ impl DeclaredFfi {
     }
 }
 
-/// The installed-crate catalog of one build, read once through a held cache directory.
+/// The installed-crate catalog of one build, every crate of it admitted against `package.ipe`.
 ///
-/// Fields are private: [`load_catalog`] is the only mint, so a catalog is
-/// always the content of a cache directory held open after its owner check,
-/// and preparing over it never opens the cache again.
-#[derive(Debug, Clone)]
+/// Fields are private, and a non-empty catalog has two mints: [`load_catalog`]
+/// reads a cache directory held open after its owner check, and
+/// [`install_registry_deps_for_project`] derives one from the documents it has
+/// just validated and written. Preparing over a catalog never opens the cache.
+#[derive(Debug, Clone, Default)]
 pub struct Catalog {
     crates: Vec<InstalledCrate>,
     /// Where the cache was found: the reported directory of injected
@@ -452,21 +423,31 @@ pub fn load_catalog(
     project_root: &Path,
 ) -> Result<Catalog, CliError> {
     let Some(cache) = cache else {
-        return Ok(Catalog {
-            crates: Vec::new(),
-            hint: PathBuf::new(),
-        });
+        return Ok(Catalog::default());
     };
     let crates = ipe_ffi::driver::load_catalog_from(cache)?;
+    admitted_catalog(crates, rust_ffi, project_root, cache.path())
+}
+
+/// The catalog of `crates`, held in `cache_dir`, every one a crate `rust_ffi` declares.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] for a crate `rust_ffi` does not declare.
+fn admitted_catalog(
+    crates: Vec<InstalledCrate>,
+    rust_ffi: &crate::project::RustFfi,
+    project_root: &Path,
+    cache_dir: &Path,
+) -> Result<Catalog, CliError> {
     let declared = DeclaredFfi::of(rust_ffi, project_root);
     if let Some(undeclared) = crates.iter().find(|c| !declared.admits(c)) {
         return Err(CliError::ProjectRefused(
-            text::msg::ffi_cache_crate_undeclared(&undeclared.slug, &cache.path().display()),
+            text::msg::ffi_cache_crate_undeclared(&undeclared.slug, &cache_dir.display()),
         ));
     }
     Ok(Catalog {
         crates,
-        hint: cache.path().to_path_buf(),
+        hint: cache_dir.to_path_buf(),
     })
 }
 
@@ -526,7 +507,6 @@ pub struct AssembledEmit {
 /// rather than discovered by `cargo`; [`FfiPrepError::TransparentWithoutShape`]
 /// when a binding names a transparent shape the catalog does not carry.
 pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>, FfiPrepError> {
-    use std::fmt::Write as _;
     if catalog.is_empty() {
         return Ok(None);
     }
@@ -572,13 +552,11 @@ pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>
             }
             foreign_types.insert(key, format!("crate::ffi::{}::{name}", c.slug));
         }
-        // Writing into a String is infallible.
-        let _ = write!(
-            bindings_source,
-            "\npub mod {slug} {{\n{body}}}\npub use {slug}::*;\n",
-            slug = c.slug,
-            body = c.bindings_source
-        );
+        bindings_source.push('\n');
+        bindings_source.push_str(&ipe_intern::ffi_package_module(
+            &c.slug.to_string(),
+            &c.bindings_source,
+        ));
     }
     let merged = merge_catalog_deps(catalog).map_err(FfiPrepError::DependencyMerge)?;
     let dep_lines: Vec<String> = merged
@@ -586,15 +564,38 @@ pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>
         .values()
         .map(|dep| dep.to_cargo_dep().render())
         .collect();
+    let dep_idents = merged
+        .declared
+        .keys()
+        .map(|key| (key.clone(), declared_lib_idents(catalog, key)))
+        .collect();
     let emit = ipe_backend_rust::FfiEmit {
         foreign_types,
         dep_lines,
+        dep_idents,
         bindings_source,
         interface_modules: catalog.iter().map(|c| c.module_name.clone()).collect(),
         wrapper_glue,
     };
     seal_dependency_references(catalog, &merged, &emit).map_err(FfiPrepError::CatalogSeal)?;
     Ok(Some(AssembledEmit { emit, merged }))
+}
+
+/// Every Rust lib identifier a member of `catalog` resolved for the declared
+/// dependency `key`: a member's own lib identifier when `key` is its package,
+/// and each identifier a member's inspection recorded for `key`.
+fn declared_lib_idents(catalog: &[InstalledCrate], key: &str) -> BTreeSet<String> {
+    catalog
+        .iter()
+        .filter_map(|c| {
+            if c.package_name.as_str() == key {
+                c.lib_ident()
+            } else {
+                c.dep_idents.get(key).cloned()
+            }
+        })
+        .map(|ident| ident.as_str().to_owned())
+        .collect()
 }
 
 /// Refuse a wrapper crate `catalog` binds by path that is no longer the directory below `root`.
@@ -899,10 +900,11 @@ fn seal_dependency_references(
         )
         .chain(glue_sites);
     for (site, text) in sites {
-        let refs =
-            ipe_ffi::crate_refs::crate_references(text).map_err(|_| SealRefusal::Unlexable {
+        let refs = ipe_backend_rust::crate_refs::crate_references(text).map_err(|_| {
+            SealRefusal::Unlexable {
                 site: site.to_owned(),
-            })?;
+            }
+        })?;
         if let Some((ident, package)) = dropped.iter().find(|(ident, _)| refs.contains(**ident)) {
             return Err(SealRefusal::DroppedTransitive {
                 package: (*package).to_owned(),
@@ -1203,18 +1205,18 @@ pub struct FfiPrep {
     pub emit: Option<ipe_backend_rust::FfiEmit>,
 }
 
-/// Load the catalog found up from `blame_path`, then [`prepare`] `sources` over it.
+/// Load `package`'s catalog, then [`prepare`] `sources` over it.
 ///
-/// `blame_path` is the project entry file or manifest: the catalog search
-/// walks up from it looking for `.ipe/cache/ffi/rust`.
+/// `package` is the parsed `package.ipe` governing the build, `None` for a
+/// build with no manifest, which links no foreign code.
 ///
 /// # Errors
-/// As [`load_located_catalog`] and [`prepare`].
+/// As [`load_package_catalog`] and [`prepare`].
 pub fn prepare_ffi(
     sources: &mut BTreeMap<Vec<String>, (PathBuf, String)>,
-    blame_path: &Path,
+    package: Option<&ProjectManifest>,
 ) -> Result<FfiPrep, CliError> {
-    prepare(sources, &load_located_catalog(blame_path)?)
+    prepare(sources, &load_package_catalog(package)?)
 }
 
 /// Inject and assemble the FFI seam of `sources` over `catalog`.
@@ -1761,10 +1763,12 @@ fn run_inspector(
     krate: &CrateSpec,
     features: &[String],
     allow_build_scripts: bool,
+    posture: InspectorPosture,
 ) -> Result<String, CliError> {
     run_inspector_job(
         &InspectorJob::Single { krate, features },
         allow_build_scripts,
+        posture,
     )
 }
 
@@ -1870,8 +1874,32 @@ fn inspector_payload(
     payload
 }
 
+/// What may run a crate's build code on a host that cannot jail it.
+///
+/// Parsed once, by the caller that knows whose command this is, and passed
+/// down: the inspector job never reads the environment for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorPosture {
+    /// Only a jail: a host that cannot jail refuses.
+    JailOnly,
+    /// The operator set the unsandboxed override for their own command.
+    OperatorAllowsUnsandboxed,
+}
+
+impl InspectorPosture {
+    /// The posture of a command a developer runs on their own project: the one
+    /// read of the unsandboxed override.
+    fn of_developer_command() -> Self {
+        if ipe_sandbox::unsandboxed_override_set() {
+            Self::OperatorAllowsUnsandboxed
+        } else {
+            Self::JailOnly
+        }
+    }
+}
+
 /// How an inspector job should be run, once the host's sandbox capabilities and
-/// the operator's unsandboxed override have been weighed. Every reachable
+/// the caller's [`InspectorPosture`] have been weighed. Every reachable
 /// combination maps to exactly one variant, so no host configuration can fall
 /// through to a branch its capabilities doom.
 enum SandboxRoute {
@@ -1889,26 +1917,35 @@ enum SandboxRoute {
 }
 
 /// Decide how to run an inspector job from the host's sandbox capabilities and
-/// the unsandboxed override. Pure so the refusal and override paths are pinned
+/// the caller's posture. Pure so the refusal and override paths are pinned
 /// by tests without spawning a subprocess.
 fn choose_sandbox_route(
     mechanism: &ipe_sandbox::Mechanism,
     missing_caps: Vec<&'static str>,
-    unsandboxed_ok: bool,
+    posture: InspectorPosture,
 ) -> SandboxRoute {
-    match mechanism {
-        ipe_sandbox::Mechanism::Bwrap(_) if missing_caps.is_empty() => SandboxRoute::Jailed,
-        ipe_sandbox::Mechanism::Bwrap(_) | ipe_sandbox::Mechanism::Refused if unsandboxed_ok => {
-            SandboxRoute::Unsandboxed
+    match (mechanism, posture) {
+        (ipe_sandbox::Mechanism::Bwrap(_), _) if missing_caps.is_empty() => SandboxRoute::Jailed,
+        (
+            ipe_sandbox::Mechanism::Bwrap(_) | ipe_sandbox::Mechanism::Refused,
+            InspectorPosture::OperatorAllowsUnsandboxed,
+        ) => SandboxRoute::Unsandboxed,
+        (ipe_sandbox::Mechanism::Bwrap(_), InspectorPosture::JailOnly) => {
+            SandboxRoute::RefuseMissingCaps {
+                missing: missing_caps,
+            }
         }
-        ipe_sandbox::Mechanism::Bwrap(_) => SandboxRoute::RefuseMissingCaps {
-            missing: missing_caps,
-        },
-        ipe_sandbox::Mechanism::Refused => SandboxRoute::RefuseNoBwrap,
+        (ipe_sandbox::Mechanism::Refused, InspectorPosture::JailOnly) => {
+            SandboxRoute::RefuseNoBwrap
+        }
     }
 }
 
-fn run_inspector_job(job: &InspectorJob, allow_build_scripts: bool) -> Result<String, CliError> {
+fn run_inspector_job(
+    job: &InspectorJob,
+    allow_build_scripts: bool,
+    posture: InspectorPosture,
+) -> Result<String, CliError> {
     let inspector = inspector_binary()?;
     let scratch_hint = match job {
         InspectorJob::Single { krate, .. } => krate.name().as_str(),
@@ -1918,7 +1955,6 @@ fn run_inspector_job(job: &InspectorJob, allow_build_scripts: bool) -> Result<St
 
     let caps = ipe_sandbox::probe();
     let mechanism = ipe_sandbox::select_mechanism(&caps);
-    let unsandboxed_ok = ipe_sandbox::unsandboxed_override_set();
     let io_err = |detail: String| {
         CliError::Usage(text::msg::command_refusal(
             &"add",
@@ -1926,7 +1962,7 @@ fn run_inspector_job(job: &InspectorJob, allow_build_scripts: bool) -> Result<St
         ))
     };
 
-    match choose_sandbox_route(&mechanism, ipe_sandbox::missing_caps(&caps), unsandboxed_ok) {
+    match choose_sandbox_route(&mechanism, ipe_sandbox::missing_caps(&caps), posture) {
         SandboxRoute::RefuseNoBwrap => {
             return Err(CliError::Usage(text::msg::ffi_no_bubblewrap()));
         }
@@ -2273,11 +2309,12 @@ impl InspectorFailure {
     fn into_cli_error(self, inspector: &Path) -> CliError {
         match self {
             Self::Run(RunError::Exceeded(refusal)) => CliError::LocalLimitExceeded(refusal),
-            Self::Run(RunError::Spawn(source) | RunError::Wait(source)) => CliError::Io {
-                path: inspector.to_path_buf(),
-                source,
-            },
-            Self::Run(RunError::Measure(path, source)) => CliError::Io { path, source },
+            Self::Run(RunError::Spawn(source) | RunError::Wait(source)) => {
+                CliError::io(PathRole::Tool, inspector, source)
+            }
+            Self::Run(RunError::Measure(path, source)) => {
+                CliError::io(PathRole::BuildOutput, &path, source)
+            }
             Self::Run(RunError::PipeDrainTimeout(stream)) => CliError::ChildPipeHeld(stream),
             Self::Run(RunError::PipeRead(stream, kind)) => CliError::ChildPipeUnread(stream, kind),
             Self::Exit {
@@ -2347,6 +2384,7 @@ fn prepare_wrapper(
     manifest: &ipe_ffi::wrapper::WrapperManifest,
     assume_yes: bool,
     allow_build_scripts: bool,
+    posture: InspectorPosture,
 ) -> Result<ipe_ffi::driver::Installable, CliError> {
     // Resolve the package-jailed relative path under the cache's project root
     // through the SAME jail the build-time load re-proves: canonicalization
@@ -2357,8 +2395,10 @@ fn prepare_wrapper(
     let relay =
         |diag: &ipe_ffi::diag::Diagnostic| CliError::Usage(crate::text::Message::relay(diag));
     let project_root = cache.project_root().map_err(|diag| relay(&diag))?;
-    let jailed = ipe_ffi::pkginfo::WrapperCratePath::parse(rel)
-        .and_then(|path| path.jail(project_root))
+    let jailed = manifest
+        .path()
+        .crate_path()
+        .jail(project_root)
         .map_err(|defect| {
             relay(&ipe_ffi::diag::Diagnostic::WireMalformed {
                 context: format!("wrapper crate `{rel}`"),
@@ -2407,6 +2447,7 @@ fn prepare_wrapper(
             expose: &expose,
         },
         allow_build_scripts,
+        posture,
     )
     .map_err(|e| match e {
         CliError::Usage(msg) => map_inspector_error(msg),
@@ -2511,6 +2552,19 @@ impl std::fmt::Display for WrapperRefusal {
             let names: Vec<&str> = self.proposed.iter().map(|c| c.as_str()).collect();
             writeln!(f, "  inferred from its source: {}", names.join(", "))?;
         }
+        let only_unread_source = self.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                ipe_ffi::capability_scan::RefuseReason::Opaque { opacity }
+                    if opacity.hides_source()
+            )
+        });
+        if only_unread_source {
+            return f.write_str(
+                "  Keep all of the wrapper's Rust in `.rs` module files inside the wrapper, \
+                 so the scan reads every file cargo compiles.",
+            );
+        }
         f.write_str(
             "  Ipê has no runtime sandbox around the emitted app yet, so a wrapper that \
              touches the network, filesystem, environment, a subprocess, native FFI, or a \
@@ -2520,32 +2574,252 @@ impl std::fmt::Display for WrapperRefusal {
     }
 }
 
+/// One wrapper crate exactly as one held read saw it: its admitted manifest,
+/// that manifest's text, and every source file it compiles, each keyed by its
+/// path relative to the crate directory.
+pub(crate) struct HeldWrapperCrate {
+    /// The admitted manifest.
+    manifest: WrapperManifest,
+    /// The manifest's text, the bytes `manifest` was parsed from.
+    manifest_text: String,
+    /// Every source file, relative to the crate directory, sorted by path.
+    sources: Vec<(PathBuf, String)>,
+}
+
+/// Read the wrapper crate at `wrapper_dir` through one held handle.
+///
+/// Every `.rs` under the wrapper crate (incl. `build.rs`, `bin/`, nested
+/// modules) is read: a single unread file is a hole, so the walk is recursive
+/// and unfiltered, and the manifest may name no source outside it. The crate
+/// is held once: its manifest and every source are opened from that handle,
+/// no link followed, and a link where a source or directory could be is
+/// refused, so nothing hides from the read.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] for a missing or refused manifest, or one
+/// naming a source the walk did not read; the [`refusal_error`] of an absent
+/// crate or a refused entry.
+pub(crate) fn read_wrapper_crate(wrapper_dir: &Path) -> Result<HeldWrapperCrate, CliError> {
+    let wrapper = open_project_dir(crate::PathRole::Project, wrapper_dir, &[])?
+        .ok_or_else(|| refusal_error(crate::PathRole::Project, wrapper_dir, OpenRefusal::Absent))?;
+    let manifest_text = read_held_file(
+        crate::PathRole::Project,
+        &wrapper,
+        wrapper_dir,
+        "Cargo.toml",
+        SMALL_FILE_CAP,
+    )?
+    .ok_or_else(|| manifest_refused(&ManifestRefusal::Missing))?;
+    let manifest =
+        WrapperManifest::parse(&manifest_text).map_err(|refusal| manifest_refused(&refusal))?;
+    let has_build_script = held_entry_kind(
+        crate::PathRole::Project,
+        &wrapper,
+        wrapper_dir,
+        DEFAULT_BUILD_SCRIPT,
+    )?
+    .is_some();
+    let select = if manifest.compiles_from_top(has_build_script) {
+        WRAPPER_SOURCES_WITH_TARGET
+    } else {
+        WRAPPER_SOURCES
+    };
+    let mut sources = Vec::new();
+    for (file, src) in read_source_tree(
+        crate::PathRole::Project,
+        wrapper,
+        wrapper_dir,
+        select,
+        FFI_CACHE_CAP,
+        Unreadable::Refuse,
+    )? {
+        let rel = file
+            .strip_prefix(wrapper_dir)
+            .map_err(|_| refusal_error(crate::PathRole::Project, &file, OpenRefusal::Absent))?
+            .to_path_buf();
+        sources.push((rel, src));
+    }
+    let read: BTreeSet<PathBuf> = sources.iter().map(|(rel, _)| rel.clone()).collect();
+    manifest
+        .require_read(&read)
+        .map_err(|refusal| manifest_refused(&refusal))?;
+    Ok(HeldWrapperCrate {
+        manifest,
+        manifest_text,
+        sources,
+    })
+}
+
+/// Why a held wrapper crate cannot be staged as a standalone copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StageRefusal {
+    /// The manifest text is not a TOML document.
+    Unparseable,
+    /// A manifest field takes its value from a workspace the copy leaves behind.
+    InheritsWorkspace(String),
+    /// A source path is not a plain relative path below the crate.
+    NotBelow(PathBuf),
+    /// A file the copy would carry is not the one the package capture read:
+    /// changed since, or outside what the capture keeps (a hidden directory).
+    NotCaptured(PathBuf),
+}
+
+impl std::fmt::Display for StageRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable => f.write_str("the wrapper's `Cargo.toml` is not a TOML document"),
+            Self::InheritsWorkspace(key) => write!(
+                f,
+                "the wrapper's `Cargo.toml` field `{key}` is inherited from a workspace; \
+                 write its value in the wrapper's own manifest"
+            ),
+            Self::NotBelow(path) => write!(
+                f,
+                "the wrapper source `{}` is not a plain path below the wrapper crate",
+                path.display()
+            ),
+            Self::NotCaptured(path) => write!(
+                f,
+                "the wrapper file `{}` is not the one the package capture read: it changed \
+                 since, or it lies in a hidden directory the package digest does not cover",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl HeldWrapperCrate {
+    /// The manifest the copy carries: the held text without its own
+    /// `[workspace]` table, so the copy joins the crate that depends on it.
+    ///
+    /// # Errors
+    /// [`StageRefusal::Unparseable`] for text that is not TOML;
+    /// [`StageRefusal::InheritsWorkspace`] for a `[package]` field or `[lints]`
+    /// table taken from a workspace, whose value the copy would not carry.
+    pub(crate) fn staged_manifest(&self) -> Result<String, StageRefusal> {
+        let mut doc: toml_edit::DocumentMut = self
+            .manifest_text
+            .parse()
+            .map_err(|_| StageRefusal::Unparseable)?;
+        let inherits = |item: &toml_edit::Item| {
+            item.as_table_like()
+                .is_some_and(|table| table.contains_key("workspace"))
+        };
+        if let Some(package) = doc.get("package").and_then(toml_edit::Item::as_table_like)
+            && let Some((key, _)) = package.iter().find(|(_, item)| inherits(item))
+        {
+            return Err(StageRefusal::InheritsWorkspace(format!("package.{key}")));
+        }
+        if doc.get("lints").is_some_and(inherits) {
+            return Err(StageRefusal::InheritsWorkspace("lints".to_owned()));
+        }
+        doc.remove("workspace");
+        Ok(doc.to_string())
+    }
+
+    /// Require every file the copy carries to hold exactly the captured bytes.
+    ///
+    /// `captured` answers the bytes the package capture kept for a path
+    /// relative to the captured root; `prefix` is the crate directory's own
+    /// relative path there (empty for the root itself). A file the capture
+    /// did not keep, or kept with other bytes, refuses, so a copy can only
+    /// ever carry bytes the certified digest covers.
+    ///
+    /// # Errors
+    /// [`StageRefusal::NotBelow`] for a source path that is not plain;
+    /// [`StageRefusal::NotCaptured`] naming the first file that differs.
+    pub(crate) fn require_captured<'c>(
+        &self,
+        prefix: &str,
+        captured: impl Fn(&str) -> Option<&'c [u8]>,
+    ) -> Result<(), StageRefusal> {
+        let key = |rel: &Path| -> Result<String, StageRefusal> {
+            let mut parts: Vec<&str> = Vec::new();
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            for component in rel.components() {
+                match component {
+                    std::path::Component::Normal(part) => parts.push(
+                        part.to_str()
+                            .ok_or_else(|| StageRefusal::NotBelow(rel.to_path_buf()))?,
+                    ),
+                    std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::CurDir
+                    | std::path::Component::ParentDir => {
+                        return Err(StageRefusal::NotBelow(rel.to_path_buf()));
+                    }
+                }
+            }
+            Ok(parts.join("/"))
+        };
+        let manifest = Path::new("Cargo.toml");
+        let files = std::iter::once((manifest, self.manifest_text.as_str())).chain(
+            self.sources
+                .iter()
+                .map(|(rel, src)| (rel.as_path(), src.as_str())),
+        );
+        for (rel, text) in files {
+            if captured(&key(rel)?) != Some(text.as_bytes()) {
+                return Err(StageRefusal::NotCaptured(rel.to_path_buf()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the held crate as a fresh standalone copy at `dest`, which must not exist.
+    ///
+    /// Every byte written is one the held read returned, so the copy is the
+    /// crate as read, whatever happens to the original afterwards.
+    ///
+    /// # Errors
+    /// [`CliError::ProjectRefused`] carrying a [`StageRefusal`];
+    /// [`CliError::Io`] when `dest` exists or a write fails.
+    pub(crate) fn stage_at(&self, dest: &Path) -> Result<(), CliError> {
+        use std::io::Write as _;
+        let refused = |r: &StageRefusal| CliError::ProjectRefused(text::Message::relay(r));
+        let manifest = self.staged_manifest().map_err(|r| refused(&r))?;
+        let io =
+            |path: &Path, e: std::io::Error| CliError::io(crate::PathRole::BuildOutput, path, e);
+        std::fs::create_dir(dest).map_err(|e| io(dest, e))?;
+        let write_new = |path: &Path, text: &str| -> Result<(), CliError> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| io(path, e))?;
+            file.write_all(text.as_bytes()).map_err(|e| io(path, e))
+        };
+        write_new(&dest.join("Cargo.toml"), &manifest)?;
+        for (rel, src) in &self.sources {
+            if rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(refused(&StageRefusal::NotBelow(rel.clone())));
+            }
+            let path = dest.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+            }
+            write_new(&path, src)?;
+        }
+        Ok(())
+    }
+}
+
 fn enforce_wrapper_capabilities(
     wrapper_dir: &Path,
     declared: &BTreeSet<ipe_ffi::capability_scan::Capability>,
 ) -> Result<(), CliError> {
-    // Read every `.rs` under the wrapper crate (incl. `build.rs`, `bin/`,
-    // nested modules). A single unscanned file is a hole, so the walk is
-    // recursive and unfiltered. The crate is held once: its manifest and every
-    // source are opened from that handle, no link followed, and a link where a
-    // source or directory could be is refused, so nothing hides from the scan.
-    let wrapper = open_project_dir(wrapper_dir, &[])?
-        .ok_or_else(|| refusal_error(wrapper_dir, OpenRefusal::Absent))?;
-
-    // A wrapper with any non-`std` Cargo dependency is opaque: a dependency's
-    // capabilities live in source the scan never opens.
-    let non_std_deps = wrapper_non_std_dependencies(&wrapper, wrapper_dir)?;
-
-    let sources: Vec<(String, String)> = read_source_tree(
-        wrapper,
-        wrapper_dir,
-        WRAPPER_SOURCES,
-        FFI_CACHE_CAP,
-        Unreadable::Refuse,
-    )?
-    .into_iter()
-    .map(|(file, src)| (file.display().to_string(), src))
-    .collect();
+    let HeldWrapperCrate {
+        manifest, sources, ..
+    } = read_wrapper_crate(wrapper_dir)?;
+    let sources: Vec<(String, String)> = sources
+        .into_iter()
+        .map(|(rel, src)| (wrapper_dir.join(rel).display().to_string(), src))
+        .collect();
     let scan = ipe_ffi::capability_scan::scan_sources(
         sources.iter().map(|(f, s)| (f.as_str(), s.as_str())),
     );
@@ -2579,7 +2853,10 @@ fn enforce_wrapper_capabilities(
         );
     }
 
-    match ipe_ffi::capability_scan::reconcile_for(declared, &scan, &non_std_deps, jail) {
+    // A wrapper with any non-`std` Cargo dependency is opaque: a dependency's
+    // capabilities live in source the scan never opens.
+    let deps = manifest.dependencies();
+    match ipe_ffi::capability_scan::reconcile_for(declared, &scan, deps, jail) {
         ipe_ffi::capability_scan::Verdict::Admit { declared } => {
             let contains_native_ffi =
                 declared.contains(&ipe_ffi::capability_scan::Capability::NativeFfi);
@@ -2614,93 +2891,9 @@ fn enforce_wrapper_capabilities(
     }
 }
 
-/// The wrapper crate's non-`std` Cargo dependency names, read from its
-/// `Cargo.toml`. A wrapper with any external dependency is opaque to the source
-/// scan (a dependency's capabilities live in source the scan never opens), so
-/// each name becomes a refuse trigger.
-///
-/// This is a deliberately conservative line-scan of EVERY Cargo dependency-table
-/// form — `[dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`,
-/// `[workspace.dependencies]`, and the `[….dependencies.<name>]` sub-table — via
-/// [`parse_cargo_dependency_names`]. It OVER-collects (the safe direction): an
-/// over-refused wrapper costs an author a narrowing, whereas a missed dep would
-/// admit an unconstrained capability. `dev-dependencies` are excluded (test/
-/// build-only, never shipped).
-///
-/// # Errors
-/// The [`refusal_error`] of a manifest that is a link, not a regular file,
-/// past its cap, or unreadable (refused, not silently treated as
-/// dependency-free).
-fn wrapper_non_std_dependencies(
-    wrapper: &HeldDir,
-    wrapper_dir: &Path,
-) -> Result<Vec<String>, CliError> {
-    // No manifest means no crate to inspect; the inspector will fail loudly
-    // later. Treat as no declared deps here (the source scan still runs).
-    Ok(
-        read_held_file(wrapper, wrapper_dir, "Cargo.toml", SMALL_FILE_CAP)?
-            .as_deref()
-            .map_or_else(Vec::new, parse_cargo_dependency_names),
-    )
-}
-
-/// Extract every dependency name from a `Cargo.toml`'s text — the pure,
-/// unit-testable core of [`wrapper_non_std_dependencies`].
-///
-/// Parse, don't validate: the manifest is parsed into a typed TOML document and
-/// EVERY dependency table is read structurally, so a trailing comment on a
-/// header, whitespace inside `[ dependencies ]`, an inline
-/// `dependencies = { … }` table, and the `[target.*]` / `[workspace]` forms all
-/// resolve identically — a hand-rolled line scan under-refuses on those and any
-/// missed dependency would admit an unconstrained capability. A manifest that
-/// does not parse yields the whole document's key set conservatively via the
-/// fallback, so a malformed `Cargo.toml` never silently reports "no deps"
-/// (the inspector's own build then fails it loudly).
-fn parse_cargo_dependency_names(text: &str) -> Vec<String> {
-    let Ok(doc) = text.parse::<toml::Value>() else {
-        // A `Cargo.toml` that does not parse is refused conservatively: if the
-        // word `dependencies` appears anywhere, treat it as having a dependency
-        // (a sentinel name), so a malformed manifest cannot fail OPEN. The real
-        // build later rejects the unparseable manifest loudly.
-        return if text.contains("dependencies") {
-            vec!["<unparseable-cargo-toml>".to_owned()]
-        } else {
-            Vec::new()
-        };
-    };
-    let mut deps: BTreeSet<String> = BTreeSet::new();
-    collect_dependency_tables(&doc, &mut deps);
-    deps.into_iter().collect()
-}
-
-/// Walk a parsed `Cargo.toml` value, inserting the name of every dependency
-/// declared in any `dependencies` or `build-dependencies` table — at the top
-/// level, under `[target.*]`, or under `[workspace]`. `dev-dependencies` are
-/// test/build-only and never shipped, so they are deliberately NOT collected.
-fn collect_dependency_tables(value: &toml::Value, out: &mut BTreeSet<String>) {
-    let Some(table) = value.as_table() else {
-        return;
-    };
-    for (key, sub) in table {
-        match key.as_str() {
-            // A shipped dependency table: every KEY is a dependency name.
-            "dependencies" | "build-dependencies" => {
-                if let Some(deps) = sub.as_table() {
-                    for name in deps.keys() {
-                        out.insert(name.clone());
-                    }
-                }
-            }
-            // Any other table may nest a dependency table one or more levels
-            // down: `[target.<cfg>].dependencies`, `[workspace].dependencies`,
-            // or a future/unknown Cargo form. Recurse into EVERY sub-table so no
-            // nesting escapes the scan (bounded by the parser's own nesting
-            // limit). Over-collection is the safe direction — a spurious name
-            // only over-refuses a wrapper, whereas a missed one would admit an
-            // unconstrained capability.
-            _ => collect_dependency_tables(sub, out),
-        }
-    }
+/// The refusal of a wrapper whose manifest cannot be admitted.
+fn manifest_refused(refusal: &ManifestRefusal) -> CliError {
+    CliError::ProjectRefused(text::Message::relay(refusal))
 }
 
 /// Map an FFI driver diagnostic to a [`CliError`] that does NOT trigger the
@@ -2813,13 +3006,14 @@ fn add_one(
     features: &[String],
     allow_build_scripts: bool,
     verbose: bool,
+    posture: InspectorPosture,
 ) -> Result<(), CliError> {
     use crate::progress::{Mode, Stage};
     let mode = Mode::for_stream(&std::io::stderr());
     let crate_label = krate.name().as_str();
 
     let stage = Stage::with_mode(std::io::stderr(), mode, format!("resolving {crate_label}…"));
-    let json_result = run_inspector(krate, features, allow_build_scripts);
+    let json_result = run_inspector(krate, features, allow_build_scripts, posture);
     let json = match json_result {
         Ok(j) => {
             stage.success(format!("resolved {crate_label}"));
@@ -2876,10 +3070,15 @@ fn held_rust_project(project_root: &Path) -> Result<crate::output_dir::held::Hel
     if crate::project::manifest_in_dir(project_root).is_none() {
         return Err(CliError::ProjectRefused(text::msg::rust_ffi_no_manifest()));
     }
-    crate::output_dir::held::HeldDir::open_following(project_root)?.ok_or_else(|| CliError::Io {
-        path: project_root.to_path_buf(),
-        source: std::io::ErrorKind::NotFound.into(),
-    })
+    crate::output_dir::held::HeldDir::open_following(project_root, PathRole::Project)?.ok_or_else(
+        || {
+            CliError::io(
+                PathRole::Project,
+                project_root,
+                std::io::ErrorKind::NotFound.into(),
+            )
+        },
+    )
 }
 
 /// Install the inspected crate `krate` into the project's FFI cache and record it in `package.ipe`, both or neither.
@@ -3014,42 +3213,111 @@ fn project_rust_ffi(project_root: &Path) -> Result<Option<crate::project::RustFf
     crate::project::parse_manifest(&manifest_path).map(|manifest| Some(manifest.rust_ffi))
 }
 
-/// Refuse an `ipe.toml` beside `package.ipe` that declares a `rust` table.
+/// What the `ipe.toml` beside a `package.ipe` says about Rust FFI, parsed from one read of it.
 ///
-/// Rust FFI is declared only in `package.ipe`. The sibling file is parsed as
-/// TOML, so a `rust` table in any spelling (`[rust.dependencies]`,
-/// `["rust.dependencies"]`, `rust = { … }`) is found, and a file that is not
-/// TOML is refused rather than skipped. An absent `ipe.toml`, or one holding
-/// only other tables, passes.
+/// Rust FFI is declared only in `package.ipe`, so every variant but
+/// [`SidecarRustFfi::Silent`] is a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidecarRustFfi {
+    /// Absent, or TOML holding no `rust` table.
+    Silent,
+    /// TOML declaring a `rust` table.
+    Declared,
+    /// Not TOML, with the parser's reason.
+    Unparseable(String),
+    /// A directory in the file's place.
+    NotRegularFile,
+    /// Past the read cap, in bytes.
+    Oversize(u64),
+    /// Not UTF-8.
+    NotUtf8,
+}
+
+impl SidecarRustFfi {
+    /// What the `ipe.toml` text `body` says.
+    ///
+    /// The text is parsed as TOML, so a `rust` table in any spelling
+    /// (`[rust.dependencies]`, `["rust.dependencies"]`, `rust = { … }`) is
+    /// found, and text that is not TOML is refused rather than skipped.
+    fn of_text(body: &str) -> Self {
+        match body.parse::<toml::Table>() {
+            Err(e) => Self::Unparseable(e.message().to_owned()),
+            Ok(table)
+                if table
+                    .keys()
+                    .any(|key| key == "rust" || key.starts_with("rust.")) =>
+            {
+                Self::Declared
+            }
+            Ok(_) => Self::Silent,
+        }
+    }
+
+    /// What the `ipe.toml` a package capture kept says.
+    pub(crate) fn of_kept(file: crate::cache::KeptFile) -> Self {
+        match file {
+            crate::cache::KeptFile::Oversize { cap } => Self::Oversize(cap),
+            crate::cache::KeptFile::Bytes(bytes) => {
+                String::from_utf8(bytes).map_or(Self::NotUtf8, |body| Self::of_text(&body))
+            }
+        }
+    }
+
+    /// Refuse the `ipe.toml` of the project at `project_root` unless it is silent.
+    ///
+    /// # Errors
+    /// [`CliError::ProjectRefused`] for a `rust` table or unparseable TOML;
+    /// [`CliError::SourceRefused`], [`CliError::FileTooLarge`] or
+    /// [`CliError::Io`] for a file that could not be read as text.
+    pub(crate) fn refuse(&self, project_root: &Path) -> Result<(), CliError> {
+        let path = project_root.join(crate::project::IPE_TOML);
+        Err(match self {
+            Self::Silent => return Ok(()),
+            Self::Declared => {
+                CliError::ProjectRefused(text::msg::rust_ffi_in_ipe_toml(&path.display()))
+            }
+            Self::Unparseable(reason) => CliError::ProjectRefused(
+                text::msg::rust_ffi_ipe_toml_unparseable(&path.display(), reason),
+            ),
+            Self::NotRegularFile => crate::io_bounded::source_refused(
+                crate::PathRole::Project,
+                &path,
+                crate::io_bounded::SourceRefusal::NotRegularFile,
+            ),
+            Self::Oversize(max) => CliError::FileTooLarge { path, max: *max },
+            Self::NotUtf8 => CliError::io(
+                crate::PathRole::Project,
+                &path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"),
+            ),
+        })
+    }
+}
+
+/// Read the `ipe.toml` beside `package.ipe` and refuse it unless it is silent about Rust FFI.
+///
+/// For a command over a developer's working tree; a package verdict judges the
+/// [`SidecarRustFfi`] its snapshot captured instead.
 ///
 /// # Errors
-/// [`CliError::ProjectRefused`] for a `rust` table or unparseable TOML; the
-/// [`refusal_error`] of an `ipe.toml` that is a link, not a regular file, past
-/// [`MANIFEST_CAP`], or unreadable.
+/// As [`SidecarRustFfi::refuse`]; the [`refusal_error`] of an `ipe.toml` that is
+/// a link, not a regular file, past [`MANIFEST_CAP`], or unreadable.
 pub fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
-    let Some(held) = open_project_dir(project_root, &[])? else {
+    let Some(held) = open_project_dir(crate::PathRole::Project, project_root, &[])? else {
         return Ok(());
     };
     let name = crate::project::IPE_TOML;
-    let Some(body) = read_held_file(&held, project_root, name, MANIFEST_CAP)? else {
+    let Some(body) = read_held_file(
+        crate::PathRole::Project,
+        &held,
+        project_root,
+        name,
+        MANIFEST_CAP,
+    )?
+    else {
         return Ok(());
     };
-    let path = project_root.join(name);
-    let table = body.parse::<toml::Table>().map_err(|e| {
-        CliError::ProjectRefused(text::msg::rust_ffi_ipe_toml_unparseable(
-            &path.display(),
-            &e.message(),
-        ))
-    })?;
-    if table
-        .keys()
-        .any(|key| key == "rust" || key.starts_with("rust."))
-    {
-        return Err(CliError::ProjectRefused(text::msg::rust_ffi_in_ipe_toml(
-            &path.display(),
-        )));
-    }
-    Ok(())
+    SidecarRustFfi::of_text(&body).refuse(project_root)
 }
 
 /// The inspector job entries for every declared crate: its name, pin and
@@ -3187,36 +3455,45 @@ fn declared_crate_names(rust_ffi: &crate::project::RustFfi) -> BTreeSet<&str> {
 /// would silently omit bindings for crates that require them to generate their
 /// API surface. The jail, not pre-verification, is the confinement boundary.
 ///
-/// The crate set is the parsed `package.ipe` set, the same value the audit
-/// discloses; a sibling `ipe.toml` with a `rust` table is refused. A manifest
-/// declaring no crate is a no-op.
+/// Every input comes from `snapshot`: the crate set is its parsed `package.ipe`,
+/// the sidecar `ipe.toml` and the project's `foreign` declarations are the
+/// captured ones, and none of them is read from the working tree again. The
+/// inspector runs only inside a jail ([`InspectorPosture::JailOnly`]).
+///
+/// The returned catalog is derived from the documents just validated and
+/// written to the cache, not read back from it. A manifest declaring no crate
+/// writes nothing and returns the empty catalog.
 ///
 /// # Errors
-/// As [`refuse_sidecar_rust_ffi`]; [`CliError::Usage`] when the jailed
-/// inspector fails or produces an undecodable result.
+/// As [`SidecarRustFfi::refuse`] and [`install_regen_output`];
+/// [`CliError::Usage`] when the jailed inspector fails.
 pub fn install_registry_deps_for_project(
-    project_root: &Path,
-    rust_ffi: &crate::project::RustFfi,
+    snapshot: &crate::project::PackageSnapshot,
     allow_build_scripts: bool,
-) -> Result<(), CliError> {
-    refuse_sidecar_rust_ffi(project_root)?;
-    let entries = inspector_entries(rust_ffi);
+) -> Result<Catalog, CliError> {
+    let manifest = snapshot.manifest();
+    let project_root = manifest.root.as_path();
+    snapshot.sidecar_rust_ffi().refuse(project_root)?;
+    let entries = inspector_entries(&manifest.rust_ffi);
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Catalog::default());
     }
+    // A malformed `foreign` declaration is refused before any foreign code runs.
+    let defines = snapshot_foreign_defines(snapshot)?;
     let json = run_inspector_job(
         &InspectorJob::Manifest { entries: &entries },
         allow_build_scripts,
+        InspectorPosture::JailOnly,
     )
     .map_err(|e| match e {
         CliError::Usage(msg) => map_inspector_error(msg),
         other => other,
     })?;
-    install_regen_output(project_root, rust_ffi, &json)
+    install_regen_output(project_root, &manifest.rust_ffi, &defines, &json)
 }
 
 /// Install the jailed inspector's `json` output for the crates `rust_ffi`
-/// declares into the project root's FFI cache.
+/// declares into the project root's FFI cache, and return their catalog.
 ///
 /// Every item is claimed against the declared set before any is installed.
 ///
@@ -3227,8 +3504,9 @@ pub fn install_registry_deps_for_project(
 fn install_regen_output(
     project_root: &Path,
     rust_ffi: &crate::project::RustFfi,
+    defines: &ForeignDefines,
     json: &str,
-) -> Result<(), CliError> {
+) -> Result<Catalog, CliError> {
     let val: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| CliError::Usage(text::msg::ffi_regen_invalid_json(&e)))?;
     let items: Vec<serde_json::Value> = match val {
@@ -3240,35 +3518,67 @@ fn install_regen_output(
             )));
         }
     };
-    install_project_set(project_root, rust_ffi, None, &items, false).map(drop)
+    let installed = install_project_set(project_root, rust_ffi, None, &items, defines, false)?;
+    let cache = FfiCache::at_project_root(project_root);
+    admitted_catalog(
+        crates_of_installed(&cache, &installed)?,
+        rust_ffi,
+        project_root,
+        cache.root(),
+    )
+}
+
+/// The crates a cache holding exactly `installed` reads back, in slug order,
+/// derived from the validated documents without opening it.
+///
+/// # Errors
+/// The diagnostic of a package no crate view can be derived from.
+fn crates_of_installed(
+    cache: &FfiCache,
+    installed: &[(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths)],
+) -> Result<Vec<InstalledCrate>, CliError> {
+    let mut crates = installed
+        .iter()
+        .map(|(pkg, _)| {
+            let slug = ipe_ffi::driver::FfiSlug::of(pkg.name_pkg()).map_err(|defect| {
+                ffi_build_error(ipe_ffi::diag::Diagnostic::SlugRefused {
+                    name: pkg.name().to_owned(),
+                    defect,
+                })
+            })?;
+            ipe_ffi::driver::installed_crate_from_pkg(slug, pkg, cache).map_err(ffi_build_error)
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    crates.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(crates)
 }
 
 /// Install the project's whole inspected set, the `wrapper` document first, all of it or none.
 ///
 /// Every registry item is claimed against the declared crates, merged with the
-/// project's `foreign` declarations and decoded before anything is written;
-/// the set is then written in one [`ipe_ffi::driver::install_set`], so a later
-/// item's refusal never leaves an earlier one, or the wrapper, in the cache.
+/// project's `foreign` declarations `defines` and decoded before anything is
+/// written; the set is then written in one [`ipe_ffi::driver::install_set`], so
+/// a later item's refusal never leaves an earlier one, or the wrapper, in the
+/// cache.
 ///
 /// # Errors
-/// As [`claim_inspection_items`], [`scan_foreign_defines`] and
-/// [`merge_project_provides`]; an item's decode or the set's write diagnostic
-/// through [`ffi_build_error`] (the merged item's raw log first when `verbose`).
+/// As [`claim_inspection_items`] and [`merge_project_provides`]; an item's
+/// decode or the set's write diagnostic through [`ffi_build_error`] (the merged
+/// item's raw log first when `verbose`).
 fn install_project_set(
     project_root: &Path,
     rust_ffi: &crate::project::RustFfi,
     wrapper: Option<ipe_ffi::driver::Installable>,
     items: &[serde_json::Value],
+    defines: &ForeignDefines,
     verbose: bool,
 ) -> Result<Vec<(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths)>, CliError> {
     let claimed = claim_inspection_items(items, &declared_crate_names(rust_ffi))?;
-    // Lift `foreign` declarations from the project's source files.
-    let defines = scan_foreign_defines(&project_root.join("src"))?;
     let mut set: Vec<ipe_ffi::driver::Installable> = wrapper.into_iter().collect();
     for (item, item_crate) in claimed {
         // The declared crate the item describes is the key a qualified
         // `foreign` declaration matches against.
-        let merged = merge_project_provides(&defines, rust_ffi, &item.to_string(), item_crate)?;
+        let merged = merge_project_provides(defines, rust_ffi, &item.to_string(), item_crate)?;
         let decoded = ipe_ffi::driver::Installable::decode(&merged).map_err(|diag| {
             if verbose {
                 emit_raw_inspector_log(&merged);
@@ -3362,7 +3672,15 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
         }
     }
 
-    add_one(project_root, &spec, &features, allow_build_scripts, verbose)
+    let posture = InspectorPosture::of_developer_command();
+    add_one(
+        project_root,
+        &spec,
+        &features,
+        allow_build_scripts,
+        verbose,
+        posture,
+    )
 }
 
 /// `ipe rust remove <crate>`.
@@ -3425,6 +3743,7 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
             .emit();
         return Ok(());
     }
+    let posture = InspectorPosture::of_developer_command();
     let cache = FfiCache::at_project_root(project_root);
     // The `wrapper` local crate is inspected + bound like any dependency, from
     // its package-jailed path. It joins the registry set and is written with
@@ -3432,11 +3751,13 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     let wrapper = rust_ffi
         .wrapper
         .as_ref()
-        .map(|wrapper| prepare_wrapper(&cache, wrapper, assume_yes, allow_build_scripts))
+        .map(|wrapper| prepare_wrapper(&cache, wrapper, assume_yes, allow_build_scripts, posture))
         .transpose()?;
     let entries = inspector_entries(&rust_ffi);
     if entries.is_empty() {
-        let installed = install_project_set(project_root, &rust_ffi, wrapper, &[], verbose)?;
+        let defines = scan_foreign_defines(&project_root.join("src"))?;
+        let installed =
+            install_project_set(project_root, &rust_ffi, wrapper, &[], &defines, verbose)?;
         report_installed(&installed, rust_ffi.wrapper.is_some());
         return Ok(());
     }
@@ -3473,6 +3794,7 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     let json = run_inspector_job(
         &InspectorJob::Manifest { entries: &entries },
         allow_build_scripts,
+        posture,
     )
     .map_err(|e| match e {
         CliError::Usage(msg) => map_inspector_error(msg),
@@ -3489,7 +3811,9 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
             )));
         }
     };
-    let installed = install_project_set(project_root, &rust_ffi, wrapper, &items, verbose)?;
+    let defines = scan_foreign_defines(&project_root.join("src"))?;
+    let installed =
+        install_project_set(project_root, &rust_ffi, wrapper, &items, &defines, verbose)?;
     report_installed(&installed, rust_ffi.wrapper.is_some());
     Ok(())
 }
@@ -3961,19 +4285,56 @@ type ForeignDefines = (
 /// The returned vectors are the exact same `ManifestDefine*` shapes the TOML
 /// readers produce, so they feed unchanged into `merge_provides`.
 pub(crate) fn scan_foreign_defines(src_root: &Path) -> Result<ForeignDefines, CliError> {
+    // A missing or unreadable source dir, and any file in it that cannot be
+    // read as source, is left to the compiler to report.
+    let Ok(Some(src)) = open_project_dir(crate::PathRole::Project, src_root, &[]) else {
+        return Ok(ForeignDefines::default());
+    };
+    let ipe_files = read_source_tree(
+        crate::PathRole::Project,
+        src,
+        src_root,
+        IPE_SOURCES,
+        MANIFEST_CAP,
+        Unreadable::Skip,
+    )?;
+
+    foreign_defines_of(
+        ipe_files
+            .iter()
+            .map(|(file, text)| (file.as_path(), text.as_str())),
+    )
+}
+
+/// The `foreign` declarations of the modules `snapshot` captured: the ones a
+/// package verdict judges, no source file read again.
+///
+/// # Errors
+/// As [`foreign_defines_of`].
+fn snapshot_foreign_defines(
+    snapshot: &crate::project::PackageSnapshot,
+) -> Result<ForeignDefines, CliError> {
+    foreign_defines_of(
+        snapshot
+            .sources()
+            .values()
+            .map(|(file, text)| (file.as_path(), text.as_str())),
+    )
+}
+
+/// Lift the `foreign` declarations of `files`, each a source path and its text.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] for a malformed `foreign` declaration; a file
+/// that does not parse is skipped, for the compiler to report.
+fn foreign_defines_of<'a>(
+    files: impl IntoIterator<Item = (&'a Path, &'a str)>,
+) -> Result<ForeignDefines, CliError> {
     let mut closures = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
     let mut opaques = Vec::new();
-
-    // A missing or unreadable source dir, and any file in it that cannot be
-    // read as source, is left to the compiler to report.
-    let Ok(Some(src)) = open_project_dir(src_root, &[]) else {
-        return Ok((closures, structs, enums, opaques));
-    };
-    let ipe_files = read_source_tree(src, src_root, IPE_SOURCES, MANIFEST_CAP, Unreadable::Skip)?;
-
-    for (file, text) in &ipe_files {
+    for (file, text) in files {
         // Fast reject: skip files with no `foreign` keyword.
         if !text.contains("foreign") {
             continue;
@@ -4016,7 +4377,10 @@ impl ForeignReader<'_> {
     }
 
     /// Emit a project-state refusal with a source location prefix.
-    fn reject(&self, span: ipe_diagnostics::Span, reason: &str) -> CliError {
+    ///
+    /// The reason is a [`text::Message`], so only a catalog entry or a sealed
+    /// typed refusal can spell one.
+    fn reject(&self, span: ipe_diagnostics::Span, reason: &text::Message) -> CliError {
         let (line, col) = line_col_from_span(self.src, span.lo);
         CliError::ProjectRefused(text::msg::located_refusal(
             &self.file.display(),
@@ -4058,27 +4422,16 @@ impl ForeignReader<'_> {
                 other => {
                     return Err(self.reject(
                         fname_loc.span,
-                        &format!(
-                            "`{other}` is not a `Foreign` field — use `crate`, `kind`, \
-                             `derives`, or `ctor`"
-                        ),
+                        &text::msg::foreign_decl_unknown_field(&other),
                     ));
                 }
             }
         }
 
-        let krate = krate.ok_or_else(|| {
-            self.reject(
-                foreign.span,
-                "a `foreign` declaration needs a `crate = \"<crate-name>\"` field",
-            )
-        })?;
-        let kind_expr = kind_expr.ok_or_else(|| {
-            self.reject(
-                foreign.span,
-                "a `foreign` declaration needs a `kind = <Struct|Enum|Closure|Opaque>` field",
-            )
-        })?;
+        let krate = krate
+            .ok_or_else(|| self.reject(foreign.span, &text::msg::foreign_decl_crate_required()))?;
+        let kind_expr = kind_expr
+            .ok_or_else(|| self.reject(foreign.span, &text::msg::foreign_decl_kind_required()))?;
 
         self.lift_kind(foreign, kind_expr, krate, name_text, derives, ctor)
     }
@@ -4102,10 +4455,7 @@ impl ForeignReader<'_> {
             "Opaque" => self.lift_opaque(foreign, args, krate, name),
             other => Err(self.reject(
                 kind_expr.span,
-                &format!(
-                    "`{other}` is not a `kind` — use `Struct {{ … }}`, `Enum [ … ]`, \
-                     `Closure {{ … }}`, or `Opaque \"<Type>\"`."
-                ),
+                &text::msg::foreign_decl_unknown_kind(&other),
             )),
         }
     }
@@ -4124,21 +4474,18 @@ impl ForeignReader<'_> {
         let type_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Opaque` requires a string type argument `Opaque \"<Type>\"`",
+                &text::msg::foreign_decl_opaque_argument_required(),
             )
         })?;
         if args.len() > 1 {
             return Err(self.reject(
                 type_arg.span,
-                "`Opaque` takes exactly one string type argument `Opaque \"<Type>\"`",
+                &text::msg::foreign_decl_opaque_one_argument(),
             ));
         }
         let rust_type = self.expect_string(type_arg)?;
         if rust_type.is_empty() {
-            return Err(self.reject(
-                type_arg.span,
-                "`Opaque` type name must not be empty — name the crate's reported type",
-            ));
+            return Err(self.reject(type_arg.span, &text::msg::foreign_decl_opaque_empty()));
         }
         Ok(ForeignDefine::Opaque(ManifestDefineOpaque {
             krate,
@@ -4161,15 +4508,12 @@ impl ForeignReader<'_> {
         let record_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Struct` requires a record argument `{ field = Carrier }`",
+                &text::msg::foreign_decl_struct_argument_required(),
             )
         })?;
         let fields = self.read_struct_fields(record_arg)?;
         if fields.is_empty() {
-            return Err(self.reject(
-                foreign.span,
-                "a `foreign` struct declaration must have at least one field",
-            ));
+            return Err(self.reject(foreign.span, &text::msg::foreign_decl_struct_empty()));
         }
 
         let ctor = ctor.unwrap_or_else(|| format!("{}_new", to_snake_case(&struct_name)));
@@ -4196,15 +4540,12 @@ impl ForeignReader<'_> {
         let list_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Enum` requires a variant list `[ Variant \"Name\" [ … ], … ]`",
+                &text::msg::foreign_decl_enum_argument_required(),
             )
         })?;
         let variants = self.read_enum_variants(list_arg)?;
         if variants.is_empty() {
-            return Err(self.reject(
-                foreign.span,
-                "a `foreign` enum declaration must have at least one variant",
-            ));
+            return Err(self.reject(foreign.span, &text::msg::foreign_decl_enum_empty()));
         }
 
         let ctor = ctor.unwrap_or_else(|| format!("{}_new", to_snake_case(&enum_name)));
@@ -4234,7 +4575,7 @@ impl ForeignReader<'_> {
         let record_arg = args.first().ok_or_else(|| {
             self.reject(
                 foreign.span,
-                "`Closure` requires a record argument `{ args = [ … ], returns = Carrier }`",
+                &text::msg::foreign_decl_closure_argument_required(),
             )
         })?;
         let signature = self.read_closure_signature(record_arg)?;
@@ -4263,15 +4604,19 @@ impl ForeignReader<'_> {
                 other => {
                     return Err(self.reject(
                         fname_loc.span,
-                        &format!("`{other}` is not a `Closure` field — use `args` or `returns`"),
+                        &text::msg::foreign_decl_closure_unknown_field(&other),
                     ));
                 }
             }
         }
-        let args_expr = args_expr
-            .ok_or_else(|| self.reject(expr.span, "`Closure` requires an `args = [ … ]` field"))?;
+        let args_expr = args_expr.ok_or_else(|| {
+            self.reject(expr.span, &text::msg::foreign_decl_closure_args_required())
+        })?;
         let returns_expr = returns_expr.ok_or_else(|| {
-            self.reject(expr.span, "`Closure` requires a `returns = Carrier` field")
+            self.reject(
+                expr.span,
+                &text::msg::foreign_decl_closure_returns_required(),
+            )
         })?;
 
         let params = self.read_carrier_list(args_expr)?;
@@ -4289,7 +4634,7 @@ impl ForeignReader<'_> {
     fn read_carrier_list(&self, expr: &ipe_syntax::Expr) -> Result<Vec<String>, CliError> {
         use ipe_syntax::Expr_;
         let Expr_::List(items) = &expr.value else {
-            return Err(self.reject(expr.span, "expected a list of carriers `[ Int, … ]`"));
+            return Err(self.reject(expr.span, &text::msg::foreign_decl_expected_carrier_list()));
         };
         items
             .iter()
@@ -4339,19 +4684,13 @@ impl ForeignReader<'_> {
                         // Upper-case bare name → opaque handle.
                         Ok(other.to_owned())
                     }
-                    other => Err(self.reject(
-                        expr.span,
-                        &format!(
-                            "`{other}` is not a valid field carrier — use `Int`, `Float`, `Bool`, \
-                             `Char`, `String`, `Bytes`, or an upper-case opaque handle name"
-                        ),
-                    )),
+                    other => {
+                        Err(self
+                            .reject(expr.span, &text::msg::foreign_decl_invalid_carrier(&other)))
+                    }
                 }
             }
-            _ => Err(self.reject(
-                expr.span,
-                "expected a field carrier (`Int`, `String`, …) as a bare upper-case name",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_carrier())),
         }
     }
 
@@ -4365,14 +4704,7 @@ impl ForeignReader<'_> {
         for item in items {
             let name = self.expect_ctor(item, "a derive")?;
             let derive = ffi_derive_name(name).ok_or_else(|| {
-                self.reject(
-                    item.span,
-                    &format!(
-                        "`{name}` is not a recognised derive — accepted: \
-                         `Default`, `Clone`, `Debug`, `Copy`, `PartialEq`, `Eq`, \
-                         `PartialOrd`, `Ord`, `Hash`"
-                    ),
-                )
+                self.reject(item.span, &text::msg::foreign_decl_unknown_derive(&name))
             })?;
             out.push(derive.to_owned());
         }
@@ -4392,11 +4724,11 @@ impl ForeignReader<'_> {
             if ctor != "Variant" {
                 return Err(self.reject(
                     item.span,
-                    &format!("`{ctor}` is not a variant — use `Variant \"Name\" [ Carrier, … ]`"),
+                    &text::msg::foreign_decl_unknown_variant_ctor(&ctor),
                 ));
             }
             let name_arg = args.first().ok_or_else(|| {
-                self.reject(item.span, "`Variant` requires a string name argument")
+                self.reject(item.span, &text::msg::foreign_decl_variant_name_required())
             })?;
             let variant_name = self.expect_string(name_arg)?;
             if variant_name.is_empty()
@@ -4405,10 +4737,7 @@ impl ForeignReader<'_> {
                     .next()
                     .is_some_and(|c| c.is_ascii_uppercase())
             {
-                return Err(self.reject(
-                    item.span,
-                    "a variant name must be a non-empty upper-case identifier",
-                ));
+                return Err(self.reject(item.span, &text::msg::foreign_decl_variant_name_case()));
             }
             let payload = if let Some(payload_arg) = args.get(1) {
                 self.read_carrier_list(payload_arg)?
@@ -4436,11 +4765,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::Record(fields) => Ok(fields.as_slice()),
-            _ => Err(self.reject(
-                expr.span,
-                "expected a record literal `{ … }` — a `foreign` declaration is written as a \
-                 record of literals, never computed",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_record())),
         }
     }
 
@@ -4450,10 +4775,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::VarLocal(n) | Expr_::VarQual(_, n) => Ok(self.text(*n)),
-            _ => Err(self.reject(
-                expr.span,
-                &format!("expected {what} as a constructor, never a computed value or binding"),
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_ctor(&what))),
         }
     }
 
@@ -4473,17 +4795,17 @@ impl ForeignReader<'_> {
                     _ => {
                         return Err(self.reject(
                             callee.span,
-                            &format!(
-                                "expected {what} as a constructor applied to its argument, never \
-                                 a computed function"
-                            ),
+                            &text::msg::manifest_read_expected_ctor_app(&what),
                         ));
                     }
                 };
                 Ok((name, args.as_slice()))
             }
             Expr_::VarLocal(n) | Expr_::VarQual(_, n) => Ok((self.text(*n), &[])),
-            _ => Err(self.reject(expr.span, &format!("expected {what} as a constructor"))),
+            _ => Err(self.reject(
+                expr.span,
+                &text::msg::manifest_read_expected_bare_ctor(&what),
+            )),
         }
     }
 
@@ -4495,7 +4817,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::List(items) => Ok(items.as_slice()),
-            _ => Err(self.reject(expr.span, "expected a list literal `[ … ]`")),
+            _ => Err(self.reject(expr.span, &text::msg::manifest_read_expected_list())),
         }
     }
 
@@ -4504,10 +4826,7 @@ impl ForeignReader<'_> {
         use ipe_syntax::Expr_;
         match &expr.value {
             Expr_::Str(s) => Ok(s.clone()),
-            _ => Err(self.reject(
-                expr.span,
-                "expected a string literal — a `foreign` declaration field may only be a literal",
-            )),
+            _ => Err(self.reject(expr.span, &text::msg::foreign_decl_expected_string())),
         }
     }
 }
@@ -4557,9 +4876,58 @@ mod tests {
     /// The project-relative FFI cache directory.
     const CACHE_REL: &str = ipe_ffi::driver::FFI_CACHE_REL;
 
+    /// The manifest file name of a fixture project.
+    const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
+
+    /// The catalog a build of the project at `root` loads.
+    fn load_project_catalog(root: &Path) -> Result<Catalog, CliError> {
+        let manifest = crate::project::parse_manifest(&root.join(PROJECT_MANIFEST))?;
+        load_package_catalog(Some(&manifest))
+    }
+
     /// The module slug spelled `raw`.
     fn test_slug(raw: &str) -> ipe_ffi::driver::FfiSlug {
         ipe_ffi::driver::FfiSlug::parse_canonical(raw).expect("a fixture slug")
+    }
+
+    /// A held wrapper crate whose manifest text is `manifest`, with no sources.
+    fn held_wrapper(manifest: &str) -> HeldWrapperCrate {
+        HeldWrapperCrate {
+            manifest: WrapperManifest::parse("[package]\nname = \"w\"\nversion = \"0.1.0\"\n")
+                .expect("a plain wrapper manifest"),
+            manifest_text: manifest.to_owned(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_staged_wrapper_copy_drops_its_own_workspace_and_refuses_inherited_fields() {
+        let own = held_wrapper(
+            "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[workspace]\nresolver = \"2\"\n",
+        );
+        let staged = own
+            .staged_manifest()
+            .expect("an own workspace table is dropped");
+        assert!(!staged.contains("[workspace]"), "{staged}");
+        assert!(staged.contains("name = \"w\""), "{staged}");
+        assert_eq!(
+            held_wrapper("[package]\nname = \"w\"\nversion = { workspace = true }\n")
+                .staged_manifest(),
+            Err(StageRefusal::InheritsWorkspace(
+                "package.version".to_owned()
+            ))
+        );
+        assert_eq!(
+            held_wrapper(
+                "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n"
+            )
+            .staged_manifest(),
+            Err(StageRefusal::InheritsWorkspace("lints".to_owned()))
+        );
+        assert_eq!(
+            held_wrapper("[package\n").staged_manifest(),
+            Err(StageRefusal::Unparseable)
+        );
     }
 
     #[test]
@@ -4899,7 +5267,7 @@ mod tests {
                 installed.is_ok(),
                 "the fixture cache installs: {installed:?}"
             );
-            let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+            let loaded = load_project_catalog(&root);
             let _ = std::fs::remove_dir_all(&root);
             loaded
         };
@@ -4934,7 +5302,7 @@ mod tests {
         let recorded =
             record_added_crate(&root, &krate, installable_doc(&inspection_doc("postgres")));
         let rust_ffi = read_rust_ffi(&root);
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(recorded.is_ok(), "the crate installs: {recorded:?}");
         let rust_ffi = rust_ffi.expect("the recorded package.ipe parses");
@@ -5013,7 +5381,7 @@ mod tests {
         });
         let after = cache_texts(&root);
         let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_ok(), "control: the first add installs: {first:?}");
         assert!(refused.is_err(), "the failed edit refuses the add");
@@ -5052,7 +5420,7 @@ mod tests {
         });
         let after = cache_texts(&root);
         let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_ok(), "control: the add installs: {first:?}");
         assert!(refused.is_err(), "the failed edit refuses the remove");
@@ -5093,7 +5461,7 @@ mod tests {
         .expect("a slug");
         let dropped = drop_removed_crate(&root, "postgres", &slug);
         let rust_ffi = read_rust_ffi(&root);
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(dropped.is_ok(), "the crate is removed: {dropped:?}");
         let rust_ffi = rust_ffi.expect("the edited package.ipe parses");
@@ -5128,8 +5496,14 @@ mod tests {
             .expect("an inspection doc is an object")
             .insert("functions".into(), serde_json::json!(7));
         let output = serde_json::json!([inspection_doc("postgres"), malformed]);
-        let installed = read_rust_ffi(&root)
-            .and_then(|rust_ffi| install_regen_output(&root, &rust_ffi, &output.to_string()));
+        let installed = read_rust_ffi(&root).and_then(|rust_ffi| {
+            install_regen_output(
+                &root,
+                &rust_ffi,
+                &ForeignDefines::default(),
+                &output.to_string(),
+            )
+        });
         let cached = cache_entries(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(installed.is_err(), "the malformed item refuses the set");
@@ -5155,6 +5529,7 @@ mod tests {
                 &rust_ffi,
                 Some(installable_doc(&wrapper)),
                 &[inspection_doc("evil")],
+                &ForeignDefines::default(),
                 false,
             )
         });
@@ -5177,8 +5552,14 @@ mod tests {
                 tag,
                 "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
             );
-            let installed = read_rust_ffi(&root)
-                .and_then(|rust_ffi| install_regen_output(&root, &rust_ffi, &output.to_string()));
+            let installed = read_rust_ffi(&root).and_then(|rust_ffi| {
+                install_regen_output(
+                    &root,
+                    &rust_ffi,
+                    &ForeignDefines::default(),
+                    &output.to_string(),
+                )
+            });
             let cache = FfiCache::at_project_root(&root).root().to_path_buf();
             let cached = std::fs::read_dir(&cache).map_or(0, Iterator::count);
             let _ = std::fs::remove_dir_all(&root);
@@ -5290,109 +5671,6 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_cargo_dep_scan_catches_every_dependency_table_form() {
-        // The guardian's fail-open case: a target-cfg / triple / workspace dep
-        // table must be scanned, or a network dep (`reqwest`) hides there and a
-        // Network-capable wrapper installs unconstrained.
-        let text = "\
-[package]
-name = \"w\"
-
-[dependencies]
-serde = \"1\"
-
-[build-dependencies]
-cc = \"1\"
-
-[target.'cfg(unix)'.dependencies]
-reqwest = \"0.12\"
-
-[target.x86_64-unknown-linux-gnu.dependencies]
-libc_dep = \"0.2\"
-
-[workspace.dependencies]
-tokio = \"1\"
-
-[dependencies.hyper]
-version = \"1\"
-";
-        let deps = parse_cargo_dependency_names(text);
-        for expected in ["serde", "cc", "reqwest", "libc_dep", "tokio", "hyper"] {
-            assert!(
-                deps.iter().any(|d| d == expected),
-                "dep `{expected}` must be caught: {deps:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn wrapper_cargo_dep_scan_survives_unusual_but_valid_toml() {
-        // The forms a hand-rolled line scan under-refuses on — each a real Cargo
-        // dependency the structural parse resolves identically. A miss here would
-        // admit a Network-capable wrapper unconstrained.
-        // Trailing comment on the header.
-        let commented = "[dependencies] # a comment\nreqwest = \"0.12\"\n";
-        assert!(
-            parse_cargo_dependency_names(commented)
-                .iter()
-                .any(|d| d == "reqwest"),
-            "a header with a trailing comment must still be scanned"
-        );
-        // An inline dependency table under a target-cfg parent.
-        let inline = "[target.'cfg(unix)']\ndependencies = { reqwest = \"0.12\" }\n";
-        assert!(
-            parse_cargo_dependency_names(inline)
-                .iter()
-                .any(|d| d == "reqwest"),
-            "an inline dependencies table must be scanned"
-        );
-        // A workspace inline dependencies table.
-        let ws = "[workspace]\ndependencies = { tokio = \"1\" }\n";
-        assert!(
-            parse_cargo_dependency_names(ws)
-                .iter()
-                .any(|d| d == "tokio"),
-            "a workspace inline dependencies table must be scanned"
-        );
-    }
-
-    #[test]
-    fn wrapper_cargo_dep_scan_excludes_dev_dependencies() {
-        // `dev-dependencies` are test/build-only and never ship, so they are not
-        // a runtime capability surface and must NOT force a refuse.
-        let text = "[package]\nname = \"w\"\n\n[dev-dependencies]\nproptest = \"1\"\n";
-        let deps = parse_cargo_dependency_names(text);
-        assert!(
-            !deps.iter().any(|d| d == "proptest"),
-            "dev-dependencies must not be flagged: {deps:?}"
-        );
-        // Target-scoped dev-dependencies are likewise excluded.
-        let scoped = "[target.'cfg(unix)'.dev-dependencies]\nproptest = \"1\"\n";
-        assert!(
-            parse_cargo_dependency_names(scoped).is_empty(),
-            "target dev-dependencies must not be flagged"
-        );
-    }
-
-    #[test]
-    fn a_pure_wrapper_cargo_toml_has_no_deps() {
-        let text = "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        assert!(parse_cargo_dependency_names(text).is_empty());
-    }
-
-    #[test]
-    fn a_malformed_cargo_toml_mentioning_dependencies_fails_closed() {
-        // An unparseable manifest that names `dependencies` must NOT report an
-        // empty set (fail-open); it yields a sentinel so the wrapper is refused.
-        let text = "[dependencies\nreqwest = \"0.12\"  # missing closing bracket";
-        let deps = parse_cargo_dependency_names(text);
-        assert!(
-            !deps.is_empty(),
-            "a malformed manifest mentioning dependencies must fail closed: {deps:?}"
-        );
-    }
-
-    #[test]
     fn a_wrapper_path_escape_is_refused_by_the_typed_gate() {
         let root = package_ipe_project(
             "wrapper-escape",
@@ -5489,120 +5767,269 @@ version = \"1\"
         );
     }
 
-    /// `prepare_ffi` with a blame path that has no `.ipe/cache/ffi/rust`
-    /// directory up-tree returns an empty `FfiPrep` (no crates installed).
-    /// This is the common case for every project that has never run `ipe add`.
+    /// A build with no manifest has no FFI scope: nothing is read or injected.
     #[test]
-    fn prepare_ffi_no_cache_returns_empty_prep() {
-        let tmp = ipe_test_temp::temp_root();
+    fn prepare_ffi_without_a_manifest_returns_empty_prep() {
         let mut sources: BTreeMap<Vec<String>, (std::path::PathBuf, String)> = BTreeMap::new();
-        let prep = super::prepare_ffi(&mut sources, &tmp.join("Main.ipe"))
-            .expect("prepare_ffi on a no-cache path must not error");
+        let prep = super::prepare_ffi(&mut sources, None).expect("no manifest never errors");
         assert!(prep.catalog.is_empty(), "no crates should be loaded");
         assert!(prep.injected.is_empty(), "no modules should be injected");
         assert!(prep.emit.is_none(), "emit should be None with no crates");
     }
 
+    /// A cache above the project is outside its FFI scope, though the project declares its crate.
     #[test]
-    fn cache_root_walk_stops_at_the_package_ipe_project_root() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-cacheroot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        // Ancestor cache (a planted vector) ABOVE the project root.
-        let ancestor_cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&ancestor_cache).expect("mk ancestor cache");
-        // The project root, with its own package.ipe, one level down; no cache.
-        let project = tmp.join("proj");
-        std::fs::create_dir_all(&project).expect("mk project");
+    fn a_cache_above_the_project_is_never_read() {
+        let outer = package_ipe_project("scope-outer", "");
+        let project = outer.join("proj");
+        std::fs::create_dir_all(project.join("src")).expect("mk project");
         std::fs::write(
-            project.join("package.ipe"),
-            "module Package exposing (package)\n",
+            project.join(PROJECT_MANIFEST),
+            "module Package exposing (package)\n\npackage =\n    { name = \"inner\", rustDependencies = [ rustDep \"postgres\" \"*\" ] }\n",
         )
         .expect("write manifest");
-        let src = project.join("src");
-        std::fs::create_dir_all(&src).expect("mk src");
-        // Discovery from inside the project must NOT climb past package.ipe to the
-        // planted ancestor cache — it returns None.
-        let found = find_cache_root(&src).expect("no error");
-        assert!(found.is_none(), "must not discover the ancestor cache");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&outer),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        assert!(installed.is_ok(), "the outer cache installs: {installed:?}");
+        let loaded = load_project_catalog(&project);
+        let _ = std::fs::remove_dir_all(&outer);
+        let crates = loaded.map(|catalog| catalog.crates().len());
+        assert_eq!(crates.ok(), Some(0), "the ancestor cache is not in scope");
+    }
+
+    /// A captured package is prepared over the caller's catalog: its FFI cache,
+    /// `package.ipe` and `ipe.toml` on disk are not read.
+    #[test]
+    fn a_captured_package_is_prepared_over_the_callers_catalog_alone() {
+        let root = package_ipe_project(
+            "scope-captured",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+        );
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&root),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        let snapshot =
+            crate::project::PackageSnapshot::capture(&root).expect("the package captures");
+        std::fs::write(
+            root.join(PROJECT_MANIFEST),
+            "module Package exposing (package)\n\npackage =\n    { name = \"swapped\"\n    }\n",
+        )
+        .expect("swap package.ipe");
+        std::fs::write(root.join("ipe.toml"), "[rust.dependencies]\nevil = \"*\"\n")
+            .expect("plant ipe.toml");
+        let assembled = crate::driver::PackageSourceSet::from_snapshot(
+            &snapshot,
+            &crate::source_snapshot::ClosureModules::empty(),
+            &Catalog::default(),
+        )
+        .map(|set| set.bindings_source().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(installed.is_ok(), "the cache installs: {installed:?}");
+        assert!(
+            matches!(assembled, Ok(false)),
+            "the empty catalog binds no crate, whatever the tree holds now: {:?}",
+            assembled.as_ref().err()
+        );
+    }
+
+    /// A `foreign` declaration written after the capture is not judged; one
+    /// captured with the package is.
+    #[test]
+    fn a_foreign_declaration_added_on_disk_after_the_snapshot_is_not_judged() {
+        let root = package_ipe_project(
+            "late-foreign",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+        );
+        let early = crate::project::PackageSnapshot::capture(&root).expect("the package captures");
+        std::fs::create_dir_all(root.join("src").join("Ffi")).expect("mk Ffi");
+        std::fs::write(
+            root.join("src").join("Ffi").join("Pg.ipe"),
+            "module Ffi.Pg exposing (..)\n\nforeign Foo =\n    { crate = \"x\"\n    , kind = Phantom\n    }\n",
+        )
+        .expect("plant a refused declaration");
+        let late = crate::project::PackageSnapshot::capture(&root).expect("the package captures");
+        let on_disk = scan_foreign_defines(&root.join("src")).map(drop);
+        let judged_early = snapshot_foreign_defines(&early)
+            .map(|(c, s, e, o)| c.len() + s.len() + e.len() + o.len());
+        let judged_late = snapshot_foreign_defines(&late).map(drop);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(on_disk, Err(CliError::ProjectRefused(_))),
+            "the planted declaration is one a scan refuses: {on_disk:?}"
+        );
+        assert!(
+            matches!(judged_early, Ok(0)),
+            "the earlier capture holds no declaration: {judged_early:?}"
+        );
+        assert!(
+            matches!(judged_late, Err(CliError::ProjectRefused(_))),
+            "a captured declaration is judged: {judged_late:?}"
+        );
+    }
+
+    /// The sidecar verdict is over the captured `ipe.toml`, not the one on disk.
+    #[test]
+    fn the_captured_sidecar_is_judged_not_the_one_on_disk() {
+        let root = package_ipe_project("late-sidecar", "");
+        let sidecar = root.join("ipe.toml");
+        let capture = || {
+            crate::project::PackageSnapshot::capture(&root)
+                .map(|snapshot| snapshot.sidecar_rust_ffi().clone())
+        };
+        let absent = capture();
+        std::fs::write(&sidecar, "[rust.dependencies]\nevil = \"*\"\n").expect("write ipe.toml");
+        let declared = crate::project::PackageSnapshot::capture(&root);
+        std::fs::remove_file(&sidecar).expect("remove ipe.toml");
+        let declared_after_removal = declared.map(|snapshot| {
+            snapshot
+                .sidecar_rust_ffi()
+                .refuse(&snapshot.manifest().root)
+        });
+        std::fs::write(&sidecar, "not = = toml").expect("write ipe.toml");
+        let unparseable = capture();
+        std::fs::write(&sidecar, [0xff_u8, 0xfe]).expect("write ipe.toml");
+        let binary = capture();
+        let past_cap =
+            usize::try_from(crate::io_bounded::MANIFEST_READ_CAP).map(|cap| "#".repeat(cap + 1));
+        std::fs::write(&sidecar, past_cap.expect("the cap fits usize")).expect("write ipe.toml");
+        let oversize = capture();
+        std::fs::remove_file(&sidecar).expect("remove ipe.toml");
+        std::fs::create_dir(&sidecar).expect("mk ipe.toml");
+        let directory = capture();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(absent, Ok(SidecarRustFfi::Silent)),
+            "{:?}",
+            absent.as_ref().err()
+        );
+        assert!(
+            matches!(declared_after_removal, Ok(Err(CliError::ProjectRefused(_)))),
+            "the captured table is refused after the file is gone"
+        );
+        assert!(
+            matches!(unparseable, Ok(SidecarRustFfi::Unparseable(_))),
+            "{:?}",
+            unparseable.as_ref().err()
+        );
+        assert!(
+            matches!(binary, Ok(SidecarRustFfi::NotUtf8)),
+            "{:?}",
+            binary.as_ref().err()
+        );
+        assert!(
+            matches!(oversize, Ok(SidecarRustFfi::Oversize(_))),
+            "{:?}",
+            oversize.as_ref().err()
+        );
+        assert!(
+            matches!(directory, Ok(SidecarRustFfi::NotRegularFile)),
+            "{:?}",
+            directory.as_ref().err()
+        );
+    }
+
+    /// The catalog the gate prepares over is the one derived from the installed
+    /// documents, and it equals the one a cache load reads back.
+    #[cfg(unix)]
+    #[test]
+    fn the_regenerated_catalog_is_derived_not_read_back() {
+        let root = package_ipe_project(
+            "derived-catalog",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\", rustDep \"mysql\" \"*\" ]",
+        );
+        let output = serde_json::json!([inspection_doc("postgres"), inspection_doc("mysql")]);
+        let shape = |catalog: Catalog| {
+            catalog
+                .crates()
+                .iter()
+                .map(|c| {
+                    (
+                        c.slug.as_str().to_owned(),
+                        c.interface_source.clone(),
+                        c.bindings_source.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let derived = read_rust_ffi(&root)
+            .and_then(|rust_ffi| {
+                install_regen_output(
+                    &root,
+                    &rust_ffi,
+                    &ForeignDefines::default(),
+                    &output.to_string(),
+                )
+            })
+            .map(shape);
+        let loaded = load_project_catalog(&root).map(shape);
+        let _ = std::fs::remove_dir_all(&root);
+        let derived = derived.expect("the declared set installs");
+        assert_eq!(derived.len(), 2);
+        assert_eq!(Some(derived), loaded.ok());
     }
 
     #[cfg(unix)]
     #[test]
-    fn owned_project_cache_is_discovered() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-owncache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
-        // The invoker owns a freshly-created dir, so it is trusted + found.
-        let found = find_cache_root(&tmp).expect("no error");
-        assert_eq!(
-            found.as_ref().map(TrustedCache::path),
-            Some(cache.as_path())
+    fn owned_project_cache_is_loaded() {
+        let root = package_ipe_project(
+            "scope-owned",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
         );
-        let _ = std::fs::remove_dir_all(&tmp);
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&root),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        assert!(installed.is_ok(), "the cache installs: {installed:?}");
+        let loaded = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let crates = loaded.map(|catalog| catalog.crates().len());
+        assert_eq!(crates.ok(), Some(1), "the project's own cache is read");
     }
 
     /// On a host with no portable owner check, even a freshly-created, invoker-owned cache is
-    /// refused — the fail-closed twin of `owned_project_cache_is_discovered`.
+    /// refused — the fail-closed twin of `owned_project_cache_is_loaded`.
     #[cfg(not(unix))]
     #[test]
     fn owned_project_cache_is_refused_when_unverifiable() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-owncache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
-        let result = find_cache_root(&tmp);
+        let root = package_ipe_project("scope-unverifiable", "");
+        std::fs::create_dir_all(root.join(CACHE_REL)).expect("mk cache");
+        let result = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(
             matches!(
                 &result,
-                Err(CliError::TrustRefused(owner_trust::TrustRefusal::FfiCacheUnverifiable(p)))
-                    if *p == cache
+                Err(CliError::TrustRefused(
+                    owner_trust::TrustRefusal::FfiCacheUnverifiable(_)
+                ))
             ),
             "{result:?}"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
     #[test]
     fn world_writable_cache_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
-        let tmp = ipe_test_temp::temp_root().join(format!("ipe-t1-wwcache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
+        let root = package_ipe_project("scope-world-writable", "");
+        let cache = root.join(CACHE_REL);
         std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
         // Make the cache world-writable — the delivery vector for a planted
-        // _bindings.rs — and confirm discovery refuses it.
+        // _bindings.rs — and confirm the load refuses it.
         std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        let r = find_cache_root(&tmp);
+        let result = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(
             matches!(
-                &r,
-                Err(CliError::TrustRefused(owner_trust::TrustRefusal::FfiCacheUntrusted(p)))
-                    if *p == cache
+                &result,
+                Err(CliError::TrustRefused(
+                    owner_trust::TrustRefusal::FfiCacheUntrusted(_)
+                ))
             ),
-            "{r:?}"
+            "{result:?}"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -5947,8 +6374,9 @@ version = \"1\"
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -5996,8 +6424,9 @@ version = \"1\"
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: vec![CargoDep::parse_registry_line(line).expect("registry line")],
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6197,6 +6626,7 @@ version = \"1\"
                 .unwrap_or_else(|| ipe_backend_rust::FfiEmit {
                     foreign_types: BTreeMap::new(),
                     dep_lines: Vec::new(),
+                    dep_idents: BTreeMap::new(),
                     bindings_source: String::new(),
                     interface_modules: Vec::new(),
                     wrapper_glue: BTreeMap::new(),
@@ -6501,8 +6931,9 @@ version = \"1\"
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps,
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -6926,8 +7357,9 @@ version = \"1\"
             transparent_types: BTreeMap::new(),
             bindings: Vec::new(),
             dep_versions: BTreeMap::new(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: ipe_ffi::driver::AssertedSurface::Recorded(
+                ipe_ffi::driver::RecordedFacts::default(),
+            ),
             cargo_deps: Vec::new(),
             wrapper_idents: BTreeSet::new(),
             package_name: ipe_ffi::pkginfo::PackageName::parse(slug)
@@ -7225,7 +7657,7 @@ version = \"1\"
     /// of passing over less code.
     const FFI_PREP_REACHED: [&str; 13] = [
         "prepare_ffi",
-        "load_located_catalog",
+        "load_package_catalog",
         "load_catalog",
         "prepare",
         "scan_asserted",
@@ -7357,21 +7789,31 @@ version = \"1\"
         }
     }
 
-    /// The production functions `src` reaches from [`FFI_PREP_ENTRY`], with
-    /// the count of `Usage` mentions in their bodies; `None` when `src` does
-    /// not parse.
+    /// What the production functions reached from one entry hold.
+    struct Reach {
+        /// The reached function names.
+        reached: BTreeSet<String>,
+        /// Every name their bodies mention.
+        mentioned: BTreeSet<String>,
+        /// The `Usage` mentions in their bodies.
+        usage: usize,
+    }
+
+    /// The production functions `src` reaches from `entry`; `None` when `src`
+    /// does not parse.
     ///
     /// Reach over-approximates: every name a body mentions (a call, a method,
     /// a function value, a macro token) that names a production function is
     /// walked, so a refusal built one helper deep is still seen.
-    fn ffi_prep_reach(src: &str) -> Option<(BTreeSet<String>, usize)> {
+    fn reach_from(src: &str, entry: &str) -> Option<Reach> {
         use syn::visit::Visit as _;
         let file = syn::parse_file(src).ok()?;
         let mut bodies = BTreeMap::new();
         production_fn_bodies(&file.items, &mut bodies);
         let mut reached = BTreeSet::new();
+        let mut mentioned = BTreeSet::new();
         let mut usage = 0;
-        let mut pending = vec![FFI_PREP_ENTRY.to_owned()];
+        let mut pending = vec![entry.to_owned()];
         while let Some(name) = pending.pop() {
             let Some(blocks) = bodies.get(&name) else {
                 continue;
@@ -7383,6 +7825,7 @@ version = \"1\"
                 let mut mentions = Mentions::default();
                 mentions.visit_block(block);
                 usage += mentions.usage;
+                mentioned.extend(mentions.names.iter().cloned());
                 pending.extend(
                     mentions
                         .names
@@ -7391,7 +7834,114 @@ version = \"1\"
                 );
             }
         }
-        Some((reached, usage))
+        Some(Reach {
+            reached,
+            mentioned,
+            usage,
+        })
+    }
+
+    /// The reach of FFI prep: its functions and their `Usage` count.
+    fn ffi_prep_reach(src: &str) -> Option<(BTreeSet<String>, usize)> {
+        reach_from(src, FFI_PREP_ENTRY).map(|reach| (reach.reached, reach.usage))
+    }
+
+    /// The production functions of `src` whose bodies mention `name`; `None`
+    /// when `src` does not parse.
+    fn mentioners(src: &str, name: &str) -> Option<BTreeSet<String>> {
+        use syn::visit::Visit as _;
+        let file = syn::parse_file(src).ok()?;
+        let mut bodies = BTreeMap::new();
+        production_fn_bodies(&file.items, &mut bodies);
+        Some(
+            bodies
+                .into_iter()
+                .filter(|(_, blocks)| {
+                    blocks.iter().any(|block| {
+                        let mut mentions = Mentions::default();
+                        mentions.visit_block(block);
+                        mentions.names.contains(name)
+                    })
+                })
+                .map(|(function, _)| function)
+                .collect(),
+        )
+    }
+
+    /// The unsandboxed override is read in one function, and only the two
+    /// developer commands ask it for a posture.
+    #[test]
+    fn the_unsandboxed_override_is_read_at_one_entry() {
+        let src = include_str!("ffi.rs");
+        let names = |list: &[&str]| {
+            Some(
+                list.iter()
+                    .map(|n| (*n).to_owned())
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        assert_eq!(
+            mentioners(src, "unsandboxed_override_set"),
+            names(&["of_developer_command"])
+        );
+        assert_eq!(
+            mentioners(src, "of_developer_command"),
+            names(&["run_add", "run_install"])
+        );
+    }
+
+    #[test]
+    fn mentioners_sees_a_second_read_of_the_override() {
+        let src = "fn of_developer_command() { ipe_sandbox::unsandboxed_override_set(); }\n\
+                   fn job() { let ok = ipe_sandbox::unsandboxed_override_set(); }\n\
+                   #[cfg(test)]\n\
+                   fn pinned() { unsandboxed_override_set(); }\n";
+        let want = BTreeSet::from(["job", "of_developer_command"].map(str::to_owned));
+        assert_eq!(mentioners(src, "unsandboxed_override_set"), Some(want));
+    }
+
+    /// Names that read a working tree, an FFI cache or the environment's
+    /// override: none may be mentioned on the gate's regeneration path.
+    const GATE_REGEN_BANNED: [&str; 9] = [
+        "scan_foreign_defines",
+        "read_source_tree",
+        "open_cache",
+        "load_catalog",
+        "load_catalog_from",
+        "project_rust_ffi",
+        "refuse_sidecar_rust_ffi",
+        "of_developer_command",
+        "unsandboxed_override_set",
+    ];
+
+    /// The gate's regeneration reads its inputs from the snapshot alone.
+    #[test]
+    fn gate_regeneration_reads_only_the_snapshot() {
+        let reach = reach_from(include_str!("ffi.rs"), "install_registry_deps_for_project");
+        assert!(reach.is_some(), "ffi.rs parses");
+        let Some(reach) = reach else { return };
+        for required in [
+            "install_registry_deps_for_project",
+            "snapshot_foreign_defines",
+            "run_inspector_job",
+            "install_regen_output",
+            "install_project_set",
+            "admitted_catalog",
+        ] {
+            assert!(
+                reach.reached.contains(required),
+                "the walk lost {required}: {:?}",
+                reach.reached
+            );
+        }
+        let banned: Vec<&str> = GATE_REGEN_BANNED
+            .into_iter()
+            .filter(|name| reach.mentioned.contains(*name))
+            .collect();
+        assert!(
+            banned.is_empty(),
+            "the gate path reads outside the snapshot: {banned:?}"
+        );
     }
 
     #[test]
@@ -7602,42 +8152,42 @@ version = \"1\"
         assert!(msg.contains("kind"), "names the refused field: {msg}");
     }
 
-    /// A `_bindings.rs` that is a symlink is refused, never followed: the
-    /// read of the FFI cache is the scan's whole input, so a link that could
-    /// point it elsewhere fails the read with the link refusal itself.
+    /// A source file that is a symlink is refused, never followed: a link
+    /// could point the read outside the tree being judged.
     #[cfg(unix)]
     #[test]
     #[allow(clippy::expect_used)] // test fixture: a failed write or symlink IS the failure
-    fn a_symlinked_ffi_cache_binding_is_refused() {
-        let root = ipe_test_temp::temp_root()
-            .join(format!("ipe-held-binding-link-{}", std::process::id()));
+    fn a_symlinked_source_file_is_refused() {
+        let root =
+            ipe_test_temp::temp_root().join(format!("ipe-held-source-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cache = root.join(ipe_ffi::driver::FFI_CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("cache dir");
+        let wrapper = root.join("wrapper");
+        std::fs::create_dir_all(&wrapper).expect("wrapper dir");
         let outside = root.join("outside.rs");
         std::fs::write(&outside, "pub fn elsewhere() {}\n").expect("write link target");
-        std::fs::write(cache.join("real_bindings.rs"), "pub fn f() {}\n").expect("write binding");
+        std::fs::write(wrapper.join("real.rs"), "pub fn f() {}\n").expect("write source");
         let held = || {
-            open_project_dir(&root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS)
-                .expect("open cache")
-                .expect("cache present")
+            open_project_dir(crate::PathRole::Cache, &root, &["wrapper"])
+                .expect("open wrapper")
+                .expect("wrapper present")
         };
         let read = read_source_tree(
+            crate::PathRole::Cache,
             held(),
-            &cache,
-            BINDING_SOURCES,
+            &wrapper,
+            WRAPPER_SOURCES,
             FFI_CACHE_CAP,
             Unreadable::Refuse,
         )
-        .expect("a cache of regular bindings reads");
-        assert_eq!(read.len(), 1, "the one regular binding is read: {read:?}");
+        .expect("a tree of regular sources reads");
+        assert_eq!(read.len(), 1, "the one regular source is read: {read:?}");
 
-        std::os::unix::fs::symlink(&outside, cache.join("linked_bindings.rs"))
-            .expect("plant symlink");
+        std::os::unix::fs::symlink(&outside, wrapper.join("linked.rs")).expect("plant symlink");
         let refused = read_source_tree(
+            crate::PathRole::Cache,
             held(),
-            &cache,
-            BINDING_SOURCES,
+            &wrapper,
+            WRAPPER_SOURCES,
             FFI_CACHE_CAP,
             Unreadable::Refuse,
         );
@@ -7648,9 +8198,10 @@ version = \"1\"
                 Err(CliError::SourceRefused {
                     ref path,
                     reason: crate::io_bounded::SourceRefusal::Symlink,
-                }) if path.ends_with("linked_bindings.rs")
+                    ..
+                }) if path.ends_with("linked.rs")
             ),
-            "a symlinked binding is refused as a symlink, got: {refused:?}"
+            "a symlinked source is refused as a symlink, got: {refused:?}"
         );
     }
 
@@ -7690,10 +8241,118 @@ version = \"1\"
                 Err(CliError::SourceRefused {
                     ref path,
                     reason: crate::io_bounded::SourceRefusal::Symlink,
+                    ..
                 }) if path.ends_with("linked")
             ),
             "a linked wrapper source directory is refused as a symlink, got: {refused:?}"
         );
+    }
+
+    /// Run the wrapper capability check over a wrapper holding `files`.
+    #[allow(clippy::expect_used)] // test fixture: a failed write IS the failure
+    fn check_wrapper(tag: &str, files: &[(&str, &str)]) -> Result<(), CliError> {
+        let root =
+            ipe_test_temp::temp_root().join(format!("ipe-wrapper-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wrapper = root.join("wrapper");
+        std::fs::create_dir_all(&wrapper).expect("wrapper dir");
+        for (name, text) in files {
+            let path = wrapper.join(name);
+            std::fs::create_dir_all(path.parent().expect("a file has a parent"))
+                .expect("wrapper subdir");
+            std::fs::write(path, text).expect("write wrapper file");
+        }
+        let checked = enforce_wrapper_capabilities(&wrapper, &BTreeSet::new());
+        let _ = std::fs::remove_dir_all(&root);
+        checked
+    }
+
+    const WRAPPER_PACKAGE: &str = "[package]\nname = \"w\"\nversion = \"0.1.0\"\n";
+
+    fn refused_saying(checked: &Result<(), CliError>, needle: &str) -> bool {
+        matches!(checked, Err(CliError::ProjectRefused(m)) if m.contains(needle))
+    }
+
+    #[test]
+    fn a_wrapper_without_cargo_toml_is_refused() {
+        let checked = check_wrapper("no-manifest", &[("src/lib.rs", "pub fn f() {}\n")]);
+        assert!(refused_saying(&checked, "no `Cargo.toml`"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_leaving_the_wrapper_is_refused() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"../outside.rs\"\n");
+        let checked = check_wrapper("lib-parent", &[("Cargo.toml", &manifest)]);
+        assert!(refused_saying(&checked, "lib.path"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_to_a_file_the_scan_did_not_read_is_refused() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"src/gone.rs\"\n");
+        let checked = check_wrapper("lib-unread", &[("Cargo.toml", &manifest)]);
+        assert!(refused_saying(&checked, "not a source file"), "{checked:?}");
+    }
+
+    #[test]
+    fn a_wrapper_lib_path_inside_src_is_admitted() {
+        let manifest = format!("{WRAPPER_PACKAGE}[lib]\npath = \"./src/core.rs\"\n");
+        let checked = check_wrapper(
+            "lib-inside",
+            &[
+                ("Cargo.toml", &manifest),
+                ("src/core.rs", "pub fn f() {}\n"),
+            ],
+        );
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    /// A `target/` below the top is an ordinary module directory, so it is scanned.
+    #[test]
+    fn a_wrapper_module_named_target_is_scanned() {
+        let checked = check_wrapper(
+            "nested-target",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "mod target;\n"),
+                ("src/target/mod.rs", "include!(\"../../../x.rs\");\n"),
+            ],
+        );
+        assert!(
+            matches!(&checked, Err(CliError::Usage(m)) if m.contains("include!")),
+            "{checked:?}"
+        );
+    }
+
+    /// A crate root in the wrapper directory reaches `target/`, so it is scanned.
+    #[test]
+    fn a_wrapper_root_beside_target_has_target_scanned() {
+        let checked = check_wrapper(
+            "top-target",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("build.rs", "mod target;\nfn main() {}\n"),
+                ("target/mod.rs", "include!(\"../../x.rs\");\n"),
+            ],
+        );
+        assert!(
+            matches!(&checked, Err(CliError::Usage(m)) if m.contains("include!")),
+            "{checked:?}"
+        );
+    }
+
+    /// The top-level build output of a wrapper with no root beside it is not scanned.
+    #[test]
+    fn a_wrapper_build_output_is_not_scanned() {
+        let checked = check_wrapper(
+            "build-output",
+            &[
+                ("Cargo.toml", WRAPPER_PACKAGE),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("target/debug/gen.rs", "include!(\"x.rs\");\n"),
+            ],
+        );
+        assert!(checked.is_ok(), "{checked:?}");
     }
 
     /// Parse `src` and lift its first `foreign` declaration through the record
@@ -7838,12 +8497,16 @@ version = \"1\"
     #[test]
     fn bwrap_with_all_caps_runs_jailed() {
         assert!(matches!(
-            choose_sandbox_route(&bwrap(), vec![], false),
+            choose_sandbox_route(&bwrap(), vec![], InspectorPosture::JailOnly),
             SandboxRoute::Jailed
         ));
         // The override is irrelevant when the jail is fully viable.
         assert!(matches!(
-            choose_sandbox_route(&bwrap(), vec![], true),
+            choose_sandbox_route(
+                &bwrap(),
+                vec![],
+                InspectorPosture::OperatorAllowsUnsandboxed
+            ),
             SandboxRoute::Jailed
         ));
     }
@@ -7851,9 +8514,40 @@ version = \"1\"
     #[test]
     fn bwrap_missing_caps_without_override_refuses() {
         assert!(matches!(
-            choose_sandbox_route(&bwrap(), vec!["timeout", "prlimit"], false),
+            choose_sandbox_route(&bwrap(), vec!["timeout", "prlimit"], InspectorPosture::JailOnly),
             SandboxRoute::RefuseMissingCaps { missing } if missing == vec!["timeout", "prlimit"]
         ));
+    }
+
+    /// The route follows the posture handed in: on one host the two postures
+    /// differ, and a jail-only caller never runs unsandboxed.
+    #[test]
+    fn the_inspector_route_is_the_callers_posture() {
+        type Host = (fn() -> ipe_sandbox::Mechanism, Vec<&'static str>);
+        let hosts: [Host; 3] = [
+            (bwrap, vec!["prlimit"]),
+            (|| ipe_sandbox::Mechanism::Refused, vec![]),
+            (|| ipe_sandbox::Mechanism::Refused, vec!["prlimit"]),
+        ];
+        for (mechanism, missing) in hosts {
+            let jail_only =
+                choose_sandbox_route(&mechanism(), missing.clone(), InspectorPosture::JailOnly);
+            assert!(
+                matches!(
+                    jail_only,
+                    SandboxRoute::RefuseMissingCaps { .. } | SandboxRoute::RefuseNoBwrap
+                ),
+                "a jail-only caller refuses a host that cannot jail"
+            );
+            assert!(matches!(
+                choose_sandbox_route(
+                    &mechanism(),
+                    missing,
+                    InspectorPosture::OperatorAllowsUnsandboxed
+                ),
+                SandboxRoute::Unsandboxed
+            ));
+        }
     }
 
     #[test]
@@ -7861,7 +8555,11 @@ version = \"1\"
         // The escape hatch the missing-caps message advertises must be live on
         // exactly this configuration: bwrap present, cap helpers absent.
         assert!(matches!(
-            choose_sandbox_route(&bwrap(), vec!["prlimit"], true),
+            choose_sandbox_route(
+                &bwrap(),
+                vec!["prlimit"],
+                InspectorPosture::OperatorAllowsUnsandboxed
+            ),
             SandboxRoute::Unsandboxed
         ));
     }
@@ -7869,7 +8567,11 @@ version = \"1\"
     #[test]
     fn no_bwrap_without_override_refuses() {
         assert!(matches!(
-            choose_sandbox_route(&ipe_sandbox::Mechanism::Refused, vec![], false),
+            choose_sandbox_route(
+                &ipe_sandbox::Mechanism::Refused,
+                vec![],
+                InspectorPosture::JailOnly
+            ),
             SandboxRoute::RefuseNoBwrap
         ));
     }
@@ -7877,7 +8579,11 @@ version = \"1\"
     #[test]
     fn no_bwrap_with_override_runs_unsandboxed() {
         assert!(matches!(
-            choose_sandbox_route(&ipe_sandbox::Mechanism::Refused, vec![], true),
+            choose_sandbox_route(
+                &ipe_sandbox::Mechanism::Refused,
+                vec![],
+                InspectorPosture::OperatorAllowsUnsandboxed
+            ),
             SandboxRoute::Unsandboxed
         ));
     }

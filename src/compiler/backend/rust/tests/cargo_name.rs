@@ -36,6 +36,7 @@ fn trivial_program(interner: &mut Interner) -> DResult<Program> {
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -87,7 +88,7 @@ fn trivial_program(interner: &mut Interner) -> DResult<Program> {
 /// name` to the sanitized project name, and the resulting crate successfully
 /// `cargo build`s under that name.
 ///
-/// Covers pathological inputs: uppercase, spaces, leading digit.
+/// Covers pathological inputs: uppercase, spaces, leading digit, underscores.
 #[test]
 fn sanitized_name_project_cargo_builds() -> DResult<()> {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
@@ -98,6 +99,8 @@ fn sanitized_name_project_cargo_builds() -> DResult<()> {
         ("My App", "my-app"),
         ("1game", "app-1game"),
         ("Hello World", "hello-world"),
+        // `_` would trip cargo's `non_kebab_case_bins` lint on the inferred bin.
+        ("snake_case_app", "snake-case-app"),
     ];
 
     for (raw_name, expected_cargo_name) in cases {

@@ -155,6 +155,8 @@ pub enum RestartOutcomeKind {
     Restarted,
     RespawnedLastGood,
     NothingRunning,
+    /// The new binary ran to its own exit inside its alive-grace window.
+    Exited,
 }
 
 /// Configuration for one `ipe dev watch` session. Every field has a sound
@@ -264,7 +266,117 @@ impl WatchOptions {
     }
 }
 
-fn emit(opts: &WatchOptions, event: WatchEvent) {
+/// A build result the running page has not been told yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageStatus {
+    /// A cargo rebuild is running.
+    Recompiling,
+    /// The last cycle produced a running build.
+    Green,
+    /// The last cycle failed, for the reason in this line.
+    Red(String),
+}
+
+impl PageStatus {
+    /// The `/_ipe/watch/status` request body.
+    fn body(&self) -> String {
+        match self {
+            Self::Recompiling => r#"{"ok":false,"phase":"recompiling"}"#.to_owned(),
+            Self::Green => watch_status_body(true, ""),
+            Self::Red(reason) => watch_status_body(false, reason),
+        }
+    }
+}
+
+/// The page reason of a failure whose message only the terminal holds.
+const SEE_TERMINAL: &str = "see the terminal";
+
+/// The page reason of a green build that did not start.
+const DID_NOT_START: &str = "the new build did not start; see the terminal";
+
+/// Whether the last thing the watch reported about the build was a failure,
+/// and what the running page is still owed about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BuildHealth {
+    red: bool,
+    page: Option<PageStatus>,
+}
+
+impl BuildHealth {
+    /// Record a failure for `reason`, a message whose first line the page shows.
+    fn fail(&mut self, reason: &str) {
+        self.red = true;
+        self.page = Some(PageStatus::Red(first_error_line(reason)));
+    }
+
+    /// Record that a cargo rebuild is starting.
+    fn recompiling(&mut self) {
+        self.page = Some(PageStatus::Recompiling);
+    }
+
+    /// Record a good result; `true` when it ends a failure.
+    fn recover(&mut self) -> bool {
+        self.page = Some(PageStatus::Green);
+        std::mem::replace(&mut self.red, false)
+    }
+
+    /// Record `event`; `true` when it ends a failure, which the watch announces.
+    fn observe(&mut self, event: &WatchEvent) -> bool {
+        match event {
+            WatchEvent::CompileFailed { .. } | WatchEvent::CargoFailed { .. } => {
+                // The site that saw the failure has recorded its reason.
+                if !matches!(self.page, Some(PageStatus::Red(_))) {
+                    self.fail(SEE_TERMINAL);
+                }
+                self.red = true;
+                false
+            }
+            WatchEvent::AppearanceHotSwapped { .. } => self.recover(),
+            WatchEvent::Restarted { outcome, .. } => match outcome {
+                RestartOutcomeKind::Spawned
+                | RestartOutcomeKind::UnchangedBinary
+                | RestartOutcomeKind::Restarted
+                | RestartOutcomeKind::Exited => self.recover(),
+                RestartOutcomeKind::RespawnedLastGood | RestartOutcomeKind::NothingRunning => {
+                    self.fail(DID_NOT_START);
+                    false
+                }
+            },
+            WatchEvent::RebuildStarted { .. }
+            | WatchEvent::CompileCancelled { .. }
+            | WatchEvent::CargoKilled { .. } => false,
+        }
+    }
+}
+
+/// Print a failed cycle's `line` and leave `reason` for the page.
+fn report_build_failure(health: &mut BuildHealth, line: &str, reason: &str) {
+    health.fail(reason);
+    emit_watch_line(
+        &crate::style::TerminalSafe::sanitize(line),
+        WatchRole::Failure,
+    );
+}
+
+/// Print a refusal that leaves the current build cycle running.
+fn warn_watch(line: &str) {
+    emit_watch_line(
+        &crate::style::TerminalSafe::sanitize(line),
+        WatchRole::Failure,
+    );
+}
+
+/// The line that follows a failure once the build is good again.
+const BUILD_OK_LINE: &str = "[ipe dev watch] build ok";
+
+/// Report `event`: announce a recovered build, then tell the observer.
+fn emit(opts: &WatchOptions, health: &mut BuildHealth, event: WatchEvent) {
+    if health.observe(&event) && !opts.quiet {
+        emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(BUILD_OK_LINE),
+            WatchRole::Success,
+        );
+    }
     if let Some(cb) = &opts.on_event {
         cb(event);
     }
@@ -303,6 +415,15 @@ pub const SIGTERM_TEARDOWN_MARKER: &str = "[ipe dev watch] SIGTERM received; shu
 /// message boundary, so an unsanitised watch message is unrepresentable here.
 fn watch_line(text: &crate::style::TerminalSafe, role: WatchRole) -> String {
     let p = crate::style::Palette::for_stream(&stderr_stream());
+    watch_line_in(text, role, p)
+}
+
+/// [`watch_line`] painted with the palette `p`.
+fn watch_line_in(
+    text: &crate::style::TerminalSafe,
+    role: WatchRole,
+    p: &crate::style::Palette,
+) -> String {
     let (colour, glyph, reset) = match role {
         WatchRole::Info => (p.dim, "", p.reset),
         WatchRole::Success => (p.green, "", p.reset),
@@ -326,12 +447,11 @@ fn watch_line(text: &crate::style::TerminalSafe, role: WatchRole) -> String {
     // two roles rendered at 4 spaces with colour on but only 2 with colour
     // off — this makes all three roles a fixed 4 spaces either way).
     let indent = format!("{}{}", crate::style::GUTTER, crate::style::GUTTER);
-    let prefix = if glyph.is_empty() {
-        format!("{indent}{colour}{reset}")
+    if glyph.is_empty() {
+        format!("{indent}{colour}{text}{reset}")
     } else {
-        format!("{indent}{colour}{glyph}{reset} ")
-    };
-    format!("{prefix}{text}")
+        format!("{indent}{colour}{glyph}{reset} {text}")
+    }
 }
 
 /// Write one [`watch_line`] to stderr as progress chatter, or hold it while a
@@ -501,8 +621,8 @@ impl RebuildTimings {
     }
 }
 
-/// One resolved project snapshot — the ingredients [`compile_modules`]
-/// (the one-shot driver) would consume, but returned to the CALLER instead
+/// One resolved project snapshot — the ingredients a one-shot build
+/// would consume, but returned to the CALLER instead
 /// of immediately compiled, so `ipe dev watch` can re-resolve on every settled
 /// batch and feed the result through a WARM, reused database via
 /// `ipe_db::LongLivedDb` rather than constructing a fresh one per
@@ -527,23 +647,61 @@ impl ResolvedProject {
     }
 }
 
-/// The inputs a [`ipe_watch::WatchScope`] is built from: the project directory, watched recursively.
+/// The inputs a [`ipe_watch::WatchScope`] is built from: the project directory, watched recursively, and each dependency library it compiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopeSpec {
     /// The project directory.
     pub(crate) root: PathBuf,
-    /// Every `src/` module file of the snapshot.
+    /// Every `src/` module file of the snapshot and every library module file.
     pub(crate) source_files: Vec<PathBuf>,
+    /// The directory of each `depPath` library the snapshot read.
+    pub(crate) libraries: Vec<PathBuf>,
 }
 
 impl ScopeSpec {
     /// Build the confined scope this spec describes.
     ///
     /// # Errors
-    /// [`ipe_watch::ScopeError`] when the root is missing or the scope is too large.
+    /// [`ipe_watch::ScopeError`] when the root or a library is missing or
+    /// refused, or the scope is too large.
     fn build(&self) -> Result<ipe_watch::WatchScope, ipe_watch::ScopeError> {
-        ipe_watch::WatchScope::build(&self.root, &self.root, &self.source_files)
+        ipe_watch::WatchScope::package(&self.root, &self.root, &self.source_files, &self.libraries)
     }
+}
+
+/// The watch's fetch step: `ipe dev build`'s, run as `ipe dev watch`.
+fn watch_fetch(root: &ProjectRoot) -> Result<(), CliError> {
+    crate::driver::fetch_locked(root, crate::driver::FetchingCommand::DevWatch)
+}
+
+/// The step that fills the package cache of a held project root.
+type FetchStep<'a> = &'a dyn Fn(&ProjectRoot) -> Result<(), CliError>;
+
+/// Why a cycle has no [`ResolvedProject`].
+#[derive(Debug)]
+enum CycleRefusal {
+    /// `fetch` refused: the next filesystem event tries again. A timed retry
+    /// would repeat the network requests with nothing changed.
+    Fetch(CliError),
+    /// The project could not be read: a half-written save may read on a retry.
+    Resolve(CliError),
+}
+
+impl CycleRefusal {
+    /// The error the refusing step raised.
+    fn into_error(self) -> CliError {
+        match self {
+            Self::Fetch(error) | Self::Resolve(error) => error,
+        }
+    }
+}
+
+/// Resolve the project at `entry` as one cycle compiles it: the locked trees
+/// the cache lacks are filled through `fetch` first.
+fn fetch_and_resolve(entry: &Path, fetch: FetchStep<'_>) -> Result<ResolvedProject, CycleRefusal> {
+    let root = ProjectRoot::resolve(RootArg::at(entry)).map_err(CycleRefusal::Resolve)?;
+    fetch(&root).map_err(CycleRefusal::Fetch)?;
+    resolve_project_sources(root).map_err(CycleRefusal::Resolve)
 }
 
 /// Resolve the modules of the held project `root` into a fresh [`ResolvedProject`].
@@ -567,12 +725,18 @@ pub(crate) fn resolve_project_sources(root: ProjectRoot) -> Result<ResolvedProje
     let source_files = snapshot
         .modules()
         .values()
-        .filter(|held| held.origin() == SourceOrigin::Own(SourceDir::Src))
+        .filter(|held| {
+            matches!(
+                held.origin(),
+                SourceOrigin::Own(SourceDir::Src) | SourceOrigin::Dependency
+            )
+        })
         .map(|held| held.path().to_path_buf())
         .collect();
     let scope = ScopeSpec {
         root: root.path().to_path_buf(),
         source_files,
+        libraries: snapshot.library_dirs().to_vec(),
     };
     Ok(ResolvedProject {
         root,
@@ -585,7 +749,9 @@ pub(crate) fn resolve_project_sources(root: ProjectRoot) -> Result<ResolvedProje
 /// The database origin of a snapshot module.
 const fn db_origin(origin: SourceOrigin) -> ipe_db::ModuleOrigin {
     match origin {
-        SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => ipe_db::ModuleOrigin::User,
+        SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) | SourceOrigin::Dependency => {
+            ipe_db::ModuleOrigin::User
+        }
         SourceOrigin::Stdlib => ipe_db::ModuleOrigin::EmbeddedStdlib,
         SourceOrigin::FfiInterface => ipe_db::ModuleOrigin::FfiInterface,
     }
@@ -598,6 +764,55 @@ fn watched_roots(scope: &ipe_watch::WatchScope) -> BTreeSet<PathBuf> {
         .iter()
         .map(|watched| watched.as_path().to_path_buf())
         .collect()
+}
+
+/// Move the live watch onto the scope `next` describes, when it differs from `current`.
+///
+/// A cycle re-resolves the project, so a `depPath` added, removed or
+/// repointed mid-session changes the libraries the watch must follow. The
+/// new scope is built and every new root watched before it replaces the old
+/// one; on any refusal the roots just added are dropped again and the old
+/// scope and `current` stay, so the next cycle retries. Roots the new scope
+/// no longer holds are unwatched once it is live.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] when the new scope is refused or a new root
+/// cannot be watched.
+fn rescope<W: notify::Watcher>(
+    watcher: &mut W,
+    shared: &RwLock<ipe_watch::WatchScope>,
+    current: &mut ScopeSpec,
+    next: &ScopeSpec,
+) -> Result<(), CliError> {
+    if current == next {
+        return Ok(());
+    }
+    let scope = next
+        .build()
+        .map_err(|e| CliError::ProjectRefused(crate::text::Message::relay(&e)))?;
+    let recursive_mode = ipe_watch::scope::WatchScope::recursive_mode();
+    let old_roots = watched_roots(&shared.read().unwrap_or_else(PoisonError::into_inner));
+    let new_roots = watched_roots(&scope);
+    let mut added: Vec<PathBuf> = Vec::new();
+    for dir in new_roots.difference(&old_roots) {
+        if let Err(e) = watcher.watch(dir, recursive_mode) {
+            for undo in &added {
+                let _ = watcher.unwatch(undo);
+            }
+            return Err(CliError::ProjectRefused(text::msg::watch_path_failed(
+                &dir.display(),
+                &e,
+            )));
+        }
+        added.push(dir.clone());
+    }
+    *shared.write().unwrap_or_else(PoisonError::into_inner) = scope;
+    for dir in old_roots.difference(&new_roots) {
+        // A root gone from disk has already left the OS watch.
+        let _ = watcher.unwatch(dir);
+    }
+    current.clone_from(next);
+    Ok(())
 }
 
 /// One event on the orchestrator's unified channel. Carries a `generation`
@@ -667,6 +882,22 @@ const REBUILD_TARGET: ipe_ir::Target = ipe_ir::Target::Native;
 /// is allowed.
 const REBUILD_INTENT: ipe_backend_rust::BuildIntent = crate::verb::Verb::DEV_WATCH.intent();
 
+/// The build options every rebuild of a watch session emits under.
+fn watch_build_options(
+    debugger: bool,
+    hot_appearance: bool,
+    runtime_emit: crate::RuntimeEmit,
+) -> crate::BuildOptions {
+    crate::BuildOptions {
+        target: REBUILD_TARGET,
+        intent: REBUILD_INTENT,
+        debugger,
+        hot_appearance,
+        runtime_emit,
+        ..crate::BuildOptions::default()
+    }
+}
+
 /// The emit settings a watch rebuild of `resolved` folds, before the FFI
 /// bindings and the runtime dependency are filled in.
 ///
@@ -682,17 +913,10 @@ fn watch_emit_settings(
     hot_appearance: bool,
     runtime_emit: crate::RuntimeEmit,
 ) -> ipe_backend_rust::EmitSettings {
-    let options = crate::BuildOptions {
-        target: REBUILD_TARGET,
-        intent: REBUILD_INTENT,
-        debugger,
-        hot_appearance,
-        runtime_emit,
-        ..crate::BuildOptions::default()
-    };
+    let options = watch_build_options(debugger, hot_appearance, runtime_emit);
     let manifest_path = resolved.blame_path();
     crate::driver::emit_settings(
-        &crate::driver::SettingsSource::Manifest {
+        &crate::driver::SettingsSource {
             manifest: resolved.root.manifest(),
             manifest_path: &manifest_path,
             host: crate::delivery::HostIntent::Served,
@@ -702,25 +926,40 @@ fn watch_emit_settings(
     )
 }
 
-/// The runtime dependency every rebuild of `opts` names, derived once before
-/// the loop starts.
+/// The runtime dependency one rebuild of `opts` into a `role` target names,
+/// derived as every other build derives it.
 ///
-/// A linked emit names the runtime's content; a vendored one names none and
-/// copies the runtime tree instead.
+/// Called once per generation, so a shared runtime directory is proven again
+/// before each rebuild links it, and alternating `ipe dev build` and
+/// `ipe dev watch` names one runtime at one path.
 ///
 /// # Errors
 /// The debugger refusal every dev build shares, for the debugger on a vendored
-/// emit; the runtime's bundling errors.
+/// emit; those of [`crate::driver::linked_runtime_dep`].
 fn watch_runtime_dep(
     opts: &WatchOptions,
+    role: crate::runtime_embed::BundleRole,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    watch_runtime_dep_under(opts, role, || crate::runtime_embed::ipe_home().ok())
+}
+
+/// [`watch_runtime_dep`] with the user's `IPE_HOME` read by `home`.
+///
+/// # Errors
+/// As [`watch_runtime_dep`].
+fn watch_runtime_dep_under(
+    opts: &WatchOptions,
+    role: crate::runtime_embed::BundleRole,
+    home: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
     crate::driver::refuse_debugger_without_runtime_dep(opts.debugger, opts.runtime_emit)?;
-    match opts.runtime_emit {
-        crate::RuntimeEmit::Linked => Ok(Some(ipe_backend_rust::RuntimeDep {
-            content: opts.runtime.content_id()?,
-        })),
-        crate::RuntimeEmit::Vendored => Ok(None),
-    }
+    crate::driver::linked_runtime_dep_under(
+        &opts.runtime,
+        role,
+        REBUILD_INTENT,
+        &watch_build_options(opts.debugger, opts.hot_appearance, opts.runtime_emit),
+        home,
+    )
 }
 
 /// The floor every watch rebuild's crate carries: the development marker.
@@ -922,15 +1161,19 @@ impl std::fmt::Display for CargoRed {
 /// out-of-memory kill, or (off unix) an ordinary compile error, and treating
 /// any of those as superseded would silently drop a real failure.
 struct CargoChild {
-    child: crate::remote_ingest::GroupedChild,
+    /// The cargo build, absent while the rebuild's lock is still being proven.
+    child: Option<crate::remote_ingest::GroupedChild>,
     superseded: bool,
 }
 
 impl CargoChild {
-    /// Record that the orchestrator is ending this build, then kill its whole group.
+    /// Record that the orchestrator is ending this build, then kill its whole
+    /// group; a build not spawned yet never starts.
     fn supersede(&mut self) {
         self.superseded = true;
-        self.child.kill();
+        if let Some(child) = self.child.as_mut() {
+            child.kill();
+        }
     }
 }
 
@@ -960,7 +1203,7 @@ fn run_inner(
     opts: &WatchOptions,
     external_stop: Option<mpsc::Receiver<()>>,
 ) -> Result<(), CliError> {
-    let initial = resolve_project_sources(ProjectRoot::resolve(RootArg::at(&opts.entry))?)?;
+    let initial = fetch_and_resolve(&opts.entry, &watch_fetch).map_err(CycleRefusal::into_error)?;
     let out_target = EmitTarget::for_path(
         &opts.out_dir,
         opts.out_target.clone(),
@@ -982,8 +1225,9 @@ fn run_inner(
         );
     }
 
+    let mut scope_spec = initial.scope;
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
-    let recursive_mode = scope.recursive_mode();
+    let recursive_mode = ipe_watch::scope::WatchScope::recursive_mode();
     let initial_roots = watched_roots(&scope);
     let shared_scope = Arc::new(RwLock::new(scope));
     let mut watcher = {
@@ -1146,7 +1390,8 @@ fn run_inner(
         })?;
     }
 
-    let runtime_dep = watch_runtime_dep(opts)?;
+    // Refused once, before the loop, rather than on every rebuild.
+    crate::driver::refuse_debugger_without_runtime_dep(opts.debugger, opts.runtime_emit)?;
 
     // The DEV-ONLY blue-green front proxy. When engaged it binds the user's port
     // up front and holds it for the whole session; the app binaries run behind it
@@ -1202,6 +1447,8 @@ fn run_inner(
     // each diff against the same running baseline. `None` until the first emit,
     // or whenever the flag is off.
     let mut running_emitted: Option<Arc<ipe_backend::EmittedProject>> = None;
+    // Whether a failure is outstanding, so the next good build says so.
+    let mut health = BuildHealth::default();
     // The per-session control token that authenticates a `/_ipe/hot-appearance`
     // POST and a `/_ipe/watch/status` build-status POST. Minted once here and
     // injected into every spawned child via `child_env` as `IPE_WATCH_HOT_TOKEN`,
@@ -1243,6 +1490,9 @@ fn run_inner(
     // The trusted-frames reach of the current cycle's settings, shown once
     // that cycle compiles green.
     let mut cycle_reach: Option<crate::frame_reach::FrameReach> = None;
+    // The runtime dependency of the current cycle's settings; its writer
+    // places the runtime exactly where that cycle's manifest names it.
+    let mut cycle_dep: Option<ipe_backend_rust::RuntimeDep> = None;
 
     // Kick off the first build immediately — don't wait for a file event.
     if evt_tx
@@ -1258,6 +1508,15 @@ fn run_inner(
     // outcome is returned.
     let mut ended: Result<(), CliError> = Ok(());
     loop {
+        // Every arm, its early `continue`s included, comes back through here,
+        // so a recorded result always reaches the page that is running.
+        post_page_status(
+            &mut health,
+            hot_token.as_deref(),
+            running_surface,
+            proxy.as_ref(),
+            opts.port,
+        );
         // While a dev child runs, whatever its surface, the loop wakes on a
         // bounded poll, and every wake first reaps a child that exited on its
         // own: an interrupted terminal owner ends the watch, any other exit
@@ -1295,6 +1554,7 @@ fn run_inner(
                 let resolve_started = Instant::now();
                 emit(
                     opts,
+                    &mut health,
                     WatchEvent::RebuildStarted {
                         generation: this_gen,
                     },
@@ -1317,23 +1577,36 @@ fn run_inner(
                         .supersede();
                 }
 
-                let resolved = match ProjectRoot::resolve(RootArg::at(&opts.entry))
-                    .and_then(resolve_project_sources)
-                {
+                let resolved = match fetch_and_resolve(&opts.entry, &watch_fetch) {
                     Ok(r) => r,
-                    Err(e) => {
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                            WatchRole::Failure,
-                        );
+                    Err(refusal) => {
                         // This cycle's `generation` bump and cargo-kill
                         // already happened above, so without a scheduled
-                        // retry the save that triggered this cycle is lost
-                        // until an unrelated future edit.
-                        schedule_resolve_retry(&evt_tx);
+                        // retry a save that could not be read is lost until
+                        // an unrelated future edit.
+                        let retry = matches!(refusal, CycleRefusal::Resolve(_));
+                        let e = refusal.into_error();
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
+                        );
+                        if retry {
+                            schedule_resolve_retry(&evt_tx);
+                        }
                         continue;
                     }
                 };
+                // The watch follows the libraries this cycle resolved; a
+                // refused rescope keeps the old one and the build goes on.
+                if let Err(e) = rescope(
+                    &mut watcher,
+                    &shared_scope,
+                    &mut scope_spec,
+                    &resolved.scope,
+                ) {
+                    warn_watch(&format!("[ipe dev watch] {e}"));
+                }
                 let settings = watch_emit_settings(
                     &resolved,
                     opts.debugger,
@@ -1347,13 +1620,25 @@ fn run_inner(
                     Ok(reach) => cycle_reach = reach,
                     Err(e) => {
                         cycle_reach = None;
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
-                            WatchRole::Failure,
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
                         );
                         continue;
                     }
                 }
+                cycle_dep = match watch_runtime_dep(opts, out_target.bundle_role()) {
+                    Ok(dep) => dep,
+                    Err(e) => {
+                        report_build_failure(
+                            &mut health,
+                            &format!("[ipe dev watch] {e}"),
+                            &e.to_string(),
+                        );
+                        continue;
+                    }
+                };
                 // Borrow each module's text from the snapshot:
                 // `sync_source_root` clones only at the real mutation points
                 // (a new input, or an actually-changed set), so the database
@@ -1371,6 +1656,11 @@ fn run_inner(
                 // worker's cancelled query unwinds and drops its database
                 // clone — see the module doc's cancellation walkthrough.
                 let root = db_main.sync(&desired).root;
+                // Set after the sync, so a replaced generation holds the
+                // scopes too: a dependency module never reads as the project's.
+                db_main
+                    .db_mut()
+                    .set_package_scopes(crate::source_snapshot::package_scopes(modules));
 
                 // Every field is reconciled on every pass, so a warm config
                 // holds exactly what a cold rebuild would build.
@@ -1379,9 +1669,8 @@ fn run_inner(
                         // The backend writes FFI bindings (src/ffi.rs) into the
                         // emitted project — the same slot `run_build` fills.
                         ffi: resolved.snapshot.ffi().emit.clone(),
-                        // The runtime dependency the session's emit model names,
-                        // derived once before the loop.
-                        runtime_dep: runtime_dep.clone(),
+                        // The runtime dependency this cycle's emit model names.
+                        runtime_dep: cycle_dep.clone(),
                         ..settings
                     },
                 });
@@ -1471,7 +1760,11 @@ fn run_inner(
                 }
                 match outcome {
                     CompileOutcome::Cancelled => {
-                        emit(opts, WatchEvent::CompileCancelled { generation: g });
+                        emit(
+                            opts,
+                            &mut health,
+                            WatchEvent::CompileCancelled { generation: g },
+                        );
                     }
                     CompileOutcome::Red(msg) => {
                         // Frame the diagnostic like `ipe dev run`: a blank line
@@ -1488,13 +1781,12 @@ fn run_inner(
                             screen.palette(),
                         );
                         emit_watch_screen(screen.guttered(&frame));
-                        emit(opts, WatchEvent::CompileFailed { generation: g });
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_status(app_port, tok, false, &first_error_line(&msg));
-                        }
+                        health.fail(&msg);
+                        emit(
+                            opts,
+                            &mut health,
+                            WatchEvent::CompileFailed { generation: g },
+                        );
                         // A red compile is terminal for this cycle (no cargo,
                         // no restart) — report the partial breakdown here.
                         timings.report(g);
@@ -1564,8 +1856,10 @@ fn run_inner(
                                                     opts.quiet,
                                                 )
                                             {
+                                                report_hot_swap(&hot, "tui ", opts.quiet);
                                                 emit(
                                                     opts,
+                                                    &mut health,
                                                     WatchEvent::AppearanceHotSwapped {
                                                         generation: g,
                                                         views: hot.views.len(),
@@ -1625,8 +1919,10 @@ fn run_inner(
                                                 && inits_ok
                                                 && wirings_ok
                                             {
+                                                report_hot_swap(&hot, "", opts.quiet);
                                                 emit(
                                                     opts,
+                                                    &mut health,
                                                     WatchEvent::AppearanceHotSwapped {
                                                         generation: g,
                                                         views: hot.views.len()
@@ -1637,13 +1933,6 @@ fn run_inner(
                                                             + hot.wirings.len(),
                                                     },
                                                 );
-                                                if let Some(app_port) = app_status_port(
-                                                    running_surface,
-                                                    proxy.as_ref(),
-                                                    opts.port,
-                                                ) {
-                                                    post_watch_status(app_port, tok, true, "");
-                                                }
                                                 timings.report(g);
                                                 continue;
                                             }
@@ -1688,14 +1977,16 @@ fn run_inner(
                             None,
                             false,
                             REBUILD_FLOOR,
+                            &crate::driver::written_placement(cycle_dep.as_ref()),
                         ) {
                             Ok(dir) => dir,
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
+                                report_build_failure(
+                                    &mut health,
+                                    &format!(
                                         "[ipe dev watch] failed to write emitted project: {e}"
-                                    )),
-                                    WatchRole::Failure,
+                                    ),
+                                    &format!("failed to write emitted project: {e}"),
                                 );
                                 continue;
                             }
@@ -1705,11 +1996,12 @@ fn run_inner(
                         let marked = match crate_dir.dev_marked() {
                             Ok(marked) => marked,
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
+                                report_build_failure(
+                                    &mut health,
+                                    &format!(
                                         "[ipe dev watch] failed to write emitted project: {e}"
-                                    )),
-                                    WatchRole::Failure,
+                                    ),
+                                    &format!("failed to write emitted project: {e}"),
                                 );
                                 continue;
                             }
@@ -1723,41 +2015,10 @@ fn run_inner(
                         }
                         pending_surface =
                             Some(ChildSurface::of(shape, emitted_binds_http(&emitted)));
-                        // Design doc "First-run vs warm-run UX": the cold
-                        // (first) build pays the full dependency-compile
-                        // cost and can take minutes; every subsequent
-                        // rebuild is warm (seconds). Distinguishing them
-                        // here means "watch is slow" is never misattributed
-                        // to the salsa layer, which already ran in
-                        // milliseconds by the time this line prints.
-                        if !opts.quiet {
-                            if generation == 1 {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(
-                                        "[ipe dev watch] building (first run — compiling \
-                                         dependencies, this is the slow one)…",
-                                    ),
-                                    WatchRole::Info,
-                                );
-                            } else {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(
-                                        "[ipe dev watch] change detected — rebuilding…",
-                                    ),
-                                    WatchRole::Info,
-                                );
-                            }
-                        }
-                        // A cargo rebuild is a multi-second silent window — tell
-                        // the running app to raise its "Recompiling app" banner so
-                        // the browser is never left guessing. Only meaningful when
-                        // an app is already up (a rebuild, not the first build).
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_recompiling(app_port, tok);
-                        }
+                        // A cargo rebuild is a multi-second silent window: the
+                        // running app raises its "Recompiling app" banner so the
+                        // browser is never left guessing.
+                        health.recompiling();
                         // The session's directory is resolved once and claimed
                         // before every build; one whose claim fails is resolved
                         // afresh on the next generation.
@@ -1775,19 +2036,37 @@ fn run_inner(
                         match claimed {
                             Ok(resolved) => session_target = Some(resolved),
                             Err(e) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
-                                        "[ipe dev watch] cannot start cargo build:\n{e}"
-                                    )),
-                                    WatchRole::Failure,
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] cannot start cargo build:\n{e}"),
+                                    &format!("cannot start cargo build: {e}"),
                                 );
-                                emit(opts, WatchEvent::CargoFailed { generation });
+                                emit(opts, &mut health, WatchEvent::CargoFailed { generation });
                                 continue;
                             }
                         }
                         let Some(target_dir) = session_target.as_ref() else {
                             continue;
                         };
+                        // A build with no compiled dependency takes minutes,
+                        // and says so: "watch is slow" is then never read as
+                        // the type check, which has already finished.
+                        if !opts.quiet {
+                            let notice = crate::cargo_step::first_build_notice(
+                                &crate::cargo_step::WatchBuild::artifact_dir_in(target_dir.path()),
+                                target_dir.is_dev_cache()
+                                    && crate::driver::links_shared_runtime(cycle_dep.as_ref()),
+                            );
+                            let line = match notice {
+                                Some(notice) => format!("[ipe dev watch] building ({notice})…"),
+                                None if generation == 1 => "[ipe dev watch] building…".to_owned(),
+                                None => "[ipe dev watch] change detected — rebuilding…".to_owned(),
+                            };
+                            emit_watch_line(
+                                &crate::style::TerminalSafe::sanitize(&line),
+                                WatchRole::Info,
+                            );
+                        }
                         match spawn_cargo_build(
                             &opts.cargo_path,
                             marked,
@@ -1801,12 +2080,13 @@ fn run_inner(
                                 cargo_child = Some(child);
                                 building = Some(crate_dir.into_dir());
                             }
-                            Err(e) => emit_watch_line(
-                                &crate::style::TerminalSafe::sanitize(&format!(
-                                    "[ipe dev watch] cannot start cargo build: {e}"
-                                )),
-                                WatchRole::Failure,
-                            ),
+                            Err(e) => {
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] cannot start cargo build: {e}"),
+                                    &format!("cannot start cargo build: {e}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -1824,24 +2104,19 @@ fn run_inner(
                 timings.cargo = Some(cargo);
                 match outcome {
                     CargoOutcome::Killed => {
-                        emit(opts, WatchEvent::CargoKilled { generation: g });
+                        emit(opts, &mut health, WatchEvent::CargoKilled { generation: g });
                     }
                     CargoOutcome::Red(red) => {
                         let msg = red.to_string();
-                        emit_watch_line(
-                            &crate::style::TerminalSafe::sanitize(&format!(
+                        report_build_failure(
+                            &mut health,
+                            &format!(
                                 "[ipe dev watch] cargo build failed ({}):\n{msg}",
                                 failure_fallback(&mut supervisor).text()
-                            )),
-                            WatchRole::Failure,
+                            ),
+                            &msg,
                         );
-                        emit(opts, WatchEvent::CargoFailed { generation: g });
-                        if let (Some(tok), Some(app_port)) = (
-                            hot_token.as_deref(),
-                            app_status_port(running_surface, proxy.as_ref(), opts.port),
-                        ) {
-                            post_watch_status(app_port, tok, false, &first_error_line(&msg));
-                        }
+                        emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
                         // A red cargo build is terminal (no restart) — report
                         // the partial breakdown here.
                         timings.report(g);
@@ -1850,13 +2125,12 @@ fn run_inner(
                         let built = match prove_green_crate(building.take(), &opts.out_dir) {
                             Ok(dir) => dir,
                             Err(reason) => {
-                                emit_watch_line(
-                                    &crate::style::TerminalSafe::sanitize(&format!(
-                                        "[ipe dev watch] refusing the build: {reason}"
-                                    )),
-                                    WatchRole::Failure,
+                                report_build_failure(
+                                    &mut health,
+                                    &format!("[ipe dev watch] refusing the build: {reason}"),
+                                    &format!("refusing the build: {reason}"),
                                 );
-                                emit(opts, WatchEvent::CargoFailed { generation: g });
+                                emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
                                 timings.report(g);
                                 continue;
                             }
@@ -1871,13 +2145,16 @@ fn run_inner(
                             match watch_store_path(built.path()) {
                                 Ok(path) => Some(path),
                                 Err(reason) => {
-                                    emit_watch_line(
-                                        &crate::style::TerminalSafe::sanitize(&format!(
-                                            "[ipe dev watch] refusing the build: {reason}"
-                                        )),
-                                        WatchRole::Failure,
+                                    report_build_failure(
+                                        &mut health,
+                                        &format!("[ipe dev watch] refusing the build: {reason}"),
+                                        &format!("refusing the build: {reason}"),
                                     );
-                                    emit(opts, WatchEvent::CargoFailed { generation: g });
+                                    emit(
+                                        opts,
+                                        &mut health,
+                                        WatchEvent::CargoFailed { generation: g },
+                                    );
                                     timings.report(g);
                                     continue;
                                 }
@@ -1926,35 +2203,22 @@ fn run_inner(
                         // binds a FRESH internal loopback port behind it and is
                         // probed there; without one, the child binds the
                         // user's port itself.
-                        let child_port = if let Some(proxy) = proxy.as_ref() {
+                        let child_port = if proxy.is_some() {
                             match free_loopback_port() {
                                 Ok(p) => p,
                                 Err(e) => {
-                                    emit_watch_line(
-                                        &crate::style::TerminalSafe::sanitize(&format!(
+                                    // The green binary is built, but the cutover
+                                    // needs an internal port: report the failure
+                                    // and retry, so this build is not silently
+                                    // abandoned until an unrelated edit.
+                                    report_build_failure(
+                                        &mut health,
+                                        &format!(
                                             "[ipe dev watch] cannot allocate an internal port for \
-                                                 the blue-green cutover: {e}"
-                                        )),
-                                        WatchRole::Failure,
+                                             the blue-green cutover: {e}"
+                                        ),
+                                        &format!("internal-port allocation failed: {e}"),
                                     );
-                                    // The green binary is already built, but the
-                                    // cutover can't proceed without an internal
-                                    // port. Mirror the resolve-failure recovery:
-                                    // clear the browser "Recompiling" banner (it
-                                    // would otherwise hang forever) and schedule a
-                                    // retry so this build is re-driven rather than
-                                    // silently abandoned until an unrelated edit.
-                                    if let (Some(tok), Some(app_port)) = (
-                                        hot_token.as_deref(),
-                                        app_status_port(running_surface, Some(proxy), opts.port),
-                                    ) {
-                                        post_watch_status(
-                                            app_port,
-                                            tok,
-                                            false,
-                                            &format!("internal-port allocation failed: {e}"),
-                                        );
-                                    }
                                     schedule_resolve_retry(&evt_tx);
                                     continue;
                                 }
@@ -2046,19 +2310,6 @@ fn run_inner(
                         timings.restart = Some(restart_started.elapsed());
                         running_surface = surface_after(&outcome, running_surface, surface);
                         report_restart_outcome(&outcome, opts.quiet);
-                        // Clear any "Recompiling app" banner with a soft-green
-                        // "Updated!" the moment the rebuilt app is serving. Under
-                        // blue-green the client also greets its reconnect with the
-                        // swap toast; this covers the direct-bind path and closes
-                        // the recompiling banner deterministically either way.
-                        if outcome_is_running(&outcome)
-                            && let (Some(tok), Some(app_port)) = (
-                                hot_token.as_deref(),
-                                app_status_port(running_surface, proxy.as_ref(), opts.port),
-                            )
-                        {
-                            post_watch_status(app_port, tok, true, "");
-                        }
                         // Surface the open-URL prominently once the first web
                         // app is up: the address is the one thing the user must
                         // act on, and it would otherwise be buried above the
@@ -2078,6 +2329,7 @@ fn run_inner(
                         }
                         emit(
                             opts,
+                            &mut health,
                             WatchEvent::Restarted {
                                 generation: g,
                                 outcome: restart_outcome_kind(&outcome),
@@ -2238,7 +2490,7 @@ fn entry_shape(
 /// backend emits ONLY at the app entry?
 ///
 /// Scans the WHOLE emitted source, not just `src/main.rs`: the entry call lands
-/// in `src/main.rs` for a single-file app but in a module file
+/// in `src/main.rs` for a single-module app but in a module file
 /// (`src/ipe_mods/ipe_mod_main.rs`) for a multi-module project, where `src/main.rs`
 /// is only a generic `ipe_main()` shim, so `src/main.rs` alone would miss every
 /// multi-module listener. The emitted tree is compiler-controlled and the needle is a
@@ -2473,6 +2725,54 @@ fn mint_hot_token() -> Option<String> {
     Some(hex::encode(buf))
 }
 
+/// The one line that reports an applied hot swap, naming each leg that carried
+/// a patch and no other; `None` for a swap with no patch at all.
+///
+/// The destructure names every leg, so a new [`HotSwap`] leg does not build
+/// until this line names it.
+///
+/// [`HotSwap`]: crate::hot_classify::HotSwap
+fn hot_swap_line(hot: &crate::hot_classify::HotSwap, surface: &str) -> Option<String> {
+    let crate::hot_classify::HotSwap {
+        views,
+        transitions,
+        msg_sets,
+        subs,
+        inits,
+        wirings,
+    } = hot;
+    let legs: Vec<&str> = [
+        (views.is_empty(), "appearance edit"),
+        (transitions.is_empty(), "update-arm edit"),
+        (msg_sets.is_empty(), "added Msg variant"),
+        (subs.is_empty(), "subscriptions edit"),
+        (inits.is_empty(), "init edit (new sessions only)"),
+        (wirings.is_empty(), "update-arm Cmd wiring"),
+    ]
+    .into_iter()
+    .filter_map(|(empty, name)| (!empty).then_some(name))
+    .collect();
+    (!legs.is_empty()).then(|| {
+        format!(
+            "[ipe dev watch] {surface}{} hot-swapped (no rebuild)",
+            legs.join(", ")
+        )
+    })
+}
+
+/// Write [`hot_swap_line`] for an applied swap.
+fn report_hot_swap(hot: &crate::hot_classify::HotSwap, surface: &str, quiet: bool) {
+    if quiet {
+        return;
+    }
+    if let Some(line) = hot_swap_line(hot, surface) {
+        emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(&line),
+            WatchRole::Info,
+        );
+    }
+}
+
 /// POST every edited view's appearance patch to the running app's
 /// `/_ipe/hot-appearance` endpoint, authenticated with the session control
 /// token. Returns `true` only if every patch was accepted (HTTP 200), so a
@@ -2490,7 +2790,10 @@ fn push_appearance_patches(
             "patch": vp.patch,
         })
         .to_string();
-        if !matches!(post_hot_appearance(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-appearance", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2503,60 +2806,14 @@ fn push_appearance_patches(
             return false;
         }
     }
-    if !quiet {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] appearance edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
-}
-
-/// Send one `POST /_ipe/hot-appearance` to loopback `port` over a raw HTTP/1.1
-/// connection, returning `Ok(true)` on a `200 OK` status line. Loopback-only and
-/// dev-only, so a minimal blocking request (no client crate, no keep-alive) is
-/// sufficient; a short connect/read timeout keeps a dead app from stalling the
-/// watch loop.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_appearance(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-appearance HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    // Read only the status line's worth; the body is empty (`OK`) either way.
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 /// Send one [`ControlFrame`] to the child's loopback control socket, presenting
 /// the session token, and read back the child's reply frame.
 ///
 /// The parent end of the tui/cli/worker control transport, mirroring
-/// `post_hot_appearance`: a minimal blocking exchange over a raw std socket
+/// `post_dev_endpoint`: a minimal blocking exchange over a raw std socket
 /// (loopback-only, dev-only), with a short connect/read timeout so a dead app
 /// cannot stall the watch loop. The wire is the runtime's ONE definition
 /// (`ipe_runtime_rust::control`) — the token is presented as its own
@@ -2670,14 +2927,6 @@ fn push_control_appearance(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] tui appearance edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
 }
 
@@ -2698,7 +2947,10 @@ fn push_transition_patches(
             "new_json": tp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_transition(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-transition", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2711,50 +2963,7 @@ fn push_transition_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] update-arm edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
-}
-
-/// Send one `POST /_ipe/hot-transition` to loopback `port`, returning `Ok(true)`
-/// on a `200 OK` status line. Same minimal blocking-request shape and timeouts
-/// as [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_transition(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-transition HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 fn push_msg_set_patches(
@@ -2769,7 +2978,10 @@ fn push_msg_set_patches(
             "candidate_json": mp.candidate_json,
         })
         .to_string();
-        if !matches!(post_hot_msg(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-msg", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2781,14 +2993,6 @@ fn push_msg_set_patches(
             }
             return false;
         }
-    }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] added Msg variant hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
     }
     true
 }
@@ -2810,7 +3014,10 @@ fn push_sub_patches(
             "new_json": sp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_subs(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-subs", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2823,85 +3030,7 @@ fn push_sub_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] subscriptions edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
-}
-
-/// Send one `POST /_ipe/hot-msg` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_transition`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_msg(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-msg HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
-}
-
-/// Send one `POST /_ipe/hot-subs` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_transition`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_subs(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-subs HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 fn push_init_patches(
@@ -2916,7 +3045,10 @@ fn push_init_patches(
             "new_json": ip.new_json,
         })
         .to_string();
-        if !matches!(post_hot_init(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-init", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -2929,50 +3061,7 @@ fn push_init_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] init edit hot-swapped for new sessions (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
-}
-
-/// Send one `POST /_ipe/hot-init` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_init(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-init HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 /// POST every edited `update` arm's Cmd-wiring patch to the running app's
@@ -2993,7 +3082,10 @@ fn push_wiring_patches(
             "new_json": wp.new_json,
         })
         .to_string();
-        if !matches!(post_hot_wiring(port, token, &body), Ok(true)) {
+        if !matches!(
+            post_dev_endpoint(port, "/_ipe/hot-wiring", token, &body),
+            Ok(true)
+        ) {
             if !quiet {
                 emit_watch_line(
                     &crate::style::TerminalSafe::sanitize(
@@ -3006,50 +3098,7 @@ fn push_wiring_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] update-arm Cmd wiring hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
-}
-
-/// Send one `POST /_ipe/hot-wiring` to loopback `port`, returning `Ok(true)` on a
-/// `200 OK` status line. Same minimal blocking-request shape and timeouts as
-/// [`post_hot_appearance`] — loopback + dev-only, so no client crate needed.
-///
-/// # Errors
-/// An I/O error if the connection cannot be made or the exchange fails.
-fn post_hot_wiring(port: u16, token: &str, body: &str) -> std::io::Result<bool> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
-    let req = format!(
-        "POST /_ipe/hot-wiring HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         X-Ipe-Hot-Token: {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}",
-        len = body.len(),
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    let mut chunk = [0u8; 256];
-    if let Ok(n) = stream.read(&mut chunk)
-        && let Some(head) = chunk.get(..n)
-    {
-        resp.extend_from_slice(head);
-    }
-    let head = String::from_utf8_lossy(&resp);
-    Ok(head.starts_with("HTTP/1.1 200"))
 }
 
 /// The dev child's launch `Command`: `exe_path` with `env` applied and `stdin` wired.
@@ -3224,10 +3273,6 @@ fn app_status_port(
     })
 }
 
-fn post_watch_status(port: u16, token: &str, ok: bool, error: &str) {
-    let _ = post_to_watch_status(port, token, &watch_status_body(ok, error));
-}
-
 /// Serialise the `{ok, error}` watch-status body. `serde_json` escapes every
 /// control char below 0x20 as `\u00XX`, so a compiler excerpt carrying carriage
 /// returns or ANSI escapes still yields RFC 8259-valid JSON the server can
@@ -3242,25 +3287,47 @@ fn watch_status_body(ok: bool, error: &str) -> String {
     value.to_string()
 }
 
-/// Tell the running app a rebuild has started, so it shows a soft-yellow
-/// "Recompiling app" banner during the otherwise-silent cargo build (the ok /
-/// error result follows when the build settles). Best-effort, like every other
-/// dev-endpoint POST.
-fn post_watch_recompiling(port: u16, token: &str) {
-    let _ = post_to_watch_status(port, token, r#"{"ok":false,"phase":"recompiling"}"#);
+/// Tell the running page the result it is owed, if a page is running.
+///
+/// The result stays owed while no page runs. The POST is best-effort: an app
+/// that does not mount the endpoint, or stops mid-request, is not an error.
+fn post_page_status(
+    health: &mut BuildHealth,
+    token: Option<&str>,
+    running: Option<ChildSurface>,
+    proxy: Option<&ipe_watch::DevProxy>,
+    port: u16,
+) {
+    let (Some(token), Some(app_port)) = (token, app_status_port(running, proxy, port)) else {
+        return;
+    };
+    if let Some(status) = health.page.take() {
+        let _ = post_dev_endpoint(app_port, "/_ipe/watch/status", token, &status.body());
+    }
 }
 
-/// Send one raw HTTP/1.1 POST to `/_ipe/watch/status`. Returns `Ok(())` when
-/// the server replied (any status); any I/O failure is silently discarded by
-/// the caller. Mirrors the structure of `post_hot_appearance`.
-fn post_to_watch_status(port: u16, token: &str, body: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// The start of the reply that accepts a dev-endpoint POST.
+const DEV_REPLY_OK: &[u8; 12] = b"HTTP/1.1 200";
+
+/// Send one `POST path` to loopback `port` with the session token; `Ok(true)`
+/// on a `200` status line.
+///
+/// Every dev endpoint is posted to here. The connection stays open until the
+/// reply's status line arrives, because the app's server drops a request whose
+/// client has closed. The read is bounded in bytes and each call in time, so a
+/// dead app does not stall the watch loop.
+///
+/// # Errors
+/// An I/O error if the connection cannot be made or the reply does not arrive.
+fn post_dev_endpoint(port: u16, path: &str, token: &str, body: &str) -> std::io::Result<bool> {
+    use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
     let req = format!(
-        "POST /_ipe/watch/status HTTP/1.1\r\n\
+        "POST {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          X-Ipe-Hot-Token: {token}\r\n\
          Content-Type: application/json\r\n\
@@ -3270,7 +3337,9 @@ fn post_to_watch_status(port: u16, token: &str, body: &str) -> std::io::Result<(
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
-    Ok(())
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head)?;
+    Ok(head == *DEV_REPLY_OK)
 }
 
 /// The `memory`-store warning: called once, at watch startup, so it is
@@ -3311,7 +3380,8 @@ const fn surface_after(
         | ipe_watch::RestartOutcome::Restarted
         | ipe_watch::RestartOutcome::UnchangedBinary => Some(applied),
         ipe_watch::RestartOutcome::RespawnedLastGood { .. } => prior,
-        ipe_watch::RestartOutcome::NothingRunning { .. } => None,
+        ipe_watch::RestartOutcome::NothingRunning { .. }
+        | ipe_watch::RestartOutcome::Exited { .. } => None,
     }
 }
 
@@ -3344,7 +3414,8 @@ const fn stop_first_upstream(
             | ipe_watch::ReadinessCheck::TcpConnect { port } => UpstreamRoute::To(port),
             ipe_watch::ReadinessCheck::AliveGrace { .. } => UpstreamRoute::Nothing,
         },
-        ipe_watch::RestartOutcome::NothingRunning { .. } => UpstreamRoute::Nothing,
+        ipe_watch::RestartOutcome::NothingRunning { .. }
+        | ipe_watch::RestartOutcome::Exited { .. } => UpstreamRoute::Nothing,
     }
 }
 
@@ -3438,6 +3509,10 @@ fn report_restart_outcome(outcome: &ipe_watch::RestartOutcome, quiet: bool) {
                 WatchRole::Failure,
             );
         }
+        ipe_watch::RestartOutcome::Exited { status } => emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(&app_exited_line(*status)),
+            WatchRole::Info,
+        ),
     }
 }
 
@@ -3452,6 +3527,7 @@ const fn restart_outcome_kind(outcome: &ipe_watch::RestartOutcome) -> RestartOut
             RestartOutcomeKind::RespawnedLastGood
         }
         ipe_watch::RestartOutcome::NothingRunning { .. } => RestartOutcomeKind::NothingRunning,
+        ipe_watch::RestartOutcome::Exited { .. } => RestartOutcomeKind::Exited,
     }
 }
 
@@ -3495,13 +3571,9 @@ pub(crate) enum BuildAccel {
 /// the directory is the session's resolved [`LinkableTargetDir`], the one the
 /// build itself is handed.
 fn dir_has_dep_rlib(target_dir: &Path) -> bool {
-    let deps = crate::cargo_step::WatchBuild::artifact_dir_in(target_dir).join("deps");
-    let Ok(entries) = std::fs::read_dir(&deps) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+    crate::cargo_step::holds_compiled_deps(&crate::cargo_step::WatchBuild::artifact_dir_in(
+        target_dir,
+    ))
 }
 
 /// Locate an `sccache` executable on `PATH`, if the machine has one. sccache is
@@ -3570,13 +3642,21 @@ fn flag_on(raw: Result<String, std::env::VarError>) -> bool {
     raw.is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-/// waiter thread that reports completion (or "killed — superseded")
-/// through `evt_tx`, tagged with `generation`. Returns a shared handle the
-/// orchestrator can `.kill()` from a DIFFERENT thread while the waiter is
-/// concurrently polling it — see the module doc's cancellation section.
+/// Start one watch rebuild on its own waiter thread, which proves the crate's
+/// lock, spawns cargo under `--locked`, and reports completion (or "killed —
+/// superseded") through `evt_tx`, tagged with `generation`. Returns a shared
+/// handle the orchestrator can supersede from a DIFFERENT thread while the
+/// waiter is proving the lock or polling the build — see the module doc's
+/// cancellation section.
 ///
-/// The rebuild is held to `wall`: still running there, its whole process group
-/// is killed and the cycle is reported red with the wall's refusal.
+/// The lock proof ([`crate::cargo_step::WatchRequest::lock`]) may reach the
+/// registry, so it runs on the waiter, never on the event loop. Proofs run one
+/// at a time, so a superseded rebuild's proof ends before the next one touches
+/// the same crate, and a rebuild superseded before its spawn never starts cargo.
+///
+/// The rebuild is held to `wall` from its spawn: still running there, its
+/// whole process group is killed and the cycle is reported red with the
+/// wall's refusal.
 ///
 /// The returned handle is wrapped in `Arc<Mutex<..>>` rather than handed
 /// out as a bare child because BOTH the orchestrator (kill-on-supersede)
@@ -3589,7 +3669,7 @@ fn flag_on(raw: Result<String, std::env::VarError>) -> bool {
 /// construction, not by convention).
 ///
 /// # Errors
-/// An I/O error if the `cargo` process itself cannot be spawned.
+/// An I/O error if the waiter thread cannot be started; no cargo has run.
 fn spawn_cargo_build(
     cargo_path: &Path,
     krate: crate::DevMarkedCrate<'_>,
@@ -3599,76 +3679,184 @@ fn spawn_cargo_build(
     quiet: bool,
     wall: crate::remote_ingest::LocalWall,
 ) -> std::io::Result<Arc<std::sync::Mutex<CargoChild>>> {
+    /// Held across one rebuild's lock proof.
+    static LOCK_PROOF: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let accel = choose_build_accel(
         target_dir.path(),
         env_flag_on(ipe_env::registry::WATCH_NO_INCREMENTAL),
     );
     let crate_path = krate.path().to_path_buf();
-    let build = crate::cargo_step::WatchBuild {
+    let request = crate::cargo_step::WatchBuild {
         cargo: cargo_path,
         krate,
         target_dir,
         accel: &accel,
-        verbosity: crate::cargo_step::Verbosity::of_quiet(quiet),
-    };
-    // Anchor the cargo phase at spawn — the waiter thread reports the elapsed
-    // time back through `CargoDone` for `IPE_WATCH_TIMING`.
+    }
+    .request();
+    // Anchor the cargo phase here, lock proof included — the waiter thread
+    // reports the elapsed time back through `CargoDone` for `IPE_WATCH_TIMING`.
     let cargo_started = Instant::now();
-    // The pipes come off the child before it moves behind the shared lock.
-    let (child, pipes) = build.spawn()?;
     let shared = Arc::new(std::sync::Mutex::new(CargoChild {
-        child,
+        child: None,
         superseded: false,
     }));
     let shared_for_waiter = Arc::clone(&shared);
 
     let waiter = threads::spawn_os(ThreadRole::WatchCargoWaiter, move || {
+        let report = |outcome: CargoOutcome| {
+            let _ = evt_tx.send(OrchestratorEvent::CargoDone {
+                generation,
+                outcome,
+                cargo: cargo_started.elapsed(),
+            });
+        };
+        // A poisoned lock means the orchestrator thread panicked while holding
+        // it; the guard still carries the supersede flag and the child.
+        let lock_shared = || {
+            shared_for_waiter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let proven = {
+            let _turn = LOCK_PROOF.lock().unwrap_or_else(PoisonError::into_inner);
+            if lock_shared().superseded {
+                report(CargoOutcome::Killed);
+                return;
+            }
+            request.lock(crate::cargo_step::Verbosity::of_quiet(
+                quiet || surface::output_is_held(),
+            ))
+        };
+        let build = match proven {
+            Ok(locked) => locked,
+            Err(_) if lock_shared().superseded => {
+                report(CargoOutcome::Killed);
+                return;
+            }
+            Err(refused) => {
+                report(CargoOutcome::Red(CargoRed::Refused(refused)));
+                return;
+            }
+        };
+        // The spawn happens under the shared lock, so a supersede either
+        // finds the child to kill or keeps it from ever starting.
+        let pipes = {
+            let mut guard = lock_shared();
+            if guard.superseded {
+                drop(guard);
+                report(CargoOutcome::Killed);
+                return;
+            }
+            match build.spawn() {
+                Ok((child, pipes)) => {
+                    guard.child = Some(child);
+                    pipes
+                }
+                Err(source) => {
+                    drop(guard);
+                    report(CargoOutcome::Red(CargoRed::Refused(CliError::Io {
+                        role: crate::PathRole::BuildOutput,
+                        path: crate_path.clone(),
+                        source,
+                    })));
+                    return;
+                }
+            }
+        };
+        let build_started = Instant::now();
         // Both pipes drain on threads scoped to this waiter while it polls, so
         // the drains end with the build and are joined before the event goes out.
         let mut timed_out = false;
-        let drained = pipes.drain_while(|| {
-            loop {
-                // A poisoned lock means the orchestrator thread panicked while
-                // holding it; its guard still owns the child, so the waiter
-                // keeps killing and reaping it.
-                let mut guard = shared_for_waiter
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match guard.child.exited() {
-                    Ok(true) => {
-                        let superseded = guard.superseded;
-                        break guard.child.reap().ok().map(|status| (status, superseded));
-                    }
-                    Ok(false) => {}
-                    // A persistent read error can never resolve by retrying,
-                    // so the build is stopped rather than polled forever.
-                    Err(_) => {
-                        guard.child.kill();
-                        let _ = guard.child.finish();
-                        break None;
-                    }
-                }
-                if !timed_out && !guard.superseded && cargo_started.elapsed() >= wall.limit().get()
-                {
-                    timed_out = true;
-                    guard.child.kill();
-                }
-                drop(guard);
-                thread::sleep(crate::cargo_step::BUILD_POLL);
-            }
+        // No stage while a dev child owns the terminal it would draw on.
+        let show = !quiet && !surface::output_is_held();
+        let wait = || await_rebuild(&shared_for_waiter, build_started, wall, &mut timed_out);
+        let drained = pipes.drain_watched(show, wait, |waited| match waited {
+            // A superseded build has no outcome to report.
+            Some((_, true)) => None,
+            Some((status, false)) if status.success() => Some(Ok(())),
+            _ => Some(Err(crate::screen::Fault::User)),
         });
-        let out_buf = drained.stdout.text;
-        let err_buf = drained.stderr.text;
-        let outcome = match (drained.waited, drained.stdout.error) {
-            _ if timed_out => {
-                CargoOutcome::Red(CargoRed::Refused(CliError::CargoBuildTimedOut { wall }))
+        let verdict = RebuildEnd {
+            timed_out,
+            wall,
+            waited: drained.waited,
+            stdout: drained.stdout,
+            stderr: drained.stderr,
+        };
+        let outcome = verdict.outcome(&crate_path);
+        report(outcome);
+    });
+    // The lock proof and the spawn belong to the waiter, so a refused waiter
+    // has started no build to stop.
+    waiter?;
+    Ok(shared)
+}
+
+/// Poll the rebuild in `shared` until it exits, killing its process group once
+/// it has run for `wall` and recording that in `timed_out`.
+///
+/// The exit status is paired with whether the build was superseded; `None`
+/// means no exit was observed. The lock is released between polls, so a
+/// supersede is never held off by the wait.
+fn await_rebuild(
+    shared: &std::sync::Mutex<CargoChild>,
+    build_started: Instant,
+    wall: crate::remote_ingest::LocalWall,
+    timed_out: &mut bool,
+) -> Option<(std::process::ExitStatus, bool)> {
+    loop {
+        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded = guard.superseded;
+        let child = guard.child.as_mut()?;
+        match child.exited() {
+            Ok(true) => return child.reap().ok().map(|status| (status, superseded)),
+            Ok(false) => {}
+            // A persistent read error can never resolve by retrying, so the
+            // build is stopped rather than polled forever.
+            Err(_) => {
+                child.kill();
+                let _ = child.finish();
+                return None;
+            }
+        }
+        if !*timed_out && !superseded && build_started.elapsed() >= wall.limit().get() {
+            *timed_out = true;
+            child.kill();
+        }
+        drop(guard);
+        thread::sleep(crate::cargo_step::BUILD_POLL);
+    }
+}
+
+/// Everything a finished rebuild left behind.
+struct RebuildEnd {
+    /// The build was stopped at its wall.
+    timed_out: bool,
+    wall: crate::remote_ingest::LocalWall,
+    /// The exit status and whether the build was superseded, when observed.
+    waited: Option<(std::process::ExitStatus, bool)>,
+    stdout: crate::cargo_step::Drain,
+    stderr: crate::cargo_step::Drain,
+}
+
+impl RebuildEnd {
+    /// The cycle's outcome for the crate built at `crate_path`.
+    fn outcome(self, crate_path: &Path) -> CargoOutcome {
+        let out_buf = self.stdout.text;
+        let err_buf = self.stderr.text;
+        match (self.waited, self.stdout.error) {
+            _ if self.timed_out => {
+                CargoOutcome::Red(CargoRed::Refused(CliError::CargoBuildTimedOut {
+                    wall: self.wall,
+                }))
             }
             (None, _) => CargoOutcome::Red(CargoRed::ExitUnobserved),
-            // A refused artifact stream (past its ceiling, not UTF-8, or a read
-            // error) is never searched for an executable.
+            // A refused artifact stream (past its ceiling, not UTF-8, or a
+            // read error) is never searched for an executable.
             (Some((status, _)), Some(source)) if status.success() => {
                 CargoOutcome::Red(CargoRed::Refused(CliError::Io {
-                    path: crate_path.clone(),
+                    role: crate::PathRole::BuildOutput,
+                    path: crate_path.to_path_buf(),
                     source,
                 }))
             }
@@ -3689,24 +3877,8 @@ fn spawn_cargo_build(
                     None,
                 )))
             }
-        };
-        let _ = evt_tx.send(OrchestratorEvent::CargoDone {
-            generation,
-            outcome,
-            cargo: cargo_started.elapsed(),
-        });
-    });
-    if let Err(refused) = waiter {
-        // No waiter would ever reap the build, so it is stopped and reaped
-        // here before the refusal goes back.
-        let mut cargo = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        cargo.child.kill();
-        let _ = cargo.child.finish();
-        drop(cargo);
-        return Err(refused);
+        }
     }
-
-    Ok(shared)
 }
 
 /// Parse `cargo build --message-format=json`'s stdout for the produced
@@ -3738,10 +3910,14 @@ mod tests {
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
         watch_status_body, watch_store_path,
     };
+    use super::{
+        BuildHealth, PageStatus, RestartOutcomeKind, WatchEvent, hot_swap_line, outcome_is_running,
+        post_dev_endpoint, restart_outcome_kind, watch_line_in,
+    };
     #[cfg(unix)]
     use super::{
         EventWait, Received, after_child_exit, child_command, event_wait, failure_fallback,
-        next_event, spawn_command,
+        next_event, spawn_command, watch_runtime_dep_under,
     };
     use crate::delivery::Shape;
     use std::ffi::OsStr;
@@ -3761,7 +3937,7 @@ mod tests {
             );
             opts.runtime_emit = runtime_emit;
             opts.debugger = debugger;
-            watch_runtime_dep(&opts)
+            watch_runtime_dep(&opts, crate::runtime_embed::BundleRole::Scratch)
         };
         assert!(matches!(
             session(crate::RuntimeEmit::Vendored, false),
@@ -3775,6 +3951,218 @@ mod tests {
             session(crate::RuntimeEmit::Linked, false),
             Ok(Some(_))
         ));
+    }
+
+    /// A watch rebuild places the runtime exactly as `ipe dev build` does, and
+    /// proves the shared directory again on every rebuild: one tampered between
+    /// two rebuilds is replaced before the second links it.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // a failed scratch setup is the test failure
+    fn a_watch_rebuild_places_the_runtime_as_a_one_shot_build_does() {
+        let home = ipe_test_temp::temp_root()
+            .join(format!("ipe_watch_runtime_dep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create home");
+        let mut opts = super::WatchOptions::new(
+            PathBuf::from("Main.ipe"),
+            PathBuf::from("out"),
+            crate::runtime_embed::RuntimeSource::Embedded,
+        );
+        opts.runtime_emit = crate::RuntimeEmit::Linked;
+        let watched = || {
+            watch_runtime_dep_under(&opts, crate::runtime_embed::BundleRole::Out, || {
+                Some(home.clone())
+            })
+            .expect("the watched placement")
+            .expect("a linked emit names its runtime")
+        };
+        let one_shot = crate::driver::linked_runtime_dep_under(
+            &crate::runtime_embed::RuntimeSource::Embedded,
+            crate::runtime_embed::BundleRole::Out,
+            ipe_backend_rust::BuildIntent::Development,
+            &crate::BuildOptions {
+                runtime_emit: crate::RuntimeEmit::Linked,
+                ..crate::BuildOptions::default()
+            },
+            || Some(home.clone()),
+        )
+        .expect("the one-shot placement")
+        .expect("a linked emit names its runtime");
+        let first = watched();
+        let shared = PathBuf::from(first.placement.manifest_path());
+        let source = shared.join("src").join("mod.rs");
+        let tampered = std::fs::write(&source, "// tampered\n");
+        let second = watched();
+        let reread = std::fs::read_to_string(&source);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            shared.starts_with(home.join("runtime")),
+            "a watch rebuild links the shared runtime, got {first:?}"
+        );
+        assert_eq!(first, one_shot, "watch and build name different runtimes");
+        tampered.expect("tamper with the shared source");
+        assert_eq!(second, first, "the replaced directory keeps its path");
+        assert_ne!(
+            reread.expect("reread the shared source"),
+            "// tampered\n",
+            "a tampered shared runtime is linked unproven"
+        );
+    }
+
+    /// A project whose `Main` imports `Lib` of the `depPath` library `s-lib` at `s-lib/`, beside a decoy outside its `src/`.
+    #[cfg(unix)]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture IS the failure
+    fn path_dependency_fixture() -> (crate::RootFixture, PathBuf) {
+        let manifest = "module Package exposing (package)\n\npackage =\n    \
+                        { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n";
+        let tree = crate::project_root::SourceTree::main(
+            "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.x\n",
+        )
+        .file("s-lib/package.ipe", manifest.as_bytes())
+        .file(
+            "s-lib/src/Lib.ipe",
+            b"module Lib exposing (x)\n\nx =\n    1\n",
+        )
+        .file("s-lib/notes.ipe", b"module Notes exposing (n)\n")
+        .field("dependencies = [ depPath \"s-lib\" \"s-lib\" ]");
+        let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
+        let lib = std::fs::canonicalize(fixture.path().join("s-lib")).expect("canonical library");
+        (fixture, lib)
+    }
+
+    /// The resolved project of `fixture`.
+    #[cfg(unix)]
+    #[allow(clippy::expect_used)] // test fixture: a failed resolve IS the failure
+    fn resolved(fixture: &crate::RootFixture) -> super::ResolvedProject {
+        let root = crate::project_root::ProjectRoot::resolve(crate::project_root::RootArg::at(
+            fixture.path(),
+        ))
+        .expect("root");
+        resolve_project_sources(root).expect("resolved")
+    }
+
+    /// A watch scope follows each `depPath` library the project compiles.
+    ///
+    /// An edit to a library module or manifest is relevant, a library file
+    /// outside its `src/` is not, and the library's modules count toward the
+    /// watch bound.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_watch_scope_follows_a_path_dependency() {
+        let (fixture, lib) = path_dependency_fixture();
+        let resolved = resolved(&fixture);
+        assert_eq!(resolved.scope.libraries.len(), 1);
+        let scope = resolved.scope.build().expect("scope");
+        assert!(scope.is_relevant(&lib.join("src").join("Lib.ipe")));
+        assert!(scope.is_relevant(&lib.join("package.ipe")));
+        assert!(!scope.is_relevant(&lib.join("notes.ipe")));
+        assert_eq!(scope.file_count(), 2);
+    }
+
+    /// An OS watcher recording what it is asked to watch, refusing `refuse`.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+        refuse: Option<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl notify::Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+            if self.refuse.as_deref() == Some(path) {
+                return Err(notify::Error::path_not_found());
+            }
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    /// A rescope onto a newly declared library watches its manifest and `src/` and swaps the live scope.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_rescope_watches_a_newly_declared_library() {
+        let (fixture, lib) = path_dependency_fixture();
+        let next = resolved(&fixture).scope;
+        let mut current = super::ScopeSpec {
+            libraries: Vec::new(),
+            ..next.clone()
+        };
+        let shared = std::sync::RwLock::new(current.build().expect("scope"));
+        let notes = lib.join("notes.ipe");
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
+        let mut watcher = RecordingWatcher::default();
+        super::rescope(&mut watcher, &shared, &mut current, &next).expect("rescope");
+        assert_eq!(current, next);
+        assert_eq!(
+            watcher.watched,
+            vec![lib.join("package.ipe"), lib.join("src")]
+        );
+        assert!(watcher.unwatched.is_empty());
+        assert!(!shared.read().expect("scope lock").is_relevant(&notes));
+        super::rescope(&mut watcher, &shared, &mut current, &next).expect("unchanged rescope");
+        assert_eq!(
+            watcher.watched.len(),
+            2,
+            "an unchanged spec watches nothing again"
+        );
+    }
+
+    /// A refused rescope keeps the old scope and spec: a missing library, or a library root the OS refuses.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_refused_rescope_keeps_the_old_scope() {
+        let (fixture, lib) = path_dependency_fixture();
+        let next = resolved(&fixture).scope;
+        let old = super::ScopeSpec {
+            libraries: Vec::new(),
+            ..next.clone()
+        };
+        let notes = lib.join("notes.ipe");
+
+        let mut current = old.clone();
+        let shared = std::sync::RwLock::new(current.build().expect("scope"));
+        let missing = super::ScopeSpec {
+            libraries: vec![lib.with_file_name("absent-lib")],
+            ..next.clone()
+        };
+        let mut watcher = RecordingWatcher::default();
+        let refused = super::rescope(&mut watcher, &shared, &mut current, &missing);
+        assert!(matches!(refused, Err(crate::CliError::ProjectRefused(_))));
+        assert_eq!(current, old);
+        assert!(watcher.watched.is_empty());
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
+
+        let mut watcher = RecordingWatcher {
+            refuse: Some(lib.join("src")),
+            ..RecordingWatcher::default()
+        };
+        let refused = super::rescope(&mut watcher, &shared, &mut current, &next);
+        assert!(matches!(refused, Err(crate::CliError::ProjectRefused(_))));
+        assert_eq!(current, old);
+        assert_eq!(
+            watcher.unwatched, watcher.watched,
+            "a root added before the refusal is dropped"
+        );
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
     }
 
     /// A watch rebuild names its crate by the project's identity, exactly as a
@@ -4877,6 +5265,101 @@ mod tests {
         assert!(parsed.get("error").is_none());
     }
 
+    /// The app's server drops a request whose client has closed, so the sender
+    /// keeps the connection open until the reply's status line arrives.
+    #[test]
+    fn a_dev_post_keeps_the_connection_open_until_the_reply() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind an ephemeral loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept the sender");
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    stream.read_exact(&mut byte).expect("read the request");
+                    request.extend_from_slice(&byte);
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .expect("set the read timeout");
+                let waiting = stream.read(&mut byte).map_err(|e| e.kind());
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .expect("write the reply");
+                waiting
+            })
+            .expect("spawn test thread");
+
+        let accepted = post_dev_endpoint(port, "/_ipe/watch/status", "session-secret", "{}");
+        let waiting = server.join().expect("server thread joins");
+        assert!(
+            matches!(
+                waiting,
+                Err(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            ),
+            "the sender closed before the reply: {waiting:?}"
+        );
+        assert!(matches!(accepted, Ok(true)), "{accepted:?}");
+    }
+
+    /// Every red event leaves the page a red status, with the reason the
+    /// failing site recorded when it recorded one.
+    #[test]
+    fn a_red_event_leaves_the_page_a_red_status() {
+        let restarted = |outcome| WatchEvent::Restarted {
+            generation: 1,
+            outcome,
+        };
+        for event in [
+            WatchEvent::CompileFailed { generation: 1 },
+            WatchEvent::CargoFailed { generation: 1 },
+            restarted(RestartOutcomeKind::RespawnedLastGood),
+            restarted(RestartOutcomeKind::NothingRunning),
+        ] {
+            let mut health = BuildHealth::default();
+            health.recompiling();
+            health.observe(&event);
+            assert!(
+                matches!(health.page, Some(PageStatus::Red(_))),
+                "{health:?}"
+            );
+        }
+        let mut health = BuildHealth::default();
+        health.fail("\nTYPE MISMATCH\ndetail");
+        health.observe(&WatchEvent::CompileFailed { generation: 1 });
+        assert_eq!(
+            health.page,
+            Some(PageStatus::Red("TYPE MISMATCH".to_owned()))
+        );
+        health.observe(&restarted(RestartOutcomeKind::Restarted));
+        assert_eq!(health.page, Some(PageStatus::Green));
+    }
+
+    /// The loop prints no failure of its own: each one goes through the
+    /// reporter that also leaves it for the page, and the loop posts what the
+    /// page is owed.
+    #[test]
+    fn the_watch_loop_reports_failures_through_the_page_status() {
+        let source = include_str!("watch.rs");
+        let body = source
+            .split_once("    let mut ended: Result<(), CliError> = Ok(());\n    loop {\n")
+            .and_then(|(_, rest)| rest.split_once("\n    drop(watcher);\n"))
+            .map_or("", |(body, _)| body);
+        assert!(
+            body.contains("post_page_status("),
+            "the loop posts the page status"
+        );
+        assert!(
+            !body.contains("WatchRole::Failure"),
+            "a loop failure goes through `report_build_failure`"
+        );
+    }
+
     /// The parent sender presents its token as a length-delimited record ahead of
     /// the `encode_frame` body, then reads back one reply frame. Stand up a std
     /// loopback listener that reflects the child's accept-loop contract (token
@@ -5352,8 +5835,9 @@ mod tests {
         assert_ne!(a, b, "two mints must not collide");
     }
 
-    /// Write an executable fake `cargo` running `body` into a fresh directory
-    /// named after `name`, returning the script path.
+    /// Write an executable fake `cargo` running `body` for `cargo build` into a
+    /// fresh directory named after `name`, returning the script path. Every
+    /// other subcommand (the lock proof's `cargo update`) succeeds at once.
     #[cfg(unix)]
     fn fake_cargo(name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5363,7 +5847,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create fake cargo dir");
         let path = dir.join("cargo");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake cargo");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = build ] || exit 0\n{body}\n"),
+        )
+        .expect("write fake cargo");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make fake cargo executable");
         path
@@ -5391,10 +5879,12 @@ mod tests {
         before_exit: impl FnOnce(&std::sync::Mutex<super::CargoChild>),
     ) -> Option<super::CargoOutcome> {
         let out_dir = cargo.parent().expect("fake cargo has a parent dir");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&out_dir.join("crate")).expect("claim crate");
         let (tx, rx) = mpsc::channel();
         let child = super::spawn_cargo_build(
             cargo,
-            crate::DevMarkedCrate::assume(out_dir),
+            crate::DevMarkedCrate::assume(&crate_dir),
             &crate::target_dir::LinkableTargetDir::assume(&out_dir.join("target")),
             1,
             tx,
@@ -5491,18 +5981,20 @@ mod tests {
         );
     }
 
-    /// A build whose waiter thread the OS refuses is an error, and the build
-    /// it had started is killed and reaped before that error goes back.
+    /// A build whose waiter thread the OS refuses is an error, and no cargo
+    /// process outlives that error.
     #[cfg(unix)]
     #[test]
     fn a_refused_cargo_waiter_reaps_the_build() {
         crate::threads::refusal::refuse(crate::threads::ThreadRole::WatchCargoWaiter);
         let cargo = fake_cargo("waiter_refused", "exec sleep 30");
         let out_dir = cargo.parent().expect("fake cargo has a parent dir");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&out_dir.join("crate")).expect("claim crate");
         let (tx, _rx) = mpsc::channel();
         let spawned = super::spawn_cargo_build(
             &cargo,
-            crate::DevMarkedCrate::assume(out_dir),
+            crate::DevMarkedCrate::assume(&crate_dir),
             &crate::target_dir::LinkableTargetDir::assume(&out_dir.join("target")),
             1,
             tx,
@@ -5576,6 +6068,85 @@ mod tests {
         }
     }
 
+    /// The role's colour wraps the line's text, never an empty pair before it.
+    #[test]
+    fn watch_line_colour_wraps_the_text() {
+        let text = crate::style::TerminalSafe::sanitize("app started");
+        let p = &crate::style::Palette::COLOR;
+        for (role, colour) in [(WatchRole::Info, p.dim), (WatchRole::Success, p.green)] {
+            let line = watch_line_in(&text, role, p);
+            assert_eq!(line, format!("    {colour}app started{}", p.reset));
+        }
+    }
+
+    /// A swap is reported once, naming only the legs that carried a patch.
+    #[test]
+    fn a_hot_swap_line_names_only_the_legs_it_applied() {
+        let mut hot = crate::hot_classify::HotSwap::default();
+        assert_eq!(hot_swap_line(&hot, ""), None);
+        hot.transitions
+            .push(crate::hot_classify::TransitionPatch::default());
+        assert_eq!(
+            hot_swap_line(&hot, "").as_deref(),
+            Some("[ipe dev watch] update-arm edit hot-swapped (no rebuild)")
+        );
+        hot.views.push(crate::hot_classify::ViewPatch::default());
+        assert_eq!(
+            hot_swap_line(&hot, "").as_deref(),
+            Some("[ipe dev watch] appearance edit, update-arm edit hot-swapped (no rebuild)")
+        );
+    }
+
+    /// "build ok" follows a failure once, and only when the build is good again.
+    #[test]
+    fn a_recovered_build_is_announced_once() {
+        let restarted = |outcome| WatchEvent::Restarted {
+            generation: 1,
+            outcome,
+        };
+        let good = restarted(RestartOutcomeKind::Restarted);
+        let mut health = BuildHealth::default();
+        assert!(!health.observe(&good), "nothing had failed");
+        assert!(!health.observe(&WatchEvent::CargoFailed { generation: 2 }));
+        assert!(!health.observe(&WatchEvent::RebuildStarted { generation: 3 }));
+        assert!(health.observe(&good));
+        assert!(!health.observe(&good), "announced once");
+        assert!(!health.observe(&WatchEvent::CompileFailed { generation: 4 }));
+        assert!(!health.observe(&restarted(RestartOutcomeKind::NothingRunning)));
+        assert!(health.observe(&WatchEvent::AppearanceHotSwapped {
+            generation: 5,
+            views: 1,
+        }));
+        health.fail("boom");
+        assert!(health.observe(&restarted(RestartOutcomeKind::UnchangedBinary)));
+    }
+
+    /// A program that ran to its own exit is a good build that finished: it
+    /// ends a failure, leaves no running surface or upstream, and starts no
+    /// status post or URL announcement.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_exits_is_a_finished_build_not_a_failed_probe() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = ipe_watch::RestartOutcome::Exited {
+            status: std::process::ExitStatus::from_raw(0),
+        };
+        assert_eq!(restart_outcome_kind(&exited), RestartOutcomeKind::Exited);
+        let mut health = BuildHealth::default();
+        health.fail("boom");
+        assert!(health.observe(&WatchEvent::Restarted {
+            generation: 1,
+            outcome: RestartOutcomeKind::Exited,
+        }));
+        let line = ChildSurface::Line;
+        assert_eq!(surface_after(&exited, Some(line), line), None);
+        let none = ipe_watch::ReadinessCheck::AliveGrace {
+            grace: Duration::from_millis(1),
+        };
+        assert_eq!(stop_first_upstream(&exited, none), UpstreamRoute::Nothing);
+        assert!(!outcome_is_running(&exited));
+    }
+
     /// Whether `refused` is a replaced-crate refusal.
     fn refused_as_replaced(refused: &Result<crate::output_dir::OwnedDir, crate::CliError>) -> bool {
         refused.as_ref().is_err_and(|r| {
@@ -5633,11 +6204,15 @@ mod tests {
         let claimed = crate::output_dir::OwnedDir::claim(&base.join("crate"))?;
         let written = super::write_emitted_project(
             &emitted_with_main("fn main() {\n    run();\n}\n"),
-            &super::EmitTarget::Claimed(claimed),
+            &super::EmitTarget::Claimed {
+                dir: claimed,
+                project: None,
+            },
             &crate::runtime_embed::RuntimeSource::Embedded,
             None,
             false,
             super::REBUILD_FLOOR,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )?;
         assert!(
             written.dev_marked().is_ok(),
@@ -5655,5 +6230,152 @@ mod tests {
         assert_eq!(main_rs.matches("static IPE_CAPABILITY_FLOOR").count(), 1);
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use std::path::Path;
+
+    use super::{CycleRefusal, fetch_and_resolve};
+    use crate::CliError;
+    use crate::dep_library::DepRefusalKind;
+    use crate::index::{EntryVersion, IndexEntry};
+    use crate::materialize::{FetchRefusal, materialize_through};
+    use crate::output_dir::held::HeldDir;
+    use crate::package_name::PackageName;
+    use crate::project_root::{ProjectRoot, ScratchRoot, SourceTree};
+    use crate::resolve::{FetchCause, FetchRefused, VerifiedPackage};
+
+    const SOURCE: &str = "https://example.com/t-lib.git";
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Write into `dir` the `t-lib` 1.0.0 tree whose `Lib.value` is `value`.
+    fn write_dep_tree(dir: &Path, value: u8) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir.join("src"))?;
+        std::fs::write(
+            dir.join("package.ipe"),
+            "module Package exposing (package)\n\npackage =\n    \
+             { name = \"t-lib\", version = \"1.0.0\", exposedModules = [ \"Lib\" ] }\n",
+        )?;
+        std::fs::write(
+            dir.join("src").join("Lib.ipe"),
+            format!("module Lib exposing (value)\n\nvalue =\n    {value}\n"),
+        )
+    }
+
+    /// A consumer of `t-lib` with nothing cached, locked to the tree of value
+    /// `1`; with it the locked sha256 and the `ipe.lock` bytes written.
+    fn locked_consumer() -> (ScratchRoot, String, Vec<u8>) {
+        let scratch = SourceTree::main(
+            "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.value\n",
+        )
+        .field("dependencies = [ dep \"t-lib\" \"^1.0\" ]")
+        .resolve()
+        .expect("resolve the consumer");
+        let published = crate::scratch::ScratchDir::new("watch-published").expect("scratch");
+        write_dep_tree(published.path(), 1).expect("write the published tree");
+        let sha = crate::resolve::hash_source_tree(published.path()).expect("hash");
+        let sha = sha.as_str().to_owned();
+        let lock = format!(
+            "# ipe.lock\n\n[[package]]\nname = \"t-lib\"\nversion = \"1.0.0\"\n\
+             source = \"{SOURCE}\"\nrev = \"{REV}\"\nsha256 = \"{sha}\"\nkind = \"index\"\n"
+        );
+        std::fs::write(scratch.root().path().join("ipe.lock"), &lock).expect("write ipe.lock");
+        (scratch, sha, lock.into_bytes())
+    }
+
+    /// The materialiser over a registry publishing `t-lib` 1.0.0 at `sha`,
+    /// whose source serves the tree of value `served` or refuses with a cause.
+    fn fetch_from(
+        root: &ProjectRoot,
+        sha: &str,
+        served: Result<u8, FetchCause>,
+    ) -> Result<(), CliError> {
+        let index = crate::scratch::ScratchDir::new("watch-index").expect("scratch");
+        std::fs::create_dir_all(index.path().join("packages")).expect("packages dir");
+        std::fs::write(
+            index.path().join("packages").join("t-lib.toml"),
+            format!(
+                "name = \"t-lib\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
+                 source = \"{SOURCE}\"\nrev = \"{REV}\"\nsha256 = \"{sha}\"\n\
+                 capabilities = []\ndeps = []\n"
+            ),
+        )
+        .expect("write the entry");
+        let entry = |_: &PackageName| -> Result<Option<IndexEntry>, CliError> {
+            crate::index::read_entry(index.path(), "t-lib").map(Some)
+        };
+        let fetch = |_: &PackageName,
+                     _: &EntryVersion,
+                     packages: &HeldDir,
+                     staging: &str|
+         -> Result<VerifiedPackage, FetchRefused> {
+            let dest = &packages.path().join(staging);
+            let io = |e| CliError::io(crate::PathRole::Cache, dest, e);
+            let value = served.map_err(|cause| {
+                FetchRefused::Failed(cause, io(std::io::Error::other("refused")))
+            })?;
+            write_dep_tree(dest, value).map_err(|e| FetchRefused::Local(io(e)))?;
+            Ok(VerifiedPackage::staged_for_test(packages, staging))
+        };
+        materialize_through(root, &entry, &fetch).map(|_| ())
+    }
+
+    fn lock_bytes(root: &Path) -> Vec<u8> {
+        std::fs::read(root.join("ipe.lock")).expect("read ipe.lock")
+    }
+
+    /// A cycle fetches the locked tree the cache lacks, reads it, and leaves
+    /// `ipe.lock` as it was.
+    #[test]
+    fn a_cycle_fetches_a_locked_tree_the_cache_lacks() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let resolved = fetch_and_resolve(root, &|held: &ProjectRoot| fetch_from(held, &sha, Ok(1)))
+            .map_err(CycleRefusal::into_error)
+            .expect("the locked tree is fetched and read");
+        assert!(resolved.snapshot.module(&["Lib".to_owned()]).is_some());
+        assert!(root.join(".ipe/packages/t-lib-1.0.0/src/Lib.ipe").is_file());
+        assert_eq!(lock_bytes(root), lock);
+    }
+
+    /// A fetch whose tree does not hash to the lock refuses the cycle without
+    /// a timed retry, caching nothing and leaving `ipe.lock` as it was.
+    #[test]
+    fn a_cycle_refuses_a_fetch_with_a_hash_mismatch() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let result = fetch_and_resolve(root, &|held: &ProjectRoot| {
+            fetch_from(held, &sha, Err(FetchCause::HashMismatch))
+        });
+        assert!(matches!(
+            result,
+            Err(CycleRefusal::Fetch(CliError::DependencyFetchRefused(ref refusal)))
+                if matches!(
+                    **refusal,
+                    FetchRefusal::DependencyFetchFailed {
+                        cause: FetchCause::HashMismatch,
+                        ..
+                    }
+                )
+        ));
+        assert!(!root.join(".ipe/packages/t-lib-1.0.0").exists());
+        assert_eq!(lock_bytes(root), lock);
+    }
+
+    /// A cached tree that does not hash to the lock is never compiled, however
+    /// it reached the cache.
+    #[test]
+    fn a_cycle_refuses_a_cached_tree_that_is_not_the_locked_one() {
+        let (scratch, sha, lock) = locked_consumer();
+        let root = scratch.root().path();
+        let result = fetch_and_resolve(root, &|held: &ProjectRoot| fetch_from(held, &sha, Ok(2)));
+        assert!(matches!(
+            result,
+            Err(CycleRefusal::Resolve(CliError::DependencyRefused(ref refusal)))
+                if matches!(refusal.kind(), DepRefusalKind::Tampered { .. })
+        ));
+        assert_eq!(lock_bytes(root), lock);
     }
 }

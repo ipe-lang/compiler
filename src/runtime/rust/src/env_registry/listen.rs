@@ -1,7 +1,8 @@
 //! The HTTP app listener's variables.
 
 use super::{
-    CeilingKey, DefaultValue, Doc, EnvEntry, Feature, HostNamesKey, Lifetime, PortKey, Subsystem,
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, HostNamesKey, Lifetime, PortKey,
+    Subsystem,
 };
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
@@ -42,6 +43,69 @@ pub const LISTEN_PORT_RELOCATION: PortKey = PortKey::new(
         subsystem: Subsystem::Runtime,
         purpose: "Set by the dev supervisor to the port it proxies to; outranks every \
                   operator and program port.",
+    },
+);
+
+/// The network posture `ipe release run` gives a jailed program.
+///
+/// The launcher derives it from the jail profile alone and sets [`JAIL_NET`]
+/// to its [`Self::name`]; the runtime's one app bind site reads it back and
+/// binds, adopts, or refuses accordingly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JailNetPosture {
+    /// An empty network namespace and no listener: a bind refuses.
+    Isolated,
+    /// Exactly one listener the launcher bound, handed in as standard input;
+    /// the network namespace stays empty unless `network` is granted.
+    Served,
+    /// The host network, granted by `network`, and no listener grant.
+    Shared,
+}
+
+impl JailNetPosture {
+    /// Every posture, in [`JAIL_NET`]'s order.
+    pub const ALL: [Self; 3] = [Self::Isolated, Self::Served, Self::Shared];
+
+    /// The value [`JAIL_NET`] spells this posture with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::Served => "served",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// The posture an accepted [`JAIL_NET`] value spells, or `None` for any
+    /// other text.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|posture| posture.name() == name)
+    }
+}
+
+/// [`JAIL_NET`]'s accepted values, one per [`JailNetPosture`].
+const JAIL_NET_NAMES: &[&str] = &[
+    JailNetPosture::Isolated.name(),
+    JailNetPosture::Served.name(),
+    JailNetPosture::Shared.name(),
+];
+
+/// The network posture of a program `ipe release run` jails.
+pub const JAIL_NET: ChoiceKey = ChoiceKey::new(
+    "IPE_INTERNAL_JAIL_NET",
+    JAIL_NET_NAMES,
+    DefaultValue::Text("unset (not jailed)"),
+    Doc {
+        class: Class::Internal,
+        feature: Feature::Server,
+        lifetime: Lifetime::AtUse,
+        subsystem: Subsystem::Runtime,
+        purpose: "Set by `ipe release run` on the program it jails; operators never set \
+                  it. `isolated`: the jail grants no listener, so a bind refuses. \
+                  `served`: the listener `ipe` bound is standard input and the program \
+                  adopts it instead of binding. `shared`: the jail shares the host \
+                  network.",
     },
 );
 
@@ -119,6 +183,7 @@ pub const HTTP_MAX_INFLIGHT: CeilingKey = CeilingKey::new(
 pub const ENTRIES: &[EnvEntry] = &[
     SERVER_PORT.entry(),
     LISTEN_PORT_RELOCATION.entry(),
+    JAIL_NET.entry(),
     ALLOWED_HOSTS.entry(),
     HTTP_REQUEST_TIMEOUT.entry(),
     HTTP_MAX_INFLIGHT.entry(),
@@ -174,5 +239,32 @@ mod tests {
         );
         assert!(judge(SEMAPHORE_MAX_PERMITS).is_ok());
         assert!(judge(SEMAPHORE_MAX_PERMITS.saturating_add(1)).is_err());
+    }
+
+    /// Every posture round-trips through its `JAIL_NET` value; any other text,
+    /// empty and padded included, refuses naming the variable, and unset reads
+    /// as no posture.
+    #[test]
+    fn jail_net_garbage_refuses_and_every_posture_round_trips() {
+        assert!(
+            super::super::registry().any(|listed| listed.name() == JAIL_NET.name()),
+            "JAIL_NET is registered"
+        );
+        for posture in JailNetPosture::ALL {
+            let read = JAIL_NET.parse(Ok(posture.name().to_owned()));
+            assert_eq!(read, Ok(Some(posture.name())));
+            assert_eq!(JailNetPosture::from_name(posture.name()), Some(posture));
+        }
+        for refused in ["", " served", "served ", "open", "host", "1"] {
+            let shown = JAIL_NET
+                .parse(Ok(refused.to_owned()))
+                .map_or_else(|refusal| refusal.to_string(), |_| String::new());
+            assert!(
+                shown.contains(JAIL_NET.name()),
+                "{refused:?} is refused naming the variable: {shown:?}"
+            );
+            assert_eq!(JailNetPosture::from_name(refused), None);
+        }
+        assert_eq!(JAIL_NET.parse(Err(VarError::NotPresent)), Ok(None));
     }
 }

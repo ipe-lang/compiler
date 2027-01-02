@@ -117,6 +117,8 @@ WALKERS: dict[str, Declaration] = {
     "src/compiler/backend/rust/tests/template_exit_funnel_scan.rs": Bounded(("src/compiler/backend/rust/", "src/compiler/ffi/")),
     # root: the crate's src/.
     "src/compiler/backend/rust/tests/user_local_escape_scan.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: src/stdlib/Ipe/.
+    "src/compiler/canon/src/shape_runtime.rs": Bounded(("src/stdlib/",)),
     # root: docs/topics/ (each `SeeExplain` topic's page).
     "src/compiler/diagnostics/src/diagnostic.rs": Gated(reads=("docs/topics/",), skips=()),
     # roots: src/ (Rust sources, help, templates, stdlib) and docs/ minus the
@@ -128,8 +130,6 @@ WALKERS: dict[str, Declaration] = {
     "src/compiler/diagnostics/tests/render_goldens.rs": Bounded(("src/compiler/diagnostics/tests/render_goldens/",)),
     # root: the crate's src/.
     "src/compiler/fs_open/tests/regular_file_api_scan.rs": Bounded(("src/compiler/fs_open/",)),
-    # root: src/runtime/rust/src/.
-    "src/compiler/kernels/tests/kernel_row/runtime_bounds.rs": Bounded(("src/runtime/rust/",)),
     # root: src/runtime/rust/src/.
     "src/compiler/lower/src/lower.rs": Bounded(("src/runtime/rust/src/",)),
     # root: src/compiler/sandbox/src/.
@@ -154,14 +154,14 @@ WALKERS: dict[str, Declaration] = {
     ),
     # root: src/ipe-cli/src/.
     "src/ipe-cli/src/driver/commands.rs": Bounded(("src/ipe-cli/src/",)),
+    # root: src/ipe-cli/src/.
+    "src/ipe-cli/src/driver/fetch.rs": Bounded(("src/ipe-cli/src/",)),
     # roots: scratch dirs; no walk of this repository.
     "src/ipe-cli/src/driver/tests/mod.rs": Bounded(("src/ipe-cli/",)),
     # root: src/ipe-cli/help/.
     "src/ipe-cli/src/help.rs": Bounded(("src/ipe-cli/help/",)),
     # root: src/ipe-cli/src/.
     "src/ipe-cli/src/index.rs": Bounded(("src/ipe-cli/src/",)),
-    # root: a user project; no walk of this repository.
-    "src/ipe-cli/src/loose_file.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/src/lsp.rs": Bounded(("src/ipe-cli/",)),
     # roots: docs/ minus its history trees (`markdown_files_under` sets them
     # aside), README.md, the CLI help pages and the message catalog.
@@ -260,6 +260,8 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/out_target_inventory.rs": Bounded(("src/ipe-cli/",)),
     # root: the crate's src/.
     "src/ipe-cli/tests/output_marker_scan.rs": Bounded(("src/ipe-cli/",)),
+    # no walk: D matches a needle list; reads src/ipe-cli/src/.
+    "src/ipe-cli/tests/package_single_read_scan.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/tests/per_module_typecheck_parity.rs": Bounded(("tests/golden/",)),
     # root: the crate's src/.
     "src/ipe-cli/tests/raw_print_ratchet.rs": Bounded(("src/ipe-cli/",)),
@@ -271,8 +273,22 @@ WALKERS: dict[str, Declaration] = {
     # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
     # (TREES) and the workspace members' src/.
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # root: docs/guide/.
+    "src/ipe-cli/tests/source_scans/docs_single_source.rs": Bounded(("docs/guide/",)),
+    # root: the manifests and modules under examples/ffi/.
+    "src/ipe-cli/tests/source_scans/example_grants.rs": Bounded(("examples/ffi/",)),
     # roots: messages.md, examples/ffi/ READMEs, the explain pages.
     "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
+    # roots: the compiler sources and the same user-facing text as module_names.
+    "src/ipe-cli/tests/source_scans/ffi_snippets.rs": Bounded(
+        ("src/", "docs/guide/", "docs/topics/", "docs/idioms/", "README.md")
+    ),
+    # roots: the explain pages, CLI text, help and templates, stdlib sources,
+    # docs/{guide,topics,idioms}, README.md, and the compiler, CLI, runtime and
+    # LSP sources.
+    "src/ipe-cli/tests/source_scans/module_names.rs": Bounded(
+        ("src/", "docs/guide/", "docs/topics/", "docs/idioms/", "README.md")
+    ),
     # root: src/compiler/lower/src/.
     "src/ipe-cli/tests/source_scans/lower_span_homing.rs": Bounded(("src/compiler/lower/",)),
     # root: src/runtime/rust/src/.
@@ -283,6 +299,11 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/static_emit.rs": NO_PROSE_READ,
     # root: tests/golden/.
     "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
+    # roots: the installers, the pin, README.md and the served docs dirs.
+    "src/ipe-cli/tests/source_scans/toolchain_floor.rs": Bounded(
+        ("install.sh", "install.bat", "rust-toolchain.toml", "README.md",
+         "docs/constructs/", "docs/idioms/", "docs/topics/", "docs/guide/")
+    ),
     # roots: src/ and tools/ (ROOTS), plus .gitignore.
     "src/ipe-cli/tests/tool_path_scan.rs": Bounded(("src/", "tools/", ".gitignore")),
     # root: the crate's src/.
@@ -351,6 +372,8 @@ WALKERS: dict[str, Declaration] = {
     "src/runtime/rust/tests/env_scans/ceiling_declaration.rs": Bounded(("src/runtime/rust/",)),
     # root: the crate's src/.
     "src/runtime/rust/tests/env_scans/no_color_reader.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/env_scans/wasm_base.rs": Bounded(("src/runtime/rust/",)),
     # root: the crate's src/.
     "src/runtime/rust/tests/env_scans/web_base.rs": Bounded(("src/runtime/rust/",)),
     # root: the crate's src/.

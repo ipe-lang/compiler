@@ -28,18 +28,21 @@ package =
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `name` | `String` | *(required)* | Project name |
-| `version` | `String` | — | Semver (`"1.2.0"`); validated when present |
+| `version` | `String` | — | Semver (`"1.2.0"`); validated when present, required to publish |
 | `sourceRoot` | `String` | `"src"` | Source directory |
 | `icon` | `String` | — | Icon path (project-relative; must exist); a square PNG of at least 192 px when `installable` |
 | `dependencies` | `List Dependency` | `[]` | Ipê package deps |
 | `rustDependencies` | `List RustDependency` | `[]` | Crates for FFI |
 | `capabilities` | `Capabilities` | empty | Declared / accepted capabilities |
 | `exposedModules` | `List String` | `[]` | Public modules (for a library) |
-| `programs` | `List Program` | `[]` | Extra entry programs |
+| `programs` | `List Program` | `[]` | Extra entry programs (`name`, `entry`) |
 | `wasm` | `WasmClient` | `Off` | Web wasm client (see below) |
 | `wrapper` | `WrapperSpec` | `NoWrapper` | Local native-crate wrapper |
 | `build` | `Build` | defaults | Database, allocator, target, static |
 | `delivery` | `Delivery` | defaults | Per-host packaging settings |
+
+A program's shape and control model are the type of its `main`; no field
+restates them.
 
 ## Dependencies
 
@@ -58,12 +61,30 @@ Each name appears once. A `depPath` is `../` steps (at most eight) and then
 `/`-separated directory names, the same on every host; an absolute path, a
 drive, a `\`, or a `.` component is refused.
 
-No dependency is compiled yet: a package that declares one is refused by
-`ipe type-check`, `ipe dev build`, `ipe test` and `ipe lint`, with an error that
-names the dependency and its kind. To use a library today, copy its modules into
-this package's `src/`. `ipe fmt` keeps working, and `ipe add <pkg>[@<req>]` still
-writes a `dep` line and pins it in `ipe.lock`; `depGit`/`depPath` lines are
-author-written and never rewritten. Rust crates for FFI:
+`dep` and `depPath` libraries are compiled; a `depGit` line is refused, by
+name, until git dependencies are. A library is pure Ipê (no Rust crates or
+wrapper), has no program and no `sourceRoot`, and lists the modules it offers in
+`exposedModules`. A `dep` library may declare `dep` lines of its own; a
+`depPath` library declares no dependencies. `ipe package publish` refuses a
+package that declares any.
+
+A `dep` compiles from the exact tree `ipe.lock` pins, kept under
+`.ipe/packages/<name>-<version>`. `ipe dev build`, `ipe dev run`,
+`ipe dev watch`, `ipe release build`, `ipe release run`, `ipe test` and
+`ipe type-check` fetch a pinned tree that is missing, after checking that the
+index still publishes the locked source, revision and hash. Every other command
+and the editor never fetch: they refuse a missing tree and name the command
+that fetches it. A cached tree that no longer hashes to the lock is refused,
+never refetched; remove its directory and build again.
+
+`ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`, and
+`ipe remove <pkg>` takes both out; `depGit`/`depPath` lines are author-written
+and never rewritten
+([Update or remove a dependency](publishing.md#update-or-remove-a-dependency)).
+To read a library's API, run `ipe doc list` or `ipe doc <Module>` from the
+package directory.
+
+Rust crates for FFI:
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 rustDependencies =
@@ -75,7 +96,9 @@ rustDependencies =
 ## Capabilities
 
 A program's capabilities are *inferred*; `capabilities` lets you pin the
-expected set (`declares`) and pre-accept an escape hatch (`accepts`):
+expected set (`declares`) and grant what `ipe release` asks you to accept
+(`accepts`: `Unsafe` and each `JsPort <axis>`). Native code is granted by
+`NativeFfi` in `declares`. A dependency's own grants never count for your app.
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 capabilities =
@@ -155,7 +178,8 @@ a working app.
 `servers` lists the origins a client bundle may reach. The bundle's
 Content-Security-Policy allows `connect-src` to `'self'` plus each listed
 origin over `https://` and `wss://`, and to nothing else; an empty or absent
-list is an offline bundle. Each entry is exactly `https://` followed by a
+list is an offline bundle. An [`Ipe.Http`](http.md) request from the bundle to
+any other origin is blocked. Each entry is exactly `https://` followed by a
 host and an optional `:port`:
 
 - the host is lowercase dot-separated labels of `a-z 0-9 -`, each 1 to 63
@@ -173,7 +197,8 @@ value.
 `frameOrigins` lists the origins a served web page trusts to frame. A frame
 of a listed origin keeps that origin, so it can sign in, store data and run
 its own scripts; a frame of any other origin stays sandboxed with an opaque
-origin. Each entry is written like a `servers` entry, `https://` then a host
+origin. The frames are the page's [`Html.iframe`](ui.md) elements. Each entry
+is written like a `servers` entry, `https://` then a host
 and an optional `:port`. During development an entry may also be
 `http://localhost:PORT`, with the port required. A loopback entry is for
 served `ipe dev` only: `ipe release` and a browser-built client refuse it.
@@ -266,7 +291,7 @@ build =
 
 ## A fully-populated manifest
 
-```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source — and this declared dependency would itself be refused before the manifest's own fields matter
+```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 module Package exposing (package)
 
 import Ipe.Package exposing (..)
@@ -296,5 +321,5 @@ package =
 ## See also
 
 - [Delivering an app](delivery.md) — build, run, and simulate each host.
-- [Publishing a package](publishing.md) — the index, signing, `ipe publish`.
+- [Publishing a package](publishing.md) — the index, signing, `ipe package publish`.
 - `ipe doc Ipe.Package` — every field, type, and constructor from source.

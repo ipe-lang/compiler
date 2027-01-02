@@ -137,13 +137,23 @@ pub fn ui_wrapped_row_<M: Clone>(
 /// When `onPress` is `Just msg`, adds an `onclick` event attribute + `cursor: pointer`.
 /// When `onPress` is `Nothing`, adds `disabled="true"` so the button is visually and
 /// semantically disabled.
+///
+/// The button is `type="button"` unless the author's attributes name a `type`:
+/// HTML makes an untyped `<button>` a submit control, so inside a form its press
+/// (or Enter in a field) would also submit that form.
 pub fn ui_button_<M: Clone>(
     attrs: Vec<Attribute<M>>,
     on_press: IpeMaybe<M>,
     label: Element<M>,
 ) -> Element<M> {
     use crate::html::{Attribute as HtmlAttribute, Event};
-    let mut full = Vec::with_capacity(attrs.len() + 2);
+    let mut full = Vec::with_capacity(attrs.len() + 3);
+    let author_typed = attrs.iter().any(
+        |a| matches!(a, Attribute::AttrAttribute(name, _) if name.eq_ignore_ascii_case("type")),
+    );
+    if !author_typed {
+        full.push(Attribute::AttrAttribute("type".into(), "button".into()));
+    }
     match on_press {
         IpeMaybe::Just(msg) => {
             full.push(Attribute::AttrEvent(HtmlAttribute::EventAttr(
@@ -392,10 +402,11 @@ pub fn ui_scrollbar_y_<M>() -> Attribute<M> {
     Attribute::AttrOverflow("hidden".to_owned(), "auto".to_owned())
 }
 
-/// `Ui.gridColumns : Int -> Attribute msg`
+/// `Ui.gridColumns : Int -> Attribute msg` — the minimum column width of a
+/// `Ui.grid`, in px; the grid fills as many columns as fit.
 #[must_use]
 pub fn ui_grid_columns_<M>(n: i64) -> Attribute<M> {
-    Attribute::AttrStyle("--ipe-grid-columns".to_owned(), n.to_string())
+    Attribute::AttrStyle(crate::length::GRID_MIN_WIDTH_KEY.to_owned(), n.to_string())
 }
 
 // ── Length builders ───────────────────────────────────────────────────────────
@@ -884,10 +895,11 @@ pub fn ui_style_<M>(property: String, value: String) -> Attribute<M> {
 
 /// `Ui.transition : String -> Bool -> Attribute msg` — the CSS `transition`
 /// shorthand (built by `Ipe.Ui.Transition.buildShorthand`) plus a
-/// respect-`prefers-reduced-motion` flag. `respect = True` (via
-/// `Transition.attribute`) auto-gates the rule behind
-/// `@media (prefers-reduced-motion: no-preference)` in the live style-injection
-/// pass; `False` (via `attributeUnsafe`) fires unconditionally.
+/// respect-`prefers-reduced-motion` flag. It is never an inline declaration:
+/// the live style-injection pass writes the rule, and `respect = True` (via
+/// `Transition.attribute`) puts it behind
+/// `@media (prefers-reduced-motion: no-preference)`; `False` (via
+/// `attributeUnsafe`) fires unconditionally.
 #[must_use]
 pub fn ui_transition_raw_<M>(shorthand: String, respect: bool) -> Attribute<M> {
     Attribute::AttrTransition(shorthand, respect)
@@ -1430,12 +1442,11 @@ pub fn ui_paragraph_<M: Clone>(attrs: Vec<Attribute<M>>, children: Vec<Element<M
 /// recovered by ordinary Rust generic inference from `f`'s own monomorphized
 /// signature at the codegen call site (never type-erased at runtime). The
 /// Ipe.Web dispatch layer (`HandlerIndex::resolve_form`) decodes the wire
-/// `FormData` into `T` via a re-encoded x-www-form-urlencoded round trip
-/// (`web::form::decode_form_or_warn` — type-directed per-field coercion, NOT
-/// a JSON path), matching the  `json.Unmarshal` semantics at the
-/// record-shape level (case-insensitive field-name match, missing field ⇒
-/// zero value). `F: Fn(T) -> M + Send + Sync + 'static` is a strictly
-/// narrower requirement than an `A: Any` bound.
+/// `FormData` into `T` through `dom::form::decode_form_or_warn`: fields match
+/// by exact Ipê name, an absent `Bool` (an unchecked checkbox) is `False`, an
+/// absent or empty `Maybe` is `Nothing`, and an absent required field refuses
+/// the submit rather than inventing a value. `F: Fn(T) -> M + Send + Sync +
+/// 'static` is a strictly narrower requirement than an `A: Any` bound.
 ///
 /// `Send + Sync` is NOT automatically satisfied merely because the
 /// underlying Ipê closure only captures `'static` enum constructors / owned
@@ -1451,7 +1462,7 @@ pub fn ui_paragraph_<M: Clone>(attrs: Vec<Attribute<M>>, children: Vec<Element<M
 #[cfg(any(feature = "web", feature = "wasm-client"))]
 pub fn ui_on_submit_<M, T, F>(f: F) -> Attribute<M>
 where
-    T: serde::de::DeserializeOwned,
+    T: crate::basics::FormTarget,
     F: Fn(T) -> M + Send + Sync + 'static,
 {
     Attribute::AttrEvent(HtmlAttribute::EventAttr(Event::OnForm(
@@ -1661,7 +1672,7 @@ pub fn ui_on_pseudo_<M: Clone>(pc: PseudoClass, attrs: Vec<Attribute<M>>) -> Att
 /// the dimension only) marker pair.  The markers land on the child's own
 /// attribute list so the breakpoint rule targets the styled node (letting a
 /// media rule re-lay-out that node's own contents); a non-attributed leaf
-/// child falls back to a marker-carrying wrapper.  The Ipe.Web / Ipe.WebView render
+/// child falls back to a marker-carrying wrapper.  The Web (served or webview) render
 /// pipelines consume the markers post-`assign_ipe_ids` via
 /// `web::style_inject::apply_style_injections` (`build_mq`), emitting a
 /// ipe-id-scoped `<style data-ipe-mq="<sid>">@media <q> {
@@ -1686,12 +1697,13 @@ pub fn ui_media_query_<M: Clone>(
     child: Element<M>,
 ) -> Element<M> {
     use crate::css_safety::SafeCssMediaQuery;
+    use crate::html::RuntimeMarker;
 
     let rules = super::render::block_style_string(&attrs);
     let markers = match SafeCssMediaQuery::parse(&query) {
         Some(q) if !rules.is_empty() => vec![
-            Attribute::AttrAttribute("data-ipe-mq-q".to_owned(), q.as_str().to_owned()),
-            Attribute::AttrAttribute("data-ipe-mq-rules".to_owned(), rules),
+            Attribute::AttrMarker(RuntimeMarker::MqQuery, q.as_str().to_owned()),
+            Attribute::AttrMarker(RuntimeMarker::MqRules, rules),
         ],
         // Gate failure or nothing to style → no markers (fail-closed drop of
         // the styling only; the child still renders unchanged).
@@ -2320,5 +2332,39 @@ mod page_link_tests {
             1,
             "{real}"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod button_type_tests {
+    use super::{Attribute, Element, IpeMaybe, ui_button_, ui_html_attribute_};
+    use crate::html::render_html;
+    use crate::ui::render::ui_layout;
+
+    fn render(attrs: Vec<Attribute<()>>, on_press: IpeMaybe<()>) -> String {
+        let label = Element::Text("Cancel".into());
+        render_html(&ui_layout(vec![], ui_button_(attrs, on_press, label)))
+    }
+
+    /// An untyped `<button>` is a submit control: a Cancel button inside a form
+    /// would submit it, and Enter in a field would press it.
+    #[test]
+    fn button_is_not_a_submit_control() {
+        for on_press in [IpeMaybe::Just(()), IpeMaybe::Nothing] {
+            let html = render(vec![], on_press);
+            assert!(html.contains(r#"type="button""#), "{html}");
+        }
+    }
+
+    /// The author's `type` is the only one rendered, in any ASCII case.
+    #[test]
+    fn author_type_is_kept() {
+        for name in ["type", "TYPE"] {
+            let attrs = vec![ui_html_attribute_(name.into(), "submit".into())];
+            let html = render(attrs, IpeMaybe::Just(()));
+            assert!(html.contains(r#"="submit""#), "{html}");
+            assert!(!html.contains(r#"type="button""#), "{html}");
+        }
     }
 }

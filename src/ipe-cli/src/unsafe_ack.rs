@@ -12,7 +12,7 @@
 //! disclosed exposure.
 //!
 //! Consent has two forms, in precedence order:
-//! - the durable `[capabilities] accept = ["unsafe"]` manifest token,
+//! - the durable `capabilities = { accepts = [ Unsafe ] }` manifest field,
 //! - an interactive `y` at a real terminal prompt.
 //!
 //! Non-interactive is the security-critical case: a CI build MUST NEVER hang on a
@@ -22,15 +22,26 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use ipe_diagnostics::{ConsentError, Diagnostic as SharedDiag};
+use ipe_diagnostics::{ConsentError, Diagnostic as SharedDiag, UNSAFE_ACK_REMEDY};
 use std::io::{IsTerminal, Write};
 
 use ipe_ir::Capability;
 
 use crate::CliError;
+use crate::consent_source::{Owner, ScannedModule};
 
-/// Extract the distinct `Ipe.<M>.Unsafe` module paths named by `import` lines
-/// across the given source texts, sorted for a stable report.
+/// One `.Unsafe` module imported by one package.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct UnsafeImport {
+    /// The imported `Ipe.<M>.Unsafe` module path.
+    pub path: String,
+    /// The package whose module imports it.
+    pub owner: Owner,
+}
+
+/// Extract the distinct `Ipe.<M>.Unsafe` imports named by `import` lines across
+/// the given modules, each with the package that imports it, sorted for a stable
+/// report.
 ///
 /// A dotted import whose FIRST segment is `Ipe` and whose LAST segment is
 /// `Unsafe`, with at least one module segment between (`Ipe.Html.Unsafe`,
@@ -43,9 +54,11 @@ use crate::CliError;
 /// `import <path>` token of each line, which is stable across the surface syntax
 /// and cannot misclassify a non-import occurrence of the word `Unsafe`.
 #[must_use]
-pub fn unsafe_modules_in_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut found: BTreeSet<String> = BTreeSet::new();
-    for src in sources {
+pub fn unsafe_modules_in_sources<'a>(
+    sources: impl IntoIterator<Item = (&'a ScannedModule, &'a str)>,
+) -> Vec<UnsafeImport> {
+    let mut found: BTreeSet<UnsafeImport> = BTreeSet::new();
+    for (module, src) in sources {
         for line in src.lines() {
             let trimmed = line.trim_start();
             let Some(rest) = trimmed.strip_prefix("import ") else {
@@ -57,7 +70,10 @@ pub fn unsafe_modules_in_sources<'a>(sources: impl IntoIterator<Item = &'a str>)
                 continue;
             };
             if is_unsafe_module_path(path) {
-                found.insert(path.to_owned());
+                found.insert(UnsafeImport {
+                    path: path.to_owned(),
+                    owner: module.owner.clone(),
+                });
             }
         }
     }
@@ -74,14 +90,15 @@ fn is_unsafe_module_path(path: &str) -> bool {
     )
 }
 
-/// Render the acknowledgment message: which modules, what risk, how to accept.
+/// Render the acknowledgment message: which modules, imported by which package,
+/// what risk, how to accept.
 ///
-/// `via` is the sorted `.Unsafe` module list from [`unsafe_modules_in_sources`].
+/// `via` is the sorted `.Unsafe` import list from [`unsafe_modules_in_sources`].
 /// When it is empty (the capability fired but the scan found no import line — a
 /// belt-and-suspenders fallback) the message still names the generic risk and the
 /// remedy, so the gate is never silently content-free.
 #[must_use]
-fn acknowledgment_text(via: &[String]) -> String {
+fn acknowledgment_text(via: &[UnsafeImport]) -> String {
     let mut out = String::new();
     out.push_str("this program imports an unsafe escape hatch\n");
     if via.is_empty() {
@@ -91,9 +108,9 @@ fn acknowledgment_text(via: &[String]) -> String {
              \x20   sink is a real vulnerability (XSS / SQL injection / secret leak).\n",
         );
     } else {
-        for m in via {
+        for UnsafeImport { path, owner } in via {
             use std::fmt::Write as _;
-            let _ = writeln!(out, "  = imports {m} — {}", risk_of(m));
+            let _ = writeln!(out, "  = imports {path} (from {owner}) — {}", risk_of(path));
         }
     }
     out.push_str(
@@ -120,10 +137,9 @@ fn risk_of(module: &str) -> &'static str {
     }
 }
 
-/// The remedy line every refusal / prompt shares.
-const fn remedy_line() -> &'static str {
-    "  = add `accept = [\"unsafe\"]` under [capabilities] in package.ipe to take \n\
-     \x20   responsibility and proceed."
+/// The remedy line the interactive prompt shows.
+fn remedy_line() -> String {
+    format!("  = {UNSAFE_ACK_REMEDY}.")
 }
 
 /// Whether consent is already recorded, without any prompt: the durable
@@ -154,7 +170,7 @@ pub fn pre_accepted(manifest_accept: &BTreeSet<Capability>) -> bool {
 pub fn gate<R: std::io::BufRead, W: Write>(
     inferred: &BTreeSet<Capability>,
     manifest_accept: &BTreeSet<Capability>,
-    via: &[String],
+    via: &[UnsafeImport],
     interactive: bool,
     stdin: &mut R,
     stderr: &mut W,
@@ -189,7 +205,8 @@ pub fn gate<R: std::io::BufRead, W: Write>(
     // fail-closed refusal — the build does not proceed.
     let _ = write!(
         stderr,
-        "warning[IPE-S0001]: {body}{remedy}\n  Proceed and accept these risks? [y/N] "
+        "warning[{code}]: {body}{remedy}\n  Proceed and accept these risks? [y/N] ",
+        code = ipe_diagnostics::IPE_S0001.as_str()
     );
     let _ = stderr.flush();
     // A closed stdin (EOF), an empty or refused answer, or anything but `y` is
@@ -231,6 +248,20 @@ mod tests {
         items.iter().copied().collect()
     }
 
+    fn project_main() -> ScannedModule {
+        ScannedModule {
+            module: "Main".to_owned(),
+            owner: Owner::Project,
+        }
+    }
+
+    fn imported(path: &str) -> UnsafeImport {
+        UnsafeImport {
+            path: path.to_owned(),
+            owner: Owner::Project,
+        }
+    }
+
     #[test]
     fn scan_finds_dotted_unsafe_imports_and_ignores_others() {
         let src = "module Main exposing (main)\n\
@@ -238,8 +269,11 @@ mod tests {
                    import Ipe.Html.Unsafe exposing (unsafeRaw)\n\
                    import Ipe.Db.Unsafe as U\n\
                    import Ipe.Io as Io\n";
-        let via = unsafe_modules_in_sources([src]);
-        assert_eq!(via, vec!["Ipe.Db.Unsafe", "Ipe.Html.Unsafe"]);
+        let via = unsafe_modules_in_sources([(&project_main(), src)]);
+        assert_eq!(
+            via,
+            vec![imported("Ipe.Db.Unsafe"), imported("Ipe.Html.Unsafe")]
+        );
     }
 
     #[test]
@@ -247,7 +281,7 @@ mod tests {
         // A bare `Ipe.Unsafe` (two segments) is not an escape-hatch submodule, and
         // a non-`Ipe` first segment is user code, not a disclosed hatch.
         let src = "import Ipe.Unsafe\nimport My.Thing.Unsafe\nimport Ipe.Html.Attributes\n";
-        assert!(unsafe_modules_in_sources([src]).is_empty());
+        assert!(unsafe_modules_in_sources([(&project_main(), src)]).is_empty());
     }
 
     #[test]
@@ -274,7 +308,7 @@ mod tests {
         gate(
             &caps(&[Capability::Unsafe]),
             &caps(&[Capability::Unsafe]),
-            &["Ipe.Db.Unsafe".to_owned()],
+            &[imported("Ipe.Db.Unsafe")],
             false,
             &mut stdin,
             &mut out,
@@ -292,7 +326,7 @@ mod tests {
         let err = gate(
             &caps(&[Capability::Unsafe]),
             &BTreeSet::new(),
-            &["Ipe.Html.Unsafe".to_owned()],
+            &[imported("Ipe.Html.Unsafe")],
             false,
             &mut stdin,
             &mut out,
@@ -305,10 +339,12 @@ mod tests {
             msg.contains("cross-site scripting"),
             "names the risk: {msg}"
         );
+        // The remedy is spelled as `package.ipe` reads it, not as TOML.
         assert!(
-            msg.contains("accept = [\"unsafe\"]"),
+            msg.contains("`Unsafe` to `accepts = [ … ]`"),
             "names the manifest remedy: {msg}"
         );
+        assert!(!msg.contains("[capabilities]"), "no TOML table: {msg}");
         assert!(!msg.contains("--accept-risks"), "names no flag: {msg}");
         assert!(
             msg.contains("will not prompt"),
@@ -323,7 +359,7 @@ mod tests {
         gate(
             &caps(&[Capability::Unsafe]),
             &BTreeSet::new(),
-            &["Ipe.Html.Unsafe".to_owned()],
+            &[imported("Ipe.Html.Unsafe")],
             true,
             &mut stdin,
             &mut out,
@@ -340,7 +376,7 @@ mod tests {
         let err = gate(
             &caps(&[Capability::Unsafe]),
             &BTreeSet::new(),
-            &["Ipe.Html.Unsafe".to_owned()],
+            &[imported("Ipe.Html.Unsafe")],
             true,
             &mut stdin,
             &mut out,
@@ -358,7 +394,7 @@ mod tests {
         let err = gate(
             &caps(&[Capability::Unsafe]),
             &BTreeSet::new(),
-            &["Ipe.Html.Unsafe".to_owned()],
+            &[imported("Ipe.Html.Unsafe")],
             true,
             &mut stdin,
             &mut out,

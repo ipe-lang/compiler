@@ -17,7 +17,9 @@
 //!
 //! Every cargo child starts through `spawn_cargo`, so a build script never
 //! inherits a descriptor the CLI holds open and, on Linux, never outlives the
-//! CLI. A `cargo build` leads its own process group and is held to
+//! CLI. `spawn_cargo` takes only a `LockedCommand`, which only a `Locked`
+//! proof makes, so no `cargo build` starts before its lock is proven to be the
+//! pinned set, and every one replays it under `--locked`. A `cargo build` leads its own process group and is held to
 //! [`CARGO_BUILD_WALL`] in every profile and in every watch rebuild: at the
 //! wall the whole group (cargo, rustc, every build script) is killed and the
 //! build is refused, naming the wall.
@@ -33,6 +35,7 @@ use std::ffi::OsStr;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,10 +86,30 @@ const LIVE_LINE_CAP: usize = crate::driver::RELAY_CHUNK_CAP;
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the live line cap leaves the kept stream's bound [ledger #boundary]
 const _: () = assert!(LIVE_LINE_CAP > 0 && LIVE_LINE_CAP <= ARTIFACT_STREAM_CAP);
 
-/// The relabels a plain-mode build stage prints at most: one at each power of
-/// two crates built, until this many. With the opening and the closing line a
-/// plain build log carries at most this plus two progress lines.
+/// The crate-count relabels a plain-mode build stage prints at most: one at
+/// each power of two crates built, until this many. A plain build log carries
+/// at most this many, one line per [`PLAIN_HEARTBEAT`], and the opening and
+/// closing lines.
 const PLAIN_PROGRESS_LINES: u32 = 9;
+
+/// The longest a running step stays silent in a plain log: its label is
+/// printed again, with the elapsed time, this often.
+const PLAIN_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// How often a running step's clock wakes.
+const CLOCK_TICK: Duration = Duration::from_millis(250);
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the clock would spin without waiting or the heartbeat would never advance [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(!CLOCK_TICK.is_zero() && !PLAIN_HEARTBEAT.is_zero());
+
+/// The label of the dependency-resolve stage.
+const RESOLVING: &str = "resolving the emitted crate's dependencies…";
+
+/// The label of the dependency-download stage.
+const FETCHING: &str = "fetching dependencies…";
+
+/// How long a dependency download that fetches nothing runs before it is shown.
+const FETCH_QUIET_FOR: Duration = Duration::from_secs(1);
 
 /// The characters of a crate name a progress label shows.
 const CRATE_NAME_SHOWN: usize = 64;
@@ -274,6 +297,9 @@ impl CargoTarget {
     }
 }
 
+/// What a build of the emitted crate is named in its progress stage.
+pub const EMITTED_PROGRAM: &str = "the emitted program";
+
 /// How much of cargo's own progress a build shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verbosity {
@@ -416,9 +442,10 @@ impl<'a> CargoCrate<'a> {
     }
 }
 
-/// Proof that an emitted crate's `Cargo.lock` replays under `--locked` with the build's toolchain.
+/// Proof that a build's `Cargo.lock` is the pinned set and replays under `--locked`.
 ///
-/// Only [`establish_lock`] constructs one.
+/// Only [`establish_lock`] (an emitted crate) and [`committed_lock_agrees`]
+/// (the release wrapper) construct one.
 #[derive(Debug)]
 #[must_use]
 struct Locked(LockOrigin);
@@ -429,9 +456,25 @@ impl Locked {
         match self.0 {
             LockOrigin::Replayed => "dependencies unchanged",
             LockOrigin::Seeded => "dependencies seeded from the tested set",
+            LockOrigin::Committed => "dependencies pinned by the committed lock",
         }
     }
+
+    /// `build`, made to replay the proven lock: `--locked` is passed.
+    fn replay(self, mut build: Command) -> LockedCommand {
+        // The proof is spent here: one lock proof admits one command.
+        let Self(_) = self;
+        build.arg("--locked");
+        LockedCommand(build)
+    }
 }
+
+/// A `cargo build` command whose lock is proven and replayed under `--locked`.
+///
+/// Only [`Locked::replay`] constructs one, and [`spawn_cargo`] accepts
+/// nothing else, so no build can start on an unproven lock.
+#[derive(Debug)]
+struct LockedCommand(Command);
 
 /// Where a [`Locked`] lock came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,6 +485,8 @@ enum LockOrigin {
     /// The pinned set was written as the lock and narrowed to the crate by
     /// `cargo update --workspace`, then judged to agree with the set.
     Seeded,
+    /// The tree's committed lock is the pinned set, byte for byte.
+    Committed,
 }
 
 /// What the offline lock probe found.
@@ -500,12 +545,7 @@ impl CargoBuild<'_> {
             self.target_dir.path(),
             self.posture,
             self.target,
-            self.output,
         );
-        if self.output.verbosity() == Verbosity::Progress {
-            // The build's own stage stands in for cargo's status lines.
-            cmd.arg("-q");
-        }
         match self.krate {
             CargoCrate::Emitted(_) => {}
             CargoCrate::TestRunner { key, .. } => {
@@ -563,24 +603,23 @@ impl CargoBuild<'_> {
         if let Some(dir) = self.krate.owned() {
             dir.verify()?;
         }
-        let dir = self.dir();
-        let io_err = |source: std::io::Error| CliError::Io {
-            path: dir.to_path_buf(),
-            source,
-        };
-        let mut cmd = self.command();
+        let cmd = self.command();
         crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&cmd)?)?;
-        match self.krate.lock_policy() {
+        let locked = match self.krate.lock_policy() {
             LockPolicy::ReplayOrResolve(owned) => {
-                let _locked: Locked = establish_lock(&cmd, owned, self.output.verbosity())?;
+                establish_lock(&cmd, owned, self.output.verbosity())?
             }
             LockPolicy::Committed(source) => committed_lock_agrees(source)?,
+        };
+        if self.output.verbosity() == Verbosity::Progress {
+            fetch_dependencies(&cmd, LOCK_FETCH_LIMITS);
         }
-        cmd.arg("--locked");
-        let stderr = std::io::stderr();
-        let mode = Mode::for_stream(&stderr);
+        let program = PathBuf::from(cmd.get_program());
+        let cmd = locked.replay(cmd);
+        let (stderr, mode) = stage_stream();
         let live = Mutex::new(Live::new(stderr, mode, self.output.verbosity(), self.what));
-        let drained = run_to_exit(cmd, ARTIFACT_STREAM_CAP, wall, &live).map_err(io_err)?;
+        let drained = run_to_exit(cmd, ARTIFACT_STREAM_CAP, wall, &live)
+            .map_err(|source| CliError::io(crate::PathRole::Tool, &program, source))?;
         let verdict = self.verdict(drained);
         let outcome = verdict.as_ref().map(|_| ()).map_err(crate::CliError::fault);
         live.into_inner()
@@ -600,10 +639,8 @@ impl CargoBuild<'_> {
     /// read outranks a non-zero exit, so a partial stderr is never rendered as
     /// the build's diagnostic.
     fn verdict(&self, drained: Drained<BuildExit>) -> Result<String, CliError> {
-        let io_err = |source: std::io::Error| CliError::Io {
-            path: self.dir().to_path_buf(),
-            source,
-        };
+        let io_err =
+            |source: std::io::Error| CliError::io(crate::PathRole::BuildOutput, self.dir(), source);
         let status = match drained.waited {
             BuildExit::Exited(status) => status,
             BuildExit::TimedOut(wall) => return Err(CliError::CargoBuildTimedOut { wall }),
@@ -657,7 +694,7 @@ fn target_directory_within(
         .env_remove("CARGO_TARGET_DIR")
         .current_dir(crate_dir);
     let captured = run_local(cmd, ceiling, LocalSource::CargoMetadata)
-        .map_err(|e| local_run_error(crate_dir, e))?;
+        .map_err(|e| local_run_error(cargo, e))?;
     if !captured.status.success() {
         return Err(CliError::Usage(text::msg::cargo_metadata_failed(
             &crate_dir.display(),
@@ -672,13 +709,16 @@ fn target_directory_within(
         .ok_or_else(|| CliError::Usage(text::msg::cargo_metadata_no_target_dir()))
 }
 
-/// One `ipe dev watch` rebuild: [`WatchBuild::spawn`] starts it and returns at
-/// once, so the watch loop can kill a superseded build.
+/// One `ipe dev watch` rebuild, described on the watch loop's thread.
 ///
-/// A watch rebuild passes no `--locked`: the emitted crate's dependencies
-/// change with the program's imports between rebuilds, so cargo keeps the
-/// session's `Cargo.lock` and extends it only when the manifest asks for a
-/// crate it does not pin, rather than re-resolving on every rebuild.
+/// [`WatchBuild::request`] detaches it from these borrows,
+/// [`WatchRequest::lock`] proves its lock off the loop (the resolve may go
+/// online), and [`LockedWatchBuild::spawn`] starts cargo and returns at once,
+/// so the loop can kill a superseded build. A rebuild replays its lock under
+/// `--locked` exactly as a one-shot build does: the lock is proven against the
+/// pinned set before every rebuild, so an import that changes the crate's
+/// dependencies narrows the pinned set again, never letting cargo pick the
+/// newest releases.
 pub struct WatchBuild<'a> {
     /// The `cargo` to run ([`crate::watch::WatchOptions::cargo_path`]).
     pub cargo: &'a Path,
@@ -689,8 +729,6 @@ pub struct WatchBuild<'a> {
     pub target_dir: &'a LinkableTargetDir,
     /// The compiler acceleration for this rebuild.
     pub accel: &'a BuildAccel,
-    /// How much of cargo's progress shows.
-    pub verbosity: Verbosity,
 }
 
 impl WatchBuild<'_> {
@@ -707,7 +745,7 @@ impl WatchBuild<'_> {
         Self::POSTURE.artifact_dir(target_dir, Self::TARGET)
     }
 
-    /// The rebuild's `cargo build --message-format=json` command.
+    /// The rebuild's `cargo build --message-format=json` command, before the lockfile flag.
     fn command(&self) -> Command {
         let mut cmd = build_command(
             self.cargo,
@@ -715,26 +753,71 @@ impl WatchBuild<'_> {
             self.target_dir.path(),
             Self::POSTURE,
             Self::TARGET,
-            CargoOutput::JsonStream(self.verbosity),
         );
         apply_build_accel_env(&mut cmd, self.accel);
         cmd
     }
 
-    /// Spawn the rebuild, its pipes taken for [`CargoPipes::drain_while`].
+    /// The rebuild as an owned request, for the thread that proves its lock and spawns it.
+    #[must_use]
+    pub fn request(&self) -> WatchRequest {
+        WatchRequest {
+            build: self.command(),
+            krate: self.krate.dir().clone(),
+        }
+    }
+}
+
+/// A watch rebuild whose lock is not proven yet: it can be locked, never spawned.
+#[derive(Debug)]
+pub struct WatchRequest {
+    /// The rebuild's command, before the lockfile flag.
+    build: Command,
+    /// The claimed directory of the dev-marked crate it builds.
+    krate: OwnedDir,
+}
+
+impl WatchRequest {
+    /// Prove the rebuild's lock exactly as a one-shot build does
+    /// ([`establish_lock`]), once the crate directory and the toolchain floor
+    /// hold; a [`Verbosity::Progress`] proof shows its stages and downloads the
+    /// locked dependencies.
+    ///
+    /// It blocks, and may reach the registry once, so the watch runs it on the
+    /// rebuild's waiter thread, never on its event loop.
+    ///
+    /// # Errors
+    /// [`CliError::OutputRefused`] when the crate directory was replaced; the
+    /// refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
+    pub fn lock(self, verbosity: Verbosity) -> Result<LockedWatchBuild, CliError> {
+        self.krate.verify()?;
+        crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&self.build)?)?;
+        let locked = establish_lock(&self.build, &self.krate, verbosity)?;
+        if verbosity == Verbosity::Progress {
+            fetch_dependencies(&self.build, LOCK_FETCH_LIMITS);
+        }
+        Ok(LockedWatchBuild {
+            build: locked.replay(self.build),
+        })
+    }
+}
+
+/// A watch rebuild whose lock is proven, ready to spawn under `--locked`.
+#[derive(Debug)]
+pub struct LockedWatchBuild {
+    build: LockedCommand,
+}
+
+impl LockedWatchBuild {
+    /// Spawn the rebuild, its pipes taken for [`CargoPipes::drain_watched`].
     ///
     /// The caller holds the rebuild to [`CARGO_BUILD_WALL`].
     ///
     /// # Errors
-    /// The spawn error when cargo cannot be started, the refusal of
-    /// `spawn_cargo`, or the toolchain-floor refusal of
-    /// [`crate::toolchain::require_floor`].
-    pub fn spawn(&self) -> std::io::Result<(GroupedChild, CargoPipes)> {
-        let cmd = self.command();
-        crate::toolchain::resolve_build_rustc(&cmd)
-            .and_then(|rustc| crate::toolchain::require_floor(&rustc))
-            .map_err(std::io::Error::other)?;
-        let mut child = spawn_cargo(cmd)?;
+    /// The spawn error when cargo cannot be started, or the refusal of
+    /// `spawn_cargo`.
+    pub fn spawn(self) -> std::io::Result<(GroupedChild, CargoPipes)> {
+        let mut child = spawn_cargo(self.build)?;
         let pipes = CargoPipes::take(&mut child, ARTIFACT_STREAM_CAP);
         Ok((child, pipes))
     }
@@ -746,13 +829,15 @@ impl WatchBuild<'_> {
 /// `target_dir` is always set as `CARGO_TARGET_DIR`, so the directory cargo
 /// writes to is the one the caller resolved and reads artifacts back from,
 /// never one an inherited variable or a Cargo config picks.
+///
+/// Every build passes `-q`: cargo's own status lines never reach the user, and
+/// progress is `ipe`'s stage counting the JSON records.
 fn build_command(
     cargo: &Path,
     dir: &Path,
     target_dir: &Path,
     posture: BuildPosture,
     target: CargoTarget,
-    output: CargoOutput,
 ) -> Command {
     let mut cmd = Command::new(cargo);
     // Outside the terminal's foreground group a terminal read would stop the
@@ -772,16 +857,15 @@ fn build_command(
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove(target_rustflags);
     }
-    cmd.arg("--message-format=json")
+    cmd.args(["--message-format=json", "-q"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if output.verbosity() == Verbosity::Quiet {
-        cmd.arg("-q");
-    }
     cmd
 }
 
 /// Start a `cargo build` child as the leader of its own process group.
+///
+/// Only a [`LockedCommand`] starts, so every build replays a proven lock.
 ///
 /// The child starts through the runtime's hardened spawner, so it inherits no
 /// descriptor beyond its three standard streams and, on Linux, dies with the
@@ -791,8 +875,8 @@ fn build_command(
 /// The spawn refusal, as an I/O error, when the spawner is unavailable, this
 /// host does not list its open descriptors, a signal ended every detached
 /// group, or cargo cannot be started.
-fn spawn_cargo(cmd: Command) -> std::io::Result<GroupedChild> {
-    GroupedChild::spawn(cmd)
+fn spawn_cargo(cmd: LockedCommand) -> std::io::Result<GroupedChild> {
+    GroupedChild::spawn(cmd.0)
 }
 
 /// How a waited `cargo build` ended.
@@ -808,7 +892,7 @@ pub enum BuildExit {
 /// them through `live`, and return how it ended with both drains; the child is
 /// reaped before this returns.
 fn run_to_exit<W: Write + Send + 'static>(
-    cmd: Command,
+    cmd: LockedCommand,
     stdout_cap: usize,
     wall: LocalWall,
     live: &Mutex<Live<W>>,
@@ -820,9 +904,7 @@ fn run_to_exit<W: Write + Send + 'static>(
         waited,
         stdout,
         stderr,
-    } = pipes.drain_into(live, StdoutShown::JsonLines, || {
-        wait_within(&mut child, started, wall)
-    });
+    } = pipes.drain_into(live, || wait_within(&mut child, started, wall));
     Ok(Drained {
         waited: waited?,
         stdout,
@@ -944,20 +1026,262 @@ fn establish_lock(
     crate_dir: &OwnedDir,
     verbosity: Verbosity,
 ) -> Result<Locked, CliError> {
-    let stage = (verbosity == Verbosity::Progress).then(|| {
-        crate::progress::Stage::start(
-            std::io::stderr(),
-            "resolving the emitted crate's dependencies…",
-        )
+    if verbosity == Verbosity::Quiet {
+        return derive_lock(build, crate_dir);
+    }
+    let (stderr, mode) = stage_stream();
+    let mut stage = Stage::with_mode(stderr, mode, RESOLVING);
+    let locked = timed(&mut stage, mode, RESOLVING, || {
+        derive_lock(build, crate_dir)
     });
-    let locked = derive_lock(build, crate_dir);
-    if let Some(stage) = stage {
-        match &locked {
-            Ok(locked) => stage.success(locked.settled()),
-            Err(_) => stage.failure(crate::screen::Fault::User, "dependency resolution failed"),
-        }
+    match &locked {
+        Ok(locked) => stage.success(locked.settled()),
+        Err(_) => stage.failure(crate::screen::Fault::User, "dependency resolution failed"),
     }
     locked
+}
+
+/// Lock an emitted crate to the pinned set before its owner receives it.
+///
+/// No build runs: the crate's `Cargo.lock` is derived and judged exactly as a
+/// build of it would ([`establish_lock`]), by the toolchain resolved in
+/// `crate_dir`.
+///
+/// # Errors
+/// The refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
+pub fn lock_handover(
+    cargo: &CargoBin,
+    crate_dir: &OwnedDir,
+    verbosity: Verbosity,
+) -> Result<(), CliError> {
+    let build = build_command(
+        cargo.path(),
+        crate_dir.path(),
+        &crate_dir.path().join("target"),
+        BuildPosture::Release,
+        CargoTarget::Host,
+    );
+    crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&build)?)?;
+    establish_lock(&build, crate_dir, verbosity).map(drop)
+}
+
+/// Download the crates the proven lock names before the build, under a stage of
+/// their own, so a slow download does not read as a slow compile.
+///
+/// The stage shows only when the step downloads or runs past
+/// [`FETCH_QUIET_FOR`], so a warm build or rebuild prints no line for it.
+///
+/// A failed download is not the build's outcome: cargo fetches what is still
+/// missing while it builds, and reports its own failure.
+fn fetch_dependencies(build: &Command, ceiling: LocalCeiling) {
+    let Some(dir) = build.get_current_dir() else {
+        return;
+    };
+    let mut fetch = Command::new(build.get_program());
+    fetch
+        .args(["fetch", "--locked", "--target"])
+        .arg(build_target(build))
+        .current_dir(dir);
+    forward_build_env(build, &mut fetch);
+    let (_, mode) = stage_stream();
+    let (fetched, stage) = shown_when_notable(
+        || Stage::with_mode(stage_stream().0, mode, FETCHING),
+        mode,
+        FETCHING,
+        FETCH_QUIET_FOR,
+        || run_local(fetch, ceiling, LocalSource::LockFetch),
+        |fetched| {
+            fetched
+                .as_ref()
+                .is_ok_and(|captured| reports_a_download(captured.stderr.bytes()))
+        },
+    );
+    let Some(stage) = stage else {
+        return;
+    };
+    if fetched.is_ok_and(|captured| captured.status.success()) {
+        stage.success("dependencies ready");
+    } else {
+        stage.failure(
+            crate::screen::Fault::User,
+            "dependency download failed; the build retries it",
+        );
+    }
+}
+
+/// Whether cargo's status lines in `stderr` (`Downloading`, `Downloaded`)
+/// report a download.
+fn reports_a_download(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains("Downloading") || text.contains("Downloaded")
+}
+
+/// The triple `build` names with `--target`, else cargo's name for the host.
+fn build_target(build: &Command) -> &OsStr {
+    let mut args = build.get_args();
+    while let Some(arg) = args.next() {
+        if arg == "--target"
+            && let Some(triple) = args.next()
+        {
+            return triple;
+        }
+    }
+    OsStr::new("host-tuple")
+}
+
+/// Run `work` under `stage`, printing `label` again with the elapsed time at
+/// each [`Beat`].
+fn timed<T>(
+    stage: &mut Stage<std::io::Stderr>,
+    mode: Mode,
+    label: &str,
+    work: impl FnOnce() -> T,
+) -> T {
+    let mut beat = Beat::new(mode);
+    with_clock(
+        move |elapsed| {
+            if beat.due(elapsed) {
+                stage.relabel(format!("{label} {}", elapsed_text(elapsed)));
+            }
+        },
+        work,
+    )
+}
+
+/// Run `work`, opening a stage with `open` only when there is something to
+/// tell: `work` is still running after `delay`, or `notable` holds for what it
+/// returned. An opened stage prints `label` again at each [`Beat`].
+///
+/// Returns what `work` returned and the stage still to be settled, if one opened.
+fn shown_when_notable<W: Write + Send + 'static, T>(
+    mut open: impl FnMut() -> Stage<W> + Send,
+    mode: Mode,
+    label: &str,
+    delay: Duration,
+    work: impl FnOnce() -> T,
+    notable: impl FnOnce(&T) -> bool,
+) -> (T, Option<Stage<W>>) {
+    let mut stage = None;
+    let mut beat = Beat::new(mode);
+    let out = with_clock(
+        |elapsed| {
+            if elapsed < delay {
+                return;
+            }
+            let stage = stage.get_or_insert_with(&mut open);
+            if beat.due(elapsed) {
+                stage.relabel(format!("{label} {}", elapsed_text(elapsed)));
+            }
+        },
+        work,
+    );
+    let stage = stage.or_else(|| notable(&out).then(&mut open));
+    (out, stage)
+}
+
+/// Run `work` on this thread while `tick` is called, every [`CLOCK_TICK`], with
+/// the time since `work` started.
+///
+/// A clock thread the OS refuses leaves `work` running with no tick.
+fn with_clock<T>(mut tick: impl FnMut(Duration) + Send, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let _clock = std::thread::Builder::new().spawn_scoped(scope, move || {
+            while matches!(
+                stopped.recv_timeout(CLOCK_TICK),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                tick(started.elapsed());
+            }
+        });
+        let out = work();
+        drop(stop);
+        out
+    })
+}
+
+/// When a running step's label is printed again.
+struct Beat {
+    mode: Mode,
+    /// The whole seconds a terminal label shows.
+    shown_secs: u64,
+    /// The elapsed time of the next plain line.
+    next_plain: Duration,
+}
+
+impl Beat {
+    /// The beat of a step drawn in `mode`, not yet printed again.
+    const fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            shown_secs: 0,
+            next_plain: PLAIN_HEARTBEAT,
+        }
+    }
+
+    /// Whether the label is printed again at `elapsed`: on a terminal at each
+    /// new whole second, in a plain log once per [`PLAIN_HEARTBEAT`], and in
+    /// neither past [`CARGO_BUILD_WALL`].
+    fn due(&mut self, elapsed: Duration) -> bool {
+        if elapsed > CARGO_BUILD_WALL.limit().get() {
+            return false;
+        }
+        match self.mode {
+            Mode::Terminal => {
+                let secs = elapsed.as_secs();
+                let new = secs != self.shown_secs;
+                self.shown_secs = secs;
+                new
+            }
+            Mode::Plain => {
+                if elapsed < self.next_plain {
+                    return false;
+                }
+                while self.next_plain <= elapsed {
+                    self.next_plain = self.next_plain.saturating_add(PLAIN_HEARTBEAT);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// `elapsed` in whole seconds, as `45s` or `1m 05s`.
+fn elapsed_text(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Whether `artifact_dir` holds a compiled dependency (`deps/*.rlib`).
+#[must_use]
+pub fn holds_compiled_deps(artifact_dir: &Path) -> bool {
+    std::fs::read_dir(artifact_dir.join("deps")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rlib"))
+    })
+}
+
+/// What a build into `artifact_dir` says before it starts when no dependency is
+/// compiled there yet; `None` once one is.
+///
+/// `later_builds_reuse` adds that later builds reuse them, so it is true only
+/// when the build directory and the runtime are both shared between builds.
+#[must_use]
+pub fn first_build_notice(artifact_dir: &Path, later_builds_reuse: bool) -> Option<&'static str> {
+    if holds_compiled_deps(artifact_dir) {
+        return None;
+    }
+    Some(if later_builds_reuse {
+        "first build here: compiling its dependencies, so this one is slow; later builds reuse them"
+    } else {
+        "first build here: compiling its dependencies, so this one is slow"
+    })
 }
 
 /// The verdict of [`establish_lock`], without its stage.
@@ -1016,7 +1340,7 @@ fn refusal_of(dir: &Path, posture: FfiPosture, drift: LockDrift) -> LockRefusal 
 /// [`OutputRefusal::Replaced`] when the path is absent or names another
 /// directory; as [`HeldDir::open`] otherwise.
 fn held_crate(crate_dir: &OwnedDir) -> Result<HeldDir, CliError> {
-    match HeldDir::open(crate_dir.path())? {
+    match HeldDir::open(crate_dir.path(), crate::PathRole::BuildOutput)? {
         Some(held) if held.id()? == crate_dir.id() => Ok(held),
         Some(_) | None => Err(OutputRefusal::Replaced(crate_dir.path().to_path_buf()).into()),
     }
@@ -1062,7 +1386,7 @@ fn judge_lock(
     Ok(set.judge_text(&text, posture))
 }
 
-/// Refuse a release wrapper whose committed lock is not the pinned set, byte for byte.
+/// Prove a release wrapper's committed lock is the pinned set, byte for byte.
 ///
 /// The bytes judged are the ones [`crate::wrapper_source::WrapperSource`]
 /// read through its held root, so no second read is trusted.
@@ -1070,12 +1394,14 @@ fn judge_lock(
 /// # Errors
 /// [`CliError::LockDrift`] with [`LockDrift::WrapperDiffers`] when the bytes
 /// differ, or [`LockDrift::SetUnreadable`] when the embedded set does not parse.
-fn committed_lock_agrees(source: &crate::wrapper_source::WrapperSource) -> Result<(), CliError> {
+fn committed_lock_agrees(
+    source: &crate::wrapper_source::WrapperSource,
+) -> Result<Locked, CliError> {
     let root = source.root();
     let set = crate::pinned_deps::pinned_set()
         .map_err(|drift| lock_drift(root, FfiPosture::FfiFree, drift))?;
     if source.lock_bytes() == set.seed_bytes() {
-        Ok(())
+        Ok(Locked(LockOrigin::Committed))
     } else {
         Err(lock_drift(
             root,
@@ -1124,8 +1450,8 @@ fn probe_lock_within(
         .args(["update", "--workspace", "--locked", "--offline"])
         .current_dir(dir);
     forward_build_env(build, &mut probe);
-    let captured =
-        run_local(probe, ceiling, LocalSource::LockProbe).map_err(|e| local_run_error(dir, e))?;
+    let captured = run_local(probe, ceiling, LocalSource::LockProbe)
+        .map_err(|e| local_run_error(Path::new(build.get_program()), e))?;
     Ok(if captured.status.success() {
         LockProbe::Holds
     } else {
@@ -1152,14 +1478,20 @@ enum LockEnv<'a> {
     /// The build command's program and environment, so the lock comes from
     /// the toolchain that consumes it.
     Build(&'a Command),
-    /// A bare `cargo` with the ambient environment, plus the named toolchain
-    /// homes set explicitly.
-    Bare(&'a Path, ToolHomes<'a>),
+    /// A gate's `cargo`, confined to its scratch by [`confine_to_gate`].
+    Gate {
+        /// The `cargo` to run.
+        cargo: &'a Path,
+        /// The toolchain homes set over the gate environment.
+        homes: ToolHomes<'a>,
+        /// The proven-private working directory.
+        scratch: &'a Path,
+    },
 }
 
 /// The toolchain homes a host-side cargo child is given explicitly, as
 /// `NAME`/directory pairs, so it reads and writes the very homes a later
-/// step (the Tier-2 jail) binds. Empty leaves the ambient environment.
+/// step (the Tier-2 jail) binds. Empty leaves the homes the child resolves.
 pub type ToolHomes<'a> = &'a [(&'static str, &'a Path)];
 
 /// Set each toolchain home of `homes` on `child`.
@@ -1169,21 +1501,138 @@ fn apply_tool_homes(homes: ToolHomes<'_>, child: &mut Command) {
     }
 }
 
+/// The inherited variables, beside `PATH`, a gate's cargo-family children keep.
+///
+/// Everything else is dropped: no `CARGO_*` setting, rustc wrapper or target
+/// runner beyond what is named here or set by [`confine_to_gate`].
+const GATE_ENV_PASSTHROUGH: [ipe_env::registry::HostKey; 3] = [
+    ipe_env::registry::RUSTUP_HOME,
+    ipe_env::registry::RUSTUP_TOOLCHAIN,
+    ipe_env::registry::CARGO_NET_OFFLINE,
+];
+
+/// Confine a gate's cargo-family child to `scratch`: its working directory,
+/// its temp root and an allow-listed environment.
+///
+/// cargo configuration and toolchain files are read from the ancestors of the
+/// working directory, so the child must name its crate by `--manifest-path`
+/// and run in a `scratch` that [`crate::scratch::gate_scratch`] proved
+/// private. `CARGO_HOME` is the user's own; `homes` override the defaults.
+///
+/// # Errors
+/// [`CliError::EnvDirNotAbsolute`] when `CARGO_HOME` is set and relative.
+pub fn confine_to_gate(
+    command: &mut Command,
+    homes: ToolHomes<'_>,
+    scratch: &Path,
+) -> Result<(), CliError> {
+    command
+        .env_clear()
+        .current_dir(scratch)
+        .env("TMPDIR", scratch);
+    if let Some(path) = ipe_env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    for key in GATE_ENV_PASSTHROUGH {
+        if let Some(value) = key.var_os() {
+            command.env(key.name(), value);
+        }
+    }
+    let home = crate::env_dir::home().ok();
+    if let Some(home) = &home {
+        ipe_sandbox::home::set_child_home(command, home);
+    }
+    let cargo_home =
+        crate::env_dir::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref(), ".cargo")?;
+    if let Some(cargo_home) = cargo_home {
+        command.env("CARGO_HOME", cargo_home.as_path());
+    }
+    apply_tool_homes(homes, command);
+    Ok(())
+}
+
+/// [`confine_to_gate`], keeping the host's proxy and TLS trust variables so
+/// the child can fetch.
+///
+/// # Errors
+/// What [`confine_to_gate`] refuses.
+pub fn confine_to_gate_online(command: &mut Command, scratch: &Path) -> Result<(), CliError> {
+    confine_to_gate(command, &[], scratch)?;
+    command.envs(crate::remote_ingest::host_network_env());
+    Ok(())
+}
+
+/// `cargo metadata` over the crate at `crate_dir`: the resolved package graph
+/// on stdout when it exits zero.
+///
+/// Resolution writes the crate's `Cargo.lock` when it has none, so a later
+/// scan of the same crate judges the graph printed here. cargo runs confined
+/// to `scratch` ([`confine_to_gate_online`]), under
+/// [`RESOLUTION_LIMITS`](crate::remote_ingest::RESOLUTION_LIMITS).
+///
+/// # Errors
+/// - [`CliError::Io`] (naming `cargo`) when no absolute `PATH` entry holds a
+///   `cargo`, or it cannot be spawned or waited on.
+/// - [`CliError::LocalLimitExceeded`] when cargo crosses a ceiling; its
+///   process group is killed.
+/// - What [`confine_to_gate_online`] refuses.
+pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliError> {
+    let found = ipe_sandbox::host_tool::resolve_from(
+        ipe_env::var_os("PATH").as_deref(),
+        ipe_sandbox::HostTool::Cargo,
+        ipe_path_core::HOST,
+    )
+    .map_err(|refusal| {
+        CliError::io(
+            crate::PathRole::Tool,
+            Path::new("cargo"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, refusal.to_string()),
+        )
+    })?;
+    let program = found.as_path();
+    let cargo = program.as_path();
+    let mut metadata = Command::new(cargo);
+    metadata
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(crate_dir.join("Cargo.toml"))
+        .env_remove("CARGO_TARGET_DIR");
+    confine_to_gate_online(&mut metadata, scratch)?;
+    run_local(
+        metadata,
+        crate::remote_ingest::RESOLUTION_LIMITS,
+        LocalSource::SupplyChainScan,
+    )
+    .map_err(|e| local_run_error(cargo, e))
+}
+
 impl LockEnv<'_> {
     /// The `cargo` the update runs.
     fn program(&self) -> &OsStr {
         match self {
             Self::Build(build) => build.get_program(),
-            Self::Bare(cargo, _) => cargo.as_os_str(),
+            Self::Gate { cargo, .. } => cargo.as_os_str(),
         }
     }
 
-    /// Give `update` the build's environment; a bare `cargo` adds only its homes.
-    fn forward_into(self, update: &mut Command) {
+    /// Aim `update` at the crate in `dir`, under this environment.
+    ///
+    /// A build's update runs in the crate with the build's environment; a
+    /// gate's runs in its scratch and names the crate by manifest.
+    ///
+    /// # Errors
+    /// What [`confine_to_gate`] refuses.
+    fn place(self, update: &mut Command, dir: &Path) -> Result<(), CliError> {
         match self {
-            Self::Build(build) => forward_build_env(build, update),
-            Self::Bare(_, homes) => apply_tool_homes(homes, update),
+            Self::Build(build) => {
+                update.current_dir(dir);
+                forward_build_env(build, update);
+            }
+            Self::Gate { homes, scratch, .. } => {
+                update.arg("--manifest-path").arg(dir.join("Cargo.toml"));
+                confine_to_gate(update, homes, scratch)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -1205,11 +1654,10 @@ fn update_lock_offline_within(
     ceiling: LocalCeiling,
 ) -> Result<Captured, CliError> {
     let mut update = Command::new(env.program());
-    update
-        .args(["update", "--workspace", "--offline"])
-        .current_dir(dir);
-    env.forward_into(&mut update);
-    run_local(update, ceiling, LocalSource::LockResolve).map_err(|e| local_run_error(dir, e))
+    update.args(["update", "--workspace", "--offline"]);
+    env.place(&mut update, dir)?;
+    run_local(update, ceiling, LocalSource::LockResolve)
+        .map_err(|e| local_run_error(Path::new(env.program()), e))
 }
 
 /// Narrow the lock in `dir` to its crate with `cargo update --workspace`, fetching the index.
@@ -1228,9 +1676,10 @@ fn update_lock_online_within(
     ceiling: LocalCeiling,
 ) -> Result<Captured, CliError> {
     let mut update = Command::new(env.program());
-    update.args(["update", "--workspace"]).current_dir(dir);
-    env.forward_into(&mut update);
-    run_local(update, ceiling, LocalSource::LockFetch).map_err(|e| local_run_error(dir, e))
+    update.args(["update", "--workspace"]);
+    env.place(&mut update, dir)?;
+    run_local(update, ceiling, LocalSource::LockFetch)
+        .map_err(|e| local_run_error(Path::new(env.program()), e))
 }
 
 /// How an offline lock derivation that ran within its ceilings ended.
@@ -1254,7 +1703,8 @@ pub enum LockOutcome {
 /// stdin closed, and judged FFI-bearing: user crates may add names, never
 /// move a pin. A non-zero exit is a [`LockOutcome::Unresolved`] and a
 /// disagreement a [`LockOutcome::Drift`], not errors: the caller decides
-/// whether either is fatal. `homes` are set on the update explicitly.
+/// whether either is fatal. The update runs confined to a fresh gate scratch
+/// ([`confine_to_gate`]), with `homes` set on it explicitly.
 ///
 /// # Errors
 /// - [`CliError::OutputRefused`] if `crate_dir` or its lock is a link.
@@ -1262,6 +1712,7 @@ pub enum LockOutcome {
 ///   group is killed.
 /// - [`CliError::Io`] (naming `crate_dir`) if cargo cannot be spawned or
 ///   waited on, or the lock cannot be written or read back.
+/// - What [`crate::scratch::gate_scratch`] and [`confine_to_gate`] refuse.
 /// - [`CliError::ChildPipeHeld`] if a process cargo started holds a pipe open.
 pub fn lock_offline(
     cargo: &Path,
@@ -1273,11 +1724,16 @@ pub fn lock_offline(
         Ok(set) => set,
         Err(drift) => return Ok(LockOutcome::Drift(refusal_of(crate_dir, posture, drift))),
     };
-    let held = HeldDir::open(crate_dir)?
+    let held = HeldDir::open(crate_dir, crate::PathRole::BuildOutput)?
         .ok_or_else(|| CliError::from(OutputRefusal::Replaced(crate_dir.to_path_buf())))?;
     seed_lock(&held, set)?;
-    let updated =
-        update_lock_offline_within(LockEnv::Bare(cargo, homes), crate_dir, LOCK_RESOLVE_LIMITS)?;
+    let scratch = crate::scratch::gate_scratch("lock")?;
+    let env = LockEnv::Gate {
+        cargo,
+        homes,
+        scratch: scratch.path(),
+    };
+    let updated = update_lock_offline_within(env, crate_dir, LOCK_RESOLVE_LIMITS)?;
     if !updated.status.success() {
         return Ok(LockOutcome::Unresolved {
             code: updated.status.code(),
@@ -1323,15 +1779,17 @@ pub enum SourcesOutcome {
 /// edges, the root's default features, no dev edges. A `cargo fetch` would
 /// demand more than the build reads (every member's dev dependencies, every
 /// optional allocator of the lock), so a registry cache a build filled would
-/// be refused. `--depth 0` keeps the printed tree to its root. `homes` are set
-/// on the child explicitly. It runs no package code: `tree` runs no build
-/// script and links nothing.
+/// be refused. `--depth 0` keeps the printed tree to its root. The child runs
+/// confined to a fresh gate scratch ([`confine_to_gate`]), with `homes` set on
+/// it explicitly. It runs no package code: `tree` runs no build script and
+/// links nothing.
 ///
 /// # Errors
 /// - [`CliError::LocalLimitExceeded`] if cargo crosses a ceiling; its process
 ///   group is killed.
-/// - [`CliError::Io`] (naming `crate_dir`) if cargo cannot be spawned or waited on.
+/// - [`CliError::Io`] (naming `cargo`) if cargo cannot be spawned or waited on.
 /// - [`CliError::ChildPipeHeld`] if a process cargo started holds a pipe open.
+/// - What [`crate::scratch::gate_scratch`] and [`confine_to_gate`] refuse.
 pub fn unpack_locked_sources(
     cargo: &Path,
     crate_dir: &Path,
@@ -1350,11 +1808,11 @@ pub fn unpack_locked_sources(
         "0",
     ])
     .arg("--manifest-path")
-    .arg(crate_dir.join("Cargo.toml"))
-    .current_dir(crate_dir);
-    apply_tool_homes(homes, &mut walk);
+    .arg(crate_dir.join("Cargo.toml"));
+    let scratch = crate::scratch::gate_scratch("unpack")?;
+    confine_to_gate(&mut walk, homes, scratch.path())?;
     let walked = run_local(walk, SOURCE_UNPACK_LIMITS, LocalSource::SourceUnpack)
-        .map_err(|e| local_run_error(crate_dir, e))?;
+        .map_err(|e| local_run_error(cargo, e))?;
     Ok(if walked.status.success() {
         SourcesOutcome::Unpacked(SourcesUnpacked(()))
     } else {
@@ -1365,17 +1823,19 @@ pub fn unpack_locked_sources(
     })
 }
 
-/// The CLI error of a bounded local child that produced no result, naming `path` on an I/O failure.
+/// The CLI error of a bounded local child that produced no result.
 ///
-/// `path` is what the child was run on or as: a cargo manifest, or a tool's program.
-pub fn local_run_error(path: &Path, e: RunError<LocalRefusal>) -> CliError {
+/// A child that could not be started or waited on is named by its `program`,
+/// as [`crate::PathRole::Tool`].
+pub fn local_run_error(program: &Path, e: RunError<LocalRefusal>) -> CliError {
     match e {
         RunError::Exceeded(refusal) => CliError::LocalLimitExceeded(refusal),
-        RunError::Spawn(source) | RunError::Wait(source) => CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        },
-        RunError::Measure(path, source) => CliError::Io { path, source },
+        RunError::Spawn(source) | RunError::Wait(source) => {
+            CliError::io(crate::PathRole::Tool, program, source)
+        }
+        RunError::Measure(path, source) => {
+            CliError::io(crate::PathRole::BuildOutput, &path, source)
+        }
         RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
         RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
     }
@@ -1402,7 +1862,7 @@ pub struct Drain {
     pub error: Option<std::io::Error>,
 }
 
-/// What [`CargoPipes::drain_while`] returns: the waiter's value and both drains.
+/// What [`CargoPipes::drain_watched`] returns: the waiter's value and both drains.
 #[derive(Debug)]
 pub struct Drained<T> {
     /// What the waiter returned.
@@ -1445,23 +1905,39 @@ impl CargoPipes {
         }
     }
 
+    /// Drain a watch rebuild's pipes while `wait` runs, relaying none of
+    /// cargo's own text: the caller renders a failure from the kept streams.
+    ///
+    /// With `show` set, the crate-counting stage of a one-shot build runs for
+    /// the rebuild. `verdict` reads how the build ended from `wait`'s value;
+    /// `None` (a superseded build) settles the stage without an outcome.
+    pub fn drain_watched<T>(
+        self,
+        show: bool,
+        wait: impl FnOnce() -> T,
+        verdict: impl FnOnce(&T) -> Option<Result<(), crate::screen::Fault>>,
+    ) -> Drained<T> {
+        let (stderr, mode) = stage_stream();
+        let live = Mutex::new(Live::watch(stderr, mode, show, EMITTED_PROGRAM));
+        let drained = self.drain_into(&live, wait);
+        if let Some(outcome) = verdict(&drained.waited) {
+            live.into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(outcome);
+        }
+        drained
+    }
+
     /// Drain both pipes on threads scoped to this call while `wait` runs on
-    /// the calling thread, and return once all three are done.
+    /// the calling thread, and return once all three are done, relaying stderr
+    /// through `live`, and each JSON line of stdout too.
     ///
     /// Draining both pipes at once keeps a full, unread pipe buffer from
     /// stalling cargo. The drains end at end-of-stream, which cargo's exit
     /// (or its kill) brings, so none outlives the build.
-    pub fn drain_while<T>(self, wait: impl FnOnce() -> T) -> Drained<T> {
-        let live = Mutex::new(Live::<std::io::Stderr>::Quiet(Door::Stderr));
-        self.drain_into(&live, StdoutShown::Kept, wait)
-    }
-
-    /// [`Self::drain_while`], relaying stderr through `live` and, when
-    /// `shown` says so, each JSON line of stdout too.
     fn drain_into<T, W: Write + Send + 'static>(
         self,
         live: &Mutex<Live<W>>,
-        shown: StdoutShown,
         wait: impl FnOnce() -> T,
     ) -> Drained<T> {
         let Self {
@@ -1473,15 +1949,10 @@ impl CargoPipes {
             let stdout = std::thread::Builder::new().spawn_scoped(scope, move || {
                 stdout
                     .map(|pipe| {
-                        let kept = match shown {
-                            StdoutShown::Kept => read_capped(pipe, stdout_cap),
-                            StdoutShown::JsonLines => {
-                                let mut lines = LineCut::new(LIVE_LINE_CAP);
-                                read_capped_with(pipe, stdout_cap, |bytes| {
-                                    lines.feed(bytes, |line| show_json_line(line, live));
-                                })
-                            }
-                        };
+                        let mut lines = LineCut::new(LIVE_LINE_CAP);
+                        let kept = read_capped_with(pipe, stdout_cap, |bytes| {
+                            lines.feed(bytes, |line| show_json_line(line, live));
+                        });
                         stdout_drain(kept, stdout_cap)
                     })
                     .unwrap_or_default()
@@ -1491,7 +1962,7 @@ impl CargoPipes {
                     .map(|pipe| relay_stderr(pipe, STDERR_KEEP_CAP, live))
                     .unwrap_or_default()
             });
-            let waited = wait();
+            let waited = with_clock(|elapsed| lock(live).tick(elapsed), wait);
             Drained {
                 waited,
                 stdout: joined(stdout, "stdout"),
@@ -1499,6 +1970,14 @@ impl CargoPipes {
             }
         })
     }
+}
+
+/// Stderr as the writer of a progress stage, which registers it on the
+/// terminal row, with the mode that stream admits.
+fn stage_stream() -> (std::io::Stderr, Mode) {
+    let stderr = std::io::stderr();
+    let mode = Mode::for_stream(&stderr);
+    (stderr, mode)
 }
 
 /// A drain thread's result: a thread that could not start, or that panicked,
@@ -1533,13 +2012,8 @@ struct Kept {
 }
 
 /// Read `pipe` to its end, keeping at most `cap` bytes; the rest is read and
-/// dropped so the writer never blocks.
-fn read_capped(pipe: impl Read, cap: usize) -> Kept {
-    read_capped_with(pipe, cap, |_| {})
-}
-
-/// [`read_capped`], handing each run of kept bytes to `on_kept` as it is read;
-/// a byte past `cap` is never handed on.
+/// dropped so the writer never blocks. Each run of kept bytes is handed to
+/// `on_kept` as it is read; a byte past `cap` is never handed on.
 fn read_capped_with(mut pipe: impl Read, cap: usize, mut on_kept: impl FnMut(&[u8])) -> Kept {
     let mut kept = Kept::default();
     let mut buf = [0u8; 8 * 1024];
@@ -1628,15 +2102,6 @@ fn relay_stderr<W: Write + Send + 'static>(
     drain
 }
 
-/// Which of a build's stdout lines [`CargoPipes::drain_into`] shows live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StdoutShown {
-    /// None: stdout is only kept, for a caller that renders it itself.
-    Kept,
-    /// Each whole JSON line of at most [`LIVE_LINE_CAP`] bytes.
-    JsonLines,
-}
-
 /// Cuts a byte stream into newline-ended lines of at most `cap` bytes.
 ///
 /// A line longer than `cap` is dropped whole and an unterminated tail is never
@@ -1686,8 +2151,8 @@ impl LineCut {
 }
 
 /// Show `json`, one whole stdout line of a JSON build, through `live`: a
-/// `compiler-artifact` record counts one crate built, a `compiler-message`
-/// record shows its rendered diagnostic. Any other line, a line that is not
+/// `compiler-artifact` record cargo did not mark `fresh` counts one crate
+/// built, a `compiler-message` record shows its rendered diagnostic. Any other line, a line that is not
 /// JSON included, shows nothing: progress is advisory, and the kept stream
 /// stays the build's authoritative record.
 fn show_json_line<W: Write + Send + 'static>(json: &[u8], live: &Mutex<Live<W>>) {
@@ -1695,7 +2160,9 @@ fn show_json_line<W: Write + Send + 'static>(json: &[u8], live: &Mutex<Live<W>>)
         return;
     };
     match record.get("reason").and_then(serde_json::Value::as_str) {
-        Some("compiler-artifact") => {
+        Some("compiler-artifact")
+            if record.get("fresh").and_then(serde_json::Value::as_bool) != Some(true) =>
+        {
             if let Some(name) = record
                 .get("target")
                 .and_then(|target| target.get("name"))
@@ -1759,6 +2226,8 @@ enum Live<W: Write + Send + 'static> {
     Quiet(Door),
     /// A stage counting `compiler-artifact` records.
     Progress(BuildStage<W>),
+    /// A watch rebuild: at most a counting stage, and none of cargo's text.
+    Watch(Option<BuildStage<W>>),
 }
 
 /// The stage of a [`Verbosity::Progress`] build.
@@ -1770,8 +2239,46 @@ struct BuildStage<W: Write + Send + 'static> {
     what: &'static str,
     /// The `compiler-artifact` records counted so far.
     built: u32,
-    /// The relabels a plain stage has printed.
+    /// The crate-count relabels a plain stage has printed.
     plain_lines: u32,
+    /// The last crate cargo finished, clipped to [`CRATE_NAME_SHOWN`].
+    last: Option<String>,
+    /// When the stage started.
+    started: Instant,
+    /// When the clock prints the label again.
+    beat: Beat,
+}
+
+impl<W: Write + Send + 'static> BuildStage<W> {
+    /// Start the stage of a build of `what` on `writer` in `mode`.
+    fn start(writer: W, mode: Mode, what: &'static str) -> Self {
+        Self {
+            stage: Stage::with_mode(writer, mode, format!("compiling {what}…")),
+            mode,
+            what,
+            built: 0,
+            plain_lines: 0,
+            last: None,
+            started: Instant::now(),
+            beat: Beat::new(mode),
+        }
+    }
+
+    /// The running label at `elapsed`: what is built, how many crates cargo
+    /// finished and the last of them, and the time spent.
+    fn label(&self, elapsed: Duration) -> String {
+        let what = self.what;
+        let time = elapsed_text(elapsed);
+        self.last.as_ref().map_or_else(
+            || format!("compiling {what}… {time}"),
+            |last| {
+                format!(
+                    "compiling {what} ({} built, last: {last}) {time}",
+                    self.built
+                )
+            },
+        )
+    }
 }
 
 impl<W: Write + Send + 'static> Live<W> {
@@ -1781,26 +2288,26 @@ impl<W: Write + Send + 'static> Live<W> {
     fn new(writer: W, mode: Mode, verbosity: Verbosity, what: &'static str) -> Self {
         match verbosity {
             Verbosity::Quiet => Self::Quiet(Door::Stderr),
-            Verbosity::Progress => Self::Progress(BuildStage {
-                stage: Stage::with_mode(writer, mode, format!("compiling {what}…")),
-                mode,
-                what,
-                built: 0,
-                plain_lines: 0,
-            }),
+            Verbosity::Progress => Self::Progress(BuildStage::start(writer, mode, what)),
         }
     }
 
-    /// Count one crate cargo built, named `crate_name`.
+    /// The live view of a watch rebuild of `what`; `show` starts its stage.
+    fn watch(writer: W, mode: Mode, show: bool, what: &'static str) -> Self {
+        Self::Watch(show.then(|| BuildStage::start(writer, mode, what)))
+    }
+
+    /// Count one crate cargo finished building, named `crate_name`.
     ///
     /// A terminal stage redraws at every crate. A plain stage prints at each
     /// power of two only, at most [`PLAIN_PROGRESS_LINES`] times, so a log
     /// stays short however many crates the graph holds.
     fn artifact(&mut self, crate_name: &str) {
-        let Self::Progress(build) = self else {
+        let (Self::Progress(build) | Self::Watch(Some(build))) = self else {
             return;
         };
         build.built = build.built.saturating_add(1);
+        build.last = Some(crate_name.chars().take(CRATE_NAME_SHOWN).collect());
         let shown = match build.mode {
             Mode::Terminal => true,
             Mode::Plain => {
@@ -1813,10 +2320,19 @@ impl<W: Write + Send + 'static> Live<W> {
         if build.mode == Mode::Plain {
             build.plain_lines = build.plain_lines.saturating_add(1);
         }
-        let name: String = crate_name.chars().take(CRATE_NAME_SHOWN).collect();
-        build
-            .stage
-            .relabel(format!("compiling {name} ({})", crates_built(build.built)));
+        let label = build.label(build.started.elapsed());
+        build.stage.relabel(label);
+    }
+
+    /// Print the stage's label again with `elapsed`, when its beat is due.
+    fn tick(&mut self, elapsed: Duration) {
+        let (Self::Progress(build) | Self::Watch(Some(build))) = self else {
+            return;
+        };
+        if build.beat.due(elapsed) {
+            let label = build.label(elapsed);
+            build.stage.relabel(label);
+        }
     }
 
     /// Show `raw`, a diagnostic or a stderr chunk of cargo's, as a sanitised block.
@@ -1830,22 +2346,31 @@ impl<W: Write + Send + 'static> Live<W> {
                 let _ = writer.flush();
             }
             Self::Progress(build) => build.stage.write_above(&block),
+            Self::Watch(_) => {}
         }
     }
 
-    /// Settle the stage: a success naming the crates built, or a failure
-    /// tinted by `outcome`'s blame.
+    /// Settle the stage with its duration: a success naming the crates built,
+    /// or saying nothing needed building, or a failure tinted by `outcome`'s
+    /// blame.
     fn finish(self, outcome: Result<(), crate::screen::Fault>) {
-        if let Self::Progress(build) = self {
+        if let Self::Progress(build) | Self::Watch(Some(build)) = self {
+            let took = elapsed_text(build.started.elapsed());
             match outcome {
+                Ok(()) if build.built == 0 => {
+                    build
+                        .stage
+                        .success(format!("{} is up to date ({took})", build.what));
+                }
                 Ok(()) => build.stage.success(format!(
-                    "compiled {} ({})",
+                    "compiled {} ({}) in {took}",
                     build.what,
                     crates_built(build.built)
                 )),
-                Err(fault) => build
-                    .stage
-                    .failure(fault, format!("compiling {} failed", build.what)),
+                Err(fault) => build.stage.failure(
+                    fault,
+                    format!("compiling {} failed after {took}", build.what),
+                ),
             }
         }
     }
@@ -1870,6 +2395,35 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::LazyLock;
+
+    /// A capped read with no live relay.
+    fn read_capped(pipe: &[u8], cap: usize) -> super::Kept {
+        super::read_capped_with(pipe, cap, |_| {})
+    }
+
+    /// A child that could not be started is reported as the tool it is, never
+    /// as a file of the crate it was to build.
+    #[test]
+    fn a_spawn_not_found_names_the_tool_not_the_crate() {
+        let cargo = Path::new("/nowhere/bin/cargo");
+        let error = super::local_run_error(
+            cargo,
+            crate::remote_ingest::RunError::Spawn(std::io::ErrorKind::NotFound.into()),
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::CliError::Io { role: crate::PathRole::Tool, path, .. } if path == cargo
+            ),
+            "got {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("`cargo` could not be started"),
+            "the message names the program: {text}"
+        );
+        assert!(!text.contains("source file"), "{text}");
+    }
 
     /// A `cargo` the command-shape tests never spawn.
     static CARGO: LazyLock<CargoBin> = LazyLock::new(|| CargoBin::stub(PathBuf::from("cargo")));
@@ -1925,16 +2479,18 @@ mod tests {
         assert_eq!(args(&cmd).first().map(String::as_str), Some("build"));
         assert_eq!(cmd.get_current_dir(), Some(root));
         let accel = BuildAccel::MachineDefault;
+        let scratch = crate::scratch::ScratchDir::new("ipe-watch-subcommand").expect("scratch");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&scratch.path().join("crate")).expect("claim crate");
         let watch = WatchBuild {
             cargo: Path::new("cargo"),
-            krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
+            krate: crate::DevMarkedCrate::assume(&crate_dir),
             target_dir: &TARGET,
             accel: &accel,
-            verbosity: Verbosity::Progress,
         }
         .command();
         assert_eq!(args(&watch).first().map(String::as_str), Some("build"));
-        assert_eq!(watch.get_current_dir(), Some(Path::new("/crate")));
+        assert_eq!(watch.get_current_dir(), Some(crate_dir.path()));
     }
 
     #[test]
@@ -1992,7 +2548,6 @@ mod tests {
                 Path::new("/t"),
                 BuildPosture::Release,
                 target,
-                CargoOutput::JsonStream(Verbosity::Quiet),
             );
             assert_eq!(
                 target.rustflags_env().is_some(),
@@ -2051,7 +2606,6 @@ mod tests {
                 Path::new("/elsewhere"),
                 BuildPosture::Dev,
                 target,
-                CargoOutput::Human(Verbosity::Quiet),
             );
             assert_eq!(
                 env(&built, "CARGO_TARGET_DIR"),
@@ -2069,7 +2623,6 @@ mod tests {
             Path::new("/t"),
             BuildPosture::Dev,
             CargoTarget::Host,
-            CargoOutput::Human(Verbosity::Quiet),
         );
         assert_eq!(args(&cmd), ["build", "--message-format=json", "-q"]);
     }
@@ -2096,7 +2649,6 @@ mod tests {
                 Path::new("/t"),
                 posture,
                 CargoTarget::WasmBrowser,
-                CargoOutput::JsonStream(Verbosity::Quiet),
             );
             assert_eq!(
                 args(&cmd).iter().any(|a| a == "--release"),
@@ -2145,12 +2697,14 @@ mod tests {
     #[test]
     fn a_watch_build_pins_its_target_dir_and_acceleration() {
         let accel = BuildAccel::WarmIncremental;
+        let scratch = crate::scratch::ScratchDir::new("ipe-watch-pins").expect("scratch");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&scratch.path().join("crate")).expect("claim crate");
         let cmd = WatchBuild {
             cargo: Path::new("cargo"),
-            krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
+            krate: crate::DevMarkedCrate::assume(&crate_dir),
             target_dir: &TARGET,
             accel: &accel,
-            verbosity: Verbosity::Quiet,
         }
         .command();
         assert_eq!(env(&cmd, "CARGO_TARGET_DIR"), Env::Set(OsStr::new("/t")));
@@ -2190,15 +2744,15 @@ mod tests {
 
     #[test]
     fn a_capped_read_keeps_exactly_its_ceiling() {
-        let at = super::read_capped(&[b'a'; 10][..], 10);
+        let at = read_capped(&[b'a'; 10][..], 10);
         assert_eq!((at.bytes.len(), at.overflowed), (10, false));
-        let past = super::read_capped(&[b'a'; 11][..], 10);
+        let past = read_capped(&[b'a'; 11][..], 10);
         assert_eq!((past.bytes.len(), past.overflowed), (10, true));
     }
 
     #[test]
     fn a_stdout_past_its_ceiling_is_refused_whole() {
-        let drain = super::stdout_drain(super::read_capped(&[b'a'; 11][..], 10), 10);
+        let drain = super::stdout_drain(read_capped(&[b'a'; 11][..], 10), 10);
         assert!(
             drain.text.is_empty(),
             "no prefix of a refused stream is kept"
@@ -2216,7 +2770,7 @@ mod tests {
 
     #[test]
     fn a_stdout_that_is_not_utf8_is_refused() {
-        let drain = super::stdout_drain(super::read_capped(&[0xff, 0xfe][..], 10), 10);
+        let drain = super::stdout_drain(read_capped(&[0xff, 0xfe][..], 10), 10);
         assert_eq!(
             drain.error.map(|e| e.kind()),
             Some(std::io::ErrorKind::InvalidData)
@@ -2250,6 +2804,9 @@ mod tests {
             what: "the app",
             built: 0,
             plain_lines: 0,
+            last: None,
+            started: std::time::Instant::now(),
+            beat: super::Beat::new(mode),
         })
     }
 
@@ -2290,11 +2847,41 @@ mod tests {
         assert!(!after.contains('\r'), "{out:?}");
     }
 
+    /// A watch rebuild counts crates like `ipe dev run` and relays none of
+    /// cargo's own text.
+    #[test]
+    fn a_watch_rebuild_summarises_cargo_and_relays_none_of_its_text() {
+        let buf = Capture::default();
+        let live = Mutex::new(super::Live::<Capture>::watch(
+            buf.clone(),
+            Mode::Plain,
+            true,
+            "the app",
+        ));
+        let stderr = b"    Updating crates.io index\n     Locking 519 packages\n";
+        let drain = super::relay_stderr(&stderr[..], 4096, &live);
+        assert_eq!(drain.text.as_bytes(), stderr, "kept for the failure report");
+        super::show_json_line(
+            br#"{"reason":"compiler-artifact","target":{"name":"serde"}}"#,
+            &live,
+        );
+        assert_eq!(counted(&live), 1);
+        super::lock(&live).block("warning: unused\n");
+        live.into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(Ok(()));
+        let out = buf.text();
+        assert!(out.contains("compiled the app (1 crate built)"), "{out:?}");
+        for cargo in ["Updating", "Locking", "warning"] {
+            assert!(!out.contains(cargo), "{cargo} relayed: {out:?}");
+        }
+    }
+
     /// The crates a progress stage has counted.
     fn counted(live: &Mutex<super::Live<Capture>>) -> u32 {
         match &*super::lock(live) {
-            super::Live::Progress(build) => build.built,
-            super::Live::Quiet(_) => 0,
+            super::Live::Progress(build) | super::Live::Watch(Some(build)) => build.built,
+            super::Live::Quiet(_) | super::Live::Watch(None) => 0,
         }
     }
 
@@ -2323,6 +2910,7 @@ mod tests {
                 let live = progress_live(&buf, mode);
                 feed_stdout(HOSTILE.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
                 assert_eq!(counted(&live), 1, "{mode:?}");
+                super::lock(&live).tick(super::PLAIN_HEARTBEAT);
                 live.into_inner().expect("unpoisoned").finish(Ok(()));
             }
             let out = buf.text();
@@ -2421,6 +3009,25 @@ mod tests {
         assert_eq!(counted(&live), 3);
     }
 
+    /// A crate cargo reused is not reported as built: a cached rebuild claims
+    /// no compilation.
+    #[test]
+    fn a_fresh_artifact_is_not_counted_as_built() {
+        let fresh = r#"{"reason":"compiler-artifact","target":{"name":"c"},"fresh":true}"#;
+        let buf = Capture::default();
+        {
+            let live = progress_live(&buf, Mode::Plain);
+            let stdout = format!("{fresh}\n").repeat(3);
+            feed_stdout(stdout.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
+            assert_eq!(counted(&live), 0);
+            live.into_inner().expect("unpoisoned").finish(Ok(()));
+        }
+        let out = buf.text();
+        assert!(out.contains("the app is up to date"), "{out}");
+        assert!(!out.contains("crate"), "{out}");
+        assert!(!out.contains("compiled "), "{out}");
+    }
+
     /// A crate name is clipped, so one record cannot flood a label.
     #[test]
     fn a_long_crate_name_is_clipped_in_its_label() {
@@ -2439,11 +3046,144 @@ mod tests {
         let out = buf.text();
         let shown = "n".repeat(super::CRATE_NAME_SHOWN);
         assert!(
-            out.contains(&format!("compiling {shown} (1 crate built)")),
+            out.contains(&format!("compiling the app (1 built, last: {shown})")),
             "{out}"
         );
         assert!(!out.contains(&format!("{shown}n")), "{out}");
         assert!(out.contains("compiling the app failed"), "{out}");
+    }
+
+    /// A `compiler-artifact` record arrives after its crate finished, so no
+    /// line says that crate is compiling.
+    #[test]
+    fn a_finished_crate_is_named_as_done_never_as_compiling() {
+        let buf = Capture::default();
+        {
+            let live = progress_live(&buf, Mode::Plain);
+            let record = concat!(
+                r#"{"reason":"compiler-artifact","target":{"name":"serde"}}"#,
+                "\n"
+            );
+            feed_stdout(record.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
+            super::lock(&live).tick(super::PLAIN_HEARTBEAT);
+            live.into_inner().expect("unpoisoned").finish(Ok(()));
+        }
+        let out = buf.text();
+        assert!(!out.contains("compiling serde"), "{out}");
+        assert!(out.contains("(1 built, last: serde)"), "{out}");
+        assert!(out.contains("(1 built, last: serde) 30s"), "{out}");
+    }
+
+    /// A silent plain stage prints one line per heartbeat, and none once the
+    /// build's wall has passed.
+    #[test]
+    fn a_plain_stage_prints_one_line_per_heartbeat_and_none_past_the_wall() {
+        let buf = Capture::default();
+        let mut live = timed_live(&buf, Mode::Plain, FROZEN);
+        let opened = buf.text().lines().count();
+        let beat = super::PLAIN_HEARTBEAT;
+        let second = std::time::Duration::from_secs(1);
+        live.tick(beat.saturating_sub(second));
+        assert_eq!(buf.text().lines().count(), opened, "{}", buf.text());
+        live.tick(beat);
+        live.tick(beat + second);
+        assert_eq!(buf.text().lines().count(), opened + 1, "{}", buf.text());
+        live.tick(beat * 3);
+        assert_eq!(buf.text().lines().count(), opened + 2, "{}", buf.text());
+        live.tick(super::CARGO_BUILD_WALL.limit().get() + beat);
+        assert_eq!(buf.text().lines().count(), opened + 2, "{}", buf.text());
+        assert!(
+            buf.text().contains("compiling the app… 1m 30s"),
+            "{}",
+            buf.text()
+        );
+    }
+
+    /// A step over `buf` that lasts until `buf` shows a line when `lasting`,
+    /// else returns at once; `downloaded` is what it reports afterwards.
+    fn notable_step(
+        buf: &Capture,
+        delay: std::time::Duration,
+        lasting: bool,
+        downloaded: bool,
+    ) -> Option<Stage<Capture>> {
+        let ((), stage) = super::shown_when_notable(
+            || Stage::with_timing(buf.clone(), Mode::Plain, super::FETCHING, FROZEN),
+            Mode::Plain,
+            super::FETCHING,
+            delay,
+            || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while lasting && buf.text().is_empty() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            },
+            |()| downloaded,
+        );
+        stage
+    }
+
+    #[test]
+    fn a_fast_step_that_downloads_nothing_prints_nothing() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, super::FETCH_QUIET_FOR, false, false);
+        assert!(stage.is_none());
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn a_step_still_running_past_its_delay_prints_its_stage() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, std::time::Duration::ZERO, true, false);
+        assert!(stage.is_some());
+        assert!(buf.text().contains(super::FETCHING), "{}", buf.text());
+    }
+
+    #[test]
+    fn a_fast_step_that_downloaded_prints_its_stage() {
+        let buf = Capture::default();
+        let stage = notable_step(&buf, super::FETCH_QUIET_FOR, false, true);
+        assert!(stage.is_some());
+        assert_eq!(buf.text().lines().count(), 1, "{}", buf.text());
+    }
+
+    #[test]
+    fn only_cargo_download_lines_report_a_download() {
+        for said in [
+            "  Downloading crates ...\n",
+            "\u{1b}[1m\u{1b}[92m  Downloaded\u{1b}[0m a v1.0.0\n",
+        ] {
+            assert!(super::reports_a_download(said.as_bytes()), "{said:?}");
+        }
+        for said in ["", "error: failed to download `a v1.0.0`\n"] {
+            assert!(!super::reports_a_download(said.as_bytes()), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_elapsed_time_reads_in_seconds_then_minutes() {
+        let text = |secs| super::elapsed_text(std::time::Duration::from_secs(secs));
+        assert_eq!(text(0), "0s");
+        assert_eq!(text(59), "59s");
+        assert_eq!(text(65), "1m 05s");
+        assert_eq!(text(600), "10m 00s");
+    }
+
+    /// The first-build line shows only while no dependency is compiled, and
+    /// promises reuse only when asked to.
+    #[test]
+    fn a_first_build_says_so_until_a_dependency_is_compiled() {
+        let scratch = crate::scratch::ScratchDir::new("ipe-first-build").expect("scratch");
+        let dir = scratch.path().join("debug");
+        let shared = super::first_build_notice(&dir, true).expect("a cold directory");
+        let private = super::first_build_notice(&dir, false).expect("a cold directory");
+        assert!(shared.contains("later builds reuse them"), "{shared}");
+        assert!(!private.contains("later builds reuse"), "{private}");
+        std::fs::create_dir_all(dir.join("deps")).expect("deps");
+        std::fs::write(dir.join("deps").join("libx.d"), "").expect("dep-info");
+        assert!(super::first_build_notice(&dir, true).is_some());
+        std::fs::write(dir.join("deps").join("libx.rlib"), "").expect("rlib");
+        assert_eq!(super::first_build_notice(&dir, true), None);
     }
 
     #[test]
@@ -2635,7 +3375,11 @@ mod tests {
             let cargo = sleeping_stub(&base);
             let started = std::time::Instant::now();
             let locked = update_lock_offline_within(
-                LockEnv::Bare(cargo.path(), &[]),
+                LockEnv::Gate {
+                    cargo: cargo.path(),
+                    homes: &[],
+                    scratch: &base,
+                },
                 &base,
                 LOCK_RESOLVE_LIMITS.with_wall(LocalWall::of_secs::<1>()),
             );
@@ -2695,8 +3439,62 @@ mod tests {
             );
             assert_eq!(
                 invocations(&base),
-                ["update --workspace --offline"],
+                [format!(
+                    "update --workspace --offline --manifest-path {}",
+                    base.join("Cargo.toml").display()
+                )],
                 "the lock is narrowed offline, never resolved afresh"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn lock_offline_runs_under_the_gate_scratch_with_no_ambient_cargo_vars() {
+            let base = scratch("lock-env");
+            let cargo = stub(
+                &base,
+                &format!(
+                    "pwd -P > '{}'\nenv > '{}'",
+                    base.join("cwd").display(),
+                    base.join("env").display()
+                ),
+            );
+            let locked = lock_offline(cargo.path(), &base, &[]);
+            assert_eq!(locked.ok(), Some(LockOutcome::Seeded));
+            let cwd = PathBuf::from(
+                std::fs::read_to_string(base.join("cwd"))
+                    .expect("recorded cwd")
+                    .trim_end(),
+            );
+            let cache = crate::resolve::default_cache_base().expect("cache base");
+            let gate_base = std::fs::canonicalize(cache)
+                .expect("cache base exists")
+                .join("ipe")
+                .join("gate");
+            assert!(
+                cwd.starts_with(&gate_base),
+                "cargo must run in the gate scratch, got {}",
+                cwd.display()
+            );
+            let env = std::fs::read_to_string(base.join("env")).expect("recorded env");
+            let names: Vec<&str> = env
+                .lines()
+                .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+                .collect();
+            let stray: Vec<&&str> = names
+                .iter()
+                .filter(|name| {
+                    (name.starts_with("CARGO") || name.starts_with("RUSTC"))
+                        && !matches!(**name, "CARGO_HOME" | "CARGO_NET_OFFLINE")
+                })
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "ambient cargo variables reached the gate: {stray:?}"
+            );
+            assert!(
+                names.contains(&"CARGO_HOME"),
+                "CARGO_HOME is set explicitly"
             );
             let _ = std::fs::remove_dir_all(&base);
         }
@@ -2796,6 +3594,65 @@ mod tests {
                 .iter()
                 .map(|c| c.split(' ').next().unwrap_or_default().to_owned())
                 .collect()
+        }
+
+        /// A failed download is not the build's outcome: the build still runs
+        /// and reports its own failure.
+        #[test]
+        fn a_failed_dependency_download_still_runs_the_build() {
+            let base = scratch("fetch-fails");
+            let cargo = stub(
+                &base,
+                r#"case "$1" in fetch) exit 1 ;; build) exit 101 ;; esac"#,
+            );
+            let crate_dir = emitted_crate(&base, true);
+            let built = CargoBuild {
+                cargo: &cargo,
+                krate: CargoCrate::Emitted(&crate_dir),
+                posture: BuildPosture::Dev,
+                target: CargoTarget::Host,
+                target_dir: &TARGET,
+                output: CargoOutput::JsonStream(Verbosity::Progress),
+                what: "the stub build",
+                runtime: None,
+            }
+            .run();
+            let ran = subcommands(&base);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(built.is_err(), "the failed build is reported: {built:?}");
+            assert!(
+                ran.ends_with(&["fetch".to_owned(), "build".to_owned()]),
+                "the download precedes the build, which runs anyway: {ran:?}"
+            );
+        }
+
+        /// A quiet watch lock proof downloads nothing and draws no stage; a
+        /// shown one downloads what its lock names.
+        #[test]
+        fn only_a_shown_watch_lock_proof_downloads_dependencies() {
+            for (verbosity, downloads) in [(Verbosity::Quiet, false), (Verbosity::Progress, true)] {
+                let base = scratch("watch-fetch");
+                let cargo = stub(&base, "true");
+                let crate_dir = emitted_crate(&base, true);
+                let accel = crate::watch::BuildAccel::MachineDefault;
+                let locked = WatchBuild {
+                    cargo: cargo.path(),
+                    krate: crate::DevMarkedCrate::assume(&crate_dir),
+                    target_dir: &TARGET,
+                    accel: &accel,
+                }
+                .request()
+                .lock(verbosity);
+                let ran = invocations(&base);
+                let _ = std::fs::remove_dir_all(&base);
+                assert!(locked.is_ok(), "{verbosity:?}: {:?}", locked.err());
+                assert_eq!(
+                    ran.iter()
+                        .any(|call| call.starts_with("fetch --locked --target ")),
+                    downloads,
+                    "{verbosity:?}: {ran:?}"
+                );
+            }
         }
 
         /// The probe's exact command line, as the stub logs it.
@@ -3098,6 +3955,98 @@ mod tests {
         }
 
         #[test]
+        fn a_watch_rebuild_with_no_lock_builds_the_pinned_set_under_locked() {
+            let base = scratch("watch-no-lock");
+            let cargo = stub(&base, "true");
+            let crate_dir = emitted_crate(&base, false);
+            let accel = crate::watch::BuildAccel::MachineDefault;
+            let locked = WatchBuild {
+                cargo: cargo.path(),
+                krate: crate::DevMarkedCrate::assume(&crate_dir),
+                target_dir: &TARGET,
+                accel: &accel,
+            }
+            .request()
+            .lock(Verbosity::Quiet)
+            .expect("prove the watch build's lock");
+            let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
+            let drained = pipes.drain_watched(
+                false,
+                || {
+                    super::super::wait_within(
+                        &mut child,
+                        std::time::Instant::now(),
+                        LocalWall::of_secs::<30>(),
+                    )
+                },
+                |_| None,
+            );
+            assert!(
+                matches!(&drained.waited, Ok(super::super::BuildExit::Exited(status)) if status.success()),
+                "{:?}",
+                drained.waited
+            );
+            let calls = invocations(&base);
+            assert_eq!(
+                subcommands(&base),
+                ["update", "build"],
+                "an absent lock is seeded before the rebuild, got {calls:?}"
+            );
+            assert!(
+                calls.get(1).is_some_and(|c| c.contains("--locked")),
+                "the rebuild replays the derived lock, got {calls:?}"
+            );
+            assert_eq!(
+                std::fs::read(crate_dir.path().join("Cargo.lock"))
+                    .ok()
+                    .as_deref(),
+                Some(seed()),
+                "the rebuild's lock is the pinned set"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn a_watch_rebuild_whose_lock_moves_off_its_pin_is_refused_before_cargo_builds() {
+            let base = scratch("watch-moved");
+            let moved = base.join("moved.lock");
+            std::fs::write(&moved, moved_lock()).expect("write the moved lock");
+            let cargo = stub(
+                &base,
+                &format!(
+                    "case \"$*\" in *--locked*) exit 0;; update*) cat '{}' > Cargo.lock;; esac\nexit 0",
+                    moved.display()
+                ),
+            );
+            let crate_dir = emitted_crate(&base, false);
+            std::fs::create_dir(crate_dir.path().join("src")).expect("create src");
+            std::fs::write(crate_dir.path().join("src").join("ffi.rs"), "").expect("write ffi");
+            let accel = crate::watch::BuildAccel::MachineDefault;
+            let locked = WatchBuild {
+                cargo: cargo.path(),
+                krate: crate::DevMarkedCrate::assume(&crate_dir),
+                target_dir: &TARGET,
+                accel: &accel,
+            }
+            .request()
+            .lock(Verbosity::Quiet);
+            assert!(
+                matches!(
+                    &locked,
+                    Err(CliError::LockDrift(refusal))
+                        if matches!(&refusal.drift, crate::pinned_deps::LockDrift::Moved { .. })
+                ),
+                "a lock the update moves off its pin is refused, got {locked:?}"
+            );
+            assert_eq!(
+                subcommands(&base),
+                ["update"],
+                "no watch rebuild runs against a refused lock"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
         fn a_wrapper_whose_committed_lock_is_not_the_pinned_set_is_refused() {
             let base = scratch("wrapper-drift");
             let cargo = stub(&base, "exit 0");
@@ -3319,24 +4268,29 @@ mod tests {
             let base = scratch("watch-fd");
             let marker = inheritable_marker();
             let cargo = descriptor_probe_stub(&base, &marker);
-            let crate_dir = base.join("crate");
-            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+            let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
             let accel = crate::watch::BuildAccel::MachineDefault;
-            let watch = WatchBuild {
+            let locked = WatchBuild {
                 cargo: cargo.path(),
                 krate: crate::DevMarkedCrate::assume(&crate_dir),
                 target_dir: &TARGET,
                 accel: &accel,
-                verbosity: Verbosity::Quiet,
-            };
-            let (mut child, pipes) = watch.spawn().expect("spawn the watch build");
-            let drained = pipes.drain_while(|| {
-                super::super::wait_within(
-                    &mut child,
-                    std::time::Instant::now(),
-                    LocalWall::of_secs::<30>(),
-                )
-            });
+            }
+            .request()
+            .lock(Verbosity::Quiet)
+            .expect("prove the watch build's lock");
+            let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
+            let drained = pipes.drain_watched(
+                false,
+                || {
+                    super::super::wait_within(
+                        &mut child,
+                        std::time::Instant::now(),
+                        LocalWall::of_secs::<30>(),
+                    )
+                },
+                |_| None,
+            );
             assert!(
                 matches!(&drained.waited, Ok(super::super::BuildExit::Exited(status)) if status.success()),
                 "{:?}",
@@ -3458,26 +4412,19 @@ mod tests {
             let base = scratch("floor-watch");
             let _rustc = configured_old_rustc(&base);
             let cargo = stub(&base, "exit 0");
-            let crate_dir = base.join("crate");
-            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+            let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
             let accel = crate::watch::BuildAccel::MachineDefault;
-            let watch = WatchBuild {
+            let locked = WatchBuild {
                 cargo: cargo.path(),
                 krate: crate::DevMarkedCrate::assume(&crate_dir),
                 target_dir: &TARGET,
                 accel: &accel,
-                verbosity: Verbosity::Quiet,
-            };
-            let spawned = watch.spawn();
-            let refusal = spawned.as_ref().err().and_then(|e| {
-                e.get_ref().and_then(|inner| {
-                    inner.downcast_ref::<crate::toolchain::ToolchainFloorRefusal>()
-                })
-            });
+            }
+            .request()
+            .lock(Verbosity::Quiet);
             assert!(
-                refusal.is_some_and(refused_configured),
-                "{:?}",
-                spawned.as_ref().err()
+                matches!(&locked, Err(CliError::ToolchainBelowFloor(refusal)) if refused_configured(refusal)),
+                "{locked:?}"
             );
             assert!(
                 invocations(&base).is_empty(),

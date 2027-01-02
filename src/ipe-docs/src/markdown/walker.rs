@@ -26,6 +26,7 @@
 use super::parse::parse_spans;
 use super::{Block, HeadingLevel, Span};
 use crate::html;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::MAX_BLOCKQUOTE_DEPTH;
@@ -47,14 +48,79 @@ pub struct WalkOptions<'a> {
     /// into the attribute. When absent, a bare `<p>` is emitted. This is a
     /// presentation choice that lives with the caller, never in the leaf walker.
     pub para_class: Option<&'a str>,
+    /// Gives every heading an `id` slugged from its text, so a `#fragment` link
+    /// can reach it; the slice names the ids the surrounding page already
+    /// takes. When absent, headings carry no `id`: a caller that renders
+    /// several fragments into one page would otherwise repeat them.
+    pub heading_ids: Option<&'a [&'a str]>,
+}
+
+/// The heading ids one page has taken, each with the next suffix to try.
+#[derive(Default)]
+struct HeadingIds(BTreeMap<String, usize>);
+
+impl HeadingIds {
+    fn reserving(taken: &[&str]) -> Self {
+        Self(taken.iter().map(|id| ((*id).to_owned(), 1)).collect())
+    }
+
+    /// `slug` if it is free, else the first free `slug-n`.
+    fn claim(&mut self, slug: String) -> String {
+        let Some(&first) = self.0.get(&slug) else {
+            self.0.insert(slug.clone(), 1);
+            return slug;
+        };
+        let mut n = first;
+        loop {
+            let candidate = format!("{slug}-{n}");
+            n = n.saturating_add(1);
+            if !self.0.contains_key(&candidate) {
+                self.0.insert(slug, n);
+                self.0.insert(candidate.clone(), 1);
+                return candidate;
+            }
+        }
+    }
+}
+
+/// A heading's anchor: its visible text in lower case, spaces as `-`, and
+/// every other punctuation mark dropped.
+fn heading_slug(text: &str) -> String {
+    let mut visible = String::new();
+    push_visible_text(&mut visible, &parse_spans(text));
+    visible
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '-' | '_' => Some(c),
+            c => c.is_alphanumeric().then_some(c),
+        })
+        .collect()
+}
+
+/// The text a reader sees for `spans`, without any markup.
+fn push_visible_text(out: &mut String, spans: &[Span]) {
+    for span in spans {
+        match span {
+            Span::Plain(text) | Span::Code(text) => out.push_str(text),
+            Span::Bold(text) | Span::Italic(text) | Span::Link(text, _) => {
+                push_visible_text(out, &parse_spans(text));
+            }
+            Span::Image(alt, _) => out.push_str(alt),
+            Span::HardBreak => out.push(' '),
+        }
+    }
 }
 
 /// Render a list of blocks to an HTML fragment.
 #[must_use]
 pub fn blocks_to_html(blocks: &[Block], opts: &WalkOptions) -> String {
     let mut out = String::new();
+    let mut ids = HeadingIds::reserving(opts.heading_ids.unwrap_or_default());
     for block in blocks {
-        render_block(&mut out, block, opts, 0);
+        render_block(&mut out, block, opts, &mut ids, 0);
     }
     out
 }
@@ -67,11 +133,26 @@ pub fn inline_to_html(line: &str, opts: &WalkOptions) -> String {
     out
 }
 
-fn render_block(out: &mut String, block: &Block, opts: &WalkOptions, depth: usize) {
+fn render_block(
+    out: &mut String,
+    block: &Block,
+    opts: &WalkOptions,
+    ids: &mut HeadingIds,
+    depth: usize,
+) {
     match block {
         Block::Header(level, text) => {
             let n = heading_number(*level, opts.heading_offset);
-            let _ = write!(out, "<h{n}>");
+            let slug = if opts.heading_ids.is_some() {
+                heading_slug(text)
+            } else {
+                String::new()
+            };
+            if slug.is_empty() {
+                let _ = write!(out, "<h{n}>");
+            } else {
+                let _ = write!(out, "<h{n} id=\"{}\">", html::escape(&ids.claim(slug)));
+            }
             render_spans(out, &parse_spans(text), opts);
             let _ = writeln!(out, "</h{n}>");
         }
@@ -124,7 +205,7 @@ fn render_block(out: &mut String, block: &Block, opts: &WalkOptions, depth: usiz
             }
             out.push_str("<blockquote>\n");
             for b in inner {
-                render_block(out, b, opts, depth + 1);
+                render_block(out, b, opts, ids, depth + 1);
             }
             out.push_str("</blockquote>\n");
         }
@@ -185,12 +266,9 @@ fn render_span(out: &mut String, span: &Span, opts: &WalkOptions) {
             // scheme can reach here. The normalised target is HTML-escaped into
             // the attribute (defence-in-depth: an escaped attribute cannot break
             // out even if a future refactor loosened the parse gate).
-            let _ = write!(
-                out,
-                "<a href=\"{}\">{}</a>",
-                html::escape(url.as_str()),
-                html::escape(text)
-            );
+            let _ = write!(out, "<a href=\"{}\">", html::escape(url.as_str()));
+            render_link_text(out, text);
+            out.push_str("</a>");
         }
         Span::Image(alt, url) => {
             // An image `src` is a fetch sink; the same `SafeHref` proof gates it
@@ -203,6 +281,24 @@ fn render_span(out: &mut String, span: &Span, opts: &WalkOptions) {
             );
         }
         Span::HardBreak => out.push_str("<br>"),
+    }
+}
+
+/// Escape a link's text, rendering its backtick runs as inline code. An
+/// unpaired backtick stays literal.
+fn render_link_text(out: &mut String, text: &str) {
+    if !text.matches('`').count().is_multiple_of(2) {
+        out.push_str(&html::escape(text));
+        return;
+    }
+    for (i, piece) in text.split('`').enumerate() {
+        if i.is_multiple_of(2) {
+            out.push_str(&html::escape(piece));
+        } else {
+            out.push_str("<code>");
+            out.push_str(&html::escape(piece));
+            out.push_str("</code>");
+        }
     }
 }
 
@@ -231,6 +327,7 @@ mod tests {
             heading_offset: offset,
             code_renderer: None,
             para_class: None,
+            heading_ids: None,
         };
         blocks_to_html(&parse_blocks(src), &opts)
     }
@@ -463,6 +560,7 @@ mod tests {
             heading_offset: 0,
             code_renderer: Some(&|body: &str| format!("<code class=\"hl\">{body}</code>")),
             para_class: None,
+            heading_ids: None,
         };
         let out = blocks_to_html(&parse_blocks("```ipe\nfoo\n```"), &opts);
         assert!(out.contains("<code class=\"hl\">foo</code>"), "{out}");
@@ -474,6 +572,7 @@ mod tests {
             heading_offset: 0,
             code_renderer: None,
             para_class: Some("comment"),
+            heading_ids: None,
         };
         let out = blocks_to_html(&parse_blocks("hi"), &opts);
         assert_eq!(out, "<p class=\"comment\">hi</p>\n");
@@ -482,8 +581,39 @@ mod tests {
             heading_offset: 0,
             code_renderer: None,
             para_class: Some("a\"b"),
+            heading_ids: None,
         };
         let out = blocks_to_html(&parse_blocks("hi"), &opts);
         assert!(out.contains("class=\"a&quot;b\""), "{out}");
+    }
+
+    #[test]
+    fn headings_carry_unique_slug_ids() {
+        let opts = WalkOptions {
+            heading_offset: 0,
+            code_renderer: None,
+            para_class: None,
+            heading_ids: Some(&["content"]),
+        };
+        let src =
+            "## The `Elm` Architecture\n## Android (emulator)\n## Same\n## Same\n## Content\n## ?!";
+        assert_eq!(
+            blocks_to_html(&parse_blocks(src), &opts),
+            "<h2 id=\"the-elm-architecture\">The <code>Elm</code> Architecture</h2>\n\
+             <h2 id=\"android-emulator\">Android (emulator)</h2>\n\
+             <h2 id=\"same\">Same</h2>\n\
+             <h2 id=\"same-1\">Same</h2>\n\
+             <h2 id=\"content-1\">Content</h2>\n\
+             <h2>?!</h2>\n"
+        );
+    }
+
+    #[test]
+    fn link_text_renders_its_code_runs() {
+        assert_eq!(
+            inline("[`Msg`](#msg)"),
+            "<a href=\"#msg\"><code>Msg</code></a>"
+        );
+        assert_eq!(inline("[a ` b](#c)"), "<a href=\"#c\">a ` b</a>");
     }
 }

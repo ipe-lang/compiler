@@ -18,10 +18,11 @@ Three knots.
 - **`allocate n` splits an amount into parts that sum back *exactly*.**
   `Money.allocate 3 total` divides a value across `n` recipients as evenly as
   possible and distributes the leftover cent(s) so the parts add up to the input to
-  the penny — no money is lost or invented. The part count is bounded, so a
+  the penny — no money is lost or invented. The part count is bounded: past
+  100000 parts the program ends in a typed `LimitExceeded` error, so a
   caller-controlled `n` can't exhaust memory.
 - **The magnitude is a `Decimal`, so percentages and sums are exact.** There is no
-  float drift: 18% of `$100.00` is `$18.00`, computed on the arbitrary-precision
+  float drift: 18% of `$100.00` is `$18.00`, computed on the exact
   [`Decimal`](decimal.md) underneath, then rendered by `Money.format` with the
   currency's own minor-unit rules.
 

@@ -40,11 +40,11 @@ pub enum MainShape {
 impl IpeStringify for MainShape {
     fn ipe_show(&self) -> String {
         match self {
-            MainShape::Circle(p0) => format!("Circle {}", IpeStringify::ipe_show(p0)),
+            MainShape::Circle(p0) => format!("Circle {}", IpeStringify::ipe_argument(p0)),
             MainShape::Rect(p0, p1) => format!(
                 "Rect {} {}",
-                IpeStringify::ipe_show(p0),
-                IpeStringify::ipe_show(p1)
+                IpeStringify::ipe_argument(p0),
+                IpeStringify::ipe_argument(p1)
             ),
         }
     }
@@ -314,9 +314,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

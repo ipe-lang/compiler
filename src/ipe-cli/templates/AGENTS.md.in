@@ -12,6 +12,7 @@
 ```sh
 ipe version --plain          # e.g. 0.7.3
 ipe doc list --plain         # every module
+ipe doc list                 # modules, then every guide, topic and construct
 ipe doc Ipe.List --plain     # signatures
 ipe doc List.map             # semantics + examples
 ipe type-check                # fastest truth
@@ -199,7 +200,7 @@ errorText err =
 ### 7.1 Forms
 
 - Use `Ui.form [ Ui.onSubmit (\_ -> Submit) ] [ ... ]`.
-- Put a real submit control **inside** the form. A `Ui.button` with `onPress = Nothing` renders `disabled`.
+- Put a real submit control **inside** the form. A `Ui.button` does not submit its form (a Cancel button is safe there), and one with `onPress = Nothing` renders `disabled`.
 - Preferred submit control: `Ui.input [ Ui.htmlAttribute "type" "submit", Ui.htmlAttribute "value" "Save" ]`.
 - An `onSubmit` on a form with no submit control inside is dead code: keyboard submit may never fire.
 - Every input: a visible label (`Ipe.Ui.Input.labelAbove` / `labelLeft`) or `Ipe.Ui.Input.labelHidden "..."`.
@@ -217,7 +218,8 @@ errorText err =
 | DB | `Ipe.Db` + SQLite for prototypes; PostgreSQL for multi-instance |
 | DB location | `Db.connect` reads DATABASE_URL, then `Db.url`; with neither set it warns once and uses ipe.db in the working directory (a Postgres build: the local server) |
 | DB directory | the directory holding a SQLite file (default or `Db.open`) must be private to you — not writable by another user, no symlink; `mkdir -m 700 <dir>` fixes a shared one |
-| Auth | `Ipe.Auth` (bcrypt + HS256 JWT cookies) |
+| Auth | `Ipe.Auth` (Argon2id passwords + HS256 JWT cookies) |
+| Passwords | a `Secret` (`Secret.fromString` where read); `Auth.register` / `Auth.login`; 15+ characters, no composition rules |
 | Forms with passwords | `Ui.form` + `onSubmit` + typed record; password uncontrolled |
 | Observability | `Ipe.Log`; dev console at `/_ipe/console` |
 | Secrets | typed; never `Debug` or log them |
@@ -240,7 +242,7 @@ ipe type-check                 # types only (fastest)
 ipe fmt                        # formatter (idempotent)
 ipe lint --fix                 # static analysis + safe fixes
 ipe test                       # tests/Main.ipe
-ipe verify                     # fmt + type-check + build + test
+ipe verify                     # fmt + type-check + build + test (a library skips build)
 ipe doc ...                    # discovery (see section 10)
 ipe capabilities               # inferred security capabilities
 ipe health                     # toolchain diagnosis
@@ -248,11 +250,19 @@ ipe health                     # toolchain diagnosis
 
 `ipe dev` and `ipe release` are different postures. Do not run untrusted external packages through `ipe dev`; use `ipe release`.
 
+### Packages: create, publish, use
+
+- A library is a package without a program: `ipe init --lib <dir>`, pure Ipê, public modules listed in `package.ipe`'s `exposedModules`.
+- Use one: `ipe add <pkg>[@<req>]` (public index `ipe-lang/registry`, pinned in `ipe.lock`), then `import` an exposed module; read its API from the package directory with `ipe doc list` and `ipe doc <Module>`. A locked version stays while the requirement allows it; `ipe remove <pkg>` drops the package. A library in a local directory is a `depPath` line in `dependencies`.
+- Publish: `ipe login`, `ipe package audit`, `ipe package publish`. A package that declares dependencies cannot be published yet.
+- `ipe release` refuses until your `package.ipe` grants what your code or a library uses: `Unsafe` and `JsPort …` in `capabilities.accepts`, native code as `NativeFfi` in `capabilities.declares`.
+- Full journey: `ipe doc guide:getting-started-packages`, `ipe doc guide:publishing`, `ipe doc guide:package`.
+
 ## 10. Discovery: `ipe doc` is the API source of truth
 
 | Need | Command |
 |---|---|
-| all modules | `ipe doc list` (`--plain`, `--json`) |
+| all modules, guides, topics, constructs | `ipe doc list` (`--plain`, `--json` list modules only) |
 | one module's types + signatures | `ipe doc Ipe.List` (`--plain`, `--json`) |
 | one symbol's semantics + examples | `ipe doc List.map` |
 | a member | `ipe doc Ipe.Time.unixMillis` |
@@ -289,7 +299,7 @@ ipe health                     # toolchain diagnosis
 1. `ipe fmt`
 2. `ipe type-check`
 3. `ipe lint --fix`
-4. `ipe dev build` (and `ipe dev run` for scripts)
+4. `ipe dev build` (and `ipe dev run` for scripts). A library (`exposedModules`, no program) has nothing to build: skip this step.
 5. Web: run it and smoke-test the page (`curl` the route, confirm the form/inputs/submit, then stop the server).
 6. `ipe test` / `ipe verify`
    A test is a `Test.test` value; for a rule that holds over many inputs, write a property with `Test.fuzz` and a fuzzer from `Ipe.Test.Fuzz` — a failure prints the shrunk counterexample and its seed.

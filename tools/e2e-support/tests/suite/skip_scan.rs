@@ -25,13 +25,15 @@
 //! closure or async block leaves only that closure, so neither is descended.
 //!
 //! [`ENV_SKIPS`] ratchets the tests that skip on a missing host capability
-//! (a jail primitive, a target, an outbound route) rather than a missing test
+//! (a toolchain, a display, a privilege) rather than a missing test
 //! artifact: each entry names its file and fn with the reason, and an entry
 //! that no longer matches a skip fails, so the list only shrinks. An entry
 //! exempts exactly its fn's count of skip sites (early `return`s): one, or
 //! the count [`SKIP_SITES`] pins. A fn whose count differs is refused whole,
 //! so a reason ratcheted for one absent capability never silently covers a
-//! further soft exit added beside it.
+//! further soft exit added beside it. A [`JAIL_SUITES`] test admits no entry
+//! beyond a payload host's inert gate or the playground's own opt-in tier: at
+//! the end-to-end tier the jail is the thing under test, so its absence fails.
 //!
 //! Outside the scan, so not refused:
 //! - a skip with no `return`: the body sits inside `if let Ok(..) = ..`, or a
@@ -69,52 +71,28 @@ const MANIFEST_ENV: &str = "CARGO_MANIFEST_DIR";
 /// The print macros whose message would dress up a skip.
 const PRINT_MACROS: &[&str] = &["eprintln", "println", "eprint", "print"];
 
-/// Why an OS jail test skips: the primitive is absent on this host.
-const JAIL_ABSENT: &str = "the OS jail primitive is unavailable on this host";
+/// Why a playground test skips: its own opt-in tier is unset.
+const PLAYGROUND_TIER: &str = "the playground jail tier is opt-in";
 
-/// Why a control-run test skips: the unjailed control run proves nothing here.
-const CONTROL_INCONCLUSIVE: &str = "the unjailed control run is inconclusive on this host";
+/// Path prefixes of the suites that exist to exercise an OS jail.
+const JAIL_SUITES: &[&str] = &[
+    "src/compiler/sandbox/tests/",
+    "src/ipe-cli/tests/audit_native.rs",
+    "examples/wasm/language-playground/jail-runner/tests/",
+];
 
-/// Why a playground test skips: its own opt-in tier or jail is absent.
-const PLAYGROUND_TIER: &str = "the playground jail tier is opt-in and needs the host jail";
+/// How an [`ENV_SKIPS`] reason for an inert payload host ends.
+const PAYLOAD_HOST: &str = "inert unless its parent test re-executes it";
 
 /// [`ENV_SKIPS`] fns with more than one skip site: `(file, fn, sites)`. Each
 /// extra site is a soft exit beside the named capability gate; the count only
 /// shrinks.
 const SKIP_SITES: &[(&str, &str, usize)] = &[
-    (PLAYGROUND_TESTS, "a_fork_bomb_is_bounded_not_unbounded", 2),
-    (
-        PLAYGROUND_TESTS,
-        "a_spawned_subprocess_cannot_escape_the_jail",
-        2,
-    ),
-    (PLAYGROUND_TESTS, "hello_world_runs_and_returns_stdout", 2),
-    (
-        PLAYGROUND_TESTS,
-        "infinite_loop_is_killed_by_the_time_limit",
-        2,
-    ),
-    (PLAYGROUND_TESTS, "network_access_is_denied", 2),
-    (PLAYGROUND_TESTS, "out_of_jail_filesystem_read_is_denied", 2),
     (
         "src/compiler/ffi/tests/define_trait_impl_seal.rs",
         "the_marker_surfaces_the_type_and_the_emitted_crate_builds_and_runs",
         2,
     ),
-    (RUN_JAIL_TESTS, "a_jailed_clone3_is_not_implemented", 2),
-    (
-        RUN_JAIL_TESTS,
-        "a_jailed_user_namespace_clone_is_refused",
-        2,
-    ),
-    (RUN_JAIL_TESTS, "a_subprocess_granted_jail_still_spawns", 2),
-    (
-        RUN_JAIL_TESTS,
-        "a_thread_spawning_program_boots_under_the_isolated_jail",
-        2,
-    ),
-    (RUN_JAIL_TESTS, "declared_network_reaches_the_network", 2),
-    (RUN_JAIL_TESTS, "the_inspection_jail_refuses_unshare", 3),
     (
         "src/ipe-cli/tests/webview_e2e.rs",
         "webview_counter_tier_b",
@@ -122,187 +100,12 @@ const SKIP_SITES: &[(&str, &str, usize)] = &[
     ),
 ];
 
-const PLAYGROUND_TESTS: &str =
-    "examples/wasm/language-playground/jail-runner/tests/sandbox_security.rs";
-
-const RUN_JAIL_TESTS: &str = "src/compiler/sandbox/tests/run_jail_e2e.rs";
-
 /// Tests that skip on a missing host capability: `(file, fn, why)`.
 const ENV_SKIPS: &[(&str, &str, &str)] = &[
     (
         "src/compiler/ffi/tests/define_trait_impl_seal.rs",
         "the_marker_surfaces_the_type_and_the_emitted_crate_builds_and_runs",
         "the rustdoc-JSON inspector needs a nightly toolchain",
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_macos_e2e.rs",
-        "undeclared_network_is_denied_under_the_run_jail_but_succeeds_under_control",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_macos_e2e.rs",
-        "declared_network_reaches_the_network_under_the_run_jail",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_macos_e2e.rs",
-        "an_out_of_scratch_write_is_denied_under_the_run_jail_but_succeeds_under_control",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_macos_e2e.rs",
-        "undeclared_subprocess_spawn_is_denied_under_the_run_jail_but_succeeds_under_control",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_macos_e2e.rs",
-        "declared_subprocess_spawn_succeeds_under_the_run_jail",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "undeclared_network_is_denied_at_the_os_boundary",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "declared_network_reaches_the_network",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "undeclared_subprocess_fork_is_denied",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "granted_subprocess_can_fork",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_thread_spawning_program_boots_under_the_isolated_jail",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_jailed_write_to_git_hooks_is_refused",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_jailed_git_status_still_reads_the_repo",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "nested_carve_ancestor_rename_refused",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "an_in_scratch_write_succeeds_under_the_run_jail",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "nproc_scope_is_proven_on_this_host",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_canary_with_prlimit_outside_the_namespace_is_refused",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_busy_user_does_not_starve_a_granted_jail",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_fork_bomb_is_bounded_in_a_granted_jail",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_jailed_user_namespace_clone_is_refused",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_jailed_clone3_is_not_implemented",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "a_subprocess_granted_jail_still_spawns",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_e2e.rs",
-        "the_inspection_jail_refuses_unshare",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_windows_e2e.rs",
-        "a_child_spawn_is_denied_under_a_subprocess_withholding_job_but_succeeds_under_control",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_windows_e2e.rs",
-        "an_out_of_scratch_write_is_denied_under_the_appcontainer_but_succeeds_under_control",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/run_jail_windows_e2e.rs",
-        "an_outbound_connect_is_denied_under_a_network_withholding_appcontainer",
-        CONTROL_INCONCLUSIVE,
-    ),
-    (
-        "src/compiler/sandbox/tests/build_jail_e2e.rs",
-        "a_socket_under_a_network_withholding_jail_is_denied_naming_network",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/build_jail_e2e.rs",
-        "an_out_of_scratch_write_under_a_filesystem_withholding_jail_is_denied_naming_filesystem",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/build_jail_e2e.rs",
-        "a_benign_in_scratch_write_is_clean",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/build_jail_e2e.rs",
-        "a_missing_fixture_is_a_non_clean_outcome_fail_closed",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
-        "the_inspection_jail_payload_inherits_only_stdio",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
-        "the_subprocess_denying_jail_payload_inherits_only_stdio",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
-        "the_build_jail_payload_inherits_only_stdio",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
-        "the_exec_run_jail_payload_inherits_only_stdio",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
-        "a_sibling_child_never_inherits_a_jail_seccomp_descriptor",
-        JAIL_ABSENT,
     ),
     (
         "src/compiler/sandbox/tests/jail_fd_floor_e2e/mod.rs",
@@ -323,101 +126,6 @@ const ENV_SKIPS: &[(&str, &str, &str)] = &[
         "src/ipe-cli/tests/static_emit.rs",
         "ipe_run_static_builds_and_executes_a_static_binary",
         "the static-linking tier is opt-in and needs a static toolchain",
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "used_but_undeclared_network_rejects_naming_the_axis_standing_canary",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "used_but_undeclared_filesystem_rejects_naming_filesystem",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_benign_network_package_declaring_exactly_its_axis_is_accepted",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_confined_clean_build_genuinely_certifies_the_first_real_certification",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_build_that_reaches_network_under_a_withholding_jail_rejects_at_the_os_boundary",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_real_native_package_with_a_probeable_binding_certifies_end_to_end",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_native_package_certifies_over_a_cargo_home_whose_sources_are_not_unpacked",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_real_native_package_reaching_an_undeclared_axis_rejects_end_to_end",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_pure_native_is_jailed",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "a_jailed_app_opens_its_default_database",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_accepts_artifact_dir",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_leaves_no_app_copy_in_tmp",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_native_bearing_is_jailed",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_withheld_subprocess_cannot_fork",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_runs_returned_artifact",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_refuses_a_development_build",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_refuses_real_dev_build",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_refuses_dev_binary_with_forged_release_literal",
-        JAIL_ABSENT,
-    ),
-    (
-        "src/ipe-cli/tests/audit_native.rs",
-        "release_run_refuses_dev_run_binary_with_forged_release_literal",
-        JAIL_ABSENT,
     ),
     (
         "src/ipe-cli/tests/webview_e2e.rs",
@@ -1059,5 +767,25 @@ fn no_test_target_skips_silently() {
         orphan.is_empty(),
         "`SKIP_SITES` rows naming no `ENV_SKIPS` entry; remove them:\n{}",
         orphan.join("\n")
+    );
+}
+
+#[test]
+fn a_jail_suite_never_skips_on_an_absent_jail() {
+    let refused: Vec<String> = ENV_SKIPS
+        .iter()
+        .filter(|&&(file, _, why)| {
+            JAIL_SUITES.iter().any(|suite| file.starts_with(suite))
+                && !why.ends_with(PAYLOAD_HOST)
+                && why != PLAYGROUND_TIER
+        })
+        .map(|&(file, func, why)| format!("{file} `{func}` ({why})"))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "a jail suite must fail, never skip, when the jail is absent or unusable at its \
+         end-to-end tier; resolve it through `e2e_support::require_present` and \
+         `e2e_support::require_host`:\n{}",
+        refused.join("\n")
     );
 }

@@ -8,9 +8,8 @@ module Main exposing (main)
 -- interrupts any in-progress utterance. The outcome (completion or typed error)
 -- is displayed on screen.
 --
--- `Ipe.Browser.Speech` discloses `js-port:speech` on import; the companion
--- `js-port:raw` floor is also disclosed (the module reaches `Js.send`/
--- `Js.subscribe` internally). Both are accepted in `package.ipe`.
+-- `Ipe.Browser.Speech` discloses `js-port:speech` on import, including through
+-- the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- A host denial or an absent `speechSynthesis` API arrives as a typed `Err` —
 -- never a thrown error or a silently dropped frame.

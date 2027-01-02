@@ -36,14 +36,25 @@ fn write_project(dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Run the built `ipe` binary and capture `(success, stdout, stderr)`.
+/// The built `ipe` with `cache` as its per-user cache base, `cache/ipe-home` as
+/// `IPE_HOME`, and no ambient build-directory pin, so no user or cargo config
+/// reaches the run.
+fn hermetic_ipe(cache: &Path) -> Command {
+    let mut cmd = Command::new(support::ipe_bin());
+    cmd.env("XDG_CACHE_HOME", cache)
+        .env("IPE_HOME", cache.join("ipe-home"));
+    e2e_support::target::clear_target_dir_env(&mut cmd);
+    cmd
+}
+
+/// Run the built `ipe` binary, hermetic under one cache this binary's tests
+/// share, and capture `(success, stdout, stderr)`.
 fn run_ipe(args: &[&str]) -> Result<(bool, String, String), Box<dyn Error>> {
-    let out = Command::new(support::ipe_bin()).args(args).output()?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let cache = crate::support::scratch_root().join("ipe_test_command_cache");
+    std::fs::create_dir_all(&cache)?;
+    let mut cmd = hermetic_ipe(&cache);
+    cmd.args(args);
+    run_captured(cmd)
 }
 
 /// An unexpected flag is a misuse: `ipe test` names the bad option and shows its
@@ -171,6 +182,39 @@ fn a_project_with_a_failing_test_names_it_and_exits_non_zero() -> TestResult {
         stderr.contains("one or more tests failed"),
         "the non-zero verdict must be reported, got stderr:\n{stderr}"
     );
+    Ok(())
+}
+
+/// A failure message writes each value as Ipê does.
+///
+/// Record fields are named, a constructor argument that is itself an
+/// application is parenthesised, containers use their Ipê syntax and a nested
+/// `String` is quoted, so two different values never read the same. Gated on
+/// `IPE_E2E=1` — it builds and runs the emitted test binary.
+#[test]
+fn a_failure_message_writes_values_as_ipe_does() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the failure-rendering E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_fail_render", "tests_fail_render.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !ok,
+        "failing cases must fail the run, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for message in [
+        "expected Err (E { a = 1, b = 2 }) but got Err (E { a = 1, b = 3 })",
+        r#"expected [ "a b" ] but got [ "a", "b" ]"#,
+        "expected Just ( -1, [ Just 2 ] ) but got Nothing",
+    ] {
+        assert!(
+            stdout.contains(message),
+            "missing {message:?}, got stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -511,9 +555,8 @@ fn fixture_project(name: &str, tests_fixture: &str) -> Result<PathBuf, Box<dyn E
 
 /// An `ipe test` of `project` with no build-directory pin and `cache` as the per-user cache base.
 fn ipe_test_command(project: &Path, cache: &Path) -> Command {
-    let mut cmd = Command::new(support::ipe_bin());
-    cmd.arg("test").arg(project).env("XDG_CACHE_HOME", cache);
-    e2e_support::target::clear_target_dir_env(&mut cmd);
+    let mut cmd = hermetic_ipe(cache);
+    cmd.arg("test").arg(project);
     cmd
 }
 
@@ -1971,8 +2014,30 @@ fn rlibs_in_any_profile(target: &Path, lib: &str) -> Result<Vec<PathBuf>, Box<dy
     Ok(found)
 }
 
-/// Build `project` with `ipe dev build` into `out` against the override
-/// `runtime`, under the emit model `vendored` names.
+/// An `ipe dev build` of `project` into `out`, building in `target` with
+/// `cache/home` as `IPE_HOME`.
+fn dev_build_command(
+    project: &Path,
+    out: &Path,
+    cache: &Path,
+    target: &e2e_support::target::BuildTarget,
+) -> Command {
+    let mut cmd = e2e_support::target::ipe_command(&support::ipe_bin(), target);
+    cmd.arg("dev")
+        .arg("build")
+        .arg(project)
+        .arg("--out")
+        .arg(out)
+        .env("XDG_CACHE_HOME", cache)
+        .env("IPE_HOME", cache.join("home"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("RUSTC_WRAPPER", "")
+        .env("NO_COLOR", "1");
+    cmd
+}
+
+/// [`dev_build_command`] run against the override `runtime`, under the emit
+/// model `vendored` names.
 fn dev_build_with_override(
     project: &Path,
     out: &Path,
@@ -1981,17 +2046,8 @@ fn dev_build_with_override(
     target: &e2e_support::target::BuildTarget,
     vendored: bool,
 ) -> Result<(bool, String, String), Box<dyn Error>> {
-    let mut cmd = e2e_support::target::ipe_command(&support::ipe_bin(), target);
-    cmd.arg("dev")
-        .arg("build")
-        .arg(project)
-        .arg("--out")
-        .arg(out)
-        .env("IPE_RUNTIME_DIR", runtime)
-        .env("XDG_CACHE_HOME", cache)
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .env("RUSTC_WRAPPER", "")
-        .env("NO_COLOR", "1");
+    let mut cmd = dev_build_command(project, out, cache, target);
+    cmd.env("IPE_RUNTIME_DIR", runtime);
     if vendored {
         cmd.env("IPE_RUNTIME_VENDORED", "1");
     } else {
@@ -2000,13 +2056,47 @@ fn dev_build_with_override(
     run_captured(cmd)
 }
 
+/// The one `basics.rs` the emitted crate under `rust` links.
+///
+/// A vendored crate carries it under `src/ipe_runtime/`. A linked development
+/// crate names the shared runtime directory under `home/runtime/`: the one
+/// `shared-` entry whose path the crate's manifest holds. Off unix no private
+/// shared directory is proven, so the crate bundles its runtime beside it.
+fn linked_basics(rust: &Path, home: &Path, vendored: bool) -> Result<PathBuf, Box<dyn Error>> {
+    if vendored {
+        return Ok(rust.join("src").join("ipe_runtime").join("basics.rs"));
+    }
+    if !cfg!(unix) {
+        return Ok(rust.join("ipe_runtime_dep").join("src").join("basics.rs"));
+    }
+    let manifest = std::fs::read_to_string(rust.join("Cargo.toml"))?;
+    let mut named = Vec::new();
+    for entry in std::fs::read_dir(home.join("runtime"))? {
+        let path = entry?.path();
+        let shared = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("shared-"));
+        if shared && path.to_str().is_some_and(|text| manifest.contains(text)) {
+            named.push(path);
+        }
+    }
+    match named.as_slice() {
+        [dir] => Ok(dir.join("src").join("basics.rs")),
+        _ => Err(
+            format!("the manifest names {named:?} of the shared directories:\n{manifest}").into(),
+        ),
+    }
+}
+
 /// An override edited with its mtime pinned back is rebuilt from its new bytes.
 ///
-/// Build 1 bundles the override holding `IPE_PROBE = 1`. The probe is then
+/// Build 1 links the override holding `IPE_PROBE = 1`. The probe is then
 /// flipped to `2`, the file given back its old modification time and every
 /// build record moved a day ahead, so no timestamp shows the edit. Build 2
-/// bundles `2`, and on the linked model cargo compiles a second runtime unit:
-/// the bundle's version stamp carries the captured content digest.
+/// links `2`, and on the linked model cargo compiles a second runtime unit
+/// from a second shared runtime directory: the directory's name and the
+/// bundle's version stamp both carry the captured content.
 fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
     let base = ipe_test_temp::temp_root().join(format!("{name}_{}", std::process::id()));
     e2e_support::scratch::fresh(&base);
@@ -2024,15 +2114,16 @@ fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
         e2e_support::target::IsolationReason::FixedPackageName,
     )?);
     let rust = out.join("rust");
-    let bundled = if vendored {
-        rust.join("src").join("ipe_runtime").join("basics.rs")
-    } else {
-        rust.join("ipe_runtime_dep").join("src").join("basics.rs")
-    };
+    let home = cache.join("home");
 
     let (ok, _, stderr) =
         dev_build_with_override(&project, &out, &runtime, &cache, &target, vendored)?;
     assert!(ok, "build 1 must succeed, got stderr:\n{stderr}");
+    let bundled = linked_basics(&rust, &home, vendored)?;
+    assert!(
+        vendored || !cfg!(unix) || !rust.join("ipe_runtime_dep").exists(),
+        "a linked development build bundles no runtime beside its crate"
+    );
     assert!(
         std::fs::read_to_string(&bundled)?.contains(&probe_line(1)),
         "build 1 bundles the override's bytes at {}",
@@ -2057,10 +2148,15 @@ fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
     let (ok, _, stderr) =
         dev_build_with_override(&project, &out, &runtime, &cache, &target, vendored)?;
     assert!(ok, "build 2 must succeed, got stderr:\n{stderr}");
-    let text = std::fs::read_to_string(&bundled)?;
+    let rebundled = linked_basics(&rust, &home, vendored)?;
+    let text = std::fs::read_to_string(&rebundled)?;
     assert!(
         text.contains(&probe_line(2)) && !text.contains(&probe_line(1)),
-        "build 2 bundles the edited override, never build 1's capture"
+        "build 2 links the edited override, never build 1's capture"
+    );
+    assert!(
+        vendored || !cfg!(unix) || rebundled != bundled,
+        "the edited override is linked from a directory of its own"
     );
     if !vendored {
         let second = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;
@@ -2092,4 +2188,83 @@ fn a_vendored_override_edited_under_a_pinned_mtime_is_revendored() -> TestResult
         return Ok(());
     }
     an_override_edit_is_rebuilt("ipe_override_vendored", true)
+}
+
+/// Build the project `base/name`, whose `main` prints `name`, against the
+/// embedded runtime, returning the `basics.rs` its crate links.
+#[cfg(unix)]
+fn dev_build_embedded(
+    base: &Path,
+    name: &str,
+    target: &e2e_support::target::BuildTarget,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let project = base.join(name);
+    write_project(&project)?;
+    let main = project.join("src").join("Main.ipe");
+    let source = std::fs::read_to_string(&main)?;
+    let edited = source.replacen("\"verified\"", &format!("\"{name}\""), 1);
+    assert_ne!(edited, source, "the fixture prints the greeting to replace");
+    std::fs::write(&main, edited)?;
+    let out = base.join(format!("{name}-out"));
+    let cache = base.join("cache");
+    std::fs::create_dir_all(&cache)?;
+
+    let mut cmd = dev_build_command(&project, &out, &cache, target);
+    cmd.env_remove("IPE_RUNTIME_DIR")
+        .env_remove("IPE_RUNTIME_VENDORED");
+    let (ok, _, stderr) = run_captured(cmd)?;
+    assert!(
+        ok,
+        "the build of {name} must succeed, got stderr:\n{stderr}"
+    );
+
+    let rust = out.join("rust");
+    assert!(
+        !rust.join("ipe_runtime_dep").exists(),
+        "a linked development build bundles no runtime beside its crate"
+    );
+    linked_basics(&rust, &cache.join("home"), false)
+}
+
+/// Two projects with the same features, built into one target, share one
+/// runtime unit: the second `ipe dev build` leaves the first's rlib alone.
+///
+/// Both link the embedded runtime from one shared directory under `IPE_HOME`.
+/// Off unix each crate bundles its own runtime, so no unit is shared there.
+#[cfg(unix)]
+#[test]
+fn a_second_project_reuses_the_runtime_unit_of_the_first() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the second-project reuse E2E");
+        return Ok(());
+    }
+    let base =
+        ipe_test_temp::temp_root().join(format!("ipe_second_project_{}", std::process::id()));
+    e2e_support::scratch::fresh(&base);
+    let target = e2e_support::target::BuildTarget::Isolated(e2e_support::target::isolated(
+        e2e_support::target::IsolationReason::FixedPackageName,
+    )?);
+
+    let first_linked = dev_build_embedded(&base, "first", &target)?;
+    let first = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;
+    let [unit] = first.as_slice() else {
+        return Err(format!("the first build compiles one runtime rlib, got {first:?}").into());
+    };
+    let built = std::fs::metadata(unit)?.modified()?;
+
+    let second_linked = dev_build_embedded(&base, "second", &target)?;
+    assert_eq!(
+        second_linked, first_linked,
+        "both projects link one shared runtime directory"
+    );
+    let second = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;
+    assert_eq!(second, first, "the second project reuses the runtime rlib");
+    assert_eq!(
+        std::fs::metadata(unit)?.modified()?,
+        built,
+        "the second project must not rebuild the runtime rlib"
+    );
+    drop(target);
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
 }

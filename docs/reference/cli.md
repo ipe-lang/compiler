@@ -8,6 +8,7 @@ Every `ipe` command, its synopsis, arguments, and flags — the surface the disp
 
 - [Development](#development)
 - [Quality](#quality)
+- [Dependencies](#dependencies)
 - [Package authoring](#package-authoring)
 - [Foreign-function interface (FFI)](#foreign-function-interface-ffi)
 - [Tools](#tools)
@@ -32,6 +33,7 @@ ipe init [<directory>] [<shape>] [<runtime>]
 **Notes:**
 
 - Host and target are delivery choices, chosen later at build/release.
+- A web app runs served or client. Served (the default) runs `update` on your server and streams the page to the browser, so the program may use `Ipe.Db`, files, and secrets. Client compiles the app to WebAssembly that runs in the browser: it reaches a backend over HTTP, and native effects such as `Ipe.Db` are refused. `ipe doc guide:delivery` compares them.
 - On a TTY an omitted positional is prompted; a re-run reconciles (creates only missing files) and refuses a shape that conflicts with the existing `main`.
 
 **Flags:**
@@ -54,7 +56,7 @@ Verbs:
 
 ### `ipe release`
 
-Build, run, or eject the production artifact — optimised, Debug.* gated.
+The production artifact — build, run, or eject it; optimised, Debug.* gated.
 
 Verbs:
 
@@ -66,7 +68,7 @@ Verbs:
 
 ### `ipe type-check`
 
-Check a program through type inference and lowering, without building or running it.
+Check a program for compile errors, without building or running it.
 
 ```
 ipe type-check [<path>]
@@ -76,9 +78,16 @@ ipe type-check [<path>]
 
 - `[<path>]` — a module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe (default: the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present; nothing is built)
 
+**Notes:**
+
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
+- It checks what a build checks before it writes code: syntax, names, types, a `case` that misses a branch, constructs the compiler cannot translate, and that each program has a `main`.
+- The program `ipe dev build` builds is also judged for its configured target, so what the browser or WASI cannot do is refused here: the browser for a project with a `wasm` block or a sole `client` delivery, else `IPE_TARGET`, else native. Every other program and the test program are judged for the native target.
+- It does not run tests, or check formatting or lint. `ipe verify` also checks formatting, builds, and runs the tests.
+
 **Flags:**
 
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) on stderr; success is the shared JSON envelope on stdout
+- `[--json]` — emit one JSON envelope: success on stdout, a diagnostic on stderr under `payload.diagnostic`
 
 ### `ipe lint`
 
@@ -115,13 +124,14 @@ ipe lint [<path>]
 - `no-redundant-cons` — consing onto a list literal, which restates a longer list literal
 - `no-redundant-concat` — `List.concat` / `String.concat` of a single-element list, which restates that element
 - `no-missing-type-annotation` — a top-level declaration with no `: T` signature
-- a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
+- a project's `lint.ipe` sets each rule's severity (`allow`/`warn`/`deny`) by name; a source comment `-- ipe-lint: allow <rule>` (optionally followed by ` -- <reason>`) in the comment lines right above a declaration (its doc comment included, up to a blank line) suppresses that rule for the declaration; the full rule set, with fixability and examples, is `ipe doc guide:lint`
+- a module that does not parse is reported with its parse diagnostic, and the run fails with nothing linted or rewritten
 
 **Flags:**
 
 - `[--fix]` — apply every machine-applicable (semantics-preserving) fix instead of only reporting
-- `[--json]` — emit findings as a JSON array ({"schema":"ipe.cli.lint/1","findings":[…]}); exit non-zero when the gate trips
-- `[--plain]` — print one finding per line flush-left (rule:file:line:col: message), no decoration
+- `[--json]` — emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
+- `[--plain]` — print one finding per line flush-left (severity:file:line:col: message, severity `warn` or `deny`), no decoration
 
 ### `ipe test`
 
@@ -138,14 +148,15 @@ ipe test [<path>]
 **Notes:**
 
 - The tests always run from the project's tests/Main.ipe and build with its package.ipe settings, its database driver included.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
-- `[--json]` — emit a compact {"result":…} verdict on stdout (non-zero exit on a failing case)
+- `[--json]` — emit one `ipe.cli.test/1` envelope on stdout (payload {"result":…}; non-zero exit on a failing case)
 
 ### `ipe verify`
 
-Run the whole project gate: format, type-check, build, then test.
+Run the whole project gate: format, type-check, build, then test. A library builds no program, so its build stage is reported as skipped.
 
 ```
 ipe verify [<path>]
@@ -157,7 +168,45 @@ ipe verify [<path>]
 
 **Flags:**
 
-- `[--json]` — emit a compact gate verdict on stdout ({"result":…}; non-zero exit at the first failing stage)
+- `[--json]` — emit one `ipe.cli.verify/1` envelope on stdout (payload {"result":…}; non-zero exit at the first failing stage)
+
+## Dependencies
+
+### `ipe add`
+
+Add a published package to package.ipe and pin it in ipe.lock.
+
+```
+ipe add <package>
+```
+
+**Arguments:**
+
+- `<package>` — the package name, optionally with a version requirement such as `name@^1.2` (default: any version)
+
+**Notes:**
+
+- resolves the package and everything it depends on, fetches each at its pinned revision, verifies its content hash, then writes `package.ipe` and `ipe.lock`
+- prints the capabilities each added package reaches; `ipe release` asks your `package.ipe` to grant `Unsafe`, `JsPort` and `NativeFfi` ones
+- running it again for a dependency you already have replaces its requirement; the locked version stays while the new requirement allows it, so to move to a newer one give a requirement that excludes it, or `ipe remove` the package and add it again
+- the package index is the public registry at `ipe-lang/registry`
+- a library in a local directory is declared by hand with `depPath`; see `ipe doc guide:getting-started-packages`
+
+### `ipe remove`
+
+Remove a dependency from package.ipe and ipe.lock.
+
+```
+ipe remove <package>
+```
+
+**Arguments:**
+
+- `<package>` — the package name
+
+**Notes:**
+
+- `ipe.lock` keeps only the packages the remaining dependencies still need
 
 ## Package authoring
 
@@ -189,19 +238,21 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 
 **Subcommands:**
 
-- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and applies the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
-- `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for every new version
-- `publish` — takes the project directory or `package.ipe` (default: the current project)
+- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and runs `cargo-deny` (0.19.0 or newer, installed separately; a missing or older one is refused) with the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored. A native-bearing library is audited through its `tests/Main.ipe`, which must use every exposed value that reaches native code
+- `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for the one new version
+- `publish` — takes the project directory or `package.ipe` (default: the current project); runs the same gate as `audit` over a checkout of the committed `HEAD`, so untracked and ignored files are never judged or published. The source it pins must be a GitHub repository
 - `validate-entry` — takes a `packages/<name>.toml` entry file (schema check only)
 
 **Flags:**
 
-- `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
-- `[--json|--plain]` — audit: emit a compact certify verdict on stdout ({"package":…,"certified":…}; non-zero exit on a failing audit)
-- `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
-- `[--source <url>]` — publish: the source URL to pin (overrides the git remote)
+- `[--index <dir|repo>]` — audit and audit-entry: a local index checkout to read published versions from; publish: the `<owner>/<name>` GitHub repository the PR targets (default: `ipe-lang/registry`)
+- `[--advisory-db <dir>]` — audit: check locked dependencies against this advisory database (default: the registry's)
+- `[--no-advisory-db]` — audit: skip the advisory check, with a warning
+- `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
+- `[--dry-run]` — publish: print the computed entry and intended PR without pushing or opening anything; needs no login or signing key, but still runs the audit and reads the index over the network; a reserved package name is refused
+- `[--source <url>]` — publish: the GitHub source URL to pin (overrides the git remote)
 - `[--rev <sha>]` — publish: the revision to pin (overrides the committed HEAD)
-- `[--fork <owner>]` — publish: the owner of your index fork to push to (defaults to the source owner)
+- `[--fork <owner>]` — publish: the GitHub login owning your index fork (default: the source repository's owner)
 
 ## Foreign-function interface (FFI)
 
@@ -242,28 +293,31 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Arguments:**
 
-- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key two members share lists both owners and opens neither; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
+- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), lint rule (lint/prefer-pipeline), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key more than one member shares (`map`) opens none, exits 1 and lists every owner, however many; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
 - `<Module.Name>` — show one module's types and values with signatures (e.g. `ipe doc Ipe.List`)
 - `[<path>]` — a project directory to read modules from, used with `<key>`, `<Module.Name>`, and `list` (see Notes for the default)
 
 **Subcommands:**
 
-- `list` — list all stdlib + project modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias); without `--plain` or `--json` it also names every guide, topic, idiom and language construct page
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 **Notes:**
 
-- Without a subcommand: generate docs.json + renderings for the project and stdlib.
-- `<key>`, `<Module.Name>` and `list` without a `<path>` read project modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- `ipe doc learn`, `ipe doc tutorial` and the quoted two-word key `"getting started"` open the first guide, `guide:getting-started`.
+- Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
+- `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe verify` does too, through its steps).
 
 **Flags:**
 
 - `[--out <dir>]` — write the documentation to <dir> (default: doc/); generate only
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
+- `[--type <type>]` — look up by type signature instead of by name, as in `ipe doc --type "String -> Int"`; takes only `--plain` or `--json` beside it
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
-- `[--json]` — machine-readable JSON output; list, <module> and <key> only; a miss is the error object, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched; a member is one object `{kind, key, module, name, signature, contract, examples, see_also}`
+- `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched, its `kind` `doc-ambiguous` for a shared key and `doc-not-found` otherwise; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`, `contract` the prose of its doc comment and `examples` one `{input, expected, error}` per `-->` claim of its code
 
 ### `ipe fmt`
 
@@ -285,7 +339,7 @@ ipe fmt [<path>...]
 **Flags:**
 
 - `[--check]` — report every unformatted file without rewriting any
-- `[--check --json|--plain]` — with --check, emit the unformatted file list as JSON ({"unformatted":[…]}) or one path per line
+- `[--check --json|--plain]` — with --check, emit one `ipe.cli.fmt/1` envelope (payload {"unformatted":[…]}) or one path per line
 - `[--stdin]` — format stdin to stdout (for editors and pipes); excludes every <path>
 
 ### `ipe lsp`
@@ -304,11 +358,11 @@ Remove the project's ipe-owned build output (out/, .ipe/).
 ipe clean
 ```
 
-**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days; with `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`.
+**Output:** The removed paths. Development builds keep their compiled dependencies in one shared per-user cache directory per compiler version (`<cache>/ipe/t/dev-<key>`), which `ipe clean` keeps and which is removed once unused for 30 days. A per-project directory there (`<cache>/ipe/t/<key>`, used when the host linker cannot open the project path) is removed by `ipe clean`, and otherwise once unused for 30 days. With `CARGO_TARGET_DIR` or another target-dir pin set, a release builds in `<pin>/release-ipe/`. A development build into `out/` also links a copy of the Ipê runtime shared by every project, in `<IPE_HOME>/runtime/` (`IPE_HOME` defaults to `$XDG_DATA_HOME/ipe`, else `~/.ipe`). `ipe clean` keeps it, a later build removes a copy unused for 30 days, and deleting the directory while no build is running is safe: the next build writes it again.
 
 **Flags:**
 
-- `[--json]` — emit the result as JSON ({"schema":"ipe.cli.clean/1","removed":[…]})
+- `[--json]` — emit one `ipe.cli.clean/2` envelope (payload {"removed":[…]})
 - `[--plain]` — print one removed path per line, flush-left
 
 ### `ipe health`
@@ -325,7 +379,7 @@ ipe health
 
 - `[--yes|-y]` — apply every suggested fix without prompting (for CI / provisioning)
 - `[--plain]` — print one status record per line, flush-left (never mutates)
-- `[--json]` — print the report as JSON for jq (never mutates)
+- `[--json]` — print the report as one JSON envelope for jq (never mutates)
 
 ### `ipe capabilities`
 
@@ -342,11 +396,12 @@ ipe capabilities [<path>]
 **Notes:**
 
 - A built program that serves also reports the one inbound port it listens on.
+- When `package.ipe` sets `delivery.frameOrigins`, the report names the built program the list applies to and every other analysed program. A program the list applies to also lists each trusted origin, with a notice of what a trusted frame reaches that the capability list cannot show.
 
 **Flags:**
 
-- `[--plain]` — print the bare capability names, one per line, flush-left
-- `[--json]` — print the capability set as a stable JSON envelope for jq
+- `[--plain]` — print the bare capability names, one per line, flush-left, then these lines where they apply: `frame:<origin>` per trusted origin, `frame-program:<file>`, `frame-not-applicable:<file>` per other program, and `serves:<web|server>:<port|dynamic>` (`serves:several` for two listener hosts)
+- `[--json]` — print one JSON envelope for jq; the payload holds `capabilities` and `serves` (`null` when nothing is served), then `frameProgram` and `frameNotApplicable` when `delivery.frameOrigins` is set, and `frameOrigins` and `undisclosedThroughFrames` when the list applies
 
 ### `ipe diff`
 
@@ -368,7 +423,7 @@ ipe diff <old> <new>  |  check <old> <new> <old-version> <new-version>
 **Flags:**
 
 - `[--plain]` — print flush-left change / bump records for grep/awk
-- `[--json]` — print the report as a stable JSON object for jq
+- `[--json]` — print the report as one JSON envelope for jq
 
 ### `ipe fix`
 
@@ -381,6 +436,10 @@ ipe fix <path>
 **Arguments:**
 
 - `<path>` — the module file to fix, under `src/` or `tests/` of the current directory's project
+
+**Notes:**
+
+- Exits non-zero while the file still has an error: no edit to offer, an edit declined or refused, an error in another file, or a further error after the applied edits.
 
 **Flags:**
 
@@ -398,11 +457,11 @@ ipe upgrade
 
 - `[--check]` — report whether an upgrade is available, never install
 - `[--check --exit-code]` — exit 10 = available, 0 = up-to-date, 2 = feed unreachable
-- `[--yes|-y]` — skip the confirmation prompt (implied by non-TTY stdout)
+- `[--yes|-y]` — skip the confirmation prompt; without a terminal to ask on, `ipe upgrade` installs only with `--yes` and otherwise refuses
 - `[--dry-run]` — print the installer command without running it
 - `[--agents]` — `ipe upgrade --agents` upgrades this project's AGENTS.md to this ipe's guide and never ipe itself; for a hand-edited file it asks on a terminal before backing the file up to `.ipe-backup/` and replacing it, and refuses without a terminal; combines only with `[--plain]` / `[--json]`, which never ask
 - `[--plain]` — print one terse status line, flush-left (never prompts)
-- `[--json]` — print the status as JSON (never prompts)
+- `[--json]` — print the status as one JSON envelope (never prompts)
 
 ### `ipe version`
 
@@ -415,7 +474,7 @@ ipe version
 **Flags:**
 
 - `[--plain]` — print the bare version string, flush-left
-- `[--json]` — print the version as a stable JSON envelope for jq
+- `[--json]` — print the version as one JSON envelope for jq
 
 ## Command groups
 
@@ -443,6 +502,7 @@ ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 - With no delivery args, `dev build` builds the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent) and ignores its static or cross target; when `ships` declares several, it refuses and lists the command for each.
 - `release build` builds every declared delivery.
 - Delivery args select a subset or override for this invocation only and never edit package.ipe.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Output:** a native build lands the runnable binary at `out/bin/<project-name>` under the project (copied there within the build), so it is findable even when a shared `CARGO_TARGET_DIR` places cargo's own output outside the project. A `web client` build publishes the browser bundle at `out/www/`, beside the emitted crate at `out/rust/`.
 
@@ -458,24 +518,28 @@ ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--cfree]` — build without linking any C code (incompatible with allocators that require C, e.g. mimalloc)
 - `[--debugger]` — compile the in-app time-travelling debugger overlay into the built app
 - `[-q|--quiet]` — suppress progress chatter; only warnings and errors
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) instead of the human layout
+- `[--json]` — report the outcome as one JSON envelope instead of the human layout
 
 ### `ipe dev run`
 
 Compile a program as a development build and run the resulting binary.
 
 ```
-ipe dev run [<dir>]
+ipe dev run [<dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 **Arguments:**
 
 - `[<dir>]` — a project directory (default: the current directory)
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 **Notes:**
 
 - With no delivery args, `dev run` runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
 - A `web client` delivery has no binary to run: `dev run` publishes its bundle to out/www/ and serves it, read-only, on 127.0.0.1 — on the port `IPE_WEB_PORT` names, else a free one — then prints the URL and opens it in a browser; Ctrl-C stops it.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -487,9 +551,9 @@ ipe dev run [<dir>]
 - `[--cfree]` — build without linking any C code (incompatible with allocators that require C, e.g. mimalloc)
 - `[--debugger]` — compile the in-app time-travelling debugger overlay into the run app
 - `[--record]` — cli/worker apps: record the TEA session to out/session.ipelog (one plain `<msg> => <model>` line per step and, when the process ended inside `update`, a last line naming the message that was running) and, when its Msg is encodable, a replayable out/session.ipemsgs
-- `[--replay [<log>]]` — cli/worker apps: re-fold a recorded session (default: out/session.ipemsgs) from init with no Cmd fired, printing each step and the final model; a log from a changed program is refused. A plain trace (.ipelog, the default when no typed log was recorded, e.g. a Msg carrying a Secret) is shown instead, labelled, with every control character stripped and nothing re-run
+- `[--replay [<log>]]` — cli/worker apps: re-fold a recorded session (default: out/session.ipemsgs) with no Cmd fired, printing each step and the final model; it starts from init, or from the recorded model when the session overflowed the recorder's history. A log recorded with a different `Msg` type is refused, as is one that starts from a recorded model of a different `Model` type; no other change to the program is detected, so the log replays through the new code. A plain trace (.ipelog, the default when no typed log was recorded, e.g. a Msg carrying a Secret) is shown instead, labelled, with every control character stripped and nothing re-run
 - `[-q|--quiet]` — suppress progress chatter; only warnings and errors
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) instead of the human layout
+- `[--json]` — report the outcome as one JSON envelope instead of the human layout
 - `[-- <args>...]` — forward <args> to the compiled program
 
 ### `ipe dev watch`
@@ -507,6 +571,8 @@ ipe dev watch [<dir>]
 **Notes:**
 
 - `dev watch` serves the delivery declared in package.ipe and refuses a `web client` delivery, stated or declared, which has no server to restart: build it with `ipe dev build web client`.
+- A change in a `depPath` library's `src/` or `package.ipe` rebuilds too.
+- At start and on each change, `ipe.lock` included, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched, and `ipe.lock` is never written.
 
 **Flags:**
 
@@ -538,6 +604,7 @@ ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 
 - With no delivery args, `release build` builds every delivery declared in `ships` in package.ipe, each for the target its ship names (the served default when `ships` is absent).
 - Each delivery lands in its own `out/release/<delivery>/` (its words joined by `-`, e.g. `out/release/web-client/`, then `-<triple>` for a cross target), one delivery included.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -548,25 +615,29 @@ ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--runtime <dir>]` — build against the Ipê runtime crate at <dir> (same as IPE_RUNTIME_DIR); a release refuses a runtime other than the embedded one
 - `[--bundle]` — native-bearing only: multi-file opt-out — wrapper + app + profile as siblings (app binary can be run directly, bypassing the sandbox)
 - `[--embed]` — native-bearing only: default single self-jailing binary (app + profile fused into wrapper)
-- `[--plain|--json]` — the layout of a refusal: the terse flush-left record or one stable JSON object
+- `[--plain|--json]` — the layout of the success report and of a refusal. A success writes to stdout, one record per artifact: `--plain` a tab-separated line of path, size in bytes and target; `--json` one `ipe.cli.release-build/1` envelope. A refusal is the terse flush-left record or one JSON envelope
 
 ### `ipe release run`
 
 Build the production artifact (cached), then run exactly that artifact, jailed to its capabilities.
 
 ```
-ipe release run [<dir>|<artifact-dir>]
+ipe release run [<dir>|<artifact-dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 **Arguments:**
 
 - `[<dir>|<artifact-dir>]` — a project directory (default: the current directory), or a built artifact directory holding `ipe-wrapper`; an artifact directory runs as built, so it takes no build options
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 **Notes:**
 
 - Every run is confined: the default single binary jails itself, a bundle is verified against the floor embedded in its app and then jailed, and a pure-native binary runs jailed to its consented capabilities.
 - With no delivery args, `release run` builds and runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
 - A `web client` build (with or without `desktop`/`ios`/`android`) or a served `web desktop` bundle has no run form and is refused: build it with `ipe release build`.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 **Flags:**
 
@@ -586,6 +657,12 @@ ipe release eject [<dir>]
 **Arguments:**
 
 - `[<dir>]` — a project directory (default: the current directory)
+
+**Notes:**
+
+- the project ships the `Cargo.lock` of the dependency set ipe tested; build it with `cargo build --release --locked`
+- eject needs `cargo` to write the lock, and the network when the crates are not cached
+- after editing `Cargo.toml`, a build without `--locked` resolves dependencies outside that set
 
 **Flags:**
 

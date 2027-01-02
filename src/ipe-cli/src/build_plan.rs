@@ -180,7 +180,7 @@ pub enum Refusal {
     /// with a hard heap cap — deferred until an arena design passes the
     /// no-unsafe gate (design amendment A1).
     TalcRequiresArenaDesign,
-    /// The program is an `Ipe.WebView` app; it links the system webview and
+    /// The program is a `web desktop` app; it links the system webview and
     /// can never be a static artifact.
     WebviewStatic,
     /// The rustup toolchain has no std for the target.
@@ -425,7 +425,7 @@ pub fn preflight_with(
 
 /// The installed rustup targets, or `None` when `rustup` cannot be run
 /// (absent or failing — both fail-soft).
-fn rustup_installed_targets() -> Option<Vec<String>> {
+pub(crate) fn rustup_installed_targets() -> Option<Vec<String>> {
     installed_targets_of(std::ffi::OsStr::new("rustup"), TOOL_QUERY_LIMITS)
 }
 

@@ -15,7 +15,9 @@ from .shared import (
     TEST_WATCHER_PREFIX,
     TEST_WATCHER_WORKFLOW,
     _CHECKOUT_PIN,
+    RELEASE_ONLY_SKIP,
     _top_level_conjuncts,
+    release_only_skipped,
     load_deterministic_checks,
     load_test_watchers,
 )
@@ -26,6 +28,10 @@ CANCEL_WATCHER_WORKFLOW = "ci.yml"
 CANCEL_WATCHER_JOB_ID = "cancel-on-cheap-red"
 MERGE_GROUP_OUTPUT_VALUE = "${{ github.event_name == 'merge_group' }}"
 TEST_WATCHER_PRODUCER_MARKER = "needs.changes.outputs.tests == 'true'"
+# The one step guard a deterministic check step may carry is the release-only
+# skip of a job in check 9's trivial-pass shape (`release_only_skipped`): on a
+# release-only run the step is skipped, so it never fails and never fires the
+# cancel (the conservative outcome); on every other run it is unconditional.
 
 
 def check_deterministic_set(wfs: WorkflowSet, errors: list[str]) -> None:
@@ -90,10 +96,11 @@ def check_deterministic_set(wfs: WorkflowSet, errors: list[str]) -> None:
                 f"one step named {step!r} (found {len(named)})"
             )
             continue
-        if MASKING_KEYS.intersection(named[0]):
+        if MASKING_KEYS.intersection(named[0]) and not release_only_skipped(raw_job, named[0]):
             errors.append(
                 f"{DETERMINISTIC_CHECKS_FILE}: step {step!r} of job {job_id!r} "
-                "must run unconditionally: no `if:` and no `continue-on-error:`"
+                "must run unconditionally: no `if:` and no `continue-on-error:` "
+                f"(save `if: {RELEASE_ONLY_SKIP}` in a release-only trivial-pass job)"
             )
         # A job-level `if:` is admitted: a path-filtered skip never fires the
         # cancel, the conservative outcome for the watcher. A failure-ignored

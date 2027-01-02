@@ -38,7 +38,7 @@ pub struct RecQ<T1> {
 
 impl<T1: IpeStringify> IpeStringify for RecQ<T1> {
     fn ipe_show(&self) -> String {
-        format!("{{{}}}", IpeStringify::ipe_show(&self.q))
+        format!("{{ q = {} }}", IpeStringify::ipe_field(&self.q))
     }
 }
 
@@ -298,9 +298,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

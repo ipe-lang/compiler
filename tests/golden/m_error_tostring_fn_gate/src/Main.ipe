@@ -1,0 +1,12 @@
+module Main exposing (main)
+
+import Ipe.Debug as Debug
+import Ipe.Io as Io
+import Ipe.String as String
+
+addOne : Int -> Int
+addOne x =
+    x + 1
+
+main =
+    Io.println (String.fromInt (Debug.log "addOne" addOne 1))

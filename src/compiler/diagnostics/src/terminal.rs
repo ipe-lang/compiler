@@ -122,9 +122,10 @@ pub enum SourceHazard {
 
 /// Every source display hazard, as the code points it covers and its role.
 ///
-/// Its non-control code points are exactly the runtime display sanitiser's
-/// `tui::cell::BIDI_AND_SEPARATOR_HAZARDS`; a test in `ipe_backend_rust` pins the
-/// two equal, since neither crate can import the other.
+/// Every code point it covers is a [`is_display_hazard`] character, the set the
+/// runtime display sanitiser (`tui::cell::is_display_hazard`) blanks; a test in
+/// `ipe_backend_rust` pins the runtime set to [`is_display_hazard`], since
+/// neither crate can import the other.
 pub const SOURCE_DISPLAY_HAZARDS: &[(RangeInclusive<char>, SourceHazard)] = &[
     (CONTROL_LINE_BREAKS, SourceHazard::ControlBreak),
     (NEXT_LINE..=NEXT_LINE, SourceHazard::ControlBreak),

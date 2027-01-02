@@ -34,6 +34,9 @@ jsonwebtoken = { version = "9", optional = true }
 # `crypto` feature (which implies `crypto-core`).
 sha2 = { version = "0.10", optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
+# DER certificate parsing for `Crypto.publicKeyFromCertificate` (`crypto.rs`
+# only): the subject key is read, no trust decision is made.
+x509-cert = { version = "0.2.5", default-features = false, optional = true }
 aes-gcm = { version = "0.10", optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 pbkdf2 = { version = "0.12", optional = true }
@@ -59,14 +62,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # surface drops the idna/ICU4X subtree, matching the emitted floor (`url` is
 # appended only under `uses_url`, never in the base manifest).
 url = { version = "2", optional = true }
-# `tinyvec` is a transitive dep of `idna` (pulled by `url 2.x`). Version 1.13.0
-# introduced a use of `vec!` that requires the `std` feature to be active; without
-# it the emitted project's fresh `cargo build` fails with "cannot find macro `vec`
-# in this scope". Declaring it here with `features = ["std"]` forces the feature
-# on via cargo's feature-unification so every emitted project that carries this
-# runtime gets a working `tinyvec`. Optional so it is absent from dep graphs that
-# do not activate `url`.
-tinyvec = { version = "1", features = ["std"], optional = true }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "smtp-transport", "pool", "tokio1", "tokio1-rustls-tls"], optional = true }
 # Handshake only: the runtime owns the `wss://` TLS (`tokio-rustls` over the
 # `ring` provider, trusting `webpki-roots`), so tungstenite carries no TLS or
@@ -187,6 +182,12 @@ rust_decimal = { version = "1", optional = true, default-features = false, featu
     "maths",
 ] }
 bcrypt = { version = "0.17", optional = true }
+# `Ipe.Auth` password hashing: Argon2id writes every new hash; `bcrypt` stays
+# for the hashes that already exist and for the interop writer. `zeroize` wipes
+# the KDF's memory blocks.
+argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc", "zeroize"] }
+# NFC, so one password typed as composed or decomposed characters hashes alike.
+icu_normalizer = { version = "2", optional = true, default-features = false, features = ["compiled_data"] }
 # `icu_casemap`: locale-aware case mapping (`String.toUpperIn`/`toLowerIn`).
 # Feature-gated so programs that never use locale-aware case pay nothing.
 # Uses ICU4X compiled-data bundling — no separate data-provider call needed.
@@ -195,7 +196,7 @@ icu_locale_core = { version = "2.2", optional = true }
 async-trait = { version = "0.1", optional = true }
 unicode-width = { version = "0.1", optional = true }
 crossterm = { version = "0.29", optional = true }
-# Ipe.Webview native window. Modern wry/tao (objc2 + current windows-rs) build on
+# `web desktop` native window. Modern wry/tao (objc2 + current windows-rs) build on
 # macOS-15/Xcode-16 + Windows-2025; on Linux they target webkit2gtk-4.1 + libsoup-3.0.
 wry = { version = "0.55", optional = true }
 tao = { version = "0.37.2", optional = true }
@@ -215,9 +216,12 @@ gtk = { version = "0.18", optional = true }
 # descriptors (`/proc/self/fd` walk, `/dev/fd` probe) the floor marks close-on-exec.
 # `fs` backs `open`ing the pty replica and `scratch_core`'s `O_NOFOLLOW` open
 # and entry-owner facts (checked against `process`'s effective uid/gid); `std`
-# re-exports `OwnedFd`.
+# re-exports `OwnedFd`. `net` + `stdio`: a served app under `ipe release run`
+# checks that the descriptor on standard input is a listening TCP socket
+# (`socket_type`, `SO_ACCEPTCONN`) before serving on it, then points standard
+# input at `/dev/null` (`dup2_stdin`).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std"] }
+rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std", "net", "stdio"] }
 
 # tokio is native-only. Every tokio code path in this crate is already
 # `not(target_arch = "wasm32")`-gated at the use site (the wasm target drives
@@ -339,7 +343,7 @@ async = ["tokio", "random"]
 # by every surface that parses URLs (http_client / websocket_client / email /
 # web) and selectable standalone. A program that reaches no URL surface drops
 # the `url` crate (and its idna/ICU4X closure) entirely.
-url = ["dep:url", "dep:tinyvec"]
+url = ["dep:url"]
 # Locale-aware case mapping (`String.toUpperIn`/`toLowerIn`/`Locale.fromTag`).
 # Programs that never import `Ipe.Locale` pay nothing — the ICU4X casemap +
 # locale-core deps are entirely absent from the default feature graph.
@@ -446,7 +450,7 @@ redis_store = ["redis", "tokio", "tokio/sync", "dep:serde_json", "json", "serde"
 # Heavy crypto surface (`crypto.rs`): legacy SHA-1/MD5 checksums, AEAD, PBKDF2,
 # RSA. Owns `sha1` + `md-5` (crypto.rs-only) and implies `crypto-core` (the RSA
 # arm, the `Key` reveal, and the re-exported floor all live there).
-crypto = ["rsa", "bcrypt", "aes-gcm", "chacha20poly1305", "pbkdf2", "dep:sha1", "dep:md-5", "encoding", "crypto-core"]
+crypto = ["rsa", "bcrypt", "aes-gcm", "chacha20poly1305", "pbkdf2", "dep:sha1", "dep:md-5", "dep:x509-cert", "encoding", "crypto-core"]
 # `jwt`: the JWT encode/decode surface (`jwt.rs`, `all(json, crypto)`-gated).
 # Splits `jsonwebtoken` (+ its ring closure) out of the floor `json` feature so
 # a plain JSON program does not link it. `auth.rs` (register/login) also needs
@@ -458,7 +462,7 @@ crypto = ["rsa", "bcrypt", "aes-gcm", "chacha20poly1305", "pbkdf2", "dep:sha1", 
 # `jti` ids with `uuid::Builder` from `entropy::fill_entropy` bytes — so `jwt`
 # implies `uuid`. A jwt-or-auth program that reaches no direct `Ipe.Uuid`
 # kernel still needs the crate for `auth_sign_token`'s id.
-jwt = ["json", "crypto", "secret", "dep:jsonwebtoken", "uuid"]
+jwt = ["json", "crypto", "secret", "dep:jsonwebtoken", "uuid", "dep:argon2", "dep:icu_normalizer"]
 compression = ["flate2", "zstd", "tokio", "random"]
 csv_kernel = ["csv", "tokio", "random"]
 cache_kernel = ["tokio", "random"]
@@ -476,8 +480,8 @@ tui = ["unicode-width", "crossterm", "tokio", "random"]
 # `webview` backend all imply it. A render-core `#[cfg]` in the source keys off
 # THIS feature (not `web`), so the core compiles wherever any of the three is
 # selected. `serde_json` backs the webview IPC parse + the floor wire; `json`
-# pulls `serde` (the `Patch`/`FormData` derives); `serde_urlencoded` is the typed
-# form-record decode (`dom/form.rs`); `encoding` is the strict percent-decoder
+# pulls `serde` (the `Patch`/`FormData` derives); `serde_urlencoded` is declared so
+# clippy's ban on its lenient readers resolves; `encoding` is the strict percent-decoder
 # the route matcher decodes each path segment with (`web/route.rs`).
 web-core = ["dep:serde_json", "json", "serde", "dep:serde_urlencoded", "encoding"]
 # Real native-window Webview backend (opt-in; needs the system webview dev libs).
@@ -528,8 +532,8 @@ websocket_client = ["tokio", "tokio/net", "tokio/sync", "tokio-tungstenite", "to
 # The session-id / CSRF-token mints draw from `entropy::fill_entropy`, so `web`
 # needs no `aes-gcm`; `subtle` (constant-time compare) and `sha2` (client-JS SRI
 # integrity hash) ride the `crypto-core` feature `web` lists below. `serde` (the
-# floor-type wire derives) + `serde_urlencoded` (typed form-record decode, whose
-# `dom/form.rs` module is web/wasm-gated) are listed here — the Live wire is the
+# floor-type wire derives) + `serde_urlencoded` (named only by clippy's ban on its
+# lenient readers) are listed here — the Live wire is the
 # consumer of both. `tokio/signal`+`tokio/process`: the Live console reverse-proxy
 # (`web/console_proxy.rs`, `web/mod.rs`) spawns a child (`tokio::process`) and
 # handles signals (`tokio::signal`) — matching the emitted `web_cargo_toml`
@@ -622,10 +626,9 @@ wasm-client = [
     "dep:gloo-timers",
     # The static wasm module set declares `json`, the floor serde derives, and
     # `dom/form.rs` unconditionally, so `wasm-client` implies `json` (which pulls
-    # `serde`) and `serde_urlencoded` (the browser form-decode sink). The closed
-    # WASM app template (`WASM_CARGO_TOML`) declares `serde`/`serde_json`/
-    # `serde_urlencoded` non-optional regardless, so the emitted-app dep graph is
-    # unchanged.
+    # `serde`); `serde_urlencoded` is named only by clippy's ban on its lenient
+    # readers. The closed WASM app template (`WASM_CARGO_TOML`) declares
+    # `serde`/`serde_json` non-optional regardless.
     "json",
     "serde",
     "dep:serde_urlencoded",

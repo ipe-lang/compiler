@@ -31,7 +31,7 @@ pub fn emit_record(
     generics: GenericScope,
 ) -> DResult<String> {
     let child = depth + 1;
-    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty)?;
+    let (struct_name, is_server_response) = record_struct_name(ctx, fields, ty, generics)?;
     let mut parts = Vec::with_capacity(fields.len() + usize::from(is_server_response));
     for (sym, value) in fields {
         let field_ident = ctx.emit_member_ident(*sym)?;
@@ -53,7 +53,8 @@ pub fn emit_record(
 /// field-name set (Rust names struct-literal fields, so field write order is
 /// free) picks the candidate struct(s); when the set is shared by two distinct
 /// shapes, the literal's solved `ty` (an [`IrType::Record`], threaded from the
-/// lowerer) disambiguates to the exact one. Returns the struct name and whether
+/// lowerer) disambiguates to the exact one. A `ty` other than a record is the
+/// runtime struct lowering folded the shape to, and names it. Returns the struct name and whether
 /// it folds to the runtime `ServerResponse` struct (which carries an extra
 /// `cookies: Vec<String>` field the Ipê record alias omits, so the caller
 /// appends a `cookies: Vec::new()` field). Shared by [`emit_record`] and the
@@ -62,7 +63,12 @@ pub fn record_struct_name(
     ctx: &EmitCtx,
     fields: &[(Symbol, Expr)],
     ty: Option<&IrType>,
+    generics: GenericScope,
 ) -> DResult<(String, bool)> {
+    if let Some(folded) = ty.filter(|ty| !matches!(ty, IrType::Record(_))) {
+        let name = crate::emit_types::render_type(ctx, folded, generics)?;
+        return Ok((name, matches!(folded, IrType::ServerResponse)));
+    }
     // The struct is resolved by the literal's field-name set (Rust names
     // struct-literal fields, so write order is free); the field idents are
     // keyword-mangled to match the struct definition.

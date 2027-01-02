@@ -51,7 +51,7 @@ pub fn is_native_bearing(union: &BTreeSet<Capability>) -> bool {
 pub struct ResolvedCapabilities {
     /// The Ipê-inferred set (over the reachable kernels).
     pub inferred: BTreeSet<Capability>,
-    /// The manifest-declared set (empty for a single-file program).
+    /// The manifest-declared set.
     pub declared: BTreeSet<Capability>,
     /// The listener the built entry serves, read from its lowered program.
     pub served: ServedListener,
@@ -129,15 +129,16 @@ pub fn build_profile(
     Ok(profile)
 }
 
-/// Exec `app` inside the jail, with no unconfined fallback of any kind.
+/// Run `app` inside the jail, with no unconfined fallback of any kind.
 ///
 /// The release run path: a platform with no jail primitive refuses. On success
-/// this does not return (the process becomes the jailed app); the only value
-/// it can produce is the refusal, so a caller has no unjailed branch to take.
+/// this does not return (the process removes `scoped_tmp` once the jailed app
+/// ends, then ends as the app ended); the only value it can produce is the
+/// refusal, so a caller has no unjailed branch to take.
 #[must_use]
 pub fn exec_jailed(
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &Path,
     app_args: &[OsString],
@@ -179,8 +180,8 @@ fn defect_error(defect: RunJailDefect) -> CliError {
 /// The name carries 128 bits of OS entropy and is created exclusively
 /// (`O_EXCL`-style, mode 0700) via [`ScratchDir`], so a pre-seeded symlink at a
 /// predictable path cannot be followed into the jail's writable mount. The
-/// returned guard removes the directory on drop; the caller keeps it alive
-/// across the jail exec (which replaces the process on success).
+/// returned guard removes the directory on drop; the caller hands it to the
+/// jail, which keeps it until the jailed app ends and removes it then.
 ///
 /// # Errors
 ///
@@ -395,8 +396,11 @@ fn embed_floor(
     floor_static: &str,
 ) -> Result<(), CliError> {
     let main_rs = crate_dir.path_to(Path::new("src").join("main.rs"))?;
-    let existing =
-        crate::io_bounded::read_leaf_capped(&main_rs.path(), crate::io_bounded::SOURCE_READ_CAP)?;
+    let existing = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::BuildOutput,
+        &main_rs.path(),
+        crate::io_bounded::SOURCE_READ_CAP,
+    )?;
     let with_floor = embed_floor_text(&existing, floor_static)?;
     if with_floor == existing {
         return Ok(());
@@ -539,8 +543,11 @@ fn verify_artifact_under(
     binary_cap: u64,
 ) -> Result<VerifiedArtifact, CliError> {
     // Parse the profile mirror strictly (parse-fail ⇒ refuse).
-    let profile_text =
-        crate::io_bounded::read_leaf_capped(profile_path, run_jail::PROFILE_READ_CAP)?;
+    let profile_text = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::BuildOutput,
+        profile_path,
+        run_jail::PROFILE_READ_CAP,
+    )?;
     let profile = run_jail::parse_profile(&profile_text).map_err(|e| {
         CliError::Usage(crate::text::msg::run_profile_unparsable(
             &RunJailDefect::ProfileWeakerThanFloor.code().as_str(),
@@ -552,7 +559,11 @@ fn verify_artifact_under(
     // (passively — the binary is NOT executed). The floor must be readable,
     // a release build's, and no narrower than the profile — the one check the
     // release wrapper applies too.
-    let bytes = crate::io_bounded::read_leaf_bytes_capped(binary_path, binary_cap)?;
+    let bytes = crate::io_bounded::read_leaf_bytes_capped(
+        crate::PathRole::BuildOutput,
+        binary_path,
+        binary_cap,
+    )?;
     // The refusal's text is the jail's own, the one the release wrapper
     // prints too.
     if let Err(refusal) = run_jail::verify_release_floor(&profile, &bytes) {
@@ -573,7 +584,7 @@ fn verify_artifact_under(
 #[must_use]
 pub fn exec_verified_jailed(
     artifact: &VerifiedArtifact,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app_args: &[OsString],
 ) -> CliError {

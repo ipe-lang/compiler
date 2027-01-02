@@ -1,18 +1,22 @@
-//! The custom-element placement gate (IPE-L0147).
+//! The custom-element placement gate (IPE-L0147) and the `Ui.cells` placement
+//! gate (IPE-L0132 / IPE-L0153).
 //!
 //! A `CustomElement.fromFile` handle names browser JS the build ships whether or
-//! not a view mounts it, and only a Web build links the `web` runtime module that
-//! serves it. The front gate inside `lower_program` therefore refuses every
-//! constructor a non-Web program links (script, terminal app, worker), at the
-//! constructor's span, before emit splices a registration the runtime cannot
-//! link. Every consumer of the lowered program (`type-check`, `dev build`, the
-//! LSP) reaches the refusal through that one query.
+//! not a view mounts it, and only a program that serves a web page serves it.
+//! The front gate inside `lower_program` therefore refuses every constructor a
+//! program serving no page links (script, terminal app, worker), at the
+//! constructor's span, before emit splices a registration no page serves. Every
+//! consumer of the lowered program (`type-check`, `dev build`, the LSP) reaches
+//! the refusal through that one query.
 //!
 //! These tests are COMPILE-ONLY (they run the `ipe` pipeline and write the
 //! project, but never invoke `cargo`), so they are fast and NOT gated on
 //! `IPE_E2E`. The constructor requires its JS source file to be present at build
 //! time, so each fixture is written as a multi-file project (the `.ipe` modules
 //! plus their `js/*.js`) through [`compile_with_files`].
+//!
+//! `Ui.cells` emits only when reached, so its gate judges the entry closure and
+//! refuses at the reference.
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -656,9 +660,9 @@ main =
     Server.listen 8000 [ Server.mountApp "/" editorApp ]
 "#;
 
-/// A script that mounts a `Web.embed` app serves a browser page through the
-/// linked `web` runtime, so a custom element in its view is accepted: the gate
-/// judges whether the program links the `web` runtime, not the entry's shape.
+/// A script that listens with a mounted `Web.embed` app serves a browser page,
+/// so a custom element in its view is accepted: the gate judges whether the
+/// program serves a page, not the entry's shape.
 #[test]
 fn script_mounting_an_embedded_web_app_accepts_its_widget() -> Result<(), BoxError> {
     assert_accepted(
@@ -687,9 +691,8 @@ main =
     Server.listen 8000 [ Server.get "/health" health ]
 "#;
 
-/// A server script that mounts no web app links no `web` runtime, so its
-/// constructor is refused like any other script's: serving HTTP is not serving
-/// a browser page.
+/// A server script that mounts no web app serves no page, so its constructor is
+/// refused like any other script's: serving HTTP is not serving a browser page.
 #[test]
 fn script_server_without_a_web_app_refuses_its_widget() -> Result<(), BoxError> {
     assert_placement_refused(
@@ -698,4 +701,441 @@ fn script_server_without_a_web_app_refuses_its_widget() -> Result<(), BoxError> 
         &[("js/x.js", WIDGET_JS)],
         "Main.ipe",
     )
+}
+
+/// A script that only publishes on the bus: it links the `web` runtime and
+/// serves no page.
+const SCRIPT_PUBLISH_ONLY_WIDGET: &str = r#"module Main exposing (main)
+
+import Ipe.Ffi.Js.CustomElement as CustomElement
+import Ipe.PubSub as PubSub
+import Ipe.Task as Task exposing (Task)
+
+editor : CustomElement String String
+editor = CustomElement.fromFile "js/x.js"
+
+main : Task Error ()
+main =
+    PubSub.publish (PubSub.topic "edits") "hi"
+        |> Task.map (\_ -> ())
+"#;
+
+/// Linking the `web` runtime is not serving a page: a publish-only script has no
+/// page to mount the widget in, so its constructor is refused.
+#[test]
+fn publish_only_script_refuses_its_widget() -> Result<(), BoxError> {
+    assert_placement_refused(
+        "script_publish_only_widget",
+        SCRIPT_PUBLISH_ONLY_WIDGET,
+        &[("js/x.js", WIDGET_JS)],
+        "Main.ipe",
+    )
+}
+
+/// The embedded app a script mounts, in its own module: an entry module that
+/// imports a `Tea` shape without listening is refused by name resolution before
+/// placement is judged.
+const MOUNTED_APP_MODULE: &str = r#"module Editor exposing (editorApp)
+
+import Ipe.Ffi.Js.CustomElement as CustomElement
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui exposing (Element)
+
+type Msg = Edited String | NoOp
+
+type alias Model = { text : String }
+
+editor : CustomElement String String
+editor = CustomElement.fromFile "js/x.js"
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { text = "" }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Edited text ->
+            ( { model | text = text }, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view model =
+    CustomElement.node editor model.text Edited
+
+editorApp : Web.WebApp
+editorApp =
+    Web.embed
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = NoOp
+        }
+"#;
+
+/// A script that mounts an embedded app on a route it never listens with.
+const SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET: &str = r#"module Main exposing (main)
+
+import Editor
+import Ipe.Io as Io
+import Ipe.List
+import Ipe.Server.Http as Server
+import Ipe.String
+import Ipe.Task as Task exposing (Task)
+
+main : Task Error ()
+main =
+    Io.println (String.fromInt (List.length [ Server.mountApp "/" Editor.editorApp ]))
+"#;
+
+/// Mounting without listening serves nothing, so the constructor is refused.
+#[test]
+fn mounted_app_never_listened_on_refuses_its_widget() -> Result<(), BoxError> {
+    assert_placement_refused(
+        "script_mount_without_listen_widget",
+        SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET,
+        &[("Editor.ipe", MOUNTED_APP_MODULE), ("js/x.js", WIDGET_JS)],
+        "Editor.ipe",
+    )
+}
+
+/// Assert the build refuses with IPE-N0039.
+fn assert_seal_refused(test_name: &str, source: &str) -> Result<(), BoxError> {
+    match compile_with_files(test_name, source, &[("js/x.js", WIDGET_JS)])? {
+        Ok(()) => Err(format!("{test_name}: expected IPE-N0039, but ipe accepted").into()),
+        Err(ipe::CliError::Pipeline { diag, .. }) if diag.code().as_str() == "IPE-N0039" => Ok(()),
+        Err(other) => Err(format!("{test_name}: expected IPE-N0039, got {other:?}").into()),
+    }
+}
+
+/// An up-event type whose variant holds a `Secret` has no codec, so mounting the
+/// widget is refused.
+#[test]
+fn secret_in_an_up_event_variant_is_rejected() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "type EditorEvent = Changed String | Saved",
+        "type EditorEvent = Changed Secret | Saved",
+    );
+    assert_seal_refused("secret_up_event", &source)
+}
+
+/// The same refusal follows a payload through a record and a second user type.
+#[test]
+fn secret_nested_in_an_up_event_is_rejected() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "type EditorEvent = Changed String | Saved",
+        "type Grant = Grant { token : Secret }\n\ntype EditorEvent = Changed (List Grant) | Saved",
+    );
+    assert_seal_refused("nested_secret_up_event", &source)
+}
+
+/// An imported unannotated helper is generic over both seal types, so no codec
+/// bound can be proven for the widget it mounts.
+#[test]
+fn widget_mounted_by_a_generic_helper_is_rejected() -> Result<(), BoxError> {
+    const HELPER: &str = "module Widgets exposing (mount)\n\n\
+        import Ipe.Ffi.Js.CustomElement as CustomElement\n\n\
+        mount element state toMsg =\n    CustomElement.node element state toMsg\n";
+    let source = WEB_UI_WIDGET
+        .replace(
+            "import Ipe.Tea.Web.Sub\n",
+            "import Ipe.Tea.Web.Sub\nimport Widgets\n",
+        )
+        .replace(
+            "CustomElement.node codeEditor model.state Edited\n",
+            "Widgets.mount codeEditor model.state Edited\n",
+        );
+    match compile_with_files(
+        "generic_widget_helper",
+        &source,
+        &[("js/x.js", WIDGET_JS), ("Widgets.ipe", HELPER)],
+    )? {
+        Ok(()) => Err("generic_widget_helper: expected IPE-N0039, but ipe accepted".into()),
+        Err(ipe::CliError::Pipeline { diag, .. }) if diag.code().as_str() == "IPE-N0039" => Ok(()),
+        Err(other) => {
+            Err(format!("generic_widget_helper: expected IPE-N0039, got {other:?}").into())
+        }
+    }
+}
+
+/// An unannotated helper is monomorphic within its own module, so its one use
+/// closes the seal types and the widget mounts.
+#[test]
+fn widget_mounted_by_a_same_module_helper_is_accepted() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "    CustomElement.node codeEditor model.state Edited\n",
+        "    mount codeEditor model.state\n\nmount element state =\n    CustomElement.node element state Edited\n",
+    );
+    assert_accepted(
+        "same_module_widget_helper",
+        &source,
+        &[("js/x.js", WIDGET_JS)],
+    )
+}
+
+/// Assert the build refuses with `code`, framed against the file ending in
+/// `file_suffix`, with the primary span starting at that file's `Ui.cells`
+/// reference.
+fn assert_cells_refused(
+    test_name: &str,
+    source: &str,
+    extra: &[(&str, &str)],
+    code: &str,
+    file_suffix: &str,
+) -> Result<(), BoxError> {
+    match compile_with_files(test_name, source, extra)? {
+        Ok(()) => Err(format!("{test_name}: expected {code}, but ipe accepted").into()),
+        Err(ipe::CliError::Pipeline { file, src, diag }) => {
+            if diag.code().as_str() != code {
+                return Err(format!(
+                    "{test_name}: expected {code}, got {:?}: {diag:?}",
+                    diag.code()
+                )
+                .into());
+            }
+            if !file.to_string_lossy().ends_with(file_suffix) {
+                return Err(format!(
+                    "{test_name}: expected the refusal framed against `{file_suffix}`, got {}",
+                    file.display()
+                )
+                .into());
+            }
+            let lo = usize::try_from(diag.primary_span().lo)?;
+            match src.get(lo..) {
+                Some(rest) if rest.starts_with("Ui.cells") => Ok(()),
+                rest => Err(format!(
+                    "{test_name}: expected the span at `Ui.cells`, got {:?}",
+                    rest.map(|r| r.chars().take(40).collect::<String>())
+                )
+                .into()),
+            }
+        }
+        Err(other) => Err(format!("{test_name}: expected {code}, got {other:?}").into()),
+    }
+}
+
+/// A helper module painting a character grid.
+const GRID_MODULE: &str = r"module Grid exposing (board)
+
+import Ipe.Ui as Ui exposing (Element)
+
+board : Element msg
+board =
+    Ui.cells [ [ 'h', 'i' ] ]
+";
+
+/// A `Web.tea` entry whose view reaches [`GRID_MODULE`]'s `Ui.cells`.
+const WEB_REACHES_CELLS: &str = r"module Main exposing (main)
+
+import Grid
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Ui exposing (Element)
+
+type Msg = Tick
+
+type alias Model = { count : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Grid.board
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Tick
+        }
+";
+
+/// A `Cli.tea` entry whose `update` reaches a helper that uses `Ui.cells` and
+/// type-checks on its own.
+const CLI_REACHES_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Cli as Cli
+import Ipe.Tea.Cli.Cmd as Cmd
+import Ipe.Tea.Cli.Sub as Sub
+import Ipe.Ui as Ui exposing (Element)
+import Ipe.Ui.Cli as CliUi
+import Ipe.Ui.Cli exposing (Lines)
+
+type Msg = NoOp
+
+type alias Model = { count : Int }
+
+preview : Model -> Element Msg
+preview _model =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+init : () -> ( Model, Cmd Msg )
+init _unit =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    let
+        _preview = preview model
+    in
+    ( model, Cmd.none )
+
+view : Model -> Lines Msg
+view _model =
+    CliUi.text "ok"
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Cli.tea
+        { init = init, update = update, view = view
+        , subscriptions = subscriptions
+        }
+"#;
+
+/// A `Web.tea` entry holding a `Ui.cells` definition it never reaches.
+const WEB_UNREACHED_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Ui as Ui exposing (Element)
+
+type Msg = Tick
+
+type alias Model = { count : Int }
+
+unused : Element msg
+unused =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Ui.text "ok"
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Tick
+        }
+"#;
+
+/// A script that mounts a `Web.embed` app whose view paints `Ui.cells`.
+const SCRIPT_EMBEDDED_APP_CELLS: &str = r#"module Main exposing (main)
+
+import Ipe.Server.Http as Server
+import Ipe.Task as Task exposing (Task)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui exposing (Element)
+
+type Msg = NoOp
+
+type alias Model = { count : Int }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update _msg model =
+    ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    Ui.cells [ [ 'h', 'i' ] ]
+
+gridApp : Web.WebApp
+gridApp =
+    Web.embed
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = NoOp
+        }
+
+main : Task Error ()
+main =
+    Server.listen 8000 [ Server.mountApp "/" gridApp ]
+"#;
+
+/// A Web entry that reaches `Ui.cells` through a helper module is refused
+/// IPE-L0132 at the reference, framed against the helper.
+#[test]
+fn web_entry_reaching_ui_cells_is_refused_at_the_reference() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "web_reaches_cells",
+        WEB_REACHES_CELLS,
+        &[("Grid.ipe", GRID_MODULE)],
+        "IPE-L0132",
+        "Grid.ipe",
+    )
+}
+
+/// A Cli entry that reaches `Ui.cells` is refused IPE-L0153 at the reference.
+#[test]
+fn cli_entry_reaching_ui_cells_is_refused_at_the_reference() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "cli_reaches_cells",
+        CLI_REACHES_CELLS,
+        &[],
+        "IPE-L0153",
+        "Main.ipe",
+    )
+}
+
+/// The gate judges the surfaces the program links, not the entry's shape: a
+/// script that mounts an embedded web app is refused IPE-L0132.
+#[test]
+fn script_mounting_an_embedded_web_app_refuses_ui_cells() -> Result<(), BoxError> {
+    assert_cells_refused(
+        "script_embedded_app_cells",
+        SCRIPT_EMBEDDED_APP_CELLS,
+        &[],
+        "IPE-L0132",
+        "Main.ipe",
+    )
+}
+
+/// Accepted control: a `Ui.cells` definition the entry never reaches emits
+/// nothing, so a Web entry holding one builds.
+#[test]
+fn web_entry_with_unreached_ui_cells_is_accepted() -> Result<(), BoxError> {
+    match compile_with_files("web_unreached_cells", WEB_UNREACHED_CELLS, &[])? {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("web_unreached_cells: expected ipe success, got {e:?}").into()),
+    }
 }

@@ -214,3 +214,57 @@ class TestNoForgingToken(unittest.TestCase):
         errors: list[str] = []
         permissions.check_permissions(_load(model.REPO_ROOT, errors), errors)
         self.assertEqual(errors, [])
+
+
+class TestJobOutputs(unittest.TestCase):
+    """A job output carries only step and needed-job outputs (and the event
+    name): no token or secret reaches another job through it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+
+    def errors(self, outputs: str) -> list[str]:
+        text = _TL_OK.replace("  a:\n", f"  a:\n    outputs:{outputs}\n")
+        _write(os.path.join(self.root, "workflows", "w.yml"), text)
+        errors: list[str] = []
+        permissions.check_job_outputs(_load(self.root, errors), errors)
+        return errors
+
+    def test_admitted_reads(self) -> None:
+        for value in (
+            "${{ steps.s.outputs.tag }}",
+            "${{ needs.j.outputs.plan }}",
+            "${{ steps.s.outputs.code != 'false' }}",
+            "${{ github.event_name != 'push' }}",
+            "constant",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.errors(f'\n      o: "{value}"'), [])
+
+    def test_token_secret_and_other_reads_refused(self) -> None:
+        for value in (
+            "${{ github.token }}",
+            "${{ GitHub.Token }}",
+            "${{ secrets.GITHUB_TOKEN }}",
+            "x-${{ github.token }}",
+            "${{ toJSON(github) }}",
+            "${{ github['token'] }}",
+            "${{ github }}",
+            "${{ env.TOKEN }}",
+            "${{ steps.s.outputs.x || github.token }}",
+            "${{ format('{0}', secrets.X) }}",
+        ):
+            with self.subTest(value=value):
+                errors = self.errors(f'\n      o: "{value}"')
+                self.assertTrue(any(e.endswith("[JOB_OUTPUT_UNREAD]") for e in errors), errors)
+
+    def test_non_mapping_outputs_refused(self) -> None:
+        errors = self.errors(" x")
+        self.assertTrue(any(e.endswith("[JOB_OUTPUT_UNREAD]") for e in errors), errors)
+
+    def test_live_outputs_pass(self) -> None:
+        errors: list[str] = []
+        permissions.check_job_outputs(_load(model.REPO_ROOT, errors), errors)
+        self.assertEqual(errors, [])

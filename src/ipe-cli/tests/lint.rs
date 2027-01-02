@@ -368,6 +368,35 @@ fn deny_gate_exits_nonzero() -> TestResult {
     Ok(())
 }
 
+/// A tripped gate under `--json` is one record, its status `error`: the verdict
+/// is the record, so nothing else is written on either stream.
+#[test]
+fn a_tripped_gate_under_json_is_one_error_status_record() -> TestResult {
+    let dir = project(
+        "gatejson",
+        &[(
+            "Main.ipe",
+            "module Main exposing (render)\n\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n",
+        )],
+    )?;
+    std::fs::write(
+        dir.join("lint.ipe"),
+        "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"adjacent-bools\"\n",
+    )?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--json"])?;
+    assert!(!ok, "a tripped gate exits non-zero");
+    assert!(
+        stdout.starts_with(
+            "{\"schema\":\"ipe.cli.lint/2\",\"status\":\"error\",\"command\":\"lint\",\"payload\":{"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"gate_tripped\":true"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "one record:\n{stdout}");
+    assert!(stderr.is_empty(), "the record is the verdict:\n{stderr}");
+    Ok(())
+}
+
 #[test]
 fn unknown_rule_in_config_fails_closed() -> TestResult {
     let dir = scratch("badcfg")?;
@@ -497,6 +526,24 @@ fn machine_output_is_never_framed() -> TestResult {
     Ok(())
 }
 
+/// `lint --plain` leads each record with the severity, and the help page says so.
+#[test]
+fn plain_record_leads_with_the_severity_the_help_names() -> TestResult {
+    let dir = fixture_project("plain-fields", "prim_param.ipe")?;
+    let (_ok, plain, _e) = run_ipe_in(&dir, &["lint", "--plain"])?;
+    assert!(!plain.is_empty(), "the fixture has a finding");
+    assert!(
+        plain
+            .lines()
+            .all(|l| matches!(l.split(':').next(), Some("warn" | "deny"))),
+        "the first field is the severity:\n{plain}"
+    );
+    let (ok, help, _e) = run_ipe_in(&dir, &["lint", "--help"])?;
+    assert!(ok, "lint --help exits 0:\n{help}");
+    assert!(help.contains("severity:file:line:col"), "{help}");
+    Ok(())
+}
+
 /// A module holding the one fixable `prefer-pipeline` finding.
 fn nested_call_module(module: &str) -> String {
     format!(
@@ -562,10 +609,9 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
     let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "../elsewhere/X.ipe"])?;
     let want = format!(
         "error[IPE-E0011]: {} names no module of this project: a file argument must lie under \
-         `src/` or `tests/` of the current directory, or be its package.ipe; cd into {} and run \
-         ipe there",
-        dir.join("../elsewhere/X.ipe").display(),
-        dir.join("../elsewhere").display()
+         `src/` or `tests/` of the current directory, or be its package.ipe; move the module \
+         under `src/`, or name one that is there",
+        dir.join("../elsewhere/X.ipe").display()
     );
     assert!(
         !ok && stderr.contains(&want),
@@ -688,24 +734,15 @@ fn guide_rule_table_matches_registry() -> TestResult {
     Ok(())
 }
 
-/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` miss (no `DocKind` names a
-/// lint rule) but, for a rule that actually ships, point at `ipe lint --help`
-/// and the guide instead of a bare miss.
+/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` open the rule's page.
 #[test]
-fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
-    let dir = scratch("doc_miss_lint_rule")?;
+fn doc_opens_a_lint_rule_page() -> TestResult {
+    let dir = scratch("doc_lint_rule")?;
     for query in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
         let (ok, stdout, stderr) = run_ipe_in(&dir, &["doc", query])?;
+        assert!(ok, "query {query}:\n{stdout}{stderr}");
         assert!(
-            !ok,
-            "a lint-rule query names no doc entry:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("ipe lint --help"),
-            "query {query}:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("guide:lint"),
+            stdout.contains("ipe-lint: allow prefer-pipeline"),
             "query {query}:\n{stdout}{stderr}"
         );
     }

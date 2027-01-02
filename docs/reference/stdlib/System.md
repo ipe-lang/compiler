@@ -4,8 +4,7 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.System -- process environment + args + termination
-.
+Ipe.System -- process environment, arguments and termination.
 
 Most reads / writes are effectful (`Task Error _`) since they
 touch process-global state that can change between invocations.

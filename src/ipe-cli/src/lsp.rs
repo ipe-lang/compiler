@@ -53,7 +53,6 @@ fn root_dir(workspace_roots: &[PathBuf], open_file: &Path) -> Option<PathBuf> {
 /// alone, so no edit to the open buffer lifts it.
 #[allow(clippy::too_many_lines)] // one arm list per `CliError` variant; a split needs a fallback arm
 fn load_error(err: &CliError) -> LoadError {
-    use crate::owner_trust::TrustSubject;
     let detail = err.to_string();
     match err {
         CliError::Io { .. }
@@ -75,7 +74,9 @@ fn load_error(err: &CliError) -> LoadError {
         | CliError::ExposedModuleMissing { .. }
         | CliError::FileOutsideRoot { .. }
         | CliError::DirectoryExpected { .. }
-        | CliError::DependencyNotCompiled { .. } => LoadError::RootRefused(detail),
+        | CliError::DependencyNotCompiled { .. }
+        | CliError::DependencyRefused(_)
+        | CliError::DependencyFetchRefused(_) => LoadError::RootRefused(detail),
         CliError::FileTooLarge { .. }
         | CliError::FmtOutputTooLarge { .. }
         | CliError::DiscoveryLimitReached { .. }
@@ -84,10 +85,7 @@ fn load_error(err: &CliError) -> LoadError {
             lifted_by: LimitSource::Filesystem,
             detail,
         },
-        CliError::TrustRefused(refusal) => match refusal.subject() {
-            TrustSubject::Ffi => LoadError::FfiUntrusted(detail),
-            TrustSubject::Manifest => LoadError::RootRefused(detail),
-        },
+        CliError::TrustRefused(_) => LoadError::FfiUntrusted(detail),
         CliError::FfiPrep(refusal) => ffi_prep_load_error(refusal, detail),
         CliError::Usage(_)
         | CliError::ProjectRefused(_)
@@ -626,7 +624,7 @@ fn loaded_files(
         .map(|(module, held)| {
             let held_path = || held.path().to_path_buf();
             let (origin, path) = match held.origin() {
-                SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => {
+                SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) | SourceOrigin::Dependency => {
                     (ipe_canon::ModuleOrigin::User, held_path())
                 }
                 SourceOrigin::Stdlib => (
@@ -746,7 +744,7 @@ impl ProjectLoader for DriverLoader {
         // One layout per universe, never merged: a `tests/` file is served in
         // the test program that checks it, any other file in the build's.
         let cache = stdlib_cache.as_ref();
-        let (entry_module, entry_role, files, anchors) = test_view_of(&snapshot, open_file)
+        let (entry_module, entry_role, files, anchors, scopes) = test_view_of(&snapshot, open_file)
             .map_err(|e| load_error(&e))?
             .map_or_else(
                 || {
@@ -762,12 +760,14 @@ impl ProjectLoader for DriverLoader {
                         role,
                         loaded_files(snapshot.modules(), cache),
                         src,
+                        crate::source_snapshot::package_scopes(snapshot.modules()),
                     )
                 },
                 |(view, reached)| {
                     let files = loaded_files(view.modules(), cache);
                     let role = root.entry_role(SourceDir::Tests, view.entry());
-                    (view.entry().clone(), role, files, reached)
+                    let scopes = crate::source_snapshot::package_scopes(view.modules());
+                    (view.entry().clone(), role, files, reached, scopes)
                 },
             );
         Ok(LoadedProject {
@@ -776,6 +776,7 @@ impl ProjectLoader for DriverLoader {
             entry_role,
             anchors: Anchors::Only(anchors),
             lint_config_dir: ipe_lint::lint_config_dir(&manifest_path),
+            scopes,
         })
     }
 }
@@ -818,11 +819,7 @@ mod tests {
     /// Every trust refusal, one per variant.
     fn every_trust_refusal() -> Vec<TrustRefusal> {
         let path = || PathBuf::from("/p/.ipe/cache/ffi/rust");
-        let manifest = || PathBuf::from("/p/package.ipe");
         vec![
-            TrustRefusal::ManifestSymlink(manifest()),
-            TrustRefusal::ManifestUntrusted(manifest()),
-            TrustRefusal::ManifestUnverifiable(manifest()),
             TrustRefusal::FfiCacheUnverifiable(path()),
             TrustRefusal::FfiCacheSymlink(path()),
             TrustRefusal::FfiCacheEscapes(path()),
@@ -849,10 +846,12 @@ mod tests {
     #[test]
     fn each_failure_class_maps_to_its_named_load_error() {
         let io = CliError::Io {
+            role: crate::PathRole::Entry,
             path: PathBuf::from("/p/Main.ipe"),
             source: std::io::Error::other("gone"),
         };
         let refused = CliError::SourceRefused {
+            role: crate::PathRole::Module,
             path: PathBuf::from("/p/Pipe.ipe"),
             reason: SourceRefusal::NotRegularFile,
         };
@@ -904,7 +903,7 @@ mod tests {
             },
             CliError::FileOutsideRoot {
                 arg: root.join("other/Main.ipe"),
-                root: root.clone(),
+                root: None,
             },
         ] {
             let got = load_error(&project);
@@ -1073,19 +1072,9 @@ mod tests {
     #[test]
     fn every_trust_refusal_is_refused_not_degraded() {
         for refusal in every_trust_refusal() {
-            let manifest = matches!(
-                refusal,
-                TrustRefusal::ManifestSymlink(_)
-                    | TrustRefusal::ManifestUntrusted(_)
-                    | TrustRefusal::ManifestUnverifiable(_)
-            );
             let err = CliError::TrustRefused(refusal);
             let detail = err.to_string();
-            let expected = if manifest {
-                LoadError::RootRefused(detail)
-            } else {
-                LoadError::FfiUntrusted(detail)
-            };
+            let expected = LoadError::FfiUntrusted(detail);
             let got = load_error(&err);
             assert_eq!(got, expected, "{err:?}");
             assert_eq!(
@@ -1100,6 +1089,7 @@ mod tests {
     fn every_source_refusal_degrades() {
         for reason in [SourceRefusal::NotRegularFile, SourceRefusal::AccessDenied] {
             let err = CliError::SourceRefused {
+                role: crate::PathRole::Module,
                 path: PathBuf::from("/p/Pipe.ipe"),
                 reason,
             };
@@ -1174,6 +1164,49 @@ mod tests {
             err.as_ref().map(LoadError::disposition),
             Some(ipe_lsp_server::LoadDisposition::Refuse)
         );
+    }
+
+    /// A `depPath` library loads with the build's dependency scopes: its
+    /// listed module exposed, its unlisted one internal, the project's own
+    /// module in none, and no library module an anchor.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn a_path_dependency_loads_with_its_scopes() {
+        let main = "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.x\n";
+        let tree = SourceTree::main(main)
+            .file(
+                "s-lib/package.ipe",
+                b"module Package exposing (package)\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n",
+            )
+            .file(
+                "s-lib/src/Lib.ipe",
+                b"module Lib exposing (x)\n\nimport Lib.Inner\n\nx =\n    Lib.Inner.y\n",
+            )
+            .file(
+                "s-lib/src/Lib/Inner.ipe",
+                b"module Lib.Inner exposing (y)\n\ny =\n    1\n",
+            )
+            .field("dependencies = [ depPath \"s-lib\" \"s-lib\" ]");
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let open = fixture.path().join("src").join("Main.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &open, Some(main))
+            .expect("the project loads");
+        let exposure = |module: &[&str]| {
+            let module: Vec<String> = module.iter().map(|s| (*s).to_owned()).collect();
+            loaded.scopes.get(&module).map(|scope| {
+                assert_eq!(scope.package.name(), "s-lib");
+                scope.exposure
+            })
+        };
+        assert_eq!(exposure(&["Lib"]), Some(ipe_db::Exposure::Exposed));
+        assert_eq!(
+            exposure(&["Lib", "Inner"]),
+            Some(ipe_db::Exposure::Internal)
+        );
+        assert_eq!(exposure(&["Main"]), None);
+        assert_eq!(loaded.anchors, only(&["Main"]));
     }
 
     /// A package's discovery limit counts the filesystem, so the load refuses and the buffer cannot lift it.

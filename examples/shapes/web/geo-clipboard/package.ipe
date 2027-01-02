@@ -11,9 +11,9 @@ package =
         { declares = []
         -- The two first-party web capabilities this app's reachable code
         -- discloses by importing `Ipe.Browser.Geolocation` and
-        -- `Ipe.Browser.Clipboard`. The `:raw` floor is disclosed too (both
-        -- modules reach `Js.send`/`Js.subscribe` under the hood), so the
-        -- app-boundary consent gate is satisfied only with all three granted.
-        , accepts = [ JsPort Geolocation, JsPort Clipboard, JsPort Raw ]
+        -- `Ipe.Browser.Clipboard`. Each module's own `Js.send`/`Js.subscribe`
+        -- calls disclose its axis, never `:raw`, so the app-boundary consent
+        -- gate is satisfied with exactly these two granted.
+        , accepts = [ JsPort Geolocation, JsPort Clipboard ]
         }
     }

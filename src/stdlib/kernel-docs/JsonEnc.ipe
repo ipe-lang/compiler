@@ -6,7 +6,26 @@
 -- JSON (JCS): `encode` escapes five characters JCS and `JSON.stringify`
 -- leave raw, keeps the caller's key order, and writes a negative zero as
 -- `-0`. Do not hash `encode`'s output to compare it with another language's
--- JSON writer.
+-- JSON writer; to hash or sign a value across languages, write it with
+-- `canonical`.
+--
+-- Writing an object:
+--
+-- ```ipe
+-- import Ipe.Json.Encode as Encode
+--
+--
+-- body : String
+-- body =
+--     Encode.object
+--         [ ( "name", Encode.string "Ada" )
+--         , ( "roles", Encode.list Encode.string [ "admin", "author" ] )
+--         ]
+--         |> Encode.encode 0
+--
+--
+-- -- body is "{\"name\":\"Ada\",\"roles\":[\"admin\",\"author\"]}"
+-- ```
 module JsonEnc exposing
     ( string
     , int
@@ -16,6 +35,7 @@ module JsonEnc exposing
     , list
     , object
     , encode
+    , canonical
     )
 
 
@@ -85,3 +105,17 @@ object =
 -- still writes as `[]`/`{}`.
 encode =
     Kernel.kernel "JsonEnc_encode"
+
+
+-- | The RFC 8785 (JSON Canonicalization Scheme) text of a `Value`, for hashing
+-- or signing across languages.
+--
+-- No whitespace; object keys sorted by UTF-16 code unit at every depth; only
+-- `"`, `\` and the C0 controls escaped; numbers written as JavaScript writes
+-- them (a negative zero is `0`).
+--
+-- An `Int` beyond 2^53 in magnitude has no exact JSON number, so the result is
+-- `Err` rather than a rounded value; carry such a number as a `string`. A
+-- `NaN` or infinite `Float` is already `null` in the `Value`.
+canonical =
+    Kernel.kernel "JsonEnc_canonical"

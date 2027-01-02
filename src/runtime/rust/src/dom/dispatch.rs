@@ -132,9 +132,50 @@ fn walk<M: Clone>(root: &Html<M>, map: &mut HashMap<String, HashMap<String, Even
 
 // ─── render epochs ────────────────────────────────────────────────────────────
 
-/// How many past renders keep their handler index: an event stamped with an
-/// epoch older than this many commits refuses instead of resolving.
+/// The renders every session keeps; a tab's pin keeps older ones in the soft tier.
+///
+/// An event resolves only against the handler index of the render its epoch
+/// names, so one naming a render in neither refuses.
 pub const RENDER_HISTORY_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(7);
+
+/// The most renders the pinned soft tier keeps beyond the ring.
+pub const PINNED_HISTORY_MAX: NonZeroUsize = NonZeroUsize::MIN.saturating_add(55);
+
+/// The most renders one session keeps, the ring and the pinned tier together.
+pub const RETAINED_MAX: NonZeroUsize =
+    RENDER_HISTORY_DEPTH.saturating_add(PINNED_HISTORY_MAX.get());
+
+/// The most browser tabs one session tracks, the least recent forgotten first.
+pub const TAB_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
+
+/// The most handler-index bytes the pinned soft tier may hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PinnedRoom(pub Bytes);
+
+/// A browser tab's identity: 128 random bits its page mints once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TabId(pub(crate) u128);
+
+impl TabId {
+    /// Read exactly 32 lowercase hex digits; anything else is `None`.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        let canonical = token.len() == 32
+            && token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !canonical {
+            return None;
+        }
+        u128::from_str_radix(token, 16).ok().map(Self)
+    }
+
+    /// The token [`Self::parse`] reads back: 32 lowercase hex digits.
+    #[must_use]
+    pub fn to_token(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
 
 /// The byte length of the longest well-formed epoch token.
 ///
@@ -446,6 +487,49 @@ impl EpochStep {
 /// measure taken when the render was committed.
 type RetainedRender<M> = (NonZeroU64, HandlerIndex<M>, Option<Bytes>);
 
+/// The newest render each recent tab has posted an accepted event against.
+///
+/// Holds at most [`TAB_CAP`] tabs, the least recent first.
+struct TabPins {
+    pins: VecDeque<(TabId, NonZeroU64)>,
+}
+
+impl TabPins {
+    fn new() -> Self {
+        Self {
+            pins: VecDeque::with_capacity(TAB_CAP.get()),
+        }
+    }
+
+    /// Raise `tab`'s pin to `n`, never lowering it, and make `tab` the most recent.
+    fn raise(&mut self, tab: TabId, n: NonZeroU64) {
+        let held = self
+            .pins
+            .iter()
+            .position(|(t, _)| *t == tab)
+            .and_then(|at| self.pins.remove(at));
+        let n = held.map_or(n, |(_, old)| old.max(n));
+        while self.pins.len() >= TAB_CAP.get() {
+            self.pins.pop_front();
+        }
+        self.pins.push_back((tab, n));
+    }
+
+    /// The oldest render any tab pins.
+    fn floor(&self) -> Option<NonZeroU64> {
+        self.pins.iter().map(|(_, n)| *n).min()
+    }
+
+    /// Forget every pin on a render older than `oldest`.
+    fn drop_below(&mut self, oldest: NonZeroU64) {
+        self.pins.retain(|(_, n)| *n >= oldest);
+    }
+
+    fn clear(&mut self) {
+        self.pins.clear();
+    }
+}
+
 /// The last committed view and the handler indexes of the retained renders.
 ///
 /// The only way to install a new view is [`Self::commit`], which builds its
@@ -460,7 +544,10 @@ pub struct Rendered<M> {
     last_view: Html<M>,
     /// The measure of `last_view`, written only where `last_view` is.
     view_bytes: Option<Bytes>,
+    /// The ring of the last [`RENDER_HISTORY_DEPTH`] renders, preceded by the
+    /// pinned soft tier; never longer than [`RETAINED_MAX`].
     history: VecDeque<RetainedRender<M>>,
+    pins: TabPins,
     /// The URL of the current view, minted with its epoch.
     route: PageUrl,
 }
@@ -468,8 +555,8 @@ pub struct Rendered<M> {
 impl<M: RetainedBytes> Rendered<M> {
     /// The bytes the current view and every retained handler index keep resident.
     ///
-    /// Reads the measures taken at commit, so its cost is the history depth,
-    /// never the size of a view; a part with no measure makes it `None`.
+    /// Reads the measures taken at commit, so its cost is the retained render
+    /// count, never the size of a view; a part with no measure makes it `None`.
     #[must_use]
     pub fn resident_bytes(&self) -> Option<Bytes> {
         self.resident_from(self.view_bytes, |(_, _, bytes)| *bytes)
@@ -498,6 +585,9 @@ impl<M: RetainedBytes> Rendered<M> {
         let base = Bytes::inline::<Self>()?
             .checked_add(self.marks.held_bytes()?)?
             .checked_add(Bytes::slots::<RetainedRender<M>>(spare)?)?
+            .checked_add(Bytes::slots::<(TabId, NonZeroU64)>(
+                self.pins.pins.capacity(),
+            )?)?
             .checked_add(view?)?;
         self.history.iter().try_fold(base, |acc, render| {
             acc.checked_add(Bytes::inline::<NonZeroU64>()?)?
@@ -515,6 +605,23 @@ impl<M> Rendered<M> {
     }
 }
 
+impl<M> Rendered<M> {
+    /// The count of retained renders older than the ring.
+    fn beyond_ring(&self) -> usize {
+        self.history
+            .len()
+            .saturating_sub(RENDER_HISTORY_DEPTH.get())
+    }
+
+    /// Drop the pinned soft tier and every pin, leaving the ring.
+    pub fn shed_pinned(&mut self) {
+        for _ in 0..self.beyond_ring() {
+            self.history.pop_front();
+        }
+        self.pins.clear();
+    }
+}
+
 impl<M: Clone + RetainedBytes> Rendered<M> {
     /// The first render of a new history, at counter 1.
     ///
@@ -528,7 +635,7 @@ impl<M: Clone + RetainedBytes> Rendered<M> {
         let (incarnation, marks) = keys.marks();
         let index = build_index(&tree);
         let index_bytes = index.resident_bytes();
-        let mut history = VecDeque::with_capacity(RENDER_HISTORY_DEPTH.get());
+        let mut history = VecDeque::with_capacity(RETAINED_MAX.get());
         history.push_back((n, index, index_bytes));
         Self {
             incarnation,
@@ -537,6 +644,7 @@ impl<M: Clone + RetainedBytes> Rendered<M> {
             view_bytes: tree.view_bytes(),
             last_view: tree,
             history,
+            pins: TabPins::new(),
             route,
         }
     }
@@ -546,23 +654,30 @@ impl<M: Clone + RetainedBytes> Rendered<M> {
     /// `route` is the committed page's URL: it is minted with the epoch, so
     /// no view is committed without one.
     ///
-    /// The oldest retained index is evicted before the new one is kept once
-    /// the history holds [`RENDER_HISTORY_DEPTH`] renders, so the history
-    /// never grows past the capacity it starts with.
+    /// Past the last [`RENDER_HISTORY_DEPTH`] renders, the oldest is kept only
+    /// while it is the lowest tab pin or newer and the indexes beyond the ring
+    /// fit `room`. The history never holds more than [`RETAINED_MAX`] renders,
+    /// so it never grows past the capacity it starts with.
     ///
     /// # Errors
     ///
     /// Returns [`EpochExhausted`] when the counter would overflow; the view is
     /// left unchanged and the caller drops the whole history.
-    pub fn commit(&mut self, tree: Html<M>, route: PageUrl) -> Result<EpochStep, EpochExhausted> {
+    pub fn commit(
+        &mut self,
+        tree: Html<M>,
+        route: PageUrl,
+        room: PinnedRoom,
+    ) -> Result<EpochStep, EpochExhausted> {
         let from = self.epoch();
         let next = self.current.checked_add(1).ok_or(EpochExhausted)?;
         let index = build_index(&tree);
         let index_bytes = index.resident_bytes();
-        while self.history.len() >= RENDER_HISTORY_DEPTH.get() {
+        while self.history.len() >= RETAINED_MAX.get() {
             self.history.pop_front();
         }
         self.history.push_back((next, index, index_bytes));
+        self.evict_unpinned(room);
         self.current = next;
         self.view_bytes = tree.view_bytes();
         self.last_view = tree;
@@ -572,6 +687,33 @@ impl<M: Clone + RetainedBytes> Rendered<M> {
             to: self.epoch(),
             route: self.route.clone(),
         })
+    }
+
+    /// Evict from the oldest end until the ring and the pinned tier both hold.
+    ///
+    /// Every pin left names a retained render.
+    fn evict_unpinned(&mut self, room: PinnedRoom) {
+        while let Some(oldest) = self.history.front().map(|(n, _, _)| *n) {
+            self.pins.drop_below(oldest);
+            let beyond = self.beyond_ring();
+            if beyond == 0 {
+                break;
+            }
+            let pinned = self.pins.floor().is_some_and(|floor| oldest >= floor);
+            if pinned && self.tier_bytes(beyond).is_some_and(|held| held <= room.0) {
+                break;
+            }
+            self.history.pop_front();
+        }
+    }
+
+    /// The measured bytes of the `beyond` oldest indexes; `None` when one has
+    /// no measure.
+    fn tier_bytes(&self, beyond: usize) -> Option<Bytes> {
+        self.history
+            .iter()
+            .take(beyond)
+            .try_fold(Bytes::ZERO, |acc, (_, _, bytes)| acc.checked_add((*bytes)?))
     }
 }
 
@@ -643,36 +785,51 @@ impl<M: Clone> Rendered<M> {
             .ok_or(StaleEpoch::Evicted)
     }
 
-    /// Resolve a wire event against the handler index of the render `at`.
+    /// Resolve a wire event against the handler index of the render `at`, and
+    /// pin that render for `tab`.
     ///
     /// # Errors
     ///
     /// Returns the [`StaleEpoch`] variant when `at` names no retained render;
-    /// it never falls back to the current index.
+    /// it never falls back to the current index, and it pins nothing.
     pub fn resolve(
-        &self,
+        &mut self,
         at: &RenderEpoch,
+        tab: Option<TabId>,
         ipe_id: &str,
         event: &str,
         args: &[String],
     ) -> Result<Option<M>, StaleEpoch> {
-        Ok(self.index_at(at)?.resolve(ipe_id, event, args))
+        let msg = self.index_at(at)?.resolve(ipe_id, event, args);
+        self.pin(tab, at);
+        Ok(msg)
     }
 
-    /// Resolve a form submit against the handler index of the render `at`.
+    /// Resolve a form submit against the handler index of the render `at`, and
+    /// pin that render for `tab`.
     ///
     /// # Errors
     ///
     /// Returns the [`StaleEpoch`] variant when `at` names no retained render;
-    /// it never falls back to the current index.
+    /// it never falls back to the current index, and it pins nothing.
     pub fn resolve_form(
-        &self,
+        &mut self,
         at: &RenderEpoch,
+        tab: Option<TabId>,
         ipe_id: &str,
         event: &str,
         fd: FormData,
     ) -> Result<Option<M>, StaleEpoch> {
-        Ok(self.index_at(at)?.resolve_form(ipe_id, event, fd))
+        let msg = self.index_at(at)?.resolve_form(ipe_id, event, fd);
+        self.pin(tab, at);
+        Ok(msg)
+    }
+
+    /// Raise `tab`'s pin to `at`, which the caller has found retained.
+    fn pin(&mut self, tab: Option<TabId>, at: &RenderEpoch) {
+        if let Some(tab) = tab {
+            self.pins.raise(tab, at.n);
+        }
     }
 }
 
@@ -714,7 +871,7 @@ mod tests {
         );
         let mut seen = Vec::new();
         for _ in 0..RENDER_HISTORY_DEPTH.get() + 4 {
-            assert!(rendered.commit(tree(), PageUrl::Unrouted).is_ok());
+            assert!(rendered.commit(tree(), PageUrl::Unrouted, ROOM).is_ok());
             seen.push(rendered.resident_bytes().map(Bytes::get));
         }
         let depth = RENDER_HISTORY_DEPTH.get();
@@ -751,7 +908,7 @@ mod tests {
         let mut rendered = Rendered::first(keys(), drawn(lines, handlers), PageUrl::Unrouted);
         for _ in 0..RENDER_HISTORY_DEPTH.get() {
             rendered
-                .commit(drawn(lines, handlers), PageUrl::Unrouted)
+                .commit(drawn(lines, handlers), PageUrl::Unrouted, ROOM)
                 .ok()?;
         }
         let all = rendered.resident_bytes()?.get();
@@ -765,7 +922,7 @@ mod tests {
         let mut rendered = Rendered::first(keys(), tree(), PageUrl::Unrouted);
         let start = rendered.history.capacity();
         for _ in 0..RENDER_HISTORY_DEPTH.get() + 4 {
-            assert!(rendered.commit(tree(), PageUrl::Unrouted).is_ok());
+            assert!(rendered.commit(tree(), PageUrl::Unrouted, ROOM).is_ok());
         }
         assert_eq!(rendered.history.len(), RENDER_HISTORY_DEPTH.get());
         assert_eq!(rendered.history.capacity(), start);
@@ -1039,6 +1196,199 @@ mod tests {
         t
     }
 
+    const ROOM: PinnedRoom = PinnedRoom(Bytes::mib(2));
+    const TAB: TabId = TabId(0xa);
+
+    /// A click on the button of [`labelled`], rendered at `at`, by `tab`.
+    fn click(
+        r: &mut Rendered<Msg>,
+        at: RenderEpoch,
+        tab: Option<TabId>,
+    ) -> Result<Option<Msg>, StaleEpoch> {
+        r.resolve(&at, tab, "r_0_button", "click", &[])
+    }
+
+    /// Commit `count` further renders of [`labelled`], each within [`ROOM`].
+    fn commits(r: &mut Rendered<Msg>, count: usize) {
+        for _ in 0..count {
+            assert!(r.commit(labelled("later"), PageUrl::Unrouted, ROOM).is_ok());
+        }
+    }
+
+    /// The message a click on a render labelled `label` dispatches.
+    fn typed(label: &str) -> Msg {
+        Msg::Typed(label.into())
+    }
+
+    #[test]
+    fn a_tabs_pin_keeps_its_render_past_the_ring() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert_eq!(click(&mut r, e1, Some(TAB)), Ok(Some(typed("e1"))));
+        commits(&mut r, RENDER_HISTORY_DEPTH.get() + 4);
+        assert_eq!(click(&mut r, e1, Some(TAB)), Ok(Some(typed("e1"))));
+    }
+
+    #[test]
+    fn an_unpinned_render_leaves_at_the_ring() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert_eq!(click(&mut r, e1, None), Ok(Some(typed("e1"))));
+        commits(&mut r, RENDER_HISTORY_DEPTH.get());
+        assert_eq!(click(&mut r, e1, None), Err(StaleEpoch::Evicted));
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+    }
+
+    #[test]
+    fn a_pin_never_resurrects_an_evicted_render() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        commits(&mut r, RENDER_HISTORY_DEPTH.get());
+        assert_eq!(click(&mut r, e1, Some(TAB)), Err(StaleEpoch::Evicted));
+        assert_eq!(r.pins.floor(), None);
+        commits(&mut r, 1);
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+    }
+
+    #[test]
+    fn the_pinned_tier_stops_at_its_count() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        let start = r.history.capacity();
+        assert_eq!(click(&mut r, e1, Some(TAB)), Ok(Some(typed("e1"))));
+        commits(&mut r, RETAINED_MAX.get() - 1);
+        assert_eq!(r.history.len(), RETAINED_MAX.get());
+        assert_eq!(click(&mut r, e1, None), Ok(Some(typed("e1"))));
+        commits(&mut r, 1);
+        assert_eq!(click(&mut r, e1, Some(TAB)), Err(StaleEpoch::Evicted));
+        assert_eq!(r.pins.floor(), None);
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+        assert_eq!(r.history.capacity(), start);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // the view is measured and commits mint epochs
+    fn the_pinned_tier_stops_at_its_bytes() {
+        let lines = 50;
+        let one = build_index(&drawn(lines, true))
+            .resident_bytes()
+            .expect("a measured index");
+        let room = PinnedRoom(
+            one.checked_add(one)
+                .and_then(|two| two.checked_add(one))
+                .expect("three indexes fit the count"),
+        );
+        let mut r = Rendered::first(keys(), drawn(lines, true), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert!(matches!(
+            r.resolve(&e1, Some(TAB), "x", "click", &[]),
+            Ok(None)
+        ));
+        for _ in 0..RENDER_HISTORY_DEPTH.get() + 2 {
+            r.commit(drawn(lines, true), PageUrl::Unrouted, room)
+                .expect("commit");
+            let held = r.tier_bytes(r.beyond_ring()).expect("measured");
+            assert!(held <= room.0, "{held:?} > {:?}", room.0);
+        }
+        assert!(matches!(r.resolve(&e1, None, "x", "click", &[]), Ok(None)));
+        r.commit(drawn(lines, true), PageUrl::Unrouted, room)
+            .expect("commit");
+        assert!(matches!(
+            r.resolve(&e1, None, "x", "click", &[]),
+            Err(StaleEpoch::Evicted)
+        ));
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+    }
+
+    /// A message no measure walks.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Unmeasured;
+
+    impl RetainedBytes for Unmeasured {
+        fn retained_bytes(&self) -> Option<Bytes> {
+            None
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a commit below u64::MAX always mints an epoch
+    fn an_unmeasured_render_never_enters_the_tier() {
+        let view = || {
+            let mut t: Html<Unmeasured> = Html::HElement(
+                "button".into(),
+                vec![Attribute::EventAttr(Event::OnMsg(
+                    "click".into(),
+                    Box::new(Unmeasured),
+                ))],
+                vec![],
+            );
+            assign_ipe_ids(&mut t, "r");
+            t
+        };
+        let mut r = Rendered::first(keys(), view(), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert_eq!(
+            r.resolve(&e1, Some(TAB), "r", "click", &[]),
+            Ok(Some(Unmeasured))
+        );
+        for _ in 0..RENDER_HISTORY_DEPTH.get() {
+            r.commit(view(), PageUrl::Unrouted, ROOM).expect("commit");
+        }
+        assert_eq!(
+            r.resolve(&e1, None, "r", "click", &[]),
+            Err(StaleEpoch::Evicted)
+        );
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+    }
+
+    #[test]
+    fn a_pin_only_rises() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        commits(&mut r, 3);
+        let e4 = r.epoch();
+        assert_eq!(click(&mut r, e4, Some(TAB)), Ok(Some(typed("later"))));
+        assert_eq!(click(&mut r, e1, Some(TAB)), Ok(Some(typed("e1"))));
+        commits(&mut r, RENDER_HISTORY_DEPTH.get() + 4);
+        assert_eq!(click(&mut r, e1, Some(TAB)), Err(StaleEpoch::Evicted));
+        assert_eq!(r.history.front().map(|(n, _, _)| *n), Some(e4.n));
+        assert_eq!(click(&mut r, e4, Some(TAB)), Ok(Some(typed("later"))));
+    }
+
+    #[test]
+    fn the_pin_table_holds_at_most_tab_cap_tabs() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert_eq!(click(&mut r, e1, Some(TabId(0))), Ok(Some(typed("e1"))));
+        commits(&mut r, 1);
+        let e2 = r.epoch();
+        for tab in (1_u128..).take(TAB_CAP.get()) {
+            assert_eq!(
+                click(&mut r, e2, Some(TabId(tab))),
+                Ok(Some(typed("later")))
+            );
+        }
+        assert_eq!(r.pins.pins.len(), TAB_CAP.get());
+        commits(&mut r, RENDER_HISTORY_DEPTH.get() - 1);
+        assert_eq!(click(&mut r, e1, None), Err(StaleEpoch::Evicted));
+        assert_eq!(click(&mut r, e2, None), Ok(Some(typed("later"))));
+    }
+
+    #[test]
+    fn shedding_returns_the_history_to_the_ring() {
+        let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
+        let e1 = r.epoch();
+        assert_eq!(click(&mut r, e1, Some(TAB)), Ok(Some(typed("e1"))));
+        commits(&mut r, RENDER_HISTORY_DEPTH.get() + 4);
+        assert!(r.history.len() > RENDER_HISTORY_DEPTH.get());
+        r.shed_pinned();
+        assert_eq!(r.history.len(), RENDER_HISTORY_DEPTH.get());
+        assert_eq!(r.pins.floor(), None);
+        assert!(r.resident_bytes().is_some());
+        assert_eq!(r.resident_bytes(), r.measured_fresh());
+        assert_eq!(click(&mut r, e1, None), Err(StaleEpoch::Evicted));
+    }
+
     fn token_with_counter(counter: &str) -> String {
         format!("{:032x}.{counter}", 0xabc_u128)
     }
@@ -1049,25 +1399,25 @@ mod tests {
         let mut r = Rendered::first(keys(), labelled("e1"), PageUrl::Unrouted);
         let e1 = r.epoch();
         let e2 = r
-            .commit(labelled("e2"), PageUrl::Unrouted)
+            .commit(labelled("e2"), PageUrl::Unrouted, ROOM)
             .expect("second commit")
             .to;
         for k in 3..=RENDER_HISTORY_DEPTH.get() + 1 {
-            r.commit(labelled(&format!("e{k}")), PageUrl::Unrouted)
+            r.commit(labelled(&format!("e{k}")), PageUrl::Unrouted, ROOM)
                 .expect("commit");
         }
         assert_eq!(
-            r.resolve(&e1, "r_0_button", "click", &[]),
+            r.resolve(&e1, None, "r_0_button", "click", &[]),
             Err(StaleEpoch::Evicted)
         );
         assert_eq!(
-            r.resolve(&e2, "r_0_button", "click", &[]),
+            r.resolve(&e2, None, "r_0_button", "click", &[]),
             Ok(Some(Msg::Typed("e2".into())))
         );
         let current = r.epoch();
         let latest = format!("e{}", RENDER_HISTORY_DEPTH.get() + 1);
         assert_eq!(
-            r.resolve(&current, "r_0_button", "click", &[]),
+            r.resolve(&current, None, "r_0_button", "click", &[]),
             Ok(Some(Msg::Typed(latest)))
         );
     }
@@ -1075,21 +1425,21 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)] // the tokens are built well-formed
     fn future_and_other_incarnation_refuse_with_their_own_variant() {
-        let r = Rendered::first(keys(), labelled("only"), PageUrl::Unrouted);
+        let mut r = Rendered::first(keys(), labelled("only"), PageUrl::Unrouted);
         let current = r.epoch().to_token();
         let (hex, _) = current.split_once('.').expect("a token has a dot");
         let future = RenderEpoch::parse(&format!("{hex}.2")).expect("future token");
         assert_eq!(
-            r.resolve(&future, "r_0_button", "click", &[]),
+            r.resolve(&future, None, "r_0_button", "click", &[]),
             Err(StaleEpoch::Future)
         );
         let foreign = RenderEpoch::parse(&format!("{:032x}.1", 0xdead_u128)).expect("foreign");
         assert_eq!(
-            r.resolve(&foreign, "r_0_button", "click", &[]),
+            r.resolve(&foreign, None, "r_0_button", "click", &[]),
             Err(StaleEpoch::OtherIncarnation)
         );
         assert_eq!(
-            r.resolve_form(&foreign, "r_0_button", "submit", FormData::new()),
+            r.resolve_form(&foreign, None, "r_0_button", "submit", FormData::new()),
             Err(StaleEpoch::OtherIncarnation)
         );
     }
@@ -1131,7 +1481,9 @@ mod tests {
         let mut r = Rendered::first(keys(), labelled("a"), PageUrl::Unrouted);
         let first = r.epoch();
         assert_eq!(RenderEpoch::parse(&first.to_token()), Ok(first));
-        let step = r.commit(labelled("b"), PageUrl::Unrouted).expect("commit");
+        let step = r
+            .commit(labelled("b"), PageUrl::Unrouted, ROOM)
+            .expect("commit");
         assert_eq!(step.from, first);
         assert_eq!(RenderEpoch::parse(&step.to.to_token()), Ok(step.to));
         assert_ne!(step.from, step.to);
@@ -1145,7 +1497,9 @@ mod tests {
         let refused = PageUrl::Unrenderable(RenderRefusal::EmptySegment);
         let mut r = Rendered::first(keys(), labelled("a"), PageUrl::Unrouted);
         assert_eq!(r.route(), &PageUrl::Unrouted);
-        let step = r.commit(labelled("b"), refused.clone()).expect("commit");
+        let step = r
+            .commit(labelled("b"), refused.clone(), ROOM)
+            .expect("commit");
         assert_eq!(step.route(), &refused);
         assert_eq!(r.route(), &refused);
         assert_eq!(
@@ -1277,12 +1631,12 @@ mod tests {
             Rendered::starting_at(keys(), NonZeroU64::MAX, labelled("last"), PageUrl::Unrouted);
         let before = r.epoch();
         assert_eq!(
-            r.commit(labelled("past"), PageUrl::Unrouted),
+            r.commit(labelled("past"), PageUrl::Unrouted, ROOM),
             Err(EpochExhausted)
         );
         assert_eq!(r.epoch(), before);
         assert_eq!(
-            r.resolve(&before, "r_0_button", "click", &[]),
+            r.resolve(&before, None, "r_0_button", "click", &[]),
             Ok(Some(Msg::Typed("last".into())))
         );
     }

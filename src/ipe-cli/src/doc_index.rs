@@ -197,6 +197,16 @@ pub struct DocIndex {
     declared: Vec<(&'static BuiltinRow, &'static str)>,
 }
 
+/// Every trailing segment run of module path `dotted`, the full path first.
+///
+/// `Ipe.Ui.Input` yields itself, `Ui.Input`, and `Input`: the one rule by which
+/// a partial module path names a module, at every depth.
+pub fn module_suffixes(dotted: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(dotted), |path| {
+        path.split_once('.').map(|(_, tail)| tail)
+    })
+}
+
 /// Every key naming member `name` of module `dotted`: the qualified key, the
 /// key under each proper suffix of the module path, and the bare name.
 ///
@@ -205,10 +215,8 @@ pub struct DocIndex {
 /// member. The resolver's own alias table is import-driven and private to the
 /// canonicaliser, so the rule is stated here over the dotted path.
 pub fn member_keys(dotted: &str, name: &str) -> Vec<String> {
-    let segments: Vec<&str> = dotted.split('.').collect();
-    let mut keys: Vec<String> = (0..segments.len())
-        .filter_map(|from| segments.get(from..))
-        .map(|suffix| format!("{}.{name}", suffix.join(".")))
+    let mut keys: Vec<String> = module_suffixes(dotted)
+        .map(|suffix| format!("{suffix}.{name}"))
         .collect();
     keys.push(name.to_owned());
     keys
@@ -302,6 +310,11 @@ impl DocIndex {
             members.extend(surface.exposed.into_iter().map(|n| (module, n)));
             declared_types.insert(module.dotted, surface.declared);
         }
+        // A derived member is named by no source and no kernel table.
+        members.extend(ipe_kernels::DERIVED_MEMBERS.iter().filter_map(|derived| {
+            let module = STDLIB.iter().find(|m| m.dotted == derived.module)?;
+            Some((module, derived.name.to_owned()))
+        }));
         let module_declares = |dotted: &str, name: &str| {
             declared_types
                 .get(dotted)

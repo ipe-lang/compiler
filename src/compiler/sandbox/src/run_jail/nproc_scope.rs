@@ -372,12 +372,9 @@ fn capped_text(stderr: &mut ScratchFile) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
-
     use super::{
-        CanaryExit, ProcCap, RunJailDefect, SCOPE_SCRIPT, Scope, TEETH_SCRIPT, await_canary,
-        canary_profile, classify, decide,
+        CanaryExit, ProcCap, RunJailDefect, SCOPE_SCRIPT, Scope, TEETH_SCRIPT, canary_profile,
+        classify, decide,
     };
 
     /// No canary runs under `timeout`: its firing exits nonzero like a refused
@@ -392,7 +389,13 @@ mod tests {
     /// A canary that overruns its wall is a refusal, never a `Failed` exit.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::disallowed_methods)] // a bare sleeper stands in for a hung canary
     fn an_overrunning_canary_is_refused_not_read_as_a_refused_fork() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        use super::await_canary;
+
         let mut child = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())

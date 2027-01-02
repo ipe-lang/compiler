@@ -8,7 +8,7 @@
 // `entropy::fill_entropy`; every security-bearing draw goes through it:
 //   - session ids         → web/mod.rs `new_sid`
 //   - tokens / entropy    → crypto_core.rs `crypto_random_token` / `crypto_random_bytes`
-//   - AEAD nonces         → crypto.rs `crypto_aes_gcm_encrypt` / `crypto_chacha20_encrypt`
+//   - AEAD nonces         → crypto.rs `ipe_aes_gcm_encrypt_key` / `ipe_chacha20_encrypt_key`
 //   - CSRF token          → server.rs `mint_csrf_token`
 //   - UUID v4 / v7, `jti` → uuid_kernel.rs, auth.rs `auth_sign_token`
 // When adding a new security-bearing random value, draw it through

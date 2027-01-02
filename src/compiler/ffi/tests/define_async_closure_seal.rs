@@ -12,7 +12,7 @@
 //!    never re-derived;
 //!  * produce the future under `catch_unwind` (a production-panic yields an
 //!    immediate-error future), then await it through the `ffi_spawn_guarded`
-//!    choke-point (spawn + `AbortOnDrop` + join-error funnel as one step), so a
+//!    choke-point (cancel-on-drop task start + join-error funnel as one step), so a
 //!    POLL-panic folds through the redacting funnel to `Err`/`None` and a
 //!    dropped outer task cancels the inner one;
 //!  * refuse an async TOTAL return at decode (a poll-panic would have no error

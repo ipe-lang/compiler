@@ -126,6 +126,8 @@ relayable!(
     crate::pack::desktop::DesktopRefusal,
     crate::driver::ClientDesktopRefusal,
     crate::ffi::WrapperRefusal,
+    crate::ffi::StageRefusal,
+    crate::wrapper_manifest::ManifestRefusal,
     crate::ffi::BuildScriptsBanner,
     ipe_watch::ScopeError,
     ipe_docs::argv::NonUtf8Argument,
@@ -611,6 +613,58 @@ macro_rules! messages {
 }
 
 messages! {
+    /// The C toolchain install command on debian.
+    host_toolchain_install_debian = "host-toolchain-install-debian";
+    /// The `curl` install command on debian.
+    host_curl_install_debian = "host-curl-install-debian";
+    /// The C toolchain install command on fedora.
+    host_toolchain_install_fedora = "host-toolchain-install-fedora";
+    /// The `curl` install command on fedora.
+    host_curl_install_fedora = "host-curl-install-fedora";
+    /// The C toolchain install command on arch.
+    host_toolchain_install_arch = "host-toolchain-install-arch";
+    /// The `curl` install command on arch.
+    host_curl_install_arch = "host-curl-install-arch";
+    /// The C toolchain install command on alpine.
+    host_toolchain_install_alpine = "host-toolchain-install-alpine";
+    /// The `curl` install command on alpine.
+    host_curl_install_alpine = "host-curl-install-alpine";
+    /// The C toolchain install command on suse.
+    host_toolchain_install_suse = "host-toolchain-install-suse";
+    /// The `curl` install command on suse.
+    host_curl_install_suse = "host-curl-install-suse";
+    /// The C toolchain install command on macos.
+    host_toolchain_install_macos = "host-toolchain-install-macos";
+    /// The `curl` install command on macos.
+    host_curl_install_macos = "host-curl-install-macos";
+    /// The C toolchain install command on freebsd.
+    host_toolchain_install_freebsd = "host-toolchain-install-freebsd";
+    /// The `curl` install command on freebsd.
+    host_curl_install_freebsd = "host-curl-install-freebsd";
+    /// The linker `rustc` calls is not installed.
+    host_toolchain_linker_missing(linker: &crate::style::TerminalSafe) = "host-toolchain-linker-missing";
+    /// The Xcode Command Line Tools are missing.
+    host_toolchain_apple_missing = "host-toolchain-apple-missing";
+    /// The MSVC linker is missing.
+    host_toolchain_msvc_missing = "host-toolchain-msvc-missing";
+    /// The C library development files are missing.
+    host_toolchain_libc_dev_missing(linker: &crate::style::TerminalSafe, missing: &crate::style::TerminalSafe) = "host-toolchain-libc-dev-missing";
+    /// A build script's C compiler is missing.
+    host_toolchain_cc_missing(tool: &crate::style::TerminalSafe) = "host-toolchain-cc-missing";
+    /// glibc-compiled C code linked for musl.
+    host_toolchain_glibc_c_code(symbol: &crate::style::TerminalSafe) = "host-toolchain-glibc-c-code";
+    /// The heading over the C toolchain install commands.
+    host_toolchain_install_intro = "host-toolchain-install-intro";
+    /// The remedy where no install command is known.
+    host_toolchain_install_generic = "host-toolchain-install-generic";
+    /// The remedy for a tool the C toolchain does not provide.
+    host_toolchain_install_tool(tool: &crate::style::TerminalSafe) = "host-toolchain-install-tool";
+    /// The MSVC Build Tools remedy.
+    host_toolchain_msvc_remedy = "host-toolchain-msvc-remedy";
+    /// The musl C compiler remedy.
+    host_toolchain_musl_remedy = "host-toolchain-musl-remedy";
+    /// The heading over what a new project still needs to build.
+    init_before_first_build = "init-before-first-build";
     /// A command's refusal, behind the `ipe <command>:` prefix.
     command_refusal(command, reason) = "command-refusal";
     /// A command was given a flag it does not recognise.
@@ -657,6 +711,8 @@ messages! {
     port_invalid(command, value) = "port-invalid";
     /// `ipe fix` without its path.
     fix_usage = "fix-usage";
+    /// The file `ipe fix` was given still has an error.
+    fix_unfixed(path) = "fix-unfixed";
     /// `ipe fix` found every backup slot taken.
     fix_backups_full(file, dir, slots) = "fix-backups-full";
     /// One entry `ipe fix` could not fix, among several.
@@ -716,27 +772,14 @@ messages! {
     /// The FFI cache holds a crate `package.ipe` does not declare.
     ffi_cache_crate_undeclared(slug, cache) = "ffi-cache-crate-undeclared";
     /// `ipe add`/`ipe remove` outside a package.
-    pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
     publish_single_path = "publish-single-path";
-    /// `ipe dev watch`/`ipe dev build` given a directory with no manifest inside it.
-    watch_dir_no_manifest = "watch-dir-no-manifest";
-    /// A `web desktop` build of an entry file with no `package.ipe`.
-    webview_needs_manifest = "webview-needs-manifest";
     /// `ipe diff` misuse.
     diff_usage = "diff-usage";
     /// `ipe init --shape` without its value.
     init_shape_needs_value = "init-shape-needs-value";
     /// A directory carries a legacy `ipe.toml` but no `package.ipe`.
     legacy_toml_hint = "legacy-toml-hint";
-    /// A `package.ipe` above the entry file is foreign-owned or writable by another user.
-    manifest_untrusted(path) = "manifest-untrusted";
-    /// A `package.ipe` above the entry file is a symbolic link.
-    manifest_symlink(path) = "manifest-symlink";
-    /// A `package.ipe` above the entry file cannot be owner-checked on this platform.
-    manifest_unverifiable(path) = "manifest-unverifiable";
-    /// `build`/`run`/`watch` found no entry and none could be discovered.
-    no_entry = "no-entry";
     /// The entry module was not found in the source map (an internal invariant).
     internal_entry_not_in_source_map = "internal-entry-not-in-source-map";
     /// A module in topo order was not found in the source map (an internal invariant).
@@ -962,8 +1005,10 @@ messages! {
     /// `ipe doc <query>` named no module, the query spelled as a module name.
     cli_doc_no_module(query) = "cli-doc-no-module";
     /// `ipe doc lint/<rule>` named a shipped lint rule, which no entry kind
-    /// describes.
-    cli_doc_lint_rule(query) = "cli-doc-lint-rule";
+    /// `ipe doc <query>` named a key `count` entries share.
+    cli_doc_shared_key(query, count) = "cli-doc-shared-key";
+    /// The header over the owners of a shared key.
+    cli_doc_shared_header = "cli-doc-shared-header";
     /// The header over a doc-not-found suggestion list.
     cli_doc_suggestions_header = "cli-doc-suggestions-header";
     /// One numbered documentation entry of a doc-not-found list.
@@ -1076,6 +1121,8 @@ messages! {
     ffi_inspector_not_utf8 = "ffi-inspector-not-utf8";
     /// A source path named a FIFO, device, socket or other non-regular file.
     cli_source_not_regular_file(path) = "cli-source-not-regular-file";
+    /// A file that is not a source named a FIFO, device, socket or directory.
+    cli_file_not_regular(path) = "cli-file-not-regular";
     /// A source file or directory could not be opened for lack of permission.
     cli_source_access_denied(path) = "cli-source-access-denied";
     /// A convention file or walked module path is a symlink the no-follow open refuses.
@@ -1106,6 +1153,8 @@ messages! {
     project_symlink_in_source(path) = "project-symlink-in-source";
     /// A file argument lies outside the project's `src/` and `tests/`.
     project_file_outside_root(arg, root) = "project-file-outside-root";
+    /// A file argument names no module, and shows no other project to run from.
+    project_file_names_no_module(arg) = "project-file-names-no-module";
     /// A build command was given a file where it takes a project directory.
     project_directory_expected(arg, verb, parent) = "project-directory-expected";
     /// A `tests/` module has the module path of a `src/` module.
@@ -1129,8 +1178,26 @@ messages! {
     cli_unknown_command_line(attempted) = "cli-unknown-command-line";
     /// The near-miss suggestion offered for an unknown command.
     cli_unknown_command_suggestion(sugg) = "cli-unknown-command-suggestion";
-    /// A missing-file `Io` error.
-    cli_io_not_found(path) = "cli-io-not-found";
+    /// A missing entry source.
+    cli_io_not_found_entry(path) = "cli-io-not-found-entry";
+    /// A walked module that vanished.
+    cli_io_not_found_module(path) = "cli-io-not-found-module";
+    /// A missing project file or directory.
+    cli_io_not_found_project(path) = "cli-io-not-found-project";
+    /// The working directory no longer exists.
+    cli_io_not_found_working_dir(path) = "cli-io-not-found-working-dir";
+    /// A build output that vanished while being written.
+    cli_io_not_found_build_output(path) = "cli-io-not-found-build-output";
+    /// A vanished cache entry.
+    cli_io_not_found_cache(path) = "cli-io-not-found-cache";
+    /// A program that could not be started.
+    cli_io_not_found_tool(path) = "cli-io-not-found-tool";
+    /// A missing file the user named that is not a source.
+    cli_io_not_found_named_input(path) = "cli-io-not-found-named-input";
+    /// A standard stream that is not available.
+    cli_io_not_found_stream(path) = "cli-io-not-found-stream";
+    /// The line under the command list, pointing at the per-command pages.
+    help_command_footer = "help-command-footer";
     /// A non-missing-file `Io` error.
     cli_io_other(path, kind) = "cli-io-other";
     /// No private scratch directory could be created under the OS temp root.
@@ -1253,6 +1320,10 @@ messages! {
     site_search_label = "site-search-label";
     /// The search results accessible name.
     site_search_results_label = "site-search-results-label";
+    /// The search box's notice when the index cannot be fetched.
+    site_search_offline = "site-search-offline";
+    /// The header link to the project's own modules.
+    site_project = "site-project";
     /// The theme toggle accessible name.
     site_theme_toggle_label = "site-theme-toggle-label";
     /// The scroll-to-top button accessible name.
@@ -1263,6 +1334,8 @@ messages! {
     site_filter_modules_label = "site-filter-modules-label";
     /// The project modules group.
     site_project_modules = "site-project-modules";
+    /// One dependency package's modules group, naming the package.
+    site_dependency_modules(package) = "site-dependency-modules";
     /// The standard library group.
     site_standard_library = "site-standard-library";
     /// The port-layer modules group, listed apart from the public API.
@@ -1289,6 +1362,8 @@ messages! {
     upgrade_available(current, latest) = "upgrade-available";
     /// `ipe upgrade`'s confirmation prompt.
     upgrade_confirm = "upgrade-confirm";
+    /// `ipe upgrade` without `--yes` and without a terminal to ask on.
+    upgrade_needs_yes = "upgrade-needs-yes";
     /// `ipe upgrade --agents` given a flag of the binary upgrade.
     upgrade_agents_alone(flag) = "upgrade-agents-alone";
     /// `ipe upgrade --agents`'s question before replacing a hand-edited guide.
@@ -1327,10 +1402,10 @@ messages! {
     health_guide_upgrade_first(hint) = "health-guide-upgrade-first";
     /// `ipe health`'s remedy for a hand-edited guide.
     health_guide_hand_edited(term, hint) = "health-guide-hand-edited";
-    /// `ipe release` wrote a single self-jailing binary.
-    release_embedded(path) = "release-embedded";
-    /// `ipe release build --bundle` wrote a wrapper and app pair.
-    release_bundled(path) = "release-bundled";
+    /// The note under a single self-jailing binary: how to audit it.
+    release_embedded = "release-embedded";
+    /// The note under a wrapper and app pair: how to run it, and its limit.
+    release_bundled = "release-bundled";
     /// The Android build steps: wrapper bootstrap, debug build, install, store build.
     ///
     /// The one rendering every producer (CLI note, README, guide) carries verbatim.
@@ -1357,8 +1432,6 @@ messages! {
     native_ffi_crossing_unattributed = "native-ffi-crossing-unattributed";
     /// The remedy closing the ungranted native-crossing refusal.
     native_ffi_consent_remedy = "native-ffi-consent-remedy";
-    /// A derived control model the declared `acceptsControl` set does not cover.
-    control_model_consent_refusal(entry_module, model, ctor) = "control-model-consent-refusal";
     /// The headline of the unbacked OS-permission refusal.
     permission_consent_header(platform) = "permission-consent-header";
     /// The remedy closing the unbacked OS-permission refusal.
@@ -1375,6 +1448,8 @@ messages! {
     index_entry_path_invalid(path) = "index-entry-path-invalid";
     /// An index entry exceeds the per-entry version ceiling.
     index_entry_too_many_versions(name: &crate::package_name::PackageName, count, max) = "index-entry-too-many-versions";
+    /// An index entry adds more than one version at once.
+    index_entry_several_new_versions(name: &crate::package_name::PackageName, added) = "index-entry-several-new-versions";
     /// An index entry rewrites a published version.
     index_entry_version_rewritten(name: &crate::package_name::PackageName, version) = "index-entry-version-rewritten";
     /// An index entry drops a published version.
@@ -1384,8 +1459,11 @@ messages! {
         "index-entry-version-dropped-reset-refused";
     /// An index entry moves a package's source repository.
     index_entry_source_moved(name: &crate::package_name::PackageName, version, source, expected) = "index-entry-source-moved";
+    /// An index entry rewrites a published package's publisher.
+    index_entry_publisher_changed(name: &crate::package_name::PackageName, publisher, expected) = "index-entry-publisher-changed";
+    /// An index entry's publisher is not the attested pull-request author.
+    index_entry_publisher_not_attested(name: &crate::package_name::PackageName, publisher, attested) = "index-entry-publisher-not-attested";
     /// `ipe clean` ran outside a project root.
-    clean_no_manifest = "clean-no-manifest";
     /// `ipe diff` was given a version the package index would refuse.
     diff_invalid_version(refusal) = "diff-invalid-version";
     /// `ipe fmt` found no `.ipe` files.
@@ -1472,6 +1550,132 @@ messages! {
     rust_add_author_owned_dependency(name) = "rust-add-author-owned-dependency";
     /// A declared dependency the compiling commands do not compile.
     dependency_not_compiled(kind, name) = "dependency-not-compiled";
+    /// A `depPath` library directory that does not exist.
+    dependency_missing(name, path) = "dependency-missing";
+    /// A `depPath` component that is not a directory.
+    dependency_not_a_directory(name, path) = "dependency-not-a-directory";
+    /// A `depPath` component, library manifest or `src/` that is a link.
+    dependency_link(name, path) = "dependency-link";
+    /// A `depPath` climbing above the filesystem root.
+    dependency_above_root(name, path) = "dependency-above-root";
+    /// A `depPath` library directory or file another user can write.
+    dependency_untrusted(name, path, who) = "dependency-untrusted";
+    /// A `depPath` library on a host with no owner check.
+    dependency_unverifiable(name) = "dependency-unverifiable";
+    /// A `depPath` naming the package's own directory.
+    dependency_self(name) = "dependency-self";
+    /// A `depPath` library overlapping this package's sources or another library's.
+    dependency_overlaps(name, path) = "dependency-overlaps";
+    /// Two `depPath` declarations naming one library directory.
+    dependency_same_root(name, other) = "dependency-same-root";
+    /// A `depPath` library directory without `package.ipe`.
+    dependency_no_manifest(name, path) = "dependency-no-manifest";
+    /// A `depPath` library whose manifest names another package.
+    dependency_name_mismatch(name, found) = "dependency-name-mismatch";
+    /// A `depPath` package that builds a program, not a library.
+    dependency_not_a_library(name) = "dependency-not-a-library";
+    /// A `depPath` library that declares dependencies of its own.
+    dependency_has_dependencies(name) = "dependency-has-dependencies";
+    /// A `depPath` library that declares Rust crates or a wrapper.
+    dependency_native(name) = "dependency-native";
+    /// A `depPath` library whose manifest names a `sourceRoot`.
+    dependency_source_root(name) = "dependency-source-root";
+    /// A `depPath` library directory without `src/`.
+    dependency_no_src(name, path) = "dependency-no-src";
+    /// A dependency module whose path another dependency's file already is.
+    dependency_module_collision(name, module, first, second) = "dependency-module-collision";
+    /// A dependency module whose path a project file already is.
+    dependency_module_owned(name, module, theirs, own) = "dependency-module-owned";
+    /// A dependency module in a reserved namespace.
+    dependency_module_reserved(name, module, prefix) = "dependency-module-reserved";
+    /// A `depPath` directory too deep below the filesystem root to place.
+    dependency_ancestry_too_deep(name, path, max) = "dependency-ancestry-too-deep";
+    /// An index dependency `ipe.lock` does not pin.
+    dependency_not_locked(name) = "dependency-not-locked";
+    /// An index dependency `ipe.lock` pins with a git or path origin.
+    dependency_lock_kind_mismatch(name) = "dependency-lock-kind-mismatch";
+    /// An index dependency whose locked version misses the declared requirement.
+    dependency_lock_stale(name, req, locked) = "dependency-lock-stale";
+    /// A locked index tree absent from `.ipe/packages` under a non-fetching command.
+    dependency_not_fetched(name, version, hint) = "dependency-not-fetched";
+    /// A cached index tree that no longer hashes to the lock.
+    dependency_tampered(name, version, dir) = "dependency-tampered";
+    /// A cached index tree whose manifest names another package or version.
+    dependency_identity_mismatch(name, version) = "dependency-identity-mismatch";
+    /// A manifest declaring more dependencies than the ceiling.
+    dependency_too_many(name, max) = "dependency-too-many";
+    /// An index closure past the dependency ceiling.
+    dependency_closure_too_large(name, max) = "dependency-closure-too-large";
+    /// An index dependency's own edge `ipe.lock` does not pin.
+    dependency_edge_not_locked(name, by, via) = "dependency-edge-not-locked";
+    /// An index dependency's own edge to a name held by a git or path source.
+    dependency_edge_lock_kind_mismatch(name, by, via) = "dependency-edge-lock-kind-mismatch";
+    /// An index dependency's own edge whose locked version misses its requirement.
+    dependency_edge_lock_stale(name, by, req, locked, via) = "dependency-edge-lock-stale";
+    /// An index package declaring a git or path dependency.
+    dependency_transitive_unpublishable(name, by) = "dependency-transitive-unpublishable";
+    /// Index packages depending on each other in a cycle.
+    dependency_cycle(name, path) = "dependency-cycle";
+    /// A registry entry whose `deps` differ from the published manifest's.
+    dependency_index_deps_mismatch(name, version) = "dependency-index-deps-mismatch";
+    /// The head of a version-conflict report.
+    solve_conflict = "solve-conflict";
+    /// One derivation step of a version-conflict report.
+    solve_step(number, because, terms) = "solve-step";
+    /// The derivation step that concludes the project cannot be resolved.
+    solve_step_final(number, because) = "solve-step-final";
+    /// How many earlier derivation steps a conflict report leaves out.
+    solve_steps_elided(count) = "solve-steps-elided";
+    /// The remedy of a version-conflict report: the project requirements to relax.
+    solve_relax(reqs) = "solve-relax";
+    /// The project, as a solve report names it.
+    solve_project = "solve-project";
+    /// A package, as a solve report names it.
+    solve_package(name: &crate::package_name::PackageName) = "solve-package";
+    /// A package at one version stating a requirement.
+    solve_requester(name: &crate::package_name::PackageName, version) = "solve-requester";
+    /// The premise that the project is being resolved.
+    solve_fact_project = "solve-fact-project";
+    /// The premise that a requester requires a package.
+    solve_fact_requires(requester: &crate::text::Message, package: &crate::package_name::PackageName, req) = "solve-fact-requires";
+    /// The premise that no listed version matches a requirement.
+    solve_fact_no_match(requester: &crate::text::Message, package: &crate::package_name::PackageName, req, listed) = "solve-fact-no-match";
+    /// A premise that is an earlier step.
+    solve_reason_step(number) = "solve-reason-step";
+    /// A conclusion term: the subject selected at one of the versions.
+    solve_term_selected(subject: &crate::text::Message, versions) = "solve-term-selected";
+    /// A conclusion term: the subject selected at none of the versions.
+    solve_term_excluded(subject: &crate::text::Message, versions) = "solve-term-excluded";
+    /// An empty version list in a solve report.
+    solve_versions_none = "solve-versions-none";
+    /// A solve that crossed its work ceiling.
+    solve_work_exceeded(ceiling, kind, subject: &crate::text::Message) = "solve-work-exceeded";
+    /// The step unit of the solver's work ceiling.
+    solve_work_steps = "solve-work-steps";
+    /// The stored-term unit of the solver's work ceiling.
+    solve_work_terms = "solve-work-terms";
+    /// The solver broke one of its own invariants.
+    solve_internal = "solve-internal";
+    /// A registry entry listing more versions than a solve admits.
+    solve_candidates_too_many(name: &crate::package_name::PackageName, listed, max) = "solve-candidates-too-many";
+    /// A registry entry listing one version twice.
+    solve_candidates_duplicate(name: &crate::package_name::PackageName, version) = "solve-candidates-duplicate";
+    /// A chosen version its registry entry does not list.
+    solve_unlisted_version(name: &crate::package_name::PackageName, version) = "solve-unlisted-version";
+    /// A locked version the registry no longer publishes.
+    locked_version_not_published(name, version) = "locked-version-not-published";
+    /// A registry entry whose source, rev or sha256 differs from the lock.
+    lock_disagrees_with_registry(name, version, field) = "lock-disagrees-with-registry";
+    /// A locked tree a fetching command could not fetch or verify.
+    dependency_fetch_failed(name, version, cause, detail) = "dependency-fetch-failed";
+    /// The package cache lock held by another build past the wait.
+    package_cache_busy(lock) = "package-cache-busy";
+    /// A cache entry that appeared under the final name during a fetch.
+    package_cache_raced(name, dir) = "package-cache-raced";
+    /// `.ipe` or `.ipe/packages` that is a link or not a directory.
+    package_cache_not_a_directory(path) = "package-cache-not-a-directory";
+    /// How many locked trees a fetching command fetched.
+    packages_fetched(count) = "packages-fetched";
     /// A dependency declared twice in `package.ipe`.
     duplicate_dependency(name) = "duplicate-dependency";
     /// A `depPath` with an empty path.
@@ -1555,6 +1759,230 @@ messages! {
         "manifest-bundle-id-reserved-google-play";
     /// `delivery.browser.installable = True` with no top-level `icon`.
     manifest_installable_without_icon = "manifest-installable-without-icon";
+    /// The body of a lint rule's `ipe doc` page.
+    doc_lint_rule_page(summary, severity, fix, rule) = "doc-lint-rule-page";
+    /// A lint rule page's line on a machine-applicable fix.
+    doc_lint_rule_fixable = "doc-lint-rule-fixable";
+    /// A lint rule page's line on why no fix exists.
+    doc_lint_rule_not_fixable(reason) = "doc-lint-rule-not-fixable";
+    /// A `foreign` declaration refusal: unknown field.
+    foreign_decl_unknown_field(got) = "foreign-decl-unknown-field";
+    /// A `foreign` declaration refusal: crate required.
+    foreign_decl_crate_required = "foreign-decl-crate-required";
+    /// A `foreign` declaration refusal: kind required.
+    foreign_decl_kind_required = "foreign-decl-kind-required";
+    /// A `foreign` declaration refusal: unknown kind.
+    foreign_decl_unknown_kind(got) = "foreign-decl-unknown-kind";
+    /// A `foreign` declaration refusal: opaque argument required.
+    foreign_decl_opaque_argument_required = "foreign-decl-opaque-argument-required";
+    /// A `foreign` declaration refusal: opaque one argument.
+    foreign_decl_opaque_one_argument = "foreign-decl-opaque-one-argument";
+    /// A `foreign` declaration refusal: opaque empty.
+    foreign_decl_opaque_empty = "foreign-decl-opaque-empty";
+    /// A `foreign` declaration refusal: struct argument required.
+    foreign_decl_struct_argument_required = "foreign-decl-struct-argument-required";
+    /// A `foreign` declaration refusal: struct empty.
+    foreign_decl_struct_empty = "foreign-decl-struct-empty";
+    /// A `foreign` declaration refusal: enum argument required.
+    foreign_decl_enum_argument_required = "foreign-decl-enum-argument-required";
+    /// A `foreign` declaration refusal: enum empty.
+    foreign_decl_enum_empty = "foreign-decl-enum-empty";
+    /// A `foreign` declaration refusal: closure argument required.
+    foreign_decl_closure_argument_required = "foreign-decl-closure-argument-required";
+    /// A `foreign` declaration refusal: closure unknown field.
+    foreign_decl_closure_unknown_field(got) = "foreign-decl-closure-unknown-field";
+    /// A `foreign` declaration refusal: closure args required.
+    foreign_decl_closure_args_required = "foreign-decl-closure-args-required";
+    /// A `foreign` declaration refusal: closure returns required.
+    foreign_decl_closure_returns_required = "foreign-decl-closure-returns-required";
+    /// A `foreign` declaration refusal: expected carrier list.
+    foreign_decl_expected_carrier_list = "foreign-decl-expected-carrier-list";
+    /// A `foreign` declaration refusal: invalid carrier.
+    foreign_decl_invalid_carrier(got) = "foreign-decl-invalid-carrier";
+    /// A `foreign` declaration refusal: expected carrier.
+    foreign_decl_expected_carrier = "foreign-decl-expected-carrier";
+    /// A `foreign` declaration refusal: unknown derive.
+    foreign_decl_unknown_derive(got) = "foreign-decl-unknown-derive";
+    /// A `foreign` declaration refusal: unknown variant ctor.
+    foreign_decl_unknown_variant_ctor(got) = "foreign-decl-unknown-variant-ctor";
+    /// A `foreign` declaration refusal: variant name required.
+    foreign_decl_variant_name_required = "foreign-decl-variant-name-required";
+    /// A `foreign` declaration refusal: variant name case.
+    foreign_decl_variant_name_case = "foreign-decl-variant-name-case";
+    /// A `foreign` declaration refusal: expected record.
+    foreign_decl_expected_record = "foreign-decl-expected-record";
+    /// A `foreign` declaration refusal: expected ctor.
+    foreign_decl_expected_ctor(what) = "foreign-decl-expected-ctor";
+    /// A `foreign` declaration refusal: expected string.
+    foreign_decl_expected_string = "foreign-decl-expected-string";
+    /// A `package.ipe` refusal: read import.
+    manifest_read_import(schema) = "manifest-read-import";
+    /// A `package.ipe` refusal: read type declaration.
+    manifest_read_type_declaration = "manifest-read-type-declaration";
+    /// A `package.ipe` refusal: read alias declaration.
+    manifest_read_alias_declaration = "manifest-read-alias-declaration";
+    /// A `package.ipe` refusal: read package twice.
+    manifest_read_package_twice = "manifest-read-package-twice";
+    /// A `package.ipe` refusal: read extra binding.
+    manifest_read_extra_binding = "manifest-read-extra-binding";
+    /// A `package.ipe` refusal: read package is function.
+    manifest_read_package_is_function = "manifest-read-package-is-function";
+    /// A `package.ipe` refusal: read version invalid.
+    manifest_read_version_invalid(raw, error) = "manifest-read-version-invalid";
+    /// A `package.ipe` refusal: read unknown package field.
+    manifest_read_unknown_package_field(got, expected) = "manifest-read-unknown-package-field";
+    /// A `package.ipe` refusal: read push unaccepted.
+    manifest_read_push_unaccepted = "manifest-read-push-unaccepted";
+    /// A `package.ipe` refusal: read unknown capabilities field.
+    manifest_read_unknown_capabilities_field(got, expected) = "manifest-read-unknown-capabilities-field";
+    /// A `package.ipe` refusal: read unknown build field.
+    manifest_read_unknown_build_field(got, expected) = "manifest-read-unknown-build-field";
+    /// A `package.ipe` refusal: read field twice.
+    manifest_read_field_twice(field) = "manifest-read-field-twice";
+    /// A `package.ipe` refusal: read expected record.
+    manifest_read_expected_record = "manifest-read-expected-record";
+    /// A `package.ipe` refusal: read expected string.
+    manifest_read_expected_string = "manifest-read-expected-string";
+    /// A `package.ipe` refusal: read expected bool.
+    manifest_read_expected_bool = "manifest-read-expected-bool";
+    /// A `package.ipe` refusal: read expected list.
+    manifest_read_expected_list = "manifest-read-expected-list";
+    /// A `package.ipe` refusal: read expected ctor.
+    manifest_read_expected_ctor(what) = "manifest-read-expected-ctor";
+    /// A `package.ipe` refusal: read expected ctor app.
+    manifest_read_expected_ctor_app(what) = "manifest-read-expected-ctor-app";
+    /// A `package.ipe` refusal: read expected bare ctor.
+    manifest_read_expected_bare_ctor(what) = "manifest-read-expected-bare-ctor";
+    /// A `package.ipe` refusal: read missing argument.
+    manifest_read_missing_argument(ctor, index) = "manifest-read-missing-argument";
+    /// A `package.ipe` refusal: read unknown database.
+    manifest_read_unknown_database(got) = "manifest-read-unknown-database";
+    /// A `package.ipe` refusal: read unknown target.
+    manifest_read_unknown_target(got) = "manifest-read-unknown-target";
+    /// A `package.ipe` refusal: read unknown allocator.
+    manifest_read_unknown_allocator(got) = "manifest-read-unknown-allocator";
+    /// A `package.ipe` refusal: read dependency requirement.
+    manifest_read_dependency_requirement(name, raw, error) = "manifest-read-dependency-requirement";
+    /// A `package.ipe` refusal: read unknown dependency builder.
+    manifest_read_unknown_dependency_builder(got) = "manifest-read-unknown-dependency-builder";
+    /// A `package.ipe` refusal: read unknown rust dependency builder.
+    manifest_read_unknown_rust_dependency_builder(got) = "manifest-read-unknown-rust-dependency-builder";
+    /// A `package.ipe` refusal: read wrapper rejected.
+    manifest_read_wrapper_rejected(refusal) = "manifest-read-wrapper-rejected";
+    /// A `package.ipe` refusal: read unknown wrapper spec.
+    manifest_read_unknown_wrapper_spec(got) = "manifest-read-unknown-wrapper-spec";
+    /// A `package.ipe` refusal: read unknown wrapper field.
+    manifest_read_unknown_wrapper_field(got, expected) = "manifest-read-unknown-wrapper-field";
+    /// A `package.ipe` refusal: read wrapper path required.
+    manifest_read_wrapper_path_required = "manifest-read-wrapper-path-required";
+    /// A `package.ipe` refusal: read unknown delivery field.
+    manifest_read_unknown_delivery_field(got, expected) = "manifest-read-unknown-delivery-field";
+    /// A `package.ipe` refusal: read frame origins in shell.
+    manifest_read_frame_origins_in_shell(shell) = "manifest-read-frame-origins-in-shell";
+    /// A `package.ipe` refusal: read ships empty.
+    manifest_read_ships_empty = "manifest-read-ships-empty";
+    /// A `package.ipe` refusal: read ships repeated.
+    manifest_read_ships_repeated = "manifest-read-ships-repeated";
+    /// A `package.ipe` refusal: read unsupported triple.
+    manifest_read_unsupported_triple(raw, supported) = "manifest-read-unsupported-triple";
+    /// A `package.ipe` refusal: read unknown ship builder.
+    manifest_read_unknown_ship_builder(got, known) = "manifest-read-unknown-ship-builder";
+    /// A `package.ipe` refusal: read too many servers.
+    manifest_read_too_many_servers(count, max) = "manifest-read-too-many-servers";
+    /// A `package.ipe` refusal: read server twice.
+    manifest_read_server_twice(raw) = "manifest-read-server-twice";
+    /// A `package.ipe` refusal: read servers refused.
+    manifest_read_servers_refused(refusal) = "manifest-read-servers-refused";
+    /// A `package.ipe` refusal: read too many frame origins.
+    manifest_read_too_many_frame_origins(count, max) = "manifest-read-too-many-frame-origins";
+    /// A `package.ipe` refusal: read frame origin twice.
+    manifest_read_frame_origin_twice(raw) = "manifest-read-frame-origin-twice";
+    /// A `package.ipe` refusal: read frame origins refused.
+    manifest_read_frame_origins_refused(refusal) = "manifest-read-frame-origins-refused";
+    /// A `package.ipe` refusal: read unknown desktop field.
+    manifest_read_unknown_desktop_field(got, expected) = "manifest-read-unknown-desktop-field";
+    /// A `package.ipe` refusal: read unknown mobile field.
+    manifest_read_unknown_mobile_field(got, expected) = "manifest-read-unknown-mobile-field";
+    /// A `package.ipe` refusal: read unknown push field.
+    manifest_read_unknown_push_field(got, expected) = "manifest-read-unknown-push-field";
+    /// A `package.ipe` refusal: read push needs apns.
+    manifest_read_push_needs_apns = "manifest-read-push-needs-apns";
+    /// A `package.ipe` refusal: read push needs fcm.
+    manifest_read_push_needs_fcm = "manifest-read-push-needs-fcm";
+    /// A `package.ipe` refusal: read unknown apns.
+    manifest_read_unknown_apns(got) = "manifest-read-unknown-apns";
+    /// A `package.ipe` refusal: read unknown fcm field.
+    manifest_read_unknown_fcm_field(got, expected) = "manifest-read-unknown-fcm-field";
+    /// A `package.ipe` refusal: read fcm incomplete.
+    manifest_read_fcm_incomplete = "manifest-read-fcm-incomplete";
+    /// A `package.ipe` refusal: read fcm refused.
+    manifest_read_fcm_refused(field, refusal) = "manifest-read-fcm-refused";
+    /// A `package.ipe` refusal: read unknown orientation.
+    manifest_read_unknown_orientation(got) = "manifest-read-unknown-orientation";
+    /// A `package.ipe` refusal: read unknown browser field.
+    manifest_read_unknown_browser_field(got, expected) = "manifest-read-unknown-browser-field";
+    /// A `package.ipe` refusal: read int range.
+    manifest_read_int_range(field, got) = "manifest-read-int-range";
+    /// A `package.ipe` refusal: read int literal.
+    manifest_read_int_literal(field) = "manifest-read-int-literal";
+    /// A `package.ipe` refusal: read unknown wasm setting.
+    manifest_read_unknown_wasm_setting(got) = "manifest-read-unknown-wasm-setting";
+    /// A `package.ipe` refusal: read unknown wasm field.
+    manifest_read_unknown_wasm_field(got, expected) = "manifest-read-unknown-wasm-field";
+    /// A `package.ipe` refusal: read wasm mode required.
+    manifest_read_wasm_mode_required = "manifest-read-wasm-mode-required";
+    /// A `package.ipe` refusal: read wasm mode renamed.
+    manifest_read_wasm_mode_renamed(retired) = "manifest-read-wasm-mode-renamed";
+    /// A `package.ipe` refusal: read unknown wasm mode.
+    manifest_read_unknown_wasm_mode(got) = "manifest-read-unknown-wasm-mode";
+    /// A `package.ipe` refusal: read program name twice.
+    manifest_read_program_name_twice(name) = "manifest-read-program-name-twice";
+    /// A `package.ipe` refusal: read unknown program field.
+    manifest_read_unknown_program_field(got, expected) = "manifest-read-unknown-program-field";
+    /// A `package.ipe` refusal: read program name required.
+    manifest_read_program_name_required = "manifest-read-program-name-required";
+    /// A `package.ipe` refusal: read unknown shape.
+    manifest_read_unknown_shape(got) = "manifest-read-unknown-shape";
+    /// A `package.ipe` refusal: read invalid module.
+    manifest_read_invalid_module(name) = "manifest-read-invalid-module";
+    /// A `package.ipe` refusal: read unknown capability name.
+    manifest_read_unknown_capability_name(error) = "manifest-read-unknown-capability-name";
+    /// A `package.ipe` refusal: read unknown control model.
+    manifest_read_unknown_control_model(got) = "manifest-read-unknown-control-model";
+    /// A `package.ipe` refusal: read nullary capability.
+    manifest_read_nullary_capability(ctor) = "manifest-read-nullary-capability";
+    /// A `package.ipe` refusal: read not a capability.
+    manifest_read_not_a_capability(ctor) = "manifest-read-not-a-capability";
+    /// A `package.ipe` refusal: read js port axis required.
+    manifest_read_js_port_axis_required = "manifest-read-js-port-axis-required";
+    /// A `package.ipe` refusal: read unknown web capability.
+    manifest_read_unknown_web_capability(got, valid) = "manifest-read-unknown-web-capability";
+    /// A `package.ipe` refusal: read list of two.
+    manifest_read_list_either(first, second) = "manifest-read-list-either";
+    /// A `package.ipe` refusal: removed `capabilities.acceptsControl`.
+    manifest_read_accepts_control_removed = "manifest-read-accepts-control-removed";
+    /// A `package.ipe` refusal: removed program `shape`.
+    manifest_read_program_shape_removed = "manifest-read-program-shape-removed";
+    /// A `package.ipe` refusal: read list or last.
+    manifest_read_list_or_last(rest, last) = "manifest-read-list-or-last";
+    /// A `package.ipe` refusal: server entry refused unshown.
+    manifest_server_entry_refused_unshown(refusal) = "manifest-server-entry-refused-unshown";
+    /// A `package.ipe` refusal: server entry refused.
+    manifest_server_entry_refused(raw, refusal) = "manifest-server-entry-refused";
+    /// A `package.ipe` refusal: frame entry refused unshown.
+    manifest_frame_entry_refused_unshown(refusal) = "manifest-frame-entry-refused-unshown";
+    /// A `package.ipe` refusal: frame entry refused.
+    manifest_frame_entry_refused(raw, refusal) = "manifest-frame-entry-refused";
+    /// A `package.ipe` refusal: public env ill formed.
+    manifest_public_env_ill_formed(name) = "manifest-public-env-ill-formed";
+    /// A `package.ipe` refusal: public env secret.
+    manifest_public_env_secret(name) = "manifest-public-env-secret";
+    /// A `package.ipe` refusal: public env temp root.
+    manifest_public_env_temp_root(name, roots) = "manifest-public-env-temp-root";
+    /// A `package.ipe` refusal: public env home.
+    manifest_public_env_home(name, homes) = "manifest-public-env-home";
+    /// A `package.ipe` refusal: public env duplicate.
+    manifest_public_env_duplicate(name, first) = "manifest-public-env-duplicate";
     /// The installable app's `icon` cannot be read beneath the project root.
     manifest_icon_unreadable(icon, reason) = "manifest-icon-unreadable";
     /// The installable app's `icon` is past the icon size cap.
@@ -1737,6 +2165,8 @@ messages! {
     init_runtime_needs_web(runtime, shape) = "init-runtime-needs-web";
     /// `ipe init` was given an unknown shape word.
     init_unknown_shape(word) = "init-unknown-shape";
+    /// `ipe init` positionals typed as shape then directory.
+    init_swapped_positionals(word, command) = "init-swapped-positionals";
     /// `ipe init` was given an unknown runtime word.
     init_unknown_runtime(word, runtime) = "init-unknown-runtime";
     /// `ipe init`'s shape prompt was answered with an unknown choice.
@@ -1909,9 +2339,21 @@ messages! {
     /// `ipe add` was given a malformed version requirement.
     pkg_invalid_requirement(requirement, detail) = "pkg-invalid-requirement";
     /// The usage line of `ipe add` / `ipe remove`.
-    pkg_usage(command) = "pkg-usage";
-    /// `ipe package publish` could not infer the fork owner.
-    publish_fork_owner_unknown = "publish-fork-owner-unknown";
+    pkg_usage(command, argument) = "pkg-usage";
+    /// `ipe package publish`'s `--fork` is not a GitHub account.
+    publish_fork_not_login(raw, refusal) = "publish-fork-not-login";
+    /// `ipe package publish`'s `--index` is not an `owner/name` repository.
+    publish_index_not_repo(raw) = "publish-index-not-repo";
+    /// `ipe package publish`'s source URL is not a GitHub repository.
+    publish_source_not_github(source) = "publish-source-not-github";
+    /// `ipe package publish`'s source URL carries a user name or token.
+    publish_source_userinfo = "publish-source-userinfo";
+    /// The package directory is below its git repository's root.
+    publish_not_repository_root(source_root) = "publish-not-repository-root";
+    /// HEAD moved while `ipe package publish` ran.
+    publish_head_moved = "publish-head-moved";
+    /// git could not check out the commit `ipe package publish` pins.
+    publish_export_failed(detail) = "publish-export-failed";
     /// `ipe package publish` found no `package.ipe` in the directory.
     publish_no_manifest(path) = "publish-no-manifest";
     /// `ipe package publish` was given a path that is neither a project nor a manifest.
@@ -2116,6 +2558,10 @@ messages! {
     output_unnameable_entry(path) = "output-unnameable-entry";
     /// An eject output that is not absent or empty.
     output_not_fresh(path) = "output-not-fresh";
+    /// A handed-over tree with no `Cargo.lock`.
+    output_handover_unlocked(path) = "output-handover-unlocked";
+    /// A handed-over tree holding the build cache.
+    output_handover_cache(path, cache) = "output-handover-cache";
     /// A product path with a component other than a plain name.
     output_unsafe_component(path) = "output-unsafe-component";
     /// A walked file that resolves outside the project.
@@ -2196,6 +2642,12 @@ messages! {
     add_package_not_in_index(name: &crate::package_name::PackageName) = "add-package-not-in-index";
     /// `ipe add` could not read an index entry.
     add_index_entry_unreadable(name: &crate::package_name::PackageName, kind) = "add-index-entry-unreadable";
+    /// `ipe add` got no readable registry answer and has no local index checkout.
+    add_registry_unreachable(name: &crate::package_name::PackageName, registry, var) = "add-registry-unreachable";
+    /// A package's published versions are unknown: no registry answer, no checkout.
+    registry_entry_unreachable(name: &crate::package_name::PackageName, registry, var) = "registry-entry-unreachable";
+    /// A package's published versions are unknown: the registry is disabled, no checkout.
+    registry_entry_no_source(name: &crate::package_name::PackageName, url_var, var) = "registry-entry-no-source";
     /// No published version satisfies the requirement.
     index_no_version_satisfies(name: &crate::package_name::PackageName, req, available) = "index-no-version-satisfies";
     /// The available-versions list of an entry with none.
@@ -2213,6 +2665,14 @@ messages! {
         "index-capability-unknown";
     /// A `[[version]]` entry missing a field.
     index_version_missing_field(name: &crate::package_name::PackageName, field) = "index-version-missing-field";
+    /// An index entry `deps` item that is not a name and a requirement.
+    index_dep_malformed(name: &crate::package_name::PackageName, item: &crate::style::TerminalSafe) =
+        "index-dep-malformed";
+    /// An index entry `deps` list naming one dependency twice.
+    index_dep_repeated(name: &crate::package_name::PackageName, dep: &crate::package_name::PackageName) =
+        "index-dep-repeated";
+    /// An index entry `deps` list past the dependency ceiling.
+    index_deps_too_many(name: &crate::package_name::PackageName, max) = "index-deps-too-many";
     /// How to recover from an index entry the reader refuses.
     index_entry_remedy = "index-entry-remedy";
     /// An index entry line outside the entry grammar.
@@ -2236,6 +2696,8 @@ messages! {
     index_entry_shape_list = "index-entry-shape-list";
     /// The shape of an index entry `signature` value.
     index_entry_shape_signature = "index-entry-shape-signature";
+    /// The shape of an index entry `deps` value.
+    index_entry_shape_deps = "index-entry-shape-deps";
     /// An index entry field repeated within one table.
     index_entry_duplicate_key(entry: &crate::package_name::PackageName, line, key, remedy) =
         "index-entry-duplicate-key";
@@ -2337,8 +2799,8 @@ messages! {
 pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
     match miss.shape {
         crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
-        crate::doc_search::MissShape::LintRule => cli_doc_lint_rule(&miss.query),
         crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
+        crate::doc_search::MissShape::Shared => cli_doc_shared_key(&miss.query, &miss.hits.len()),
     }
 }
 

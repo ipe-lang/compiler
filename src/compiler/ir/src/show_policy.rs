@@ -111,6 +111,10 @@ show_leaves! {
     EMAIL_ADDRESS = "EmailAddress" => Value;
     CRYPTO_MAC = "CryptoMac" => Redacted;
     CRYPTO_DIGEST = "CryptoDigest" => Redacted;
+    CRYPTO_AAD = "CryptoAad" => Redacted;
+    CRYPTO_CIPHERTEXT = "CryptoCiphertext" => Redacted;
+    CRYPTO_PUBLIC_KEY = "CryptoPublicKey" => Redacted;
+    CRYPTO_SIGNATURE = "CryptoSignature" => Redacted;
     COLOR = "Color" => Value;
     COLOR_ERROR = "ColorError" => Value;
     WCAG_LEVEL = "WcagLevel" => Value;
@@ -193,6 +197,38 @@ show_leaves! {
     FN_ONCE_CHAIN = "FnOnceChain" => Refused;
     FOREIGN = "Foreign" => Refused;
 }
+
+macro_rules! serde_leaves {
+    ($($id:ident),* $(,)?) => {
+        /// The show leaves whose runtime form derives `Serialize` and `DeserializeOwned`.
+        ///
+        /// A leaf absent here is not serde, so a new leaf is refused until listed.
+        pub const SERDE_LEAVES: [ShowLeaf; [$(show_leaf::$id),*].len()] = [$(show_leaf::$id),*];
+
+        /// The names of [`SERDE_LEAVES`], as the runtime table spells them.
+        pub const SERDE_LEAF_NAMES: [&str; SERDE_LEAVES.len()] = [$(show_leaf::$id.name()),*];
+    };
+}
+
+serde_leaves![
+    INT,
+    FLOAT,
+    BOOL,
+    STRING,
+    CHAR,
+    UNIT,
+    ORDER,
+    HTTP_METHOD,
+    DECIMAL,
+    ERROR_KIND,
+    ERROR,
+    ERROR_DETAILS,
+    ERROR_INFO,
+    PANIC_INFO,
+    TYPE_INFO,
+    JSON,
+    BYTES,
+];
 
 /// The widest tuple the runtime renders.
 pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
@@ -297,6 +333,10 @@ impl IrType {
             Self::CryptoKey => leaf(l::CRYPTO_KEY),
             Self::CryptoMac => leaf(l::CRYPTO_MAC),
             Self::CryptoDigest => leaf(l::CRYPTO_DIGEST),
+            Self::CryptoAad => leaf(l::CRYPTO_AAD),
+            Self::CryptoCiphertext => leaf(l::CRYPTO_CIPHERTEXT),
+            Self::CryptoPublicKey => leaf(l::CRYPTO_PUBLIC_KEY),
+            Self::CryptoSignature => leaf(l::CRYPTO_SIGNATURE),
             Self::EmailAddress => leaf(l::EMAIL_ADDRESS),
             Self::Url => leaf(l::URL),
             Self::UrlRelative => leaf(l::URL_RELATIVE),

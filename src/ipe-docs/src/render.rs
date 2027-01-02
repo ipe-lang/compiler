@@ -155,8 +155,11 @@ pub fn build_highlighted(source: &str, tokens: &[ipe_annotate::AnnotatedToken]) 
 /// escaped text inside `<code>` — no raw HTML is ever passed through.
 ///
 /// [`Ipe.Markdown`]: crate::markdown
+///
+/// The result is one page's body: every heading carries an `id`, none of them
+/// one of `page_ids`, the ids the surrounding page already takes.
 #[must_use]
-pub fn markdown_to_html(md: &str) -> String {
+pub fn markdown_to_html(md: &str, page_ids: &[&str]) -> String {
     use crate::markdown::{parse::parse_blocks, walker};
 
     let highlight = |body: &str| highlight_snippet(body);
@@ -164,6 +167,7 @@ pub fn markdown_to_html(md: &str) -> String {
         heading_offset: 0,
         code_renderer: Some(&highlight),
         para_class: None,
+        heading_ids: Some(page_ids),
     };
     walker::blocks_to_html(&parse_blocks(md), &opts)
 }
@@ -493,9 +497,9 @@ mod tests {
     /// ATX headings render as `<h1>`..`<h6>` in the output.
     #[test]
     fn markdown_heading_renders() {
-        let html = super::markdown_to_html("# Hello world");
+        let html = super::markdown_to_html("# Hello world", &[]);
         assert!(
-            html.contains("<h1>"),
+            html.contains("<h1 id=\"hello-world\">"),
             "h1 heading must be present; got: {html}"
         );
         assert!(
@@ -509,7 +513,7 @@ mod tests {
     #[test]
     fn markdown_plain_code_fence_renders() {
         let md = "```\nlet x = 1\n```";
-        let html = super::markdown_to_html(md);
+        let html = super::markdown_to_html(md, &[]);
         assert!(
             html.contains("<pre>") || html.contains("<code>"),
             "plain code fence must produce a code block; got: {html}"
@@ -520,7 +524,7 @@ mod tests {
     #[test]
     fn markdown_link_renders() {
         let md = "[Ipê](https://ipe-lang.org)";
-        let html = super::markdown_to_html(md);
+        let html = super::markdown_to_html(md, &[]);
         assert!(
             html.contains("href=\"https://ipe-lang.org\""),
             "link href must be present; got: {html}"
@@ -539,7 +543,7 @@ mod tests {
         // `if` is a keyword; the highlighter must emit a `<span class="kw">` (or
         // an `<a class="kw">`) for it.
         let md = "```ipe\nif True then 1 else 0\n```";
-        let html = super::markdown_to_html(md);
+        let html = super::markdown_to_html(md, &[]);
         assert!(
             html.contains("doc-code"),
             "ipe code fence must use doc-code class; got: {html}"

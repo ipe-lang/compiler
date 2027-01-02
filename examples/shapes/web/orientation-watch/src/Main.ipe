@@ -7,8 +7,8 @@ module Main exposing (main)
 -- `Orientation.watch`, attaching a listener. Each event arrives as a typed
 -- `OrientationEvent` via the `readings` subscription and is rendered on screen.
 --
--- `Ipe.Browser.Orientation` discloses `js-port:orientation` on import; the
--- companion `js-port:raw` floor is also disclosed. Both are accepted in
+-- `Ipe.Browser.Orientation` discloses `js-port:orientation` on import,
+-- including through the module's own port calls; that axis is accepted in
 -- `package.ipe`.
 --
 -- A missing deviceorientation API arrives as `OrientationUnavailable` — a typed

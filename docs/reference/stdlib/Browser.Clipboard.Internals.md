@@ -21,7 +21,7 @@ The ONE closed OUTBOUND port type. `WriteText text` requests a clipboard write;
 
 The NARROW closed INBOUND port type — NOT the app's internal `Msg`. Every
 variant the browser can push is enumerated, so the fold in the high-level layer
-is EXHAUSTIVE and a permission denial becomes a typed `Err`, never a silent drop.
+is exhaustive and a permission denial becomes a typed `Err`, never a silent drop.
 
   * `Written` — a write completed.
   * `Read text` — a read returned `text`.

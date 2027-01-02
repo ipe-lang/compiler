@@ -1,10 +1,15 @@
 // DB kernel functions — generic over E and over backend.
 // Uses DbPool, DbRow, db_format_sql, DB_INSERT_KEY_EXPR from
 // config.rs (generated at build time per package.ipe database driver).
+// No float is narrowed to an integer here: an `Int` read goes through `int_of`,
+// `int_of_text` or `integral_i64`, which return it exactly or refuse.
+#![deny(clippy::cast_possible_truncation)]
 use super::json::{
-    Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
+    Decoder, IntRefusal, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, int_of,
+    int_of_text, integral_i64,
 };
 use super::*;
+use crate::core::{IntFieldRefusal, RuntimeTrip, trip};
 use crate::path_core::LocalFileRefusal;
 use crate::ssrf::{
     ConfiguredHost, DialPolicy, HostResolver, SsrfRefusal, SystemResolver, UnambiguousUrl,
@@ -773,10 +778,10 @@ impl Cell {
     /// The cell as the text a raw row carries; SQL `NULL` is `Nothing`.
     ///
     /// The text is the one an app-path Store read gives the same cell: an
-    /// integral float renders as its `Int` through the shared
-    /// [`integral_i64`], exactly as the Store
-    /// `cellsDecoder` reaches it by trying `Int` before `Float`, so `3.0` is
-    /// `"3"` and `-0.0` is `"0"` on every path. Bytes become lowercase hex text.
+    /// integral float of magnitude below `2^53` renders as its `Int` through
+    /// the shared [`integral_i64`], exactly as the Store `cellsDecoder` reaches
+    /// it by trying `Int` before `Float`, so `3.0` is `"3"` and `-0.0` is `"0"`
+    /// on every path. Bytes become lowercase hex text.
     fn into_text(self) -> IpeMaybe<String> {
         IpeMaybe::Just(match self {
             Self::Null => return IpeMaybe::Nothing,
@@ -948,61 +953,32 @@ pub fn db_decode_string<E: crate::DecodeErrorSink + 'static>(col: String) -> Dec
 }
 
 /// `DbDec.int col` — read column `col` as an Int (i64).
-/// Accepts: JSON Number, or a String representation of an integer or decimal
-/// (e.g. "42", "3.0" → 3). NULL → Err. Parse failure → Err.
-/// Matches `DbDec_int` truthy table (int/int64/float64/string forms).
+/// Accepts: a JSON number [`int_of`] reads exactly, or a text [`int_of_text`]
+/// reads exactly (`"42"`, `"3.0"`). A fraction, a float-form number of
+/// magnitude `2^53` or more, a value outside `i64` and `NULL` are each `Err`:
+/// the decoded `Int` is never rounded, truncated or saturated.
 pub fn db_decode_int<E: crate::DecodeErrorSink + 'static>(col: String) -> Decoder<E, i64> {
-    // Parse-don't-validate: a float source (JSON float or decimal string) is
-    // truncated toward zero to an `Int`, but a magnitude past the `i64` range is
-    // malformed input, not a value to silently saturate. Rust's `as` cast would
-    // clamp `1e30` to `i64::MAX` and report `Ok` — data loss presented as
-    // success. Reject it as a typed decode error instead (fail-closed).
-    fn float_to_i64_checked<E: crate::DecodeErrorSink>(col: &str, f: f64) -> IpeResult<E, i64> {
-        // Both bounds are exclusive: f64 cannot distinguish a boundary from its
-        // out-of-range neighbour. `i64::MAX as f64` rounds up to 2^63 and an
-        // input just past `i64::MIN` rounds down to `i64::MIN as f64`, so `<=`/
-        // `>=` would admit an out-of-range magnitude and let `as i64` saturate
-        // to the limit — data loss reported as success. An exact `i64::MIN`/
-        // `i64::MAX` still decodes through the integer path above.
-        let truncated = f.trunc();
-        if truncated > i64::MIN as f64 && truncated < 9_223_372_036_854_775_808.0 {
-            decode_ok(truncated as i64)
-        } else {
-            decode_err_str(format!(
-                "column {}: expected Int, the value is out of range for a 64-bit integer",
-                col
-            ))
-        }
-    }
     decode_field(
         col.clone(),
         Decoder::new(
-            Box::new(move |v| match v {
-                JsonVal::Number(n) => match n.as_i64() {
-                    Some(i) => decode_ok(i),
-                    None => match n.as_f64() {
-                        Some(f) => float_to_i64_checked(&col, f),
-                        None => decode_err_str(format!(
-                            "column {}: expected Int, number out of range",
+            Box::new(move |v| {
+                let read = match v {
+                    JsonVal::Number(n) => int_of(n),
+                    JsonVal::String(s) => int_of_text(s),
+                    JsonVal::Null => {
+                        return decode_err_str(format!("column {}: expected Int, got NULL", col));
+                    }
+                    _ => {
+                        return decode_err_str(format!(
+                            "column {}: expected Int, got unexpected type",
                             col
-                        )),
-                    },
-                },
-                JsonVal::String(s) => {
-                    // Accept "42" or "3.0" (decimal truncation toward zero).
-                    if let Ok(i) = s.parse::<i64>() {
-                        return decode_ok(i);
+                        ));
                     }
-                    if let Ok(f) = s.parse::<f64>() {
-                        return float_to_i64_checked(&col, f);
-                    }
-                    decode_err_str(format!(
-                        "column {}: expected Int, got a non-integer string",
-                        col
-                    ))
+                };
+                match read {
+                    Ok(i) => decode_ok(i),
+                    Err(refused) => decode_err_str(format!("column {}: {}", col, refused.text())),
                 }
-                JsonVal::Null => decode_err_str(format!("column {}: expected Int, got NULL", col)),
-                _ => decode_err_str(format!("column {}: expected Int, got unexpected type", col)),
             }),
             vec![],
         ),
@@ -1061,10 +1037,9 @@ pub fn db_decode_bool<E: crate::DecodeErrorSink + 'static>(col: String) -> Decod
                         col
                     )),
                 },
-                JsonVal::String(s) => match s.as_str() {
-                    "true" | "TRUE" | "True" | "t" | "T" | "1" => decode_ok(true),
-                    "false" | "FALSE" | "False" | "f" | "F" | "0" => decode_ok(false),
-                    _ => decode_err_str(format!(
+                JsonVal::String(s) => match bool_of_text(s) {
+                    Some(b) => decode_ok(b),
+                    None => decode_err_str(format!(
                         "column {}: expected Bool, got an unrecognised string",
                         col
                     )),
@@ -1128,9 +1103,7 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
                 // would be `indexing_slicing` + an underflow risk on `s.len() - 1`).
                 match s.split_once(' ') {
                     Some((code, amount_str)) if !code.is_empty() && !amount_str.is_empty() => {
-                        use rust_decimal::Decimal as RD;
-                        use std::str::FromStr;
-                        match RD::from_str(amount_str) {
+                        match super::decimal::parse_exact(amount_str) {
                             Ok(d) => decode_ok((Decimal(d), code.to_string())),
                             Err(_) => decode_err_str(format!(
                                 "column {}: expected Money 'CODE AMOUNT', the amount is not a decimal",
@@ -1153,8 +1126,8 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
 ///
 /// The DB column stores the decimal as a TEXT string (the lossless
 /// representation `SqlDecimal` writes on INSERT — no float intermediary, no
-/// precision loss). Parses the text with `rust_decimal::Decimal::from_str`,
-/// which is the same exact-decimal parse money uses for its amount component.
+/// precision loss). Parses the text exactly: digits a `Decimal` cannot hold are
+/// a decode error, never rounded away, as for the Money amount component.
 ///
 /// Returns `Decoder<E, Decimal>` — the symmetric, single-value counterpart
 /// to `db_decode_money` (which returns `Decoder<E, (Decimal, String)>`).
@@ -1177,9 +1150,7 @@ pub fn db_decode_decimal<E: crate::DecodeErrorSink + 'static>(col: String) -> De
                         return decode_err_str(format!("column {}: expected Decimal string", col));
                     }
                 };
-                use rust_decimal::Decimal as RD;
-                use std::str::FromStr;
-                match RD::from_str(&s) {
+                match super::decimal::parse_exact(&s) {
                     Ok(d) => decode_ok(Decimal(d)),
                     Err(_) => decode_err_str(format!(
                         "column {}: expected Decimal string, got a non-decimal string",
@@ -5304,97 +5275,100 @@ pub fn db_query_params<E: Send + From<String> + crate::FromIpeError + 'static>(
     })
 }
 
-/// A value a Ipê `Db.get*` accessor can read string-keyed fields from.
+/// A row the `Db.unsafeGet*` accessors read string-keyed fields from: a
+/// `Dict String String` payload.
 ///
-/// Ipê's `getString : String -> row -> String` is polymorphic in `row`; the
-/// row can be a `Dict String String` payload (a pub/sub `Dict` payload) or the
-/// typed `WebReq` an `init` handler receives. A raw Db row is not one: its
-/// cells are `Maybe String` ([`RowCells`]), so SQL `NULL` never reads as `""`. `IpeRow` is the seam that
-/// lets the Rust accessors stay generic and monomorphise per row type — no
-/// `dyn Any`, no panic (an absent field reads as `""`).
+/// A raw Db row is not one: its cells are `Maybe String` ([`RowCells`]), so SQL
+/// `NULL` never reads as `""`. A `WebReq` is not one either: its fields are
+/// typed record fields (`req.path`, `req.params`), so a misspelt one is a
+/// compile error. `IpeRow` lets the accessors stay generic over a wildcard
+/// `any` row — no `dyn Any`, no panic.
 pub trait IpeRow {
-    fn ipe_get(&self, field: &str) -> String;
+    /// The field's value, or `None` when the row has no such field.
+    fn ipe_get(&self, field: &str) -> Option<&str>;
 }
 
 // `IpeDict<String>` is a transparent alias for `HashMap<String, String>`, so this
 // is the impl for every `Dict String String` payload (pub/sub Dict payloads).
 impl IpeRow for IpeDict<String> {
-    fn ipe_get(&self, field: &str) -> String {
-        self.get(field).cloned().unwrap_or_default()
+    fn ipe_get(&self, field: &str) -> Option<&str> {
+        self.get(field).map(String::as_str)
     }
 }
 
-// The typed request an `init` handler receives. `Db.getString "path" req` reads
-// the named field; `params`/`headers`/`cookies` are searched for any other key.
-//
-// INVARIANT: `db` must build WITHOUT `live` — a DB-only server / CLI app does not
-// pull in Ipe.Web. `super::WebReq` is a `web`-only type, so this impl (the ONLY
-// `live` dependency in this module) stays behind `#[cfg(feature = "web")]`. Do not
-// reference `live`-only items from `db`-gated code without the same gate. Enforced
-// by CI job `runtime-feature-combos` (.github/workflows/ci.yml), which builds
-// `--no-default-features --features db` (no web) under `-D warnings`.
-#[cfg(feature = "web")]
-impl IpeRow for super::WebReq {
-    fn ipe_get(&self, field: &str) -> String {
-        match field {
-            "path" => self.path.clone(),
-            "query" => self.query.clone(),
-            "method" => self.method.clone(),
-            _ => self
-                .params
-                .get(field)
-                .or_else(|| self.headers.get(field))
-                .or_else(|| self.cookies.get(field))
-                .cloned()
-                .unwrap_or_default(),
-        }
-    }
+/// The longest field name, escaped, an absent-field report echoes.
+const ABSENT_FIELD_NAME_MAX_BYTES: usize = 128;
+
+/// Read `field` for the total accessor `accessor`.
+///
+/// An absent field reads as `""` and is handed to `report`, so it never passes
+/// silently for a present empty value. Every `db_get_*` reads through here.
+fn row_field<'a, R: IpeRow>(
+    accessor: &str,
+    field: &str,
+    row: &'a R,
+    report: impl FnOnce(&str),
+) -> &'a str {
+    row.ipe_get(field).unwrap_or_else(|| {
+        let name = crate::system::scrub_log_controls_capped(field, ABSENT_FIELD_NAME_MAX_BYTES);
+        report(&format!(
+            "db: {accessor}(\"{name}\"): the row has no such field; reading the default"
+        ));
+        ""
+    })
 }
 
 pub fn db_get_field<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetField",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
 pub fn db_get_string<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetString",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
-/// Truncate a float toward zero to an `Int`, rejecting a magnitude that would
-/// saturate under an `as i64` cast. Both bounds are exclusive because f64 cannot
-/// distinguish a boundary from its out-of-range neighbour (`i64::MAX as f64`
-/// rounds up to 2^63; an input just past `i64::MIN` rounds down to `i64::MIN as
-/// f64`), so `<=`/`>=` would admit an out-of-range magnitude and let `as i64`
-/// saturate to the limit — a wrong value that reads like a real row value. An
-/// exact `i64::MIN`/`i64::MAX` still round-trips. This is the total getter, so
-/// an out-of-range read is surfaced on the runtime's stderr anomaly channel and
-/// falls back to the contractual `0` default rather than saturating. The typed,
-/// fail-with-Err path is `db_decode_int`.
-fn float_to_i64_or_default(field: &str, f: f64) -> i64 {
-    let truncated = f.trunc();
-    if truncated > i64::MIN as f64 && truncated < 9_223_372_036_854_775_808.0 {
-        truncated as i64
-    } else {
-        crate::system::write_stderr_line(&format!(
-            "db: unsafeGetInt(\"{}\"): the value is out of range for a 64-bit integer; \
-             returning 0 (default) instead of a saturated value",
-            crate::system::scrub_log_controls(field)
-        ));
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        0
-    }
-}
-
+/// The `Int` getter without a `Result`: the field's text read by
+/// [`int_of_text`].
+///
+/// A text it refuses trips [`RuntimeTrip::UnreadableIntField`], so no value
+/// stands in for the stored one. An absent field is `0` and is reported by
+/// [`row_field`]; an empty field is `0`. The typed, fail-with-`Err` path is
+/// `db_decode_int`.
 pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
-    // Align with db_decode_int: accept "42" or a decimal string like
-    // "3.0" (truncate to 3) before defaulting to 0.
-    let s = row.ipe_get(&field);
-    if let Ok(i) = s.parse::<i64>() {
-        return i;
+    let s = row_field(
+        "unsafeGetInt",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    );
+    if s.is_empty() {
+        return 0;
     }
-    if let Ok(f) = s.parse::<f64>() {
-        return float_to_i64_or_default(&field, f);
-    }
-    0
+    int_of_text(s).unwrap_or_else(|refused| {
+        crate::system::write_stderr_line(&format!(
+            "db: unsafeGetInt(\"{}\"): {}",
+            crate::system::scrub_log_controls(&field),
+            refused.text()
+        ));
+        let refusal = match refused {
+            IntRefusal::OutOfRange => IntFieldRefusal::OutOfRange,
+            IntRefusal::Fractional | IntRefusal::Inexact | IntRefusal::NotDigits => {
+                IntFieldRefusal::NotWhole
+            }
+        };
+        trip(RuntimeTrip::UnreadableIntField { refusal })
+    })
 }
 
 /// Lowercase sha256-hex of a migration's SQL text. This value is stored in the
@@ -5443,15 +5417,44 @@ fn migration_status_line(mark: &str, name: &str, detail: &str, width: usize) -> 
     line
 }
 
-/// The `migrate` refusal line for a declared migration whose SQL changed after it was applied.
+/// Why an applied migration whose SQL changed is refused, and how to recover.
 ///
-/// Names only the migration, scrubbed of terminal controls: never the SQL body
-/// (which may carry seed-data literals) nor its hash.
-fn migration_drift_line(name: &str) -> String {
+/// Every route listed here clears the refusal. The text is static: it carries no
+/// SQL, hash, or row data.
+const MIGRATION_DRIFT_HELP: &str = concat!(
+    "The SQL declared under this name differs from the SQL this database recorded when it \
+     applied it, and an applied migration is never run again.\n",
+    "`Store.create` names its migration `create_<table>` and writes its SQL from the store's \
+     record, codec, keys and column settings, so changing those for that table causes this. \
+     `Store.create` does not add columns to an existing table.\n",
+    "To recover, do one of these:\n",
+    "1. Undo the change, so the SQL matches what was applied.\n",
+    "2. If the data can be thrown away, start with an empty database (SQLite: stop the program \
+     and delete the database file). Dropping only the table is not enough: the \
+     `_ipe_migrations` table still records the migration.\n",
+    "3. To keep the data, declare the schema with `Db.migrate` yourself: keep each applied \
+     entry exactly as it was (undo the change and print the `sql` of each `Store.migrations` \
+     entry), add an entry with a new name such as `ALTER TABLE <table> ADD COLUMN <column> \
+     <type> DEFAULT <value>`, and remove the `Store.create` call for that table.\n",
+    "To rename a column only, keep the record field and use `Store.renameColumn`."
+);
+
+/// The `migrate` refusal for a declared migration whose SQL changed after it was applied.
+///
+/// Of the migration it prints only `name`, exactly as given: a caller writing to
+/// an unscrubbed sink scrubs it first.
+fn migration_drift_refusal(prefix: &str, name: &str) -> String {
     format!(
-        "db: migration '{}' changed after it was applied — checksum mismatch",
-        crate::system::scrub_log_controls(name)
+        "{prefix}: migration '{name}' changed after it was applied — checksum mismatch\n\
+         This migration and any after it were not run.\n\
+         {MIGRATION_DRIFT_HELP}"
     )
+}
+
+/// [`migration_drift_refusal`] for the `migrate` op's stderr, which scrubs
+/// nothing: the name is scrubbed of terminal controls here.
+fn migration_drift_line(name: &str) -> String {
+    migration_drift_refusal("db", &crate::system::scrub_log_controls(name))
 }
 
 /// The `migrate` summary line naming the migrations just applied, each scrubbed of terminal controls.
@@ -5480,9 +5483,8 @@ const MIGRATION_LEDGER_NULL_IDENTITY: &str =
 /// Per migration `(name, sql)`:
 /// - checksum = sha256-hex(sql).
 /// - already in the ledger: checksum match → SKIP (already up to date);
-///   checksum DIFFERS → ERROR (the migration's SQL was edited after it was
-///   applied — "drift"; the developer must restore the text or ship a new
-///   compensating migration).
+///   checksum DIFFERS → ERROR (the migration's SQL changed after it was
+///   applied — "drift"; [`MIGRATION_DRIFT_HELP`] lists the recoveries).
 /// - not yet applied: run the SQL AND record `(name, checksum, applied_at)` in
 ///   ONE transaction (via the single-connection `db_with_transaction`), so a
 ///   failure rolls back only that migration and a re-run resumes from it.
@@ -5625,10 +5627,9 @@ pub fn db_migrate_apply<E: Send + From<String> + crate::FromIpeError + 'static>(
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
             if drift_n > 0 {
-                crate::system::write_stderr_line(
-                    "\ndb: drift detected — an applied migration's SQL was edited. \
-                     Restore its original text, or ship a new compensating migration.",
-                );
+                crate::system::write_stderr_line(&format!(
+                    "\ndb: drift detected — checksum mismatch.\n{MIGRATION_DRIFT_HELP}"
+                ));
                 // `ipe db migrate` status-op boundary: drift detected, exit non-zero
                 crate::system::exit_process(crate::system::ProcessStatus::FAILURE);
             }
@@ -5650,13 +5651,7 @@ pub fn db_migrate_apply<E: Send + From<String> + crate::FromIpeError + 'static>(
                         // `ipe db migrate` CLI-op boundary: applied migration changed (checksum mismatch), exit non-zero
                         crate::system::exit_process(crate::system::ProcessStatus::FAILURE);
                     }
-                    return IpeResult::Err(
-                        format!(
-                            "db.migrate: migration '{name}' changed after it was \
-                             applied — checksum mismatch"
-                        )
-                        .into(),
-                    );
+                    return IpeResult::Err(migration_drift_refusal("db.migrate", &name).into());
                 }
                 continue; // already up to date
             }
@@ -5730,13 +5725,40 @@ pub fn db_close<E: Send + From<String> + crate::FromIpeError + 'static>(db: Db) 
     })
 }
 
-/// `getBool : String -> Dict String String -> Bool` — parses common
-/// truthy values (`"1"`, `"true"`, `"TRUE"`, `"t"`, `"T"`).
+/// The `Bool` a stored text spells: the one reading both `db_decode_bool` and
+/// [`db_get_bool`] use. `None` for any other text.
+fn bool_of_text(text: &str) -> Option<bool> {
+    match text {
+        "true" | "TRUE" | "True" | "t" | "T" | "1" => Some(true),
+        "false" | "FALSE" | "False" | "f" | "F" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The `Bool` getter without a `Result`: the field's text read by
+/// `bool_of_text`.
+///
+/// A text it refuses trips [`RuntimeTrip::UnreadableBoolField`], so no value
+/// stands in for the stored one. An absent field is `false` and is reported by
+/// [`row_field`]; an empty field is `false`. The typed, fail-with-`Err` path is
+/// `db_decode_bool`.
 pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
-    matches!(
-        row.ipe_get(&field).as_str(),
-        "1" | "true" | "TRUE" | "t" | "T"
-    )
+    let s = row_field(
+        "unsafeGetBool",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    );
+    if s.is_empty() {
+        return false;
+    }
+    bool_of_text(s).unwrap_or_else(|| {
+        crate::system::write_stderr_line(&format!(
+            "db: unsafeGetBool(\"{}\"): the text does not spell a Bool",
+            crate::system::scrub_log_controls(&field)
+        ));
+        trip(RuntimeTrip::UnreadableBoolField)
+    })
 }
 
 /// Every word either engine reads as a value, never as a name.
@@ -6718,11 +6740,11 @@ impl SqlParam {
     fn dev(&self, view: crate::stringify::View) -> String {
         use crate::stringify::IpeStringify;
         match self {
-            Self::Text(s) => format!("SqlString {}", s.ipe_render(view)),
-            Self::Int(n) => format!("SqlInt {}", n.ipe_render(view)),
-            Self::Float(x) => format!("SqlFloat {}", x.ipe_render(view)),
-            Self::Bool(b) => format!("SqlBool {}", b.ipe_render(view)),
-            Self::Bytes(b) => format!("SqlBytes {}", b.ipe_render(view)),
+            Self::Text(s) => format!("SqlString {}", s.ipe_literal(view)),
+            Self::Int(n) => format!("SqlInt {}", n.ipe_literal(view)),
+            Self::Float(x) => format!("SqlFloat {}", x.ipe_literal(view)),
+            Self::Bool(b) => format!("SqlBool {}", b.ipe_literal(view)),
+            Self::Bytes(b) => format!("SqlBytes {}", b.ipe_literal(view)),
             Self::Null(_) => "SqlNull".to_owned(),
         }
     }
@@ -9210,17 +9232,16 @@ mod tests {
         assert!(!db_get_bool("missing".into(), &m));
     }
 
-    // The total getter truncates a decimal toward zero, round-trips an exact
-    // i64 boundary, and fails CLOSED to the `0` default for a magnitude that an
-    // `as i64` cast would silently saturate to the boundary (never surfacing a
-    // wrong value that reads like a real row value).
+    // The getter round-trips an exact i64 boundary, and trips on a fraction or
+    // a magnitude outside `i64` (never surfacing a value that reads like a real
+    // row value).
     #[test]
     fn db_get_int_rejects_out_of_range_float_no_saturation() {
         let mut m: HashMap<String, String> = HashMap::new();
 
-        // Decimal string: truncate toward zero.
-        m.insert("pos".into(), "3.7".into());
-        m.insert("neg".into(), "-3.7".into());
+        // Decimal string: a zero fraction is exact.
+        m.insert("pos".into(), "3.0".into());
+        m.insert("neg".into(), "-3.0".into());
         assert_eq!(db_get_int("pos".into(), &m), 3);
         assert_eq!(db_get_int("neg".into(), &m), -3);
 
@@ -9230,40 +9251,51 @@ mod tests {
         assert_eq!(db_get_int("max".into(), &m), i64::MAX);
         assert_eq!(db_get_int("min".into(), &m), i64::MIN);
 
-        // A magnitude far past each boundary, expressed as a float string so it
-        // takes the float path: fall back to 0, NOT the saturated boundary.
-        m.insert("over".into(), "1e30".into());
-        m.insert("under".into(), "-1e30".into());
-        assert_eq!(db_get_int("over".into(), &m), 0);
-        assert_ne!(db_get_int("over".into(), &m), i64::MAX);
-        assert_eq!(db_get_int("under".into(), &m), 0);
-        assert_ne!(db_get_int("under".into(), &m), i64::MIN);
+        // Past each boundary, and in exponent form: a trip, never a default or
+        // the saturated boundary.
+        for (text, want) in [
+            ("9223372036854775808", IntFieldRefusal::OutOfRange),
+            ("-9223372036854775809", IntFieldRefusal::OutOfRange),
+            ("1e30", IntFieldRefusal::NotWhole),
+            ("-1e30", IntFieldRefusal::NotWhole),
+        ] {
+            m.insert("past".into(), text.into());
+            assert_eq!(refused_int(&m, "past"), Some(want), "{text}");
+        }
     }
 
-    // `Db.getString "path" req` on an `init` handler's typed
-    // request reads the named struct field; params/headers/cookies back any
-    // other key; absent -> "" (total).
-    #[cfg(feature = "web")]
+    /// The refusal `db_get_int` trips with on `field`, `None` when it returns.
+    fn refused_int(row: &HashMap<String, String>, field: &str) -> Option<IntFieldRefusal> {
+        let caught = std::panic::catch_unwind(|| db_get_int(field.into(), row));
+        match crate::core::runtime_trip(caught.err()?.as_ref()) {
+            Some(RuntimeTrip::UnreadableIntField { refusal }) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    // An absent field is `None` at the row, distinct from a present empty
+    // value, and reading it is reported, never silent. A present field is not
+    // reported.
     #[test]
-    fn ipe_row_webreq_named_fields_and_dicts() {
-        let mut params: HashMap<String, String> = HashMap::new();
-        params.insert("slug".into(), "general".into());
-        let mut cookies: HashMap<String, String> = HashMap::new();
-        cookies.insert("ipe_sid".into(), "abc".into());
-        let req = crate::WebReq {
-            path: "/chat/general".into(),
-            query: "x=1".into(),
-            method: "GET".into(),
-            params,
-            headers: HashMap::new(),
-            cookies,
-        };
-        assert_eq!(db_get_string("path".into(), &req), "/chat/general");
-        assert_eq!(db_get_string("method".into(), &req), "GET");
-        assert_eq!(db_get_string("query".into(), &req), "x=1");
-        assert_eq!(db_get_string("slug".into(), &req), "general"); // params
-        assert_eq!(db_get_string("ipe_sid".into(), &req), "abc"); // cookies
-        assert_eq!(db_get_string("nope".into(), &req), ""); // absent -> total ""
+    fn absent_row_field_is_reported_not_silent() {
+        let mut m: HashMap<String, String> = HashMap::new();
+        m.insert("empty".into(), String::new());
+        assert_eq!(m.ipe_get("empty"), Some(""));
+        assert_eq!(m.ipe_get("emtpy"), None);
+
+        let mut lines: Vec<String> = Vec::new();
+        let present = row_field("unsafeGetString", "empty", &m, |l| lines.push(l.to_owned()));
+        assert_eq!(present, "");
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let absent = row_field("unsafeGetString", "emtpy\n", &m, |l| {
+            lines.push(l.to_owned());
+        });
+        assert_eq!(absent, "");
+        assert_eq!(
+            lines,
+            [r#"db: unsafeGetString("emtpy\n"): the row has no such field; reading the default"#]
+        );
     }
 
     const SECRET_URL: &str = "postgres://admin:s3cr3t-pw@db.internal:5432/prod";
@@ -10519,9 +10551,24 @@ mod tests {
     #[test]
     fn migration_drift_and_applied_lines_escape_terminal_controls() {
         let name = "seed\u{1b}[2J";
-        assert_eq!(
-            super::migration_drift_line(name),
-            "db: migration 'seed\\u{1b}[2J' changed after it was applied — checksum mismatch"
+        let op_line = super::migration_drift_line(name);
+        assert!(!op_line.contains('\u{1b}'), "{op_line:?}");
+        assert!(
+            op_line.starts_with(
+                "db: migration 'seed\\u{1b}[2J' changed after it was applied — checksum mismatch\n"
+            ),
+            "{op_line:?}"
+        );
+        // The library path returns the name as written; the sink that prints a
+        // task error scrubs each line.
+        let shown = crate::core::format_task_error(
+            &super::migration_drift_refusal("db.migrate", name),
+            false,
+        );
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(
+            shown.contains("migration 'seed\\u{1b}[2J' changed"),
+            "{shown:?}"
         );
         assert_eq!(
             super::migration_applied_line(&["init".to_owned(), name.to_owned()]),
@@ -11070,12 +11117,32 @@ mod tests {
         assert!(!db_get_bool("missing".into(), &r));
     }
 
+    /// A text that spells no `Bool` trips, never reads as `false`.
+    #[test]
+    fn db_get_bool_never_reads_unrecognised_text_as_false() {
+        let row = |text: &str| {
+            let mut row: HashMap<String, String> = HashMap::new();
+            row.insert("flag".into(), text.to_string());
+            row
+        };
+        for refused in ["yes", "on", "2", "tRuE", " true", "null"] {
+            let caught = std::panic::catch_unwind(|| db_get_bool("flag".into(), &row(refused)));
+            let tripped = caught
+                .err()
+                .and_then(|payload| crate::core::runtime_trip(payload.as_ref()));
+            assert_eq!(tripped, Some(RuntimeTrip::UnreadableBoolField), "{refused}");
+        }
+        assert!(!db_get_bool("flag".into(), &row("")));
+        assert!(!db_get_bool("flag".into(), &row("False")));
+        assert!(db_get_bool("flag".into(), &row("True")));
+    }
+
     #[test]
     fn db_decode_int_rejects_out_of_range_float() {
         let dec = db_decode_int::<String>("n".to_string());
 
-        // In-range: a decimal string truncates toward zero, still Ok.
-        let in_range = crate::json_val::json_val!({ "n": "3.7" });
+        // In-range: a decimal string with a zero fraction is exact, so Ok.
+        let in_range = crate::json_val::json_val!({ "n": "3.0" });
         match (dec.run)(&in_range) {
             IpeResult::Ok(i) => assert_eq!(i, 3),
             IpeResult::Err(e) => panic!("in-range decode failed: {:?}", e),
@@ -11116,6 +11183,80 @@ mod tests {
             IpeResult::Ok(i) => assert_eq!(i, i64::MIN),
             IpeResult::Err(e) => panic!("i64::MIN decode failed: {:?}", e),
         }
+    }
+
+    /// Every `Int` read of a cell returns the stored number exactly or refuses:
+    /// a fraction, a rounded float form and an inexact text are never narrowed.
+    #[test]
+    fn db_int_reads_are_exact_or_refused() {
+        let decoded = |cell: serde_json::Value| {
+            let row = crate::json_val::json_val!({ "n": cell });
+            (db_decode_int::<String>("n".to_string()).run)(&row)
+        };
+        for refused in [
+            serde_json::json!(3.7),
+            serde_json::json!(-3.7),
+            serde_json::json!(9_007_199_254_740_992.0),
+            serde_json::json!(1e17),
+            serde_json::json!(1e30),
+            serde_json::json!(u64::MAX),
+            serde_json::json!("3.7"),
+            serde_json::json!("-0.5"),
+            serde_json::json!("1e3"),
+            serde_json::json!("3."),
+            serde_json::json!(".0"),
+            serde_json::json!("NaN"),
+            serde_json::json!("inf"),
+            serde_json::json!("4503599627370496.2"),
+            serde_json::json!("1.0000000000000000001"),
+            serde_json::json!("9223372036854775808"),
+            serde_json::json!("-9223372036854775809.0"),
+        ] {
+            let got = decoded(refused.clone());
+            assert!(matches!(got, IpeResult::Err(_)), "{refused}: {got:?}");
+        }
+        for (cell, want) in [
+            (serde_json::json!(3.0), 3),
+            (serde_json::json!(-0.0), 0),
+            (serde_json::json!("-3.000"), -3),
+            (serde_json::json!("9007199254740993"), 9_007_199_254_740_993),
+            (serde_json::json!("9223372036854775807.0"), i64::MAX),
+            (serde_json::json!(i64::MIN), i64::MIN),
+        ] {
+            let got = decoded(cell.clone());
+            assert!(
+                matches!(got, IpeResult::Ok(i) if i == want),
+                "{cell}: {got:?}"
+            );
+        }
+    }
+
+    /// `db_get_int` reads by the same exact rule: a refused text trips, never a
+    /// truncated or rounded neighbour and never a default.
+    #[test]
+    fn db_get_int_never_narrows_a_cell() {
+        let row = |text: &str| {
+            let mut row: HashMap<String, String> = HashMap::new();
+            row.insert("n".into(), text.to_string());
+            row
+        };
+        let read = |text: &str| db_get_int("n".into(), &row(text));
+        for refused in [
+            "3.7",
+            "-3.7",
+            "1e3",
+            "4503599627370496.2",
+            "9007199254740992.5",
+        ] {
+            assert_eq!(
+                refused_int(&row(refused), "n"),
+                Some(IntFieldRefusal::NotWhole),
+                "{refused}"
+            );
+        }
+        assert_eq!(read(""), 0);
+        assert_eq!(read("3.0"), 3);
+        assert_eq!(read("9007199254740993"), 9_007_199_254_740_993);
     }
 
     /// A refused column value never appears in the refusal: the message names
@@ -11234,6 +11375,23 @@ mod tests {
         ));
     }
 
+    // A stored amount with more digits than a `Decimal` holds is a decode error,
+    // never a rounded value.
+    #[test]
+    fn decimal_columns_refuse_digits_they_cannot_hold() {
+        let over = "1.00000000000000000000000000001";
+        let val = crate::json_val::json_val!({ "amount": over });
+        assert!(matches!(
+            (db_decode_decimal::<String>("amount".to_string()).run)(&val),
+            IpeResult::Err(_)
+        ));
+        let money = crate::json_val::json_val!({ "price": format!("USD {over}") });
+        assert!(matches!(
+            (db_decode_money::<String>("price".to_string()).run)(&money),
+            IpeResult::Err(_)
+        ));
+    }
+
     // ─── RT-DATA-001: row_to_json/read_cell probe chain ──────────────
 
     /// `FiniteF64::new` admits every finite float and refuses `NaN` / `±Inf`.
@@ -11270,12 +11428,16 @@ mod tests {
     }
 
     /// A float cell's raw text is the app path's text for every float the
-    /// integral rule could split: an integral value inside the open `i64`
-    /// range renders as its `Int`, every other value through `String.fromFloat`.
+    /// integral rule could split: an integral value of magnitude below `2^53`
+    /// renders as its `Int`, every other value through `String.fromFloat`.
     #[test]
     fn float_cell_text_matches_the_app_path() {
         let two_63 = 2f64.powi(63);
+        let two_53 = 2f64.powi(53);
         for f in [
+            two_53 - 1.0,
+            two_53,
+            2f64.powi(60),
             -0.0,
             3.0,
             1e20,
@@ -11300,6 +11462,10 @@ mod tests {
         assert_eq!(
             text(two_63),
             Some(IpeMaybe::Just(string_from_float(two_63)))
+        );
+        assert_eq!(
+            text(two_53),
+            Some(IpeMaybe::Just(string_from_float(two_53)))
         );
     }
 
@@ -14195,6 +14361,127 @@ mod tests {
                 IpeResult::Ok(v) => assert_eq!(v, vec!["003_posts".to_string()]),
                 IpeResult::Err(e) => panic!("resume migrate: {e}"),
             }
+        }
+
+        /// The drift refusal names the migration, the reason and the recoveries,
+        /// carries no SQL literal, and runs nothing from that entry on.
+        #[tokio::test]
+        async fn migrate_drift_refusal_says_why_and_how_to_recover() {
+            let db = fresh_db().await;
+            let applied = vec![(
+                "create_contacts".to_string(),
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT)".to_string(),
+            )];
+            let first: IpeResult<String, Vec<String>> = db_migrate_apply(db.clone(), applied).await;
+            assert!(matches!(first, IpeResult::Ok(_)), "{first:?}");
+
+            let changed = vec![
+                (
+                    "create_contacts".to_string(),
+                    "CREATE TABLE IF NOT EXISTS contacts \
+                     (name TEXT, phone TEXT DEFAULT 'seed-literal')"
+                        .to_string(),
+                ),
+                (
+                    "later".to_string(),
+                    "CREATE TABLE later_table (id INTEGER)".to_string(),
+                ),
+            ];
+            let refused: IpeResult<String, Vec<String>> =
+                db_migrate_apply(db.clone(), changed).await;
+            let message = match refused {
+                IpeResult::Err(e) => e,
+                IpeResult::Ok(v) => format!("accepted: {v:?}"),
+            };
+            for part in [
+                "migration 'create_contacts' changed after it was applied",
+                "checksum mismatch",
+                "were not run",
+                "`Store.create` does not add columns",
+                "Undo the change",
+                "empty database",
+                "`Db.migrate`",
+                "remove the `Store.create` call",
+                "`Store.renameColumn`",
+            ] {
+                assert!(message.contains(part), "missing {part:?} in {message}");
+            }
+            assert!(!message.contains("seed-literal"), "{message}");
+
+            let later: IpeResult<String, Vec<RowCells>> =
+                db_query(db, "SELECT id FROM later_table".to_string(), Vec::new()).await;
+            assert!(
+                matches!(later, IpeResult::Err(_)),
+                "an entry after the drifted one ran: {later:?}"
+            );
+        }
+
+        /// Each recovery the drift refusal lists clears it; dropping the table, or
+        /// adding an entry while the changed one stays declared, does not.
+        #[tokio::test]
+        async fn migrate_drift_recoveries_clear_the_refusal() {
+            fn entry(name: &str, sql: &str) -> (String, String) {
+                (name.to_string(), sql.to_string())
+            }
+            async fn run(
+                db: Db,
+                migrations: &[&(String, String)],
+            ) -> IpeResult<String, Vec<String>> {
+                db_migrate_apply(db, migrations.iter().map(|m| (*m).clone()).collect()).await
+            }
+            let old = entry(
+                "create_contacts",
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT)",
+            );
+            let new = entry(
+                "create_contacts",
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT, phone TEXT)",
+            );
+            let add = entry(
+                "add_contacts_phone",
+                "ALTER TABLE contacts ADD COLUMN phone TEXT DEFAULT ''",
+            );
+
+            let db = fresh_db().await;
+            let first = run(db.clone(), &[&old]).await;
+            assert!(matches!(first, IpeResult::Ok(_)), "{first:?}");
+            let seeded: IpeResult<String, i64> = db_exec_raw(
+                db.clone(),
+                "INSERT INTO contacts (name) VALUES ('kept')".to_string(),
+            )
+            .await;
+            assert!(matches!(seeded, IpeResult::Ok(_)), "{seeded:?}");
+
+            let both = run(db.clone(), &[&new, &add]).await;
+            assert!(matches!(both, IpeResult::Err(_)), "{both:?}");
+
+            let undone = run(db.clone(), &[&old]).await;
+            assert_eq!(undone, IpeResult::Ok(Vec::new()));
+
+            let kept = run(db.clone(), &[&old, &add]).await;
+            assert_eq!(kept, IpeResult::Ok(vec!["add_contacts_phone".to_string()]));
+            let rows: IpeResult<String, Vec<RowCells>> = db_query(
+                db.clone(),
+                "SELECT name, phone FROM contacts".to_string(),
+                Vec::new(),
+            )
+            .await;
+            assert!(
+                matches!(&rows, IpeResult::Ok(r) if r.len() == 1),
+                "the row survives the added column: {rows:?}"
+            );
+
+            let dropping: IpeResult<String, i64> =
+                db_exec_raw(db.clone(), "DROP TABLE contacts".to_string()).await;
+            assert!(matches!(dropping, IpeResult::Ok(_)), "{dropping:?}");
+            let dropped = run(db, &[&new]).await;
+            assert!(matches!(dropped, IpeResult::Err(_)), "{dropped:?}");
+
+            let on_empty = run(fresh_db().await, &[&new]).await;
+            assert!(matches!(on_empty, IpeResult::Ok(_)), "{on_empty:?}");
+
+            let replayed = run(fresh_db().await, &[&old, &add]).await;
+            assert!(matches!(replayed, IpeResult::Ok(_)), "{replayed:?}");
         }
 
         // ─── Rename-migration data-preservation tests ─────────────────────────────
@@ -18926,6 +19213,10 @@ mod tests {
             std::path::PathBuf::from(name)
         }
 
+        /// A close deadline no loaded host reaches: it bounds a hang, and these
+        /// tests prove what a finished close leaves, not how fast it finishes.
+        const CLOSES_IN: std::time::Duration = std::time::Duration::from_secs(60);
+
         /// Closing the owned pools checkpoints a WAL database: no `-wal` or `-shm`
         /// file is left and the file passes its integrity check.
         #[tokio::test]
@@ -18945,7 +19236,7 @@ mod tests {
                     .register(PoolRole::Cached, Box::new(pool.clone()), 4)
                     .is_ok()
             );
-            pools.close_all(std::time::Duration::from_secs(2)).await;
+            pools.close_all(CLOSES_IN).await;
             assert!(pool.is_closed());
             assert!(
                 !sidecar(&path, "-wal").exists(),
@@ -19017,7 +19308,7 @@ mod tests {
                         .register(PoolRole::SessionStore, Box::new(second.clone()), 4)
                         .is_ok()
                 );
-                pools.close_all(std::time::Duration::from_secs(2)).await;
+                pools.close_all(CLOSES_IN).await;
                 assert!(first.is_closed() && second.is_closed());
                 assert!(
                     !sidecar(&path, "-wal").exists(),

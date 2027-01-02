@@ -473,102 +473,6 @@ mod unix {
         assert!(admitted.is_empty(), "a non-UTF-8 name is never an artifact");
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    /// A project dir holding an owned `package.ipe` with the given modes.
-    fn project(name: &str, dir_mode: u32, manifest_mode: u32) -> (PathBuf, PathBuf) {
-        let root = scratch(name);
-        let manifest = root.join("package.ipe");
-        std::fs::write(&manifest, "module Package exposing (package)\n").expect("write manifest");
-        chmod(&manifest, manifest_mode);
-        chmod(&root, dir_mode);
-        (root, manifest)
-    }
-
-    #[test]
-    fn an_owned_manifest_in_a_private_dir_is_admitted() {
-        let (root, manifest) = project("manifest-ok", 0o755, 0o644);
-        let admitted = admit_discovered_manifest(&manifest);
-        assert!(admitted.is_ok(), "{admitted:?}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_owned_manifest_in_a_sticky_shared_dir_is_admitted() {
-        let (root, manifest) = project("manifest-sticky", 0o1777, 0o644);
-        let admitted = admit_discovered_manifest(&manifest);
-        assert!(admitted.is_ok(), "{admitted:?}");
-        chmod(&root, 0o755);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_world_writable_manifest_is_refused() {
-        let (root, manifest) = project("manifest-world-writable", 0o755, 0o666);
-        let refused = admit_discovered_manifest(&manifest);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_untrusted(&manifest.display())),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_manifest_in_a_shared_non_sticky_dir_is_refused() {
-        let (root, manifest) = project("manifest-shared-dir", 0o777, 0o644);
-        let refused = admit_discovered_manifest(&manifest);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_untrusted(&manifest.display())),
-            "{refused:?}"
-        );
-        chmod(&root, 0o755);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_symlinked_manifest_is_refused() {
-        let root = scratch("manifest-symlink");
-        chmod(&root, 0o755);
-        let target = root.join("elsewhere.ipe");
-        std::fs::write(&target, "module Package exposing (package)\n").expect("write target");
-        let manifest = root.join("package.ipe");
-        symlink(&target, &manifest).expect("plant symlink");
-        let refused = admit_discovered_manifest(&manifest);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_symlink(&manifest.display())),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_untrusted_ancestor_manifest_stops_the_entry_walk() {
-        let (root, manifest) = project("manifest-ancestor", 0o755, 0o666);
-        let src = root.join("src");
-        std::fs::create_dir_all(&src).expect("create src");
-        let entry = src.join("Main.ipe");
-        std::fs::write(&entry, "module Main exposing (main)\nmain = 0\n").expect("write entry");
-        let refused = crate::find_manifest_for_ipe_file(&entry);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_untrusted(&manifest.display())),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_untrusted_ancestor_manifest_refuses_the_project_root() {
-        let (root, manifest) = project("manifest-project-root", 0o755, 0o666);
-        let src = root.join("src");
-        std::fs::create_dir_all(&src).expect("create src");
-        let entry = src.join("Main.ipe");
-        std::fs::write(&entry, "module Main exposing (main)\nmain = 0\n").expect("write entry");
-        let refused = crate::loose_file::ProjectRoot::of(None, &entry);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_untrusted(&manifest.display())),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
 /// The unverifiable-host refusals, driven on every platform.
@@ -618,16 +522,6 @@ mod unverifiable_policy {
         assert!(admitted.is_ok(), "{admitted:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn a_discovered_manifest_is_refused_naming_the_fix() {
-        let manifest = Path::new("proj").join("package.ipe");
-        let refused = refuse_unverifiable_manifest(&manifest);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_unverifiable(&manifest.display())),
-            "{refused:?}"
-        );
-    }
 }
 
 /// The non-Unix discovery entry points route to the unverifiable-host refusals.
@@ -646,15 +540,5 @@ mod unverifiable_host {
             "{refused:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn every_discovered_manifest_is_refused_as_unverifiable() {
-        let manifest = Path::new("package.ipe");
-        let refused = admit_discovered_manifest(manifest);
-        assert!(
-            matches!(&refused, Err(CliError::TrustRefused(t)) if t.message() == text::msg::manifest_unverifiable(&manifest.display())),
-            "{refused:?}"
-        );
     }
 }

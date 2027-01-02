@@ -484,6 +484,11 @@ fn hold_output() {
     }
 }
 
+/// Whether a child owns the terminal, so the watch draws nothing on it.
+pub fn output_is_held() -> bool {
+    held_output().held
+}
+
 /// Keep the block `render` produces until the terminal is released.
 ///
 /// Returns `false`, rendering nothing, when output is not held: the caller

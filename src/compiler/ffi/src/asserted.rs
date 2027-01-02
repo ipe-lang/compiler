@@ -10,11 +10,10 @@
 //! name carriers the boundary already admits; the shim carries the asserted
 //! types verbatim under the **exact-carrier rule** — this module never calls
 //! into `num_coerce`, so no clamp or widening can hide between the Ipê type
-//! and the Rust type. When the target is in the cached inspection, the
-//! assertion is checked here at build preparation; when it is not, the shim's
-//! `rustc` check is the checker of record and a wrong assertion fails the
-//! emitted build inside the shim's commented region, attributed to the
-//! assertion — never undefined behavior, never a silent success.
+//! and the Rust type. Every accepted assertion is checked here, at build
+//! preparation, against a faithful fact of the crate's cached inspection; a
+//! target the inspection does not report is refused, so an accepted assertion
+//! never fails the emitted build.
 //!
 //! Every shim body executes the foreign call under
 //! `std::panic::catch_unwind`, folding a foreign panic into the wrapper's
@@ -33,7 +32,7 @@ use ipe_syntax::TypeAnnotation;
 
 use crate::carrier::ScalarCarrier;
 use crate::diag::{AssertedCompilerBug, AssertedDefect, AssertedRefusal, InspectedShapeReason};
-use crate::driver::{InspectedSig, InstalledCrate};
+use crate::driver::{AssertedSurface, InspectedSig, InstalledCrate, RecordedFacts};
 use crate::pkginfo::Effect;
 use crate::unify::UnifyReport;
 
@@ -292,6 +291,9 @@ pub struct AssertedSpec {
     /// The home module of every opaque the signature names, each imported
     /// bare by the generated interface.
     pub opaque_homes: BTreeSet<String>,
+    /// Evidence the signature matches the inspected target; private, so no
+    /// spec exists without the check that mints it.
+    proof: proof::InspectionProof,
 }
 
 /// A parsed asserted signature: owned carriers in, `Result Error <carrier>`
@@ -497,6 +499,10 @@ const fn tag_head(tag: BuiltinTag) -> Head<'static> {
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
         | BuiltinTag::CryptoDigest
+        | BuiltinTag::CryptoAad
+        | BuiltinTag::CryptoCiphertext
+        | BuiltinTag::CryptoPublicKey
+        | BuiltinTag::CryptoSignature
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims
@@ -727,14 +733,18 @@ pub fn validate(
         .map(|o| o.home().to_owned())
         .collect();
 
-    // The compile-time checker (design §5.2 rule 1): when the target is in
-    // the cached inspection, the assertion must match it exactly — identity
-    // carriers only, never a clamp the shim would then have to hide.
-    if path.is_crate_top_level()
-        && let Some(fact) = target.inspected_free_fns.get(path.fn_name())
-    {
-        check_against_inspection(&path, &sig, fact).map_err(&refused)?;
-    }
+    // The compile-time checker (design §5.2 rule 1): the target must be in
+    // the cached inspection and the assertion must match it exactly —
+    // identity carriers only, never a clamp the shim would then have to hide.
+    let facts = recorded_facts(&path, target).map_err(&refused)?;
+    let Some(fact) = path
+        .is_crate_top_level()
+        .then(|| facts.fns.get(path.fn_name()))
+        .flatten()
+    else {
+        return Err(refused(AssertedDefect::TargetNotInspected));
+    };
+    let proof = proof::check_against_inspection(&path, &sig, fact).map_err(&refused)?;
 
     Ok(AssertedSpec {
         def_name: path.def_name(),
@@ -745,49 +755,80 @@ pub fn validate(
         param_rust,
         result_rust,
         opaque_homes,
+        proof,
     })
 }
 
-/// The exact-carrier cross-check against an inspected free function.
-fn check_against_inspection(
+/// The target crate's inspection facts, refused when its inspection is stale.
+fn recorded_facts<'a>(
     path: &AssertedPath,
-    sig: &AssertedSig,
-    fact: &crate::driver::InspectedFnFact,
-) -> Result<(), AssertedDefect> {
-    let unsupported = |reason| AssertedDefect::InspectedShapeUnsupported { reason };
-    if fact.effect != Effect::Pure {
-        return Err(unsupported(InspectedShapeReason::NotPure));
+    target: &'a InstalledCrate,
+) -> Result<&'a RecordedFacts, AssertedDefect> {
+    match &target.asserted_surface {
+        AssertedSurface::Recorded(facts) => Ok(facts),
+        AssertedSurface::Outdated => Err(AssertedDefect::InspectionOutdated {
+            crate_ident: path.crate_ident().to_owned(),
+        }),
     }
-    let (params, result) = match &fact.signature {
-        InspectedSig::Declared { params, result } => (params, result),
-        InspectedSig::Undeclared => {
-            return Err(unsupported(InspectedShapeReason::UndeclaredRustType));
+}
+
+/// The one place an `InspectionProof` is made.
+mod proof {
+    use super::{
+        AssertedCarrier, AssertedDefect, AssertedPath, AssertedSig, Effect, InspectedShapeReason,
+        InspectedSig, exact_carrier_match,
+    };
+
+    /// Evidence that an asserted call matches a faithful inspection fact.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct InspectionProof(());
+
+    /// The exact-carrier cross-check against an inspected free function, the
+    /// one mint of an [`InspectionProof`].
+    pub(super) fn check_against_inspection(
+        path: &AssertedPath,
+        sig: &AssertedSig,
+        fact: &crate::driver::InspectedFnFact,
+    ) -> Result<InspectionProof, AssertedDefect> {
+        let unsupported = |reason| AssertedDefect::InspectedShapeUnsupported { reason };
+        let declared = match &fact.signature {
+            InspectedSig::Declared { params, result } => Some((params, result)),
+            InspectedSig::Undeclared => None,
+            InspectedSig::Substituted => {
+                return Err(unsupported(InspectedShapeReason::SubstitutedGeneric));
+            }
+        };
+        if fact.effect != Effect::Pure {
+            return Err(unsupported(InspectedShapeReason::NotPure));
         }
-    };
-    let Some(result_ty) = result else {
-        return Err(unsupported(InspectedShapeReason::NoReturnValue));
-    };
-    let expected = || AssertedDefect::InspectedMismatch {
-        expected: format!(
-            "fn {}({}) -> {}",
-            path.fn_name(),
-            params.join(", "),
-            result_ty
-        ),
-    };
-    let declared_params: &[AssertedCarrier] = if sig.unit_param { &[] } else { &sig.params };
-    if declared_params.len() != params.len() {
-        return Err(expected());
-    }
-    for (carrier, foreign) in declared_params.iter().zip(params) {
-        if !exact_carrier_match(carrier, foreign) {
+        let Some((params, result)) = declared else {
+            return Err(unsupported(InspectedShapeReason::UndeclaredRustType));
+        };
+        let Some(result_ty) = result else {
+            return Err(unsupported(InspectedShapeReason::NoReturnValue));
+        };
+        let expected = || AssertedDefect::InspectedMismatch {
+            expected: format!(
+                "fn {}({}) -> {}",
+                path.fn_name(),
+                params.join(", "),
+                result_ty
+            ),
+        };
+        let declared_params: &[AssertedCarrier] = if sig.unit_param { &[] } else { &sig.params };
+        if declared_params.len() != params.len() {
             return Err(expected());
         }
+        for (carrier, foreign) in declared_params.iter().zip(params) {
+            if !exact_carrier_match(carrier, foreign) {
+                return Err(expected());
+            }
+        }
+        if !exact_carrier_match(&sig.result, result_ty) {
+            return Err(expected());
+        }
+        Ok(InspectionProof(()))
     }
-    if !exact_carrier_match(&sig.result, result_ty) {
-        return Err(expected());
-    }
-    Ok(())
 }
 
 /// A Rust type spelling with whitespace and any leading `::` removed.
@@ -900,9 +941,8 @@ pub fn render_asserted_interface(specs: &[AssertedSpec], consts: &[ConstSpec]) -
 ///
 /// Exact-carrier by construction: parameters and the return are the resolved
 /// carrier types verbatim, the call forwards the owned arguments untouched,
-/// and the body's only transformation is the panic boundary. When the target
-/// was not inspected, `rustc` checks this region against the real crate; the
-/// comment above each shim attributes such a failure to the assertion.
+/// and the body's only transformation is the panic boundary. The comment above
+/// each shim attributes a build failure in it to the assertion.
 #[must_use]
 pub fn emit_asserted_shims(specs: &[AssertedSpec]) -> String {
     let mut ordered: Vec<&AssertedSpec> = specs.iter().collect();
@@ -1038,12 +1078,9 @@ fn parse_const_scalar(
 /// The annotation must be a bare scalar, the target crate installed, and the
 /// constant present in the crate's inspected constants with a matching type.
 ///
-/// The introspection cross-check is MANDATORY here (unlike `Rust.fn`, whose
-/// uninspected path falls back to the shim's `rustc` check): a native constant
-/// carries no panic boundary, so its type is confirmed against the inspection
-/// or the read is refused — the boundary never blind-trusts an unverifiable
-/// value. The emitted `::crate::PATH` read is the `rustc` backstop for a
-/// type the inspection recorded but the emit still mis-renders.
+/// As for `Rust.fn`, the type is confirmed against a current inspection or the
+/// read is refused. The emitted `::crate::PATH` read is the `rustc` backstop
+/// for a type the inspection recorded but the emit still mis-renders.
 ///
 /// # Errors
 /// [`AssertedRefusal`] at `site`, carrying the closed [`AssertedDefect`].
@@ -1073,7 +1110,8 @@ pub fn validate_const(
         .strip_prefix(path.crate_ident())
         .and_then(|r| r.strip_prefix("::"))
         .unwrap_or(path.as_str());
-    let Some(fact) = target.inspected_consts.get(relative) else {
+    let facts = recorded_facts(&path, target).map_err(&refused)?;
+    let Some(fact) = facts.consts.get(relative) else {
         return Err(refused(AssertedDefect::ConstNotIntrospectable {
             name: relative.to_owned(),
         }));
@@ -1259,6 +1297,7 @@ mod tests {
 
     fn semver_crate() -> InstalledCrate {
         let doc = serde_json::json!({
+            "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
             "pkg": "semver", "name": "semver", "version": "1.0.26",
             "functions": [
                 {
@@ -1280,6 +1319,40 @@ mod tests {
                     "results": [{"name": "", "type": "Result Error Version",
                                  "rustType": "Result<semver::Version, semver::Error>"}],
                     "effect": "fallible"
+                },
+                {
+                    "name": "next_version",
+                    "params": [{"name": "v", "type": "Version", "ipeType": "Version",
+                                "rustType": "semver::Version"}],
+                    "results": [{"name": "", "type": "Version", "rustType": "semver::Version"}],
+                    "effect": "pure"
+                },
+                {
+                    "name": "major_of",
+                    "params": [{"name": "v", "type": "Version", "ipeType": "Version",
+                                "rustType": "semver::Version"}],
+                    "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                    "effect": "pure"
+                },
+                {
+                    "name": "text_len",
+                    "params": [{"name": "s", "type": "String", "ipeType": "String",
+                                "rustType": "String"}],
+                    "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                    "effect": "pure"
+                },
+                {
+                    "name": "negate",
+                    "params": [{"name": "b", "type": "Bool", "ipeType": "Bool",
+                                "rustType": "bool"}],
+                    "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                    "effect": "pure"
+                },
+                {
+                    "name": "zero",
+                    "params": [],
+                    "results": [{"name": "", "type": "Int", "rustType": "i64"}],
+                    "effect": "pure"
                 }
             ],
             "constants": [
@@ -1433,6 +1506,7 @@ mod tests {
     /// (`foo_rs`): the package `foo-rs` declares the lib name `foo`.
     fn renamed_lib_crate() -> InstalledCrate {
         let doc = serde_json::json!({
+            "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
             "pkg": "foo-rs", "name": "foo-rs", "version": "0.1.0",
             "functions": [{
                 "name": "f",
@@ -1520,13 +1594,92 @@ mod tests {
     }
 
     #[test]
-    fn an_uninspected_symbol_passes_to_the_rustc_checker() {
-        // Not in the inspection: no compile-time cross-check, the emitted shim
-        // carries the asserted types and rustc is the checker of record.
-        let spec = validated(&["Int", "Result Error Int"], "semver::not_inspected")
-            .expect("passes to rustc");
-        let shims = emit_asserted_shims(std::slice::from_ref(&spec));
-        assert!(shims.contains("::semver::not_inspected(arg0)"), "{shims}");
+    fn an_uninspected_symbol_is_refused() {
+        // Nothing but the inspection can guarantee the shim builds, so a
+        // top-level or submodule path it does not report is refused.
+        for path in ["semver::not_inspected", "semver::util::frobnicate"] {
+            let defect = refused_with(validated(&["Int", "Result Error Int"], path));
+            assert_eq!(defect, Some(AssertedDefect::TargetNotInspected), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_substituted_signature_is_refused() {
+        let ta = inspector_shaped_crate("ta", &serde_json::json!([substituted_fn("widen")]));
+        let defect = refused_with(validated_in(
+            &["Int", "Result Error Int"],
+            "ta::widen",
+            &[ta],
+            &UnifyReport::default(),
+            &LocalTypeNames::default(),
+        ));
+        assert_eq!(
+            defect,
+            Some(AssertedDefect::InspectedShapeUnsupported {
+                reason: InspectedShapeReason::SubstitutedGeneric,
+            })
+        );
+    }
+
+    #[test]
+    fn a_stale_inspection_is_refused_until_inspected_again() {
+        let crate_at = |schema: Option<u32>| {
+            let mut doc = serde_json::json!({
+                "pkg": "ta", "name": "ta", "version": "0.1.0",
+                "functions": [ta_fn("f", ("Int", "i64"), ("Int", "i64"))],
+                "constants": [{"path": "MAX", "type": "i64"}],
+                "errors": [],
+                "transitiveDeps": [{"ident": "ta", "name": "ta", "version": "0.1.0"}]
+            });
+            if let (Some(schema), Some(obj)) = (schema, doc.as_object_mut()) {
+                obj.insert("schema".to_owned(), schema.into());
+            }
+            let pkg = PkgInfo::decode_json(&doc.to_string()).expect("decodes");
+            crate::driver::installed_crate_from_pkg(
+                fixture_slug("ta"),
+                &pkg,
+                &crate::driver::FfiCache::at_project_root(std::path::Path::new(".")),
+            )
+            .expect("installs")
+        };
+        let call = |krate: InstalledCrate| {
+            validated_in(
+                &["Int", "Result Error Int"],
+                "ta::f",
+                &[krate],
+                &UnifyReport::default(),
+                &LocalTypeNames::default(),
+            )
+        };
+        let outdated = Some(AssertedDefect::InspectionOutdated {
+            crate_ident: "ta".to_owned(),
+        });
+        for schema in [None, Some(ipe_diagnostics::FFI_INSPECTION_SCHEMA + 1)] {
+            assert_eq!(refused_with(call(crate_at(schema))), outdated, "{schema:?}");
+            let mut interner = Interner::new();
+            let ann = ann_leaf(&mut interner, "Int");
+            let catalog = [crate_at(schema)];
+            let unify = UnifyReport::default();
+            let names = LocalTypeNames::default();
+            let constant = validate_const(
+                test_site(),
+                AssertedPath::parse("ta::MAX").expect("path parses"),
+                &ann,
+                &interner,
+                &CarrierScope::new(&catalog, &unify, &names),
+            );
+            assert!(
+                matches!(
+                    &constant,
+                    Err(AssertedRefusal {
+                        defect: AssertedDefect::InspectionOutdated { .. },
+                        ..
+                    })
+                ),
+                "{constant:?}"
+            );
+        }
+        assert!(call(crate_at(Some(ipe_diagnostics::FFI_INSPECTION_SCHEMA))).is_ok());
     }
 
     #[test]
@@ -1561,11 +1714,8 @@ mod tests {
 
     #[test]
     fn a_declared_opaque_resolves_and_imports() {
-        let spec = validated(
-            &["Version", "Result Error Version"],
-            "semver::not_inspected",
-        )
-        .expect("validates");
+        let spec = validated(&["Version", "Result Error Version"], "semver::next_version")
+            .expect("validates");
         assert_eq!(spec.param_rust, vec!["::semver::Version".to_owned()]);
         assert!(spec.opaque_homes.contains("Rust.Semver"));
         let iface = render_asserted_interface(std::slice::from_ref(&spec), &[]);
@@ -1580,8 +1730,7 @@ mod tests {
     #[test]
     fn conflicting_assertions_for_one_path_are_refused() {
         let a = validated(&["Int", "Result Error Int"], "semver::frobnicate").expect("validates");
-        let b =
-            validated(&["Bool", "Result Error Int"], "semver::not_inspected").expect("validates");
+        let b = validated(&["Bool", "Result Error Int"], "semver::negate").expect("validates");
         // Same path, different sig, another file: rebuild `b` on `a`'s path.
         let conflicting = AssertedSpec {
             def_name: a.def_name.clone(),
@@ -1644,8 +1793,7 @@ mod tests {
 
     #[test]
     fn a_unit_param_signature_renders_the_zero_arg_shapes() {
-        let spec =
-            validated(&["()", "Result Error Int"], "semver::uninspected_zero").expect("validates");
+        let spec = validated(&["()", "Result Error Int"], "semver::zero").expect("validates");
         assert_eq!(spec.sig.ipe_sig(), "() -> Result Error Int");
         assert_eq!(spec.sig.arity(), 1);
         let shims = emit_asserted_shims(std::slice::from_ref(&spec));
@@ -1653,7 +1801,7 @@ mod tests {
             shims.contains("(_: ()) -> IpeResult<IpeError, i64>"),
             "{shims}"
         );
-        assert!(shims.contains("::semver::uninspected_zero()"), "{shims}");
+        assert!(shims.contains("::semver::zero()"), "{shims}");
     }
 
     // ── native constants (`Rust.const`) ─────────────────────────────────────
@@ -1827,9 +1975,37 @@ mod tests {
             bindings: Vec::new(),
             dep_versions: std::iter::once((dep_version.0.to_owned(), dep_version.1.to_owned()))
                 .collect(),
-            inspected_free_fns: BTreeMap::new(),
-            inspected_consts: BTreeMap::new(),
+            asserted_surface: crate::driver::AssertedSurface::Recorded(
+                crate::driver::RecordedFacts::default(),
+            ),
             ..semver_crate()
+        }
+    }
+
+    /// Record a pure inspected `fn name(params) -> result` in `krate`.
+    fn record(krate: &mut InstalledCrate, name: &str, params: &[&str], result: &str) {
+        if let AssertedSurface::Recorded(facts) = &mut krate.asserted_surface {
+            facts.fns.insert(
+                name.to_owned(),
+                crate::driver::InspectedFnFact {
+                    signature: InspectedSig::Declared {
+                        params: params.iter().map(|p| (*p).to_owned()).collect(),
+                        result: Some(result.to_owned()),
+                    },
+                    effect: Effect::Pure,
+                },
+            );
+        }
+    }
+
+    /// The inspected function fact `krate` records for `name`.
+    fn fact_of<'a>(
+        krate: &'a InstalledCrate,
+        name: &str,
+    ) -> Option<&'a crate::driver::InspectedFnFact> {
+        match &krate.asserted_surface {
+            AssertedSurface::Recorded(facts) => facts.fns.get(name),
+            AssertedSurface::Outdated => None,
         }
     }
 
@@ -1864,7 +2040,7 @@ mod tests {
                 "{wire}: {defect:?}"
             );
         }
-        let spec = validated(&["String", "Result Error Int"], "semver::not_inspected")
+        let spec = validated(&["String", "Result Error Int"], "semver::text_len")
             .expect("the String builtin row is a carrier");
         assert_eq!(spec.param_rust, vec!["String".to_owned()]);
     }
@@ -1893,6 +2069,14 @@ mod tests {
                 ("stripe_client_core", "1.0.0-rc.6"),
             ),
         ];
+        if let Some(target) = catalog.first_mut() {
+            record(
+                target,
+                "from_client",
+                &["::stripe_client_core::Client"],
+                "i64",
+            );
+        }
         let unify = crate::unify::unify_foreign_nominals(&mut catalog);
         assert!(
             catalog
@@ -1932,9 +2116,15 @@ mod tests {
     fn define_type_is_imported_from_its_home() {
         let mut semver = semver_crate();
         semver.define_types.insert("Counter".to_owned());
+        record(
+            &mut semver,
+            "count",
+            &["crate::ffi::semver::Counter"],
+            "i64",
+        );
         let spec = validated_in(
             &["Counter", "Result Error Int"],
-            "semver::not_inspected",
+            "semver::count",
             &[semver],
             &UnifyReport::default(),
             &LocalTypeNames::default(),
@@ -1954,7 +2144,7 @@ mod tests {
 
     #[test]
     fn same_named_opaques_render_qualified() {
-        let catalog = [
+        let mut catalog = [
             stub_crate(
                 "Rust.Reqwest",
                 "reqwest",
@@ -1968,6 +2158,9 @@ mod tests {
                 ("redis", "0.27.0"),
             ),
         ];
+        let [reqwest, redis] = &mut catalog;
+        record(reqwest, "status", &["::reqwest::Client"], "i64");
+        record(redis, "ping", &["::redis::Client"], "i64");
         let unify = UnifyReport::default();
         let locals = LocalTypeNames::default();
         let http = validated_in(
@@ -1997,18 +2190,9 @@ mod tests {
 
     #[test]
     fn exact_match_compares_full_path() {
-        let fact = |param: &str| crate::driver::InspectedFnFact {
-            signature: InspectedSig::Declared {
-                params: vec![param.to_owned()],
-                result: Some("i64".to_owned()),
-            },
-            effect: Effect::Pure,
-        };
         let check = |param: &str| {
             let mut semver = semver_crate();
-            semver
-                .inspected_free_fns
-                .insert("takes_version".to_owned(), fact(param));
+            record(&mut semver, "takes_version", &[param], "i64");
             validated_in(
                 &["Version", "Result Error Int"],
                 "semver::takes_version",
@@ -2041,16 +2225,7 @@ mod tests {
                     .opaque_types
                     .insert("Version".to_owned(), path.to_owned());
             }
-            semver.inspected_free_fns.insert(
-                "takes_version".to_owned(),
-                crate::driver::InspectedFnFact {
-                    signature: InspectedSig::Declared {
-                        params: vec!["Version".to_owned()],
-                        result: Some("i64".to_owned()),
-                    },
-                    effect: Effect::Pure,
-                },
-            );
+            record(&mut semver, "takes_version", &["Version"], "i64");
             let defect = refused_with(validated_in(
                 &["Version", "Result Error Int"],
                 "semver::takes_version",
@@ -2069,6 +2244,7 @@ mod tests {
     /// `type` holds the Ipê view, `rustType` the declared Rust type.
     fn inspector_shaped_crate(slug: &str, functions: &serde_json::Value) -> InstalledCrate {
         let doc = serde_json::json!({
+            "schema": ipe_diagnostics::FFI_INSPECTION_SCHEMA,
             "pkg": slug, "name": slug, "version": "0.1.0",
             "functions": functions,
             "errors": [],
@@ -2091,6 +2267,15 @@ mod tests {
             "results": [{"name": "", "type": result.0, "rustType": result.1}],
             "effect": "pure"
         })
+    }
+
+    /// An inspected `fn(i64) -> i64` whose types the inspector substituted.
+    fn substituted_fn(name: &str) -> serde_json::Value {
+        let mut f = ta_fn(name, ("Int", "i64"), ("Int", "i64"));
+        if let Some(obj) = f.as_object_mut() {
+            obj.insert("substituted".to_owned(), serde_json::json!(true));
+        }
+        f
     }
 
     fn validated_ta(sig_names: &[&str], path: &str) -> Result<AssertedSpec, AssertedRefusal> {
@@ -2146,9 +2331,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            ta.inspected_free_fns
-                .get("takes_callback")
-                .map(|fact| &fact.signature),
+            fact_of(&ta, "takes_callback").map(|fact| &fact.signature),
             Some(&InspectedSig::Undeclared)
         );
         for (sig, path) in [
@@ -2175,23 +2358,21 @@ mod tests {
     #[test]
     fn a_submodule_function_is_not_the_top_level_fact() {
         // `ta::util::parse_num(u32)` must not stand in for `ta::parse_num`: the
-        // asserted top-level path is left to the shim's rustc check.
+        // asserted top-level path is uninspected.
         let mut nested = ta_fn("parse_num", ("Int", "u32"), ("Int", "i64"));
         if let Some(obj) = nested.as_object_mut() {
             obj.insert("callPath".to_owned(), serde_json::json!("util::parse_num"));
         }
         let ta = inspector_shaped_crate("ta", &serde_json::json!([nested]));
-        assert_eq!(ta.inspected_free_fns.get("parse_num"), None);
-        assert!(
-            validated_in(
-                &["Int", "Result Error Int"],
-                "ta::parse_num",
-                std::slice::from_ref(&ta),
-                &UnifyReport::default(),
-                &LocalTypeNames::default(),
-            )
-            .is_ok()
-        );
+        assert_eq!(fact_of(&ta, "parse_num"), None);
+        let defect = refused_with(validated_in(
+            &["Int", "Result Error Int"],
+            "ta::parse_num",
+            std::slice::from_ref(&ta),
+            &UnifyReport::default(),
+            &LocalTypeNames::default(),
+        ));
+        assert_eq!(defect, Some(AssertedDefect::TargetNotInspected));
     }
 
     #[test]
@@ -2216,16 +2397,7 @@ mod tests {
             &[("Client", "::ta::Client", Some("ta::Client"))],
             ("ta", "0.1.0"),
         );
-        ta.inspected_free_fns.insert(
-            "open_client".to_owned(),
-            crate::driver::InspectedFnFact {
-                signature: InspectedSig::Declared {
-                    params: vec!["i64".to_owned()],
-                    result: Some("tb::Client".to_owned()),
-                },
-                effect: Effect::Pure,
-            },
-        );
+        record(&mut ta, "open_client", &["i64"], "tb::Client");
         let tb = stub_crate(
             "Rust.Tb",
             "tb",
@@ -2247,8 +2419,7 @@ mod tests {
 
     #[test]
     fn dedupe_distinguishes_homes() {
-        let a = validated(&["Version", "Result Error Int"], "semver::not_inspected")
-            .expect("validates");
+        let a = validated(&["Version", "Result Error Int"], "semver::major_of").expect("validates");
         let mut b = a.clone();
         b.sig.params = vec![AssertedCarrier::Opaque(OpaqueRef {
             home: "Rust.Other".to_owned(),
@@ -2346,7 +2517,7 @@ mod tests {
         // A qualified spelling never names the caller's own declaration.
         let spec = validated_in(
             &["Rust.Semver.Version", "Result Error Int"],
-            "semver::not_inspected",
+            "semver::major_of",
             &catalog,
             &unify,
             &names,

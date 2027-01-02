@@ -31,18 +31,19 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
-    ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
-    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
-    HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect,
-    LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError,
-    Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
+    Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite, CaseDefect,
+    ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
+    CustomElementShape, Diagnostic, ElementRefusal, Expected, ExpectedSet, ExposedFault,
+    ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
+    HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError,
+    ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError, Refutation,
+    RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
     StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
-    TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
+    TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
     WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
-use crate::terminal::BIDI_ISOLATE_CLOSER;
+use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
 
 // ANSI escape sequences. Colour only ever *wraps* text, so stripping these
 // yields byte-identical output to the plain (non-tty / `NO_COLOR`) path.
@@ -65,94 +66,23 @@ pub const DOC_HINT_CMD: &str = "ipe doc";
 /// span past end-of-file all render without panicking.
 #[must_use]
 pub fn render(d: &Diagnostic, file: &str, source: &str) -> String {
-    let color = color_enabled();
     let code = d.code();
     let severity = d.severity();
-    let mut out = String::new();
-
-    // Band 1 — title rule. The family title leads, the source file trails, and a
-    // dash rule fills the gap: `-- TYPE MISMATCH --------------- app.ipe`. The
-    // machine code is not here — it lives in the footer.
-    out.push_str(&paint(
-        color,
-        severity_color(severity),
-        &title_rule(code, severity, file),
-    ));
-    out.push('\n');
-
-    // Band 2 — prose band. One second-person sentence, above the snippet, in
-    // which the compiler describes what it found or expected. The reader acts on
-    // this, not on the code — so it reads like a colleague, not a verdict.
-    out.push('\n');
-    out.push_str(&prose_band(d));
-    out.push('\n');
 
     // Split the help lines: secondary spans belong to the snippet band, the
     // rest to the help/note band.
     let help = d.help();
-    let mut secondaries: Vec<(Span, SpanRole)> = Vec::new();
+    let mut secondaries: Vec<(Span, &str)> = Vec::new();
     let mut other_help: Vec<&HelpLine> = Vec::new();
     for line in &help {
         match line {
-            HelpLine::SecondarySpan { span, role } => secondaries.push((*span, *role)),
+            HelpLine::SecondarySpan { span, role } => {
+                secondaries.push((*span, role_label(*role)));
+            }
             other => other_help.push(other),
         }
     }
 
-    let primary = d.primary_span();
-    let has_snippet = primary != Span::DUMMY;
-
-    // Gutter width is the digit-count of the largest line number we will print.
-    let gutter = if has_snippet {
-        // The gutter must fit the largest line number any span will PRINT, and
-        // `push_span_block` prints through `locate(span.hi).line`; a hi line with
-        // more digits than the lo line (a span crossing a digit boundary, e.g.
-        // 9→10) would otherwise widen the source row past the underline row and
-        // shift the carets. Fold in every span's hi line, not just its lo line.
-        let mut max_line = locate(source, primary.hi).line;
-        for (span, _) in &secondaries {
-            if *span != Span::DUMMY {
-                max_line = max_line.max(locate(source, span.hi).line);
-            }
-        }
-        max_line.to_string().len()
-    } else {
-        1
-    };
-    let bar_pad = " ".repeat(gutter);
-
-    if has_snippet {
-        // Band 3 — location.
-        out.push('\n');
-        let ploc = locate(source, primary.lo);
-        out.push_str(&bar_pad);
-        let _ = writeln!(out, "--> {file}:{}:{}", ploc.line, ploc.col);
-
-        // Band 4 — snippet.
-        out.push_str(&bar_pad);
-        out.push_str(" |\n");
-        let plabel = primary_label(d).unwrap_or_default();
-        let primary_style = UnderlineStyle {
-            glyph: '^',
-            color_seq: severity_color(severity),
-            label: &plabel,
-        };
-        push_span_block(&mut out, source, primary, &primary_style, gutter, color);
-        for (span, role) in &secondaries {
-            if *span != Span::DUMMY {
-                out.push_str(&bar_pad);
-                out.push_str(" |\n");
-                let style = UnderlineStyle {
-                    glyph: '-',
-                    color_seq: BLUE,
-                    label: role_label(*role),
-                };
-                push_span_block(&mut out, source, *span, &style, gutter, color);
-            }
-        }
-    }
-
-    // Band 5 — help + note lines.
     let mut footer = build_help_footer(&other_help, source);
     // Humble messaging: an internal compiler error (every `IPE-I*`) is a gap in
     // Ipê, not the reader's fault. Apologise plainly, Elm-style, and point at
@@ -172,35 +102,195 @@ pub fn render(d: &Diagnostic, file: &str, source: &str) -> String {
         ));
     }
 
-    if has_snippet {
-        out.push_str(&bar_pad);
-        out.push_str(" |\n");
+    // The title is the per-code family name; the machine code is in the footer.
+    // The prose band is one second-person sentence: the reader acts on it, not
+    // on the code.
+    let title = title_rule_name(code);
+    let prose = prose_band(d);
+    let label = primary_label(d).unwrap_or_default();
+    let frame = Frame {
+        title: &title,
+        severity,
+        file,
+        source,
+        prose: &prose,
+        primary: d.primary_span(),
+        primary_label: &label,
+        secondaries: &secondaries,
+        help: &footer,
+        doc_key: Some(code.as_str()),
+    };
+    let mut out = String::new();
+    for (_, line) in painted_frame_lines(&frame, color_enabled()) {
+        out.push_str(&line);
+        out.push('\n');
     }
-    // A footer entry may itself span several lines (a collapsed did-you-mean
+    out
+}
+
+/// Which band of a rendered [`Frame`] a line belongs to, so a styled sink can
+/// tone it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRole {
+    /// The `-- TITLE ---- file` rule.
+    Title,
+    /// The prose sentence.
+    Prose,
+    /// The location line, gutter bars, source rows, and underlines.
+    Snippet,
+    /// A `= ` help or note line, or its continuation.
+    Help,
+    /// The `KEY · run …` lookup line.
+    Footer,
+    /// An empty separator line.
+    Blank,
+}
+
+/// The parts of one source-anchored report: the one layout every producer (a
+/// compiler diagnostic, a lint finding) renders through.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    /// The words the title rule leads with.
+    pub title: &'a str,
+    /// Cues the title rule and the underline colour.
+    pub severity: Severity,
+    /// The path shown on the title rule and the location line.
+    pub file: &'a str,
+    /// The file's contents; only read, never assumed well-formed.
+    pub source: &'a str,
+    /// The sentence above the snippet.
+    pub prose: &'a str,
+    /// The span to underline with `^`; [`Span::DUMMY`] shows no snippet.
+    pub primary: Span,
+    /// The words after the primary underline; empty for carets only.
+    pub primary_label: &'a str,
+    /// Further spans, underlined with `-` and labelled.
+    pub secondaries: &'a [(Span, &'a str)],
+    /// The `= ` lines; one holding `\n` continues under its own marker.
+    pub help: &'a [String],
+    /// The `ipe doc` key the closing line points at.
+    pub doc_key: Option<&'a str>,
+}
+
+/// The colour-free, role-tagged lines of `frame`, without trailing newlines.
+///
+/// A source row shows every display hazard as `U+FFFD`; the other parts are the
+/// caller's text, which the printing sink scrubs.
+#[must_use]
+pub fn frame_lines(frame: &Frame<'_>) -> Vec<(FrameRole, String)> {
+    painted_frame_lines(frame, false)
+}
+
+fn painted_frame_lines(frame: &Frame<'_>, color: bool) -> Vec<(FrameRole, String)> {
+    let Frame {
+        title,
+        severity,
+        file,
+        source,
+        prose,
+        primary,
+        primary_label,
+        secondaries,
+        help,
+        doc_key,
+    } = *frame;
+    let severity_seq = severity_color(severity);
+    let blank = || (FrameRole::Blank, String::new());
+
+    let mut lines = vec![
+        (
+            FrameRole::Title,
+            paint(color, severity_seq, &title_rule(title, severity, file)),
+        ),
+        blank(),
+    ];
+    lines.extend(
+        prose
+            .split('\n')
+            .map(|part| (FrameRole::Prose, part.to_owned())),
+    );
+
+    let has_snippet = primary != Span::DUMMY;
+
+    // Gutter width is the digit-count of the largest line number we will print.
+    let gutter = if has_snippet {
+        // The gutter must fit the largest line number any span will PRINT, and
+        // `push_span_block` prints through `locate(span.hi).line`; a hi line with
+        // more digits than the lo line (a span crossing a digit boundary, e.g.
+        // 9→10) would otherwise widen the source row past the underline row and
+        // shift the carets. Fold in every span's hi line, not just its lo line.
+        let mut max_line = locate(source, primary.hi).line;
+        for (span, _) in secondaries {
+            if *span != Span::DUMMY {
+                max_line = max_line.max(locate(source, span.hi).line);
+            }
+        }
+        max_line.to_string().len()
+    } else {
+        1
+    };
+    let bar_pad = " ".repeat(gutter);
+    let bar = || (FrameRole::Snippet, format!("{bar_pad} |"));
+
+    if has_snippet {
+        let ploc = locate(source, primary.lo);
+        lines.push(blank());
+        lines.push((
+            FrameRole::Snippet,
+            format!("{bar_pad}--> {file}:{}:{}", ploc.line, ploc.col),
+        ));
+        lines.push(bar());
+
+        let mut block = String::new();
+        let primary_style = UnderlineStyle {
+            glyph: '^',
+            color_seq: severity_seq,
+            label: primary_label,
+        };
+        push_span_block(&mut block, source, primary, &primary_style, gutter, color);
+        for (span, label) in secondaries {
+            if *span != Span::DUMMY {
+                block.push_str(&bar_pad);
+                block.push_str(" |\n");
+                let style = UnderlineStyle {
+                    glyph: '-',
+                    color_seq: BLUE,
+                    label,
+                };
+                push_span_block(&mut block, source, *span, &style, gutter, color);
+            }
+        }
+        lines.extend(
+            block
+                .lines()
+                .map(|row| (FrameRole::Snippet, row.to_owned())),
+        );
+        lines.push(bar());
+    }
+
+    // A help entry may itself span several lines (a collapsed did-you-mean
     // block). The first line carries the `= ` marker; continuation lines are
     // aligned under it with blank gutter so the block reads as one help item.
-    let continuation = format!("{bar_pad}   ");
-    for line in &footer {
-        for (n, part) in line.split('\n').enumerate() {
-            if n == 0 {
-                out.push_str(&bar_pad);
-                out.push_str(" = ");
-            } else {
-                out.push_str(&continuation);
-            }
-            out.push_str(part);
-            out.push('\n');
+    for entry in help {
+        for (n, part) in entry.split('\n').enumerate() {
+            let marker = if n == 0 { " = " } else { "   " };
+            lines.push((FrameRole::Help, format!("{bar_pad}{marker}{part}")));
         }
     }
 
-    // Band 6 — code footer. The lookup key and the next step, last: a reader
-    // reaches for `ipe doc` only after reading the message above.
-    out.push('\n');
-    out.push_str(&paint(color, severity_color(severity), code.as_str()));
-    let _ = write!(out, " · run `{DOC_HINT_CMD} {}`", code.as_str());
-    out.push('\n');
-
-    out
+    // The lookup key and the next step, last: a reader reaches for `ipe doc`
+    // only after reading the message above.
+    if let Some(key) = doc_key {
+        lines.push(blank());
+        lines.push((
+            FrameRole::Footer,
+            format!(
+                "{} · run `{DOC_HINT_CMD} {key}`",
+                paint(color, severity_seq, key)
+            ),
+        ));
+    }
+    lines
 }
 
 /// The width the title rule fills to before the trailing file path.
@@ -208,7 +298,7 @@ const TITLE_RULE_WIDTH: usize = 60;
 
 /// Build the Elm-faithful title rule: `-- TYPE MISMATCH -------- app.ipe`.
 ///
-/// A `-- ` lead, the per-code title in uppercase, an optional ` (warning)` cue
+/// A `-- ` lead, the title words, an optional ` (warning)` cue
 /// for a non-error severity, a dash rule padding to [`TITLE_RULE_WIDTH`], then a
 /// space and the source file. When the title plus file already reach the width,
 /// at least one dash still separates them so the rule always reads as a rule.
@@ -216,8 +306,7 @@ const TITLE_RULE_WIDTH: usize = 60;
 /// The severity word is textual, not just a colour: a warning stays
 /// unmistakable when the output is piped, `NO_COLOR` is set, or the reader is a
 /// machine — where the ANSI colour that also distinguishes it is stripped.
-fn title_rule(code: crate::code::Code, severity: Severity, file: &str) -> String {
-    let name = title_rule_name(code);
+fn title_rule(name: &str, severity: Severity, file: &str) -> String {
     let cue = severity_cue(severity);
     // `-- ` + name + cue + ` ` consumed so far; the dash run fills the
     // remainder, then ` ` + file. Always at least one dash, even past the width.
@@ -394,8 +483,7 @@ fn consent_prose(msg: &ConsentError) -> String {
             format!("{body}The unsafe escape-hatch imports were not acknowledged — build stopped.")
         }
         ConsentError::WebAxisUngranted { body }
-        | ConsentError::NativeCrossingUngranted { body }
-        | ConsentError::ControlModelUncovered { body } => body.clone(),
+        | ConsentError::NativeCrossingUngranted { body } => body.clone(),
     }
 }
 
@@ -439,19 +527,11 @@ fn parse_prose(msg: &ParseError) -> String {
         ParseError::InvalidPathLiteral { .. } => {
             "I can't accept this path — it isn't safe to open.".to_string()
         }
+        ParseError::WhereClause => "Ipê has no `where` block.".to_string(),
         ParseError::SteplessDo => {
             "This `do` block has no Task step (`<-` bind or bare-run line) — it is \
              pure code dressed as a `do`. Use `let … in` for pure bindings instead."
                 .to_string()
-        }
-        ParseError::DocOnUnexported { name } => {
-            format!(
-                "This doc-string is on `{name}`, which is not exported — \
-                 it can never appear in generated documentation."
-            )
-        }
-        ParseError::MissingDocString { name } => {
-            format!("`{name}` is exported but has no doc-string.")
         }
         ParseError::AnnotationWithoutBinding { name } => {
             format!(
@@ -467,7 +547,6 @@ fn parse_prose(msg: &ParseError) -> String {
         }
         ParseError::UnknownChar(_)
         | ParseError::StrayDot
-        | ParseError::SpaceBeforeDot
         | ParseError::NumberJoinedToName(_)
         | ParseError::IntLiteralOutOfRange
         | ParseError::FloatLiteralOutOfRange
@@ -723,7 +802,7 @@ fn lexical_prose(msg: &ParseError) -> String {
         ParseError::UnknownChar(c) => {
             format!("I don't recognise the character {} here.", char_repr(*c))
         }
-        ParseError::StrayDot | ParseError::SpaceBeforeDot => {
+        ParseError::StrayDot => {
             "This `.` isn't attached to anything I can read as a field access.".to_string()
         }
         ParseError::NumberJoinedToName(_) => {
@@ -776,8 +855,7 @@ fn lexical_prose(msg: &ParseError) -> String {
         | ParseError::MalformedIf(_)
         | ParseError::InvalidPathLiteral { .. }
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::MissingDocString { .. }
+        | ParseError::WhereClause
         | ParseError::AnnotationWithoutBinding { .. }
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::QualifiedCtorInPattern { .. }
@@ -882,6 +960,7 @@ fn name_prose(msg: &NameError) -> String {
                 "`{type_name}` is a built-in opaque type, so it has no constructors to import."
             ),
         },
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_prose(name, fault),
         NameError::ModulePathMismatch { .. } => {
             "This module's declared name doesn't match its path on disk.".to_string()
         }
@@ -948,8 +1027,11 @@ fn name_prose(msg: &NameError) -> String {
         } => {
             format!("`{qualifier}.{name}` is no longer part of Ipê.")
         }
-        NameError::AssertedCallMalformed { .. } => {
-            "I can't read this `Rust.Ffi.call` — it isn't in the one shape I accept.".to_string()
+        NameError::AssertedCallMalformed { callee, .. } => {
+            format!(
+                "I can't read this `{}` — it isn't in the one shape I accept.",
+                callee.spelling()
+            )
         }
         NameError::CustomElementCtorMalformed { cause } => match cause {
             CustomElementRefusal::Shape(_) => {
@@ -958,6 +1040,9 @@ fn name_prose(msg: &NameError) -> String {
             }
             CustomElementRefusal::File { path, .. } => {
                 format!("I can't use the widget-hook file `{path}`.")
+            }
+            CustomElementRefusal::FromDependency { package } => {
+                format!("I can't build the widget the dependency `{package}` declares.")
             }
         },
         NameError::BoundarySealIllegal { seal_type, .. } => {
@@ -996,6 +1081,14 @@ fn name_prose(msg: &NameError) -> String {
         NameError::DuplicatePatternBinder { name, .. } => {
             format!("`{name}` is bound twice in the same pattern, so I don't know which you mean.")
         }
+        NameError::LetRebinding { name, .. } => format!(
+            "`{name}` is already bound, and a `let` cannot bind it again: a name keeps one \
+             value throughout its scope. Give the new value its own name."
+        ),
+        NameError::LetUsedBeforeBound { name, .. } => format!(
+            "`{name}` is used before this `let` binds it. A binding sees only the bindings \
+             above it, not itself or the ones below."
+        ),
         NameError::ScriptImportsShapeView {
             shape_ui_module,
             shape,
@@ -1041,8 +1134,112 @@ fn name_prose(msg: &NameError) -> String {
                  another one."
             ),
         },
+        NameError::DependencyModuleInternal { module, package } => format!(
+            "`{module}` belongs to the dependency `{package}`, which does not list it in its \
+             `exposedModules`, so only `{package}`'s own modules can import it."
+        ),
+        NameError::ImportOutsidePackage {
+            module,
+            importer,
+            target,
+        } => format!(
+            "{} cannot import `{module}`, which belongs to {}: each package imports only its \
+             own modules, the stdlib and the dependencies its own `package.ipe` declares.",
+            capitalised(&package_side_phrase(importer)),
+            package_side_phrase(target)
+        ),
+        NameError::FormFieldsMalformed { cause } => {
+            let problem = match cause {
+                crate::diagnostic::FormFieldsFault::NotARecordLiteral => {
+                    "`Form.fields` needs a record it can read here."
+                }
+                crate::diagnostic::FormFieldsFault::NotALocalRecord => {
+                    "`Form.fields` cannot read the fields of this name: no `let` in this \
+                     function binds it directly to a record."
+                }
+                crate::diagnostic::FormFieldsFault::NotCalled => {
+                    "`Form.fields` must be called where it is written, not passed around \
+                     or composed."
+                }
+                crate::diagnostic::FormFieldsFault::ExtraArgument => {
+                    "`Form.fields` takes one argument, and this call gives it another."
+                }
+                crate::diagnostic::FormFieldsFault::EmptyRecord => {
+                    "`Form.fields` needs at least one field."
+                }
+            };
+            format!(
+                "{problem} The compiler reads the field names from a record written in the \
+                 call, or in the `let` that binds the name."
+            )
+        }
         NameError::Unknown => "Something is off with a name in this code.".to_string(),
     }
+}
+
+/// The prose for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_prose(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => {
+            format!("`{name}` is listed in `exposing`, but this module doesn't declare it.")
+        }
+        ExposedFault::Constructor { type_name } => format!(
+            "`{name}` is a constructor of `{type_name}`, not something to expose on its own."
+        ),
+        ExposedFault::Imported { from } => {
+            format!("`{name}` is imported from `{from}`; a module exports only what it declares.")
+        }
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` has no constructor `{ctor}`.")
+            }
+            CtorWithheld::Alias => {
+                format!("`{name}` is a type alias, so it has no constructors to expose.")
+            }
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` is an opaque type, so it has no constructors to expose.")
+            }
+        },
+    }
+}
+
+/// The caret label for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_label(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => format!("nothing here declares `{name}`"),
+        ExposedFault::Constructor { type_name } => {
+            format!("`{name}` is a constructor of `{type_name}`")
+        }
+        ExposedFault::Imported { from } => format!("`{name}` comes from `{from}`"),
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` declares no constructor `{ctor}`")
+            }
+            CtorWithheld::Alias => format!("`{name}` is a type alias"),
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` has no constructors")
+            }
+        },
+    }
+}
+
+/// The package an import side names, as a noun phrase.
+fn package_side_phrase(side: &crate::diagnostic::PackageSide) -> String {
+    match side {
+        crate::diagnostic::PackageSide::Project => "the project".to_owned(),
+        crate::diagnostic::PackageSide::Stdlib => "the stdlib".to_owned(),
+        crate::diagnostic::PackageSide::Foreign => "a generated FFI interface".to_owned(),
+        crate::diagnostic::PackageSide::NativeFfi => "the native FFI".to_owned(),
+        crate::diagnostic::PackageSide::Dependency(name) => format!("the dependency `{name}`"),
+    }
+}
+
+/// `phrase` with its first character in upper case.
+fn capitalised(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// `n argument` or `n arguments`.
@@ -1075,6 +1272,7 @@ fn call_arity_prose(callee: Option<&str>, count: ArgCount) -> String {
 }
 
 /// The prose band for a type-family diagnostic.
+#[allow(clippy::too_many_lines)] // one declarative arm per type-family diagnostic
 fn type_prose(msg: &TypeError) -> String {
     match msg {
         TypeError::TypeMismatch {
@@ -1085,6 +1283,10 @@ fn type_prose(msg: &TypeError) -> String {
             an_article(&ty_to_string(found))
         ),
         TypeError::CallArity { callee, count, .. } => call_arity_prose(callee.as_deref(), *count),
+        TypeError::NegativeArgument { found } => format!(
+            "I read this `-` as subtraction, but what is on its left is {}, not a number.",
+            an_article(&ty_to_string(found))
+        ),
         TypeError::Mismatch => {
             "The type I inferred here isn't the type I was expecting.".to_string()
         }
@@ -1122,6 +1324,10 @@ fn type_prose(msg: &TypeError) -> String {
         TypeError::DeclaredClassRefusal { var, .. } => format!(
             "The name `{var}` declares what this type variable supports, and this use goes \
              beyond it."
+        ),
+        TypeError::GenericUndetermined { var, .. } => format!(
+            "Nothing at this use fixes the type of `{var}`, and the operation it is used \
+             with needs one."
         ),
         TypeError::RefutablePatternParameter { site, cause } => refutation_prose(*site, cause),
         TypeError::OrPatternBindingMismatch { .. } => {
@@ -1179,9 +1385,16 @@ fn type_prose(msg: &TypeError) -> String {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_prose(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_prose(refusal),
         LowerError::Unsupported(_) => "This uses something I can't compile yet.".to_string(),
+        LowerError::FunctionElementRefused { kernel, .. } => {
+            format!("`{kernel}` can't work on elements that hold functions.")
+        }
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
+        }
+        LowerError::FormTypeNotDecodable { .. } => {
+            "This form decodes into a value a form can't hold.".to_string()
         }
         LowerError::BackendNestingTooDeep { .. } => {
             "This expression nests deeper than I can compile.".to_string()
@@ -1233,11 +1446,31 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
         }
-        LowerError::CalleeBoundUnmet { callee, demand, .. } => format!(
+        LowerError::UndecodableFormHandler { .. } => {
+            "A submitted form cannot be decoded into this handler's argument.".to_string()
+        }
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Named(_),
+        } => format!(
             "`{callee}` {} the value it is given, and this value cannot be {}.",
             demand.phrase(),
             demand.passive()
         ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} the value it is given, but this value's type is never fixed, so \
+             nothing proves it can be {}.",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::AutoTraitUnmet { carrier, .. } => {
+            format!("A `{carrier}` can't be passed along here on this target.")
+        }
         LowerError::RouteParamUnsupportedType { .. } => {
             "One of this route's fields has a type I can't read out of a URL.".to_string()
         }
@@ -1585,6 +1818,7 @@ pub fn render_json(d: &Diagnostic, file: &str, source: &str) -> String {
                         SpanRole::Definition => "definition",
                         SpanRole::MarginOpener => "margin_opener",
                         SpanRole::DutyOrigin => "duty_origin",
+                        SpanRole::LaterBinding => "later_binding",
                     };
                     secondary_json_parts.push(format!(
                         "{{\"file\":{},\"byte_lo\":{},\"byte_hi\":{},\
@@ -1781,6 +2015,20 @@ pub fn expand_tabs(line: &str) -> String {
     out
 }
 
+/// A source fragment with every display hazard but a tab shown as `U+FFFD`, so
+/// a snippet never drives the terminal and its carets stay aligned.
+fn inert(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c != '\t' && is_display_hazard(c) {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Emit the snippet block for a span, underlining every source line it covers.
 ///
 /// A single-line span underlines from its start column to its end column. A span
@@ -1814,18 +2062,21 @@ fn push_span_block(
         // The underlined byte sub-range on this line: from the span start (or the
         // line start on a continuation line) to the span end (or the line end on
         // an earlier line).
-        let seg_lo = span_lo.max(line_start).min(line_end);
+        // A CRLF's `\r` belongs to the terminator, not to the line's text.
+        let raw_line = slice(source, line_start, line_end);
+        let content_end = line_start + raw_line.strip_suffix('\r').unwrap_or(raw_line).len();
+        let seg_lo = span_lo.max(line_start).min(content_end);
         let seg_hi = if is_last {
-            span_hi.min(line_end).max(seg_lo)
+            span_hi.min(content_end).max(seg_lo)
         } else {
-            line_end
+            content_end
         };
 
-        let line_text = expand_tabs(slice(source, line_start, line_end));
+        let line_text = expand_tabs(&inert(slice(source, line_start, content_end)));
         let _ = writeln!(out, "{line:>gutter$} | {line_text}");
 
-        let leading = display_width(slice(source, line_start, seg_lo), 0);
-        let mut width = display_width(slice(source, seg_lo, seg_hi), leading);
+        let leading = display_width(&inert(slice(source, line_start, seg_lo)), 0);
+        let mut width = display_width(&inert(slice(source, seg_lo, seg_hi)), leading);
         // A zero-width segment (an empty span, or a line whose covered part is
         // only a tab boundary) still shows one caret, so the underline is never
         // invisible.
@@ -1943,9 +2194,6 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         }
         ParseError::UnknownChar(c) => Some(format!("unknown character {}", char_repr(*c))),
         ParseError::StrayDot => Some("stray `.`".to_string()),
-        ParseError::SpaceBeforeDot => {
-            Some("a space before `.` reads as the accessor function `.field`".to_string())
-        }
         ParseError::NumberJoinedToName(c) => {
             Some(format!("a number cannot be followed by {}", char_repr(*c)))
         }
@@ -2016,16 +2264,89 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         ParseError::QualifiedCtorInPattern { bare, .. } => Some(format!(
             "patterns match the bare name `{bare}`, not the qualified one"
         )),
+        ParseError::WhereClause => Some("use `let … in` instead of `where`".to_string()),
         ParseError::MalformedTripleString(defect) => Some(triple_string_label(*defect)),
         ParseError::MalformedInterpolation(defect) => Some(interpolation_label(*defect)),
         ParseError::HexLiteral(defect) => Some(hex_label(*defect)),
         ParseError::Unexpected
         | ParseError::TooDeep
         | ParseError::SteplessDo
-        | ParseError::DocOnUnexported { .. }
-        | ParseError::SourceTooLarge { .. }
-        | ParseError::MissingDocString { .. } => None,
+        | ParseError::SourceTooLarge { .. } => None,
     }
+}
+
+/// The label of an IPE-N0038 refusal, laid out once for every producer.
+fn asserted_call_label(callee: AssertedCallee, cause: &AssertedCallRefusal) -> String {
+    format!(
+        "this `{}` is malformed: {}. The one accepted shape is a top-level \
+         annotated definition whose whole body is `{}`",
+        callee.spelling(),
+        asserted_call_why(callee, cause),
+        callee.accepted_shape()
+    )
+}
+
+/// The rule a malformed asserted call breaks.
+fn asserted_call_why(callee: AssertedCallee, cause: &AssertedCallRefusal) -> String {
+    let fixed = match cause {
+        AssertedCallRefusal::TakesParameters => {
+            "the definition takes parameters on the left — the annotation \
+             carries the whole arrow type and callers apply the value"
+        }
+        AssertedCallRefusal::NoAnnotation => {
+            "the definition has no type annotation — the annotation IS the \
+             asserted foreign signature"
+        }
+        AssertedCallRefusal::NotWholeBody => {
+            "an asserted call must be the ENTIRE body of a top-level \
+             annotated definition, not part of a larger expression"
+        }
+        AssertedCallRefusal::BareReference => {
+            return format!(
+                "`{}` is not a value — it must be applied directly to a \
+                 string-literal Rust path",
+                callee.spelling()
+            );
+        }
+        AssertedCallRefusal::NoArguments => {
+            "it is applied to no arguments — the first argument must be the \
+             string-literal Rust path"
+        }
+        AssertedCallRefusal::PathArity => match callee {
+            AssertedCallee::Call => "it must be applied to exactly one string-literal path",
+            AssertedCallee::RustFn => {
+                "`Rust.fn` takes exactly two string literals: the crate and the item \
+                 path (`Rust.fn \"libm\" \"sqrt\"`)"
+            }
+            AssertedCallee::RustConst => {
+                "`Rust.const` takes exactly two string literals: the crate and the item \
+                 path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
+            }
+        },
+        AssertedCallRefusal::NonLiteralArgument => {
+            "the argument must be a string literal, never a computed value"
+        }
+        AssertedCallRefusal::ConstTakesArguments => {
+            "`Rust.const` reads a bare native constant and takes no value arguments — \
+             it is applied to none"
+        }
+        AssertedCallRefusal::Path(defect) => return defect.to_string(),
+        AssertedCallRefusal::ForeignFfiQualifier { path } => {
+            return format!(
+                "`Ffi` names another module here, so `{path}` has no asserted \
+                 binding — a native binding resolves through the generated `Rust.Ffi` \
+                 module, which no other import may spell `Ffi`"
+            );
+        }
+        AssertedCallRefusal::NoBinding { path } => {
+            return format!(
+                "no asserted binding exists for `{path}` — a native binding needs \
+                 `import Rust.Ffi` (unaliased), the target crate installed via `ipe rust \
+                 add`, and a top-level annotated definition whose whole body is this call"
+            );
+        }
+    };
+    fixed.to_owned()
 }
 
 /// The label of an IPE-N0044 refusal, laid out once for every producer.
@@ -2057,6 +2378,11 @@ fn custom_element_label(cause: &CustomElementRefusal) -> String {
                  rename one of the two files"
             ),
         },
+        CustomElementRefusal::FromDependency { package } => format!(
+            "`{package}` is a dependency, and a dependency cannot ship a widget-hook file: \
+             only your project's own modules may use `CustomElement.fromFile`. Remove the use \
+             of this widget, or define it in your project with a file you wrote"
+        ),
     }
 }
 
@@ -2199,6 +2525,7 @@ fn name_label(msg: &NameError) -> Option<String> {
             CtorWithheld::Alias => format!("`{type_name}` is a type alias"),
             CtorWithheld::Opaque => format!("`{type_name}` is an opaque built-in type"),
         }),
+        NameError::ExposedUnknown { name, fault } => Some(exposed_unknown_label(name, fault)),
         NameError::ModulePathMismatch { declared, expected } => {
             Some(format!("declared as `{declared}`, expected `{expected}`"))
         }
@@ -2209,9 +2536,9 @@ fn name_label(msg: &NameError) -> Option<String> {
         NameError::ReservedNamespace { name } => {
             Some(format!("`{name}` begins with a reserved namespace"))
         }
-        NameError::ReservedBuiltinType { name } => {
-            Some(format!("`{name}` is a built-in type name"))
-        }
+        NameError::ReservedBuiltinType { name } => Some(format!(
+            "`{name}` is a built-in type name; rename your type"
+        )),
         NameError::DuplicateQualifier { qualifier, .. } => Some(format!(
             "qualifier `{qualifier}` already claimed by another import"
         )),
@@ -2296,11 +2623,9 @@ fn name_label(msg: &NameError) -> Option<String> {
                 ))
             }
         }
-        NameError::AssertedCallMalformed { detail } => Some(format!(
-            "this `Rust.Ffi.call` is malformed: {detail}. The one accepted shape is a \
-             top-level annotated definition whose whole body is `Rust.Ffi.call \
-             \"<crate>::<function>\"`"
-        )),
+        NameError::AssertedCallMalformed { callee, cause } => {
+            Some(asserted_call_label(*callee, cause))
+        }
         NameError::CustomElementCtorMalformed { cause } => Some(custom_element_label(cause)),
         NameError::BoundarySealIllegal { seal_type, reason } => {
             let why = match reason {
@@ -2417,6 +2742,10 @@ fn name_label(msg: &NameError) -> Option<String> {
         NameError::DuplicatePatternBinder { .. } => {
             Some("this name is already bound in this pattern".to_string())
         }
+        NameError::LetRebinding { name, .. } => Some(format!("`{name}` is bound again here")),
+        NameError::LetUsedBeforeBound { name, .. } => {
+            Some(format!("`{name}` is not bound yet here"))
+        }
         NameError::ScriptImportsShapeView { shape, entry, .. } => Some(format!(
             "this script has no `view`; did you mean `main = {entry} {{ … }}` to run a {shape} app?"
         )),
@@ -2444,6 +2773,27 @@ fn name_label(msg: &NameError) -> Option<String> {
                 format!("remove `{field}` from the argument; `{alias}` already supplies it")
             }
         }),
+        NameError::DependencyModuleInternal { package, .. } => Some(format!(
+            "import a module `{package}` lists in its `exposedModules`"
+        )),
+        NameError::ImportOutsidePackage { target, .. } => Some(format!(
+            "remove this import; {} is outside this module's package",
+            package_side_phrase(target)
+        )),
+        NameError::FormFieldsMalformed { cause } => {
+            let lead = match cause {
+                crate::diagnostic::FormFieldsFault::NotCalled => "call it with the record: ",
+                crate::diagnostic::FormFieldsFault::ExtraArgument => "remove this argument: ",
+                crate::diagnostic::FormFieldsFault::NotARecordLiteral
+                | crate::diagnostic::FormFieldsFault::NotALocalRecord
+                | crate::diagnostic::FormFieldsFault::EmptyRecord => "",
+            };
+            Some(format!(
+                "{lead}write `Form.fields {{ email = Form.field emailField }}`, or bind the \
+                 record with `campos = {{ email = Form.field emailField }}` in a `let` and \
+                 write `Form.fields campos`"
+            ))
+        }
         NameError::RustNameFold { .. } | NameError::Unknown => None,
     }
 }
@@ -2512,6 +2862,24 @@ fn unmet_duty_label(owed: crate::diagnostic::Owed, found: &str, imposer: Option<
     }
 }
 
+/// The duty `owed` as the property a type must have.
+fn owed_phrase(owed: crate::diagnostic::Owed) -> String {
+    use crate::diagnostic::{Owed, TypeClass};
+    match owed {
+        Owed::Class(class) => {
+            let article = match class {
+                TypeClass::Number | TypeClass::Comparable => "a",
+                TypeClass::Appendable | TypeClass::Equatable => "an",
+            };
+            format!("{article} `{}` type", class.stem())
+        }
+        Owed::Stringify => "a type with a text rendering".to_owned(),
+        Owed::PlainCallbackResult => "a plain value, not a function".to_owned(),
+        Owed::SqlParam => "a SQL parameter type".to_owned(),
+        Owed::Interpolable => "an interpolable type".to_owned(),
+    }
+}
+
 /// The duty `owed`, stated against the offending type `found`.
 fn duty_label(owed: crate::diagnostic::Owed, found: &str) -> String {
     use crate::diagnostic::{INTERPOLABLE_TYPES, Owed, SQL_PARAM_TYPES, TypeClass};
@@ -2563,6 +2931,9 @@ fn type_label(msg: &TypeError) -> Option<String> {
             }
             Some(label)
         }
+        TypeError::NegativeArgument { found } => {
+            Some(format!("expected a number, found {}", ty_to_string(found)))
+        }
         TypeError::CallArity {
             callee, signature, ..
         } => {
@@ -2608,6 +2979,10 @@ fn type_label(msg: &TypeError) -> Option<String> {
             origin.as_ref().map(|o| o.kernel_label.as_ref()),
         )),
         TypeError::DeclaredClassRefusal { var, reason } => Some(class_refusal_label(var, *reason)),
+        TypeError::GenericUndetermined { var, owed } => Some(format!(
+            "`{var}` is left undetermined here, but it must be {}",
+            owed_phrase(*owed)
+        )),
         TypeError::RefutablePatternParameter { cause, .. } => Some(refutation_label(cause)),
         TypeError::OrPatternBindingMismatch { names } => {
             // The payload carries only the *difference* — the names bound by some
@@ -2699,13 +3074,26 @@ fn type_label(msg: &TypeError) -> Option<String> {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_label(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_label(refusal),
         LowerError::Unsupported(f) => feature_label(*f).to_string(),
+        LowerError::FunctionElementRefused { kernel, reason } => {
+            let why = match reason {
+                ElementRefusal::Equality => "compares elements, and these hold functions",
+                ElementRefusal::Ordering => "orders elements, and these hold functions",
+                ElementRefusal::OpenMapper => "can't pass a stored function to its callback",
+                ElementRefusal::UncarriedCallback => {
+                    "can't pass a stored function to this callback"
+                }
+            };
+            format!("`{kernel}` {why}")
+        }
         LowerError::InadmissibleAppModel { app, field, leaf } => {
             crate::diagnostic::inadmissible_model_message(*app, field, *leaf)
         }
         LowerError::InadmissibleAppMsg { app, field, leaf } => {
             crate::diagnostic::inadmissible_msg_message(*app, field, *leaf)
         }
+        LowerError::FormTypeNotDecodable { field } => crate::diagnostic::form_type_message(field),
         LowerError::BackendNestingTooDeep { limit, func } => func.as_ref().map_or_else(
             || format!("nested past the backend limit of {limit}"),
             |site| {
@@ -2772,14 +3160,44 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "a `Web.pageLink` table is not the routed app's `routes` binding".to_string()
         }
+        LowerError::UndecodableFormHandler { call, field } => field.as_ref().map_or_else(
+            || {
+                format!(
+                    "the `{call}` handler's argument is neither a record nor a `Dict String String`"
+                )
+            },
+            |field| {
+                format!(
+                    "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
+                )
+            },
+        ),
         LowerError::CalleeBoundUnmet {
             callee,
             demand,
-            leaf,
+            leaf: UnmetLeaf::Named(leaf),
         } => format!(
             "`{callee}` {} its argument, but the argument holds a `{leaf}`, which cannot be {}",
             demand.phrase(),
             demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} its argument, but the argument's type is never fixed, so nothing \
+             proves it can be {}",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::AutoTraitUnmet {
+            demander,
+            carrier,
+            auto_trait,
+        } => format!(
+            "{demander} requires `{auto_trait}` of its value, but the value holds a \
+             `{carrier}`, which is not `{auto_trait}` on this target"
         ),
         LowerError::RouteParamUnsupportedType {
             field_index,
@@ -2807,23 +3225,23 @@ fn lower_label(msg: &LowerError) -> String {
              `List.map (\\s -> Secret.fromString s) runtimeStrings`"
                 .to_string()
         }
-        LowerError::UiCellsInWebShape(app) => format!(
-            "`Ui.cells` is terminal-only; not available in the {} shape — it paints a \
+        LowerError::UiCellsInWebShape(_) => {
+            "`Ui.cells` is terminal-only; not available in the Web shape — it paints a \
              raw character grid directly to the terminal and has no browser rendering. \
-             Use it only under `Tui.tea`",
-            web_shape_label(*app)
-        ),
+             Use it only under `Tui.tea`"
+                .to_string()
+        }
         LowerError::UiCellsInCliShape(_) => {
             "`Ui.cells` is terminal-screen-only; not available in the Cli shape — a \
-             Cli view returns `String` (line output) and has no character-grid surface. \
+             Cli view returns `Lines msg` (line output) and has no character-grid surface. \
              Use `Tui.tea` for a full-screen cell-grid app, or format the \
              content as a `String` for line output"
                 .to_string()
         }
         LowerError::UiWidgetInNonWebShape { shape } => format!(
             "a `CustomElement` is browser-only; it cannot be constructed or mounted in {}: \
-             its JS is served by the `web` runtime module, which only a program serving a \
-             web app (`Web.tea`, or a mounted `Web.embed` app) links",
+             only a program that serves a web app (`Web.tea`, or a `Web.embed` app mounted \
+             on a listening server) serves its JS",
             shape.phrase()
         ),
         LowerError::LawlessEffectDiscard => {
@@ -3051,18 +3469,6 @@ fn store_eq_accessor_label(defect: &StoreEqAccessorDefect) -> String {
     }
 }
 
-/// The web-family shape name for the [`LowerError::UiCellsInWebShape`] message.
-/// Only `Web` / `WebView` ever reach this diagnostic (the gate fires solely for
-/// those shapes); the terminal shapes share the `Web/WebView` fallback wording
-/// defensively rather than a panic.
-const fn web_shape_label(app: AppShape) -> &'static str {
-    match app {
-        AppShape::Web => "Web",
-        AppShape::WebView => "WebView",
-        AppShape::Tui | AppShape::Cli => "Web/WebView",
-    }
-}
-
 const fn role_label(role: SpanRole) -> &'static str {
     match role {
         SpanRole::FirstDefinition => "first defined here",
@@ -3070,6 +3476,7 @@ const fn role_label(role: SpanRole) -> &'static str {
         SpanRole::Definition => "the type was fixed here",
         SpanRole::MarginOpener => "this `\"\"\"` sets the margin column",
         SpanRole::DutyOrigin => "the requirement comes from this function",
+        SpanRole::LaterBinding => "this `let` binds it here",
     }
 }
 
@@ -3254,11 +3661,6 @@ fn hint_text(hint: Hint) -> String {
         Hint::UseDotDotOrQualified => {
             "use `..` for a range, or `Module.name` for a qualified name".to_string()
         }
-        Hint::RemoveSpaceBeforeDot => {
-            "`f .field` is the accessor function `.field` applied to `f`, which \
-             isn't supported yet; for field access remove the space (`f.field`)"
-                .to_string()
-        }
         Hint::SeparateWithSpace => "separate the number and the name with a space".to_string(),
         Hint::IntegerLiteralRange => {
             format!(
@@ -3283,6 +3685,11 @@ fn hint_text(hint: Hint) -> String {
         Hint::ConstructorMustBeUppercase => {
             "constructor names must start with an uppercase letter".to_string()
         }
+        Hint::SeparateCtorsWithPipe => {
+            "write `=` before the first constructor and `|` before each other one, \
+             as in `type Color = Red | Green`"
+                .to_string()
+        }
         Hint::FeatureRemedy(f) => feature_remedy(f).unwrap_or_default().to_string(),
         Hint::QualifiedCtorInPattern => "bring the type's constructors into scope with \
              `import Module exposing (Type(..))`, then match the bare name"
@@ -3305,41 +3712,24 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         Feature::Polymorphism => {
             Some("annotate the value with a concrete type, e.g. `empty : List Int`")
         }
-        Feature::ParamPatterns => {
-            Some("bind the parameter to a name and destructure it with `case` in the body")
-        }
-        Feature::UntypedFunctions => Some("add a top-level type signature, e.g. `f : Int -> Int`"),
-        Feature::PartialOverApplication => Some(
-            "apply the function to exactly its declared arguments; for a partial \
-             application write a lambda, e.g. `\\x -> add 2 x`",
-        ),
         Feature::BoundedRecordUpdate => {
             Some("annotate the record with a concrete record type so the update is not generic")
         }
         Feature::NestedPayloadPatterns => {
             Some("bind the payload to a name and destructure the record in its own `case` or `let`")
         }
-        Feature::CtorAsFunction => Some(
-            "wrap the constructor in a lambda that applies every field, e.g. \
-             `List.map (\\x -> Just x) xs`",
-        ),
         Feature::TuplePatternMatch => {
             Some("destructure the tuple once into names, then `case` on each element")
         }
         Feature::NestedCtorDiscrimination => Some(
-            "match the outer shape and bind the inner part to a name, then match \
-             that name in its own `case`, e.g. `a :: rest -> case rest of b :: _ -> …`; \
-             give a nested list arm a final `_ ->` arm",
+            "bind the inner part to a name and match that name in its own `case`, \
+             e.g. `Just xs -> case xs of h :: _ -> …`",
         ),
-        Feature::CasePatternKinds
-        | Feature::BinOps
-        | Feature::HigherOrderValues
-        | Feature::TaskResults
+        Feature::BinOps
         | Feature::FirstClassFunctions
         | Feature::FnCarrierConflict
         | Feature::Kernels
         | Feature::AliasOverRefutablePayload
-        | Feature::WasmRoutedApp
         | Feature::CtorPayloadFunction
         | Feature::FloatKeyedCollection
         | Feature::LetBoundAppCfg
@@ -3348,7 +3738,6 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::ForeignHandleReuse
         | Feature::RowPolyRecordAnnotation
         | Feature::JsPortBoundarySeal
-        | Feature::FunctionElementEquality
         | Feature::HofCallbackFunctionResult
         | Feature::EtaSiteLimit
         | Feature::NonCloneValueReuse
@@ -3366,27 +3755,12 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
 #[allow(clippy::too_many_lines)]
 const fn feature_label(f: Feature) -> &'static str {
     match f {
-        Feature::CasePatternKinds => {
-            "case patterns other than nullary constructors are not supported yet \
-             [feature: case-pattern-kinds]"
-        }
         Feature::BinOps => {
             "operators other than `+` and `-` are not supported yet [feature: binops]"
         }
         Feature::Polymorphism => {
             "this value stays fully polymorphic — its concrete type is never \
              determined, so it cannot be compiled yet [feature: polymorphism]"
-        }
-        Feature::HigherOrderValues => {
-            "function-valued parameters and returns are not supported yet \
-             [feature: higher-order-values]"
-        }
-        Feature::TaskResults => "only `Task ()` is supported yet [feature: task-results]",
-        Feature::ParamPatterns => {
-            "parameter destructuring is not supported yet [feature: param-patterns]"
-        }
-        Feature::UntypedFunctions => {
-            "top-level functions need a type signature [feature: untyped-functions]"
         }
         Feature::FirstClassFunctions => {
             "storing a function value in a record field is not supported yet \
@@ -3400,10 +3774,6 @@ const fn feature_label(f: Feature) -> &'static str {
              [feature: fn-carrier-conflict]"
         }
         Feature::Kernels => "this kernel function is not available yet [feature: kernels]",
-        Feature::PartialOverApplication => {
-            "partial application and over-application are not supported yet \
-             [feature: partial-over-application]"
-        }
         Feature::BoundedRecordUpdate => {
             "updating a generic record is not supported yet — it needs a \
              `Clone`-bounded type parameter (bounded generics are not \
@@ -3415,23 +3785,12 @@ const fn feature_label(f: Feature) -> &'static str {
              tuple element — that needs the carrier's record type threaded to the \
              lowerer [feature: nested-payload-patterns]"
         }
-        Feature::WasmRoutedApp => {
-            "a routed Web.tea (Model with a `page` field + `routes`) has no \
-             browser client router yet — under `--target wasm` use a \
-             single-page Model (no `page` field) for now \
-             [feature: wasm-routed-app]"
-        }
         Feature::AliasOverRefutablePayload => {
             "an `as`-alias over a nested constructor / literal / list pattern \
              in a match arm is not supported yet — the alias binder and the \
              inner bindings would double-move a non-Copy payload; bind the \
              whole value with a plain name and match the inner shape in a \
              nested `case` instead [feature: alias-over-refutable-payload]"
-        }
-        Feature::CtorAsFunction => {
-            "a data constructor used as a function value (referenced bare or \
-             partially applied) is not supported yet — apply it to all its \
-             fields at once [feature: ctor-as-function]"
         }
         Feature::CtorPayloadFunction => {
             "storing a function value in a `Set` element or a `Dict` KEY is not \
@@ -3449,12 +3808,15 @@ const fn feature_label(f: Feature) -> &'static str {
              refutable element is not supported yet [feature: tuple-pattern-match]"
         }
         Feature::NestedCtorDiscrimination => {
-            "this pattern shape can't be compiled yet: a string or list pattern \
-             below a constructor's direct argument (`Just (Just \"x\")`), a list \
-             pattern binding effect values inside a constructor, a cons tail other \
-             than a name, `_` or a list (`a :: ((b :: _) as rest)`), a nested list \
-             arm with no final catch-all arm, or an or-pattern in a parameter or \
-             `let` binding or one that splits into too many arms \
+            "this pattern shape can't be compiled yet: a list pattern inside a \
+             constructor whose elements are not names, `_` or literals, or that \
+             sits below a direct argument (`Just [ ( a, b ) ]`, \
+             `Ok (Just (h :: t))`); a \
+             list pattern inside a constructor that binds effect values (`Task`, \
+             `Cmd`, `Sub`); an aliased cons tail or a string literal in a list of \
+             effect values; a list pattern inside a constructor with no final \
+             catch-all arm; or an or-pattern in a parameter, a `let` binding or a \
+             cons tail, or one that splits into too many arms \
              [feature: nested-ctor-discrimination]"
         }
         Feature::FloatKeyedCollection => {
@@ -3504,19 +3866,6 @@ const fn feature_label(f: Feature) -> &'static str {
              must be a plain, closed, concrete value type, exactly the seal the \
              `CustomElement down up` boundary enforces [feature: \
              js-port-boundary-seal]"
-        }
-        Feature::FunctionElementEquality => {
-            "a function value stored in a `List`/`Dict` is `Clone` (so it can be \
-             stored and forwarded, and mapped/folded/filtered by the `List.map` \
-             family), but some collection operations cannot represent it: an \
-             equality- or ordering-requiring operation (`List.member`, \
-             `List.sort`, `List.unique`, `List.maximum`, `List.minimum`) has no \
-             comparison for a function, and a higher-order operation whose mapper \
-             carrier is not yet function-aware (`List.partition`, `List.map2`…`5`, \
-             `Dict.map`, `Dict.foldl`/`foldr`, `Dict.filter`) cannot pass a stored \
-             function to its closure. Compare on a non-function key, or move the \
-             function out of the collection, instead [feature: \
-             function-element-equality]"
         }
         Feature::HofCallbackFunctionResult => {
             "a higher-order kernel (`List.map`, `List.foldl`, `Maybe.map2`, \
@@ -3666,6 +4015,7 @@ const fn expected_str(e: Expected) -> &'static str {
         Expected::RParen => "`)`",
         Expected::RBrace => "`}`",
         Expected::Identifier => "an identifier",
+        Expected::PlainName => "a lowercase name with no `.`",
         Expected::Constructor => "a constructor",
         Expected::TypeAtom => "a type",
         Expected::Expression => "an expression",
@@ -3710,6 +4060,7 @@ const fn type_decl_defect_str(d: TypeDeclDefect) -> &'static str {
             "a constructor name must start with an uppercase letter"
         }
         TypeDeclDefect::CtorNotIdentifier => "expected a constructor name here",
+        TypeDeclDefect::EqualsBetweenCtors => "expected `|` between constructors, not `=`",
     }
 }
 
@@ -3717,6 +4068,7 @@ const fn case_defect_str(d: CaseDefect) -> &'static str {
     match d {
         CaseDefect::MissingOf => "expected `of` after the scrutinee",
         CaseDefect::MissingArrow => "expected `->` in this branch",
+        CaseDefect::Guard => "a `case` branch takes no guard: put the `if` after `->`",
         CaseDefect::NoBranches => "this `case` has no branches",
         CaseDefect::FirstBranchNotIndented => "the first branch must be indented past `case`",
     }
@@ -3738,7 +4090,8 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
     match d {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
-        IfDefect::MissingElse => "expected `else` after the `then` branch",
+        IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
+        IfDefect::MissingElse => "this `if` has no `else`: both outcomes must produce a value",
     }
 }
 
@@ -3780,6 +4133,9 @@ fn ty_to_string(t: &TyDoc) -> String {
             // module-qualified `Attribute`. Render the user-facing name so a
             // mismatch points at the type they can name, not the internal one.
             let head = match name.as_ref() {
+                // The checker carries `Task` without its error channel, which
+                // a source type always names.
+                "Task" if module.is_empty() && args.len() == 1 => "Task Error".to_string(),
                 "TuiAttr" => "Tui.Ui.Attribute".to_string(),
                 "CliAttr" => "Cli.Ui.Attribute".to_string(),
                 _ if module.is_empty() => name.to_string(),
@@ -3833,8 +4189,8 @@ mod tests {
     use super::*;
     use crate::code::{IPE_I0001, IPE_N0001, IPE_P0050, IPE_T0001};
     use crate::diagnostic::{
-        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile, ParseError,
-        SortedNames,
+        CalleeDemand, Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile,
+        ParseError, SortedNames,
     };
     use crate::suggest;
 
@@ -3854,6 +4210,36 @@ mod tests {
         suggest::rank(&query, universe, policy)
             .hits
             .into_boxed_slice()
+    }
+
+    /// The help lines of the IPE-L0164 refusal of `demand` on `leaf`.
+    fn callee_bound_help(demand: CalleeDemand, leaf: UnmetLeaf) -> String {
+        let diagnostic = Diagnostic::Lower {
+            span: Span::new(0, 1),
+            msg: LowerError::CalleeBoundUnmet {
+                callee: "f".into(),
+                demand,
+                leaf,
+            },
+        };
+        format!("{:?}", diagnostic.help())
+    }
+
+    /// Each refusal prints the remedy that clears it: a never-fixed type is stated,
+    /// an unusable key is replaced, and only a value that cannot be copied is
+    /// told to be rebuilt where it is needed.
+    #[test]
+    fn callee_bound_remedy_matches_the_refusal() {
+        let unfixed = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::Unfixed);
+        assert!(unfixed.contains("annotation"), "{unfixed}");
+        assert!(!unfixed.contains("task"), "{unfixed}");
+
+        let key = callee_bound_help(CalleeDemand::Keys, UnmetLeaf::from("Float"));
+        assert!(key.contains("key type"), "{key}");
+        assert!(!key.contains("task"), "{key}");
+
+        let task = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::from("Task"));
+        assert!(task.contains("task"), "{task}");
     }
 
     /// A bidi override or zero-width character named in a diagnostic is shown
@@ -4111,7 +4497,7 @@ mod tests {
     }
 
     /// The stringify duty names the type it cannot show and no kernel: the
-    /// duty is owed at `Debug.log` and `errorToString` alike.
+    /// duty is owed at `Debug.log` and `Error.toString` alike.
     #[test]
     fn stringify_duty_names_the_type_and_no_kernel() {
         let out = unmet_duty(crate::diagnostic::Owed::Stringify, int_to_int());
@@ -4391,10 +4777,31 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_spelling_names_the_ipe_one() {
+        for (name, expected) in [
+            ("print", "Io.println"),
+            ("println", "Io.println"),
+            ("where", "bind local names with"),
+        ] {
+            let d = Diagnostic::Name {
+                span: Span::new(0, 1),
+                msg: NameError::ValueNotFound {
+                    exporters: Box::default(),
+                    name: name.into(),
+                    suggestions: Candidates::default(),
+                },
+            };
+            let out = render(&d, "n.ipe", "x\n");
+            assert!(out.contains(expected), "{name}: {out}");
+        }
+    }
+
+    #[test]
     fn did_you_mean_ordering_is_deterministic() {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::hints(ranked("lenght", &["lengths", "length"])),
             },
@@ -4547,6 +4954,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(8, 11), // `foo` after the tab.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "foo".into(),
                 suggestions: Candidates::default(),
             },
@@ -4566,6 +4974,7 @@ mod tests {
         let dw = Diagnostic::Name {
             span: Span::new(16, 17), // the `x`.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "x".into(),
                 suggestions: Candidates::default(),
             },
@@ -4590,6 +4999,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),
@@ -4614,6 +5024,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),
@@ -5288,7 +5699,6 @@ mod tests {
         let lexical = [
             ParseError::UnknownChar('\u{7}'),
             ParseError::StrayDot,
-            ParseError::SpaceBeforeDot,
             ParseError::IntLiteralOutOfRange,
             ParseError::FloatLiteralOutOfRange,
             ParseError::UnterminatedString,
@@ -5314,6 +5724,16 @@ mod tests {
     /// A source display hazard's prose and label name it by code point, never raw.
     ///
     /// The raw character would break or reorder the very line that reports it.
+    #[test]
+    fn a_task_type_is_shown_as_the_source_writes_it() {
+        let unit_task = TyDoc::Con {
+            module: "".into(),
+            name: "Task".into(),
+            args: Box::new([TyDoc::Unit]),
+        };
+        assert_eq!(ty_to_string(&unit_task), "Task Error ()");
+    }
+
     #[test]
     fn a_display_hazard_is_named_by_its_code_point() {
         let refusals = [

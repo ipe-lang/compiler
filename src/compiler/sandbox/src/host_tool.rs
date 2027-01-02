@@ -69,6 +69,8 @@ pub enum HostTool {
     Sh,
     /// `cc`, the host's native C compiler driver.
     Cc,
+    /// `xcode-select`, which names the macOS developer directory.
+    XcodeSelect,
     /// A C compiler for a static release triple, from the closed candidate set
     /// the target toolchain table names.
     CCompiler(CcCandidate),
@@ -97,6 +99,7 @@ impl HostTool {
             Self::Curl => "curl",
             Self::Sh => "sh",
             Self::Cc => "cc",
+            Self::XcodeSelect => "xcode-select",
             Self::CCompiler(candidate) => candidate.name(),
         }
     }
@@ -472,7 +475,7 @@ pub fn resolve_user_program(
 
 /// Every [`HostTool`], in declaration order.
 #[cfg(test)]
-pub(crate) const EVERY_HOST_TOOL: [HostTool; 21] = [
+pub(crate) const EVERY_HOST_TOOL: [HostTool; 22] = [
     HostTool::Bwrap,
     HostTool::Prlimit,
     HostTool::Timeout,
@@ -491,6 +494,7 @@ pub(crate) const EVERY_HOST_TOOL: [HostTool; 21] = [
     HostTool::Curl,
     HostTool::Sh,
     HostTool::Cc,
+    HostTool::XcodeSelect,
     HostTool::CCompiler(CcCandidate::X8664LinuxMuslGcc),
     HostTool::CCompiler(CcCandidate::Aarch64LinuxMuslGcc),
     HostTool::CCompiler(CcCandidate::MuslGcc),
@@ -519,9 +523,10 @@ const fn listed_at(tool: HostTool) -> usize {
         HostTool::Curl => 15,
         HostTool::Sh => 16,
         HostTool::Cc => 17,
-        HostTool::CCompiler(CcCandidate::X8664LinuxMuslGcc) => 18,
-        HostTool::CCompiler(CcCandidate::Aarch64LinuxMuslGcc) => 19,
-        HostTool::CCompiler(CcCandidate::MuslGcc) => 20,
+        HostTool::XcodeSelect => 18,
+        HostTool::CCompiler(CcCandidate::X8664LinuxMuslGcc) => 19,
+        HostTool::CCompiler(CcCandidate::Aarch64LinuxMuslGcc) => 20,
+        HostTool::CCompiler(CcCandidate::MuslGcc) => 21,
     }
 }
 

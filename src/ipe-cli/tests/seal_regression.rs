@@ -473,6 +473,103 @@ fn single_use_destructure_param_moves_without_clone() {
     assert_accepted("single_use_destructure_param_run", src, "HI\n");
 }
 
+/// A field read that leaves the field in place borrows its record and clones
+/// the field alone, through a nested record too: neither the whole record nor
+/// an intermediate one is cloned to reach it.
+#[test]
+fn field_read_borrows_its_record_instead_of_cloning_it() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        type alias Inner =\n\
+        \x20   { name : String }\n\
+        type alias Outer =\n\
+        \x20   { inner : Inner, tag : String }\n\
+        describe : Outer -> String\n\
+        describe outer =\n\
+        \x20   outer.inner.name ++ outer.tag\n\
+        render : Outer -> String\n\
+        render outer =\n\
+        \x20   describe outer ++ outer.inner.name ++ describe outer\n\
+        main = Io.println (render { inner = { name = \"a\" }, tag = \"b\" })\n";
+    let emitted = emit_main_rs("field_read_borrows_record", src);
+    assert!(
+        emitted.contains("(&outer).inner"),
+        "a field read of a reused record must borrow it. Emitted:\n{emitted}"
+    );
+    assert!(
+        !emitted.contains("clone()).inner") && !emitted.contains(".inner.clone()"),
+        "a field read cloned the record or the intermediate record to reach the \
+         field. Emitted:\n{emitted}"
+    );
+    assert_accepted("field_read_borrows_record_run", src, "abaab\n");
+}
+
+/// A field whose tuple type is `Copy` is read without a clone, directly and
+/// through a row witness getter; a tuple holding a `String` still clones.
+#[test]
+fn copy_tuple_field_read_is_not_cloned() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        total : ( Int, Int ) -> Int\n\
+        total pair =\n\
+        \x20   case pair of\n\
+        \x20       ( a, b ) ->\n\
+        \x20           a + b\n\
+        second : ( Int, String ) -> String\n\
+        second pair =\n\
+        \x20   case pair of\n\
+        \x20       ( _, s ) ->\n\
+        \x20           s\n\
+        rowTotal : { r | at : ( Int, Int ) } -> Int\n\
+        rowTotal row =\n\
+        \x20   total row.at\n\
+        render : { at : ( Int, Int ), named : ( Int, String ) } -> String\n\
+        render pin =\n\
+        \x20   String.fromInt (total pin.at + rowTotal pin) ++ second pin.named ++ second pin.named\n\
+        main = Io.println (render { at = ( 1, 2 ), named = ( 0, \"x\" ) })\n";
+    let emitted = emit_main_rs("copy_tuple_field_read", src);
+    assert!(
+        !emitted.contains(".at.clone()") && !emitted.contains(".ipe_at().clone()"),
+        "a `Copy` tuple field must be copied, not cloned. Emitted:\n{emitted}"
+    );
+    assert!(
+        emitted.contains(".named.clone()"),
+        "a tuple field holding a `String` must still clone. Emitted:\n{emitted}"
+    );
+    assert_accepted("copy_tuple_field_read_run", src, "6xx\n");
+}
+
+/// A nested string-literal pattern is matched through a borrowing slot, so a
+/// scrutinee that cannot be cloned stays whole for the match that follows.
+#[test]
+fn string_literal_slot_borrows_so_scrutinee_stays_usable() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        import Ipe.Task\n\
+        run : ( String, Task Error Int ) -> Task Error ()\n\
+        run p =\n\
+        \x20   let\n\
+        \x20       bonus =\n\
+        \x20           case p of\n\
+        \x20               ( \"go\", _ ) ->\n\
+        \x20                   1\n\
+        \x20               _ ->\n\
+        \x20                   0\n\
+        \x20   in\n\
+        \x20   case p of\n\
+        \x20       ( _, job ) ->\n\
+        \x20           Task.andThen (\\n -> Io.println (String.fromInt (n + bonus))) job\n\
+        main = run ( \"go\", Task.succeed 41 )\n";
+    let emitted = emit_main_rs("string_literal_slot_borrows", src);
+    assert!(
+        emitted.contains("ref __sg"),
+        "a literal slot in by-value position must borrow. Emitted:\n{emitted}"
+    );
+    assert_accepted("string_literal_slot_borrows_run", src, "42\n");
+}
+
 // ===========================================================================
 // Signature wildcard `any` — a parameter wildcard lowers to a generic bounded
 // by exactly its solved obligations, or to the one ground type the body pinned
@@ -919,4 +1016,585 @@ fn tail_jump_writes_other_function_into_fn_param() {
     );
     // relabel: 3 via the lambda, then 2 and 1 via `tens`; alternate: 1+1, *2, +1.
     assert_accepted("tail_jump_other_fn", &src, "10,20,3 5\n");
+}
+
+/// A web login form whose `Msg` carries a `Secret`, with a timer subscription.
+const SECRET_LOGIN_MAIN: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Dict as Dict exposing (Dict)
+import Ipe.Maybe as Maybe
+import Ipe.Secret as Secret
+
+type alias State = { email : String }
+
+type alias Login = { email : String, password : Secret }
+
+type Msg
+    = Submitted (Result State Login)
+    | Idle
+
+type alias Model = { email : String, attempts : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { email = "", attempts = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Submitted (Ok login) ->
+            ( { model | email = login.email }, Cmd.none )
+        Submitted (Err state) ->
+            ( { model | email = state.email, attempts = model.attempts + 1 }, Cmd.none )
+        Idle ->
+            ( model, Cmd.none )
+
+submitted : Dict String String -> Msg
+submitted fields =
+    let
+        email = Maybe.withDefault "" (Dict.get "email" fields)
+        password = Maybe.withDefault "" (Dict.get "password" fields)
+    in
+    if password == "" then
+        Submitted (Err { email = email })
+
+    else
+        Submitted (Ok { email = email, password = Secret.fromString password })
+
+view : Model -> Element Msg
+view model =
+    Ui.form
+        [ Ui.onSubmit submitted ]
+        [ Ui.input [ Ui.name "email" ]
+        , Ui.input [ Ui.name "password" ]
+        , Ui.text model.email
+        ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.every 1000 Idle
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
+
+/// Accept [`SECRET_LOGIN_MAIN`] built with `options` and, under `IPE_E2E`,
+/// `cargo build` the emitted server.
+fn assert_secret_login_builds(name: &str, options: &ipe::BuildOptions) {
+    assert_server_builds(name, SECRET_LOGIN_MAIN, options);
+}
+
+/// Accept the long-running program `source` and, under `IPE_E2E`, `cargo build`
+/// the emitted server without running it.
+fn assert_server_builds(name: &str, source: &str, options: &ipe::BuildOptions) {
+    let fixture = write_single(source);
+    let out = out_dir(name);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, options).map(drop);
+    assert!(built.is_ok(), "{name}: ipe refused the program: {built:?}");
+    if e2e_support::e2e_tier() != e2e_support::Tier::Unit {
+        let cargo = e2e_support::build_rust_binary(name, &out).map(drop);
+        assert!(
+            cargo.is_ok(),
+            "{name}: ipe accepted (exit 0) but the emitted crate FAILED to build, a SEAL break: {cargo:?}"
+        );
+    }
+}
+
+/// A `Secret`-bearing web `Msg` builds.
+#[test]
+fn a_secret_bearing_web_msg_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_secret_login_builds("secret_login", &ipe::BuildOptions::from_env()?);
+    Ok(())
+}
+
+/// The `--debugger` build of a `Secret`-bearing web `Msg` builds.
+#[test]
+fn a_secret_bearing_web_msg_builds_with_the_debugger() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ipe::BuildOptions {
+        intent: ipe_backend_rust::BuildIntent::Development,
+        debugger: true,
+        ..ipe::BuildOptions::from_env()?
+    };
+    assert_secret_login_builds("secret_login_debugger", &options);
+    Ok(())
+}
+
+/// The hot-swap (`ipe dev watch`) emit of a `Secret`-bearing web `Msg` with a
+/// timer subscription builds.
+#[test]
+fn a_secret_bearing_web_msg_builds_with_hot_logic() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ipe::BuildOptions {
+        intent: ipe_backend_rust::BuildIntent::Development,
+        hot_appearance: true,
+        ..ipe::BuildOptions::from_env()?
+    };
+    assert_secret_login_builds("secret_login_hot", &options);
+    Ok(())
+}
+
+/// A web app whose form is built by a generic helper (`card`, which forwards
+/// its handler to `form`), submitting a `__PAYLOAD__`.
+const GENERIC_FORM_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Events as Events
+
+type alias Login =
+    { name : String }
+
+type alias Tags =
+    { tags : List String }
+
+type Msg
+    = Submitted __PAYLOAD__
+
+type alias Model =
+    { sent : Bool }
+
+form : (a -> msg) -> Element msg
+form done =
+    Ui.form
+        [ Events.onSubmit done ]
+        [ Ui.input [ Ui.name "name" ] ]
+
+card : (a -> msg) -> Element msg
+card done =
+    Ui.column [] [ form done ]
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { sent = False }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | sent = True }, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    card Submitted
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+"#;
+
+/// A generic form helper carries the form-payload bound on its emitted generics,
+/// so the web build compiles.
+#[test]
+fn a_generic_form_helper_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "generic_form_helper",
+        &GENERIC_FORM_MAIN.replace("__PAYLOAD__", "Login"),
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// A generic form helper instantiated at a type no form decodes to is refused
+/// with IPE-L0167 at the call, never left to `cargo`.
+#[test]
+fn a_generic_form_helper_refuses_an_undecodable_payload() {
+    for (name, payload) in [("form_string", "String"), ("form_list_field", "Tags")] {
+        let fixture = write_single(&GENERIC_FORM_MAIN.replace("__PAYLOAD__", payload));
+        let out = out_dir(name);
+        let runtime = e2e_support::require_runtime().into_path_buf();
+        let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+        let Err(CliError::Pipeline { diag, .. }) = built else {
+            assert!(
+                false_marker(),
+                "{name}: expected the IPE-L0167 refusal, got {built:?}"
+            );
+            continue;
+        };
+        assert_eq!(diag.code().as_str(), "IPE-L0167", "{name}");
+    }
+}
+
+/// Assert that `ipe` refuses `source` with the diagnostic `code`.
+#[track_caller]
+fn assert_refused(name: &str, source: &str, code: &str) {
+    let fixture = write_single(source);
+    let out = out_dir(name);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+    let Err(CliError::Pipeline { diag, .. }) = built else {
+        assert!(
+            false_marker(),
+            "{name}: expected the {code} refusal, got {built:?}"
+        );
+        return;
+    };
+    assert_eq!(diag.code().as_str(), code, "{name}");
+}
+
+/// A function over a generic record signature, applied to `__ARG__`.
+const GENERIC_RECORD_MAIN: &str = r"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+__SIG__
+hitCount stats =
+    stats.hits
+
+main =
+    Io.println (String.fromInt (hitCount __ARG__))
+";
+
+/// A generic record signature takes no record that is a runtime struct: the
+/// emitted generic takes a synthesised struct, so `ipe` refuses the call.
+#[test]
+fn a_generic_record_signature_refuses_a_runtime_struct_record() {
+    let stats = "{ hits = 1, misses = 2, evictions = 0 }";
+    for (name, signature) in [
+        ("fold_row", "hitCount : { r | hits : Int } -> Int"),
+        (
+            "fold_field",
+            "hitCount : { hits : a, misses : Int, evictions : Int } -> a",
+        ),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", stats);
+        assert_refused(name, &source, "IPE-L0164");
+    }
+}
+
+/// The same signatures accept a record no runtime struct has.
+#[test]
+fn a_generic_record_signature_takes_an_ordinary_record() {
+    for (name, signature) in [
+        ("plain_row", "hitCount : { r | hits : Int } -> Int"),
+        ("plain_field", "hitCount : { hits : a, misses : Int } -> a"),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", "{ hits = 1, misses = 2 }");
+        assert_accepted(name, &source, "1\n");
+    }
+}
+
+/// A record literal with a runtime struct's exact fields constructs that struct.
+#[test]
+fn a_runtime_struct_shaped_record_literal_builds() {
+    assert_accepted(
+        "cache_stats_literal",
+        r"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+main =
+    let
+        stats =
+            { hits = 7, misses = 2, evictions = 0 }
+    in
+    Io.println (String.fromInt stats.hits)
+",
+        "7\n",
+    );
+}
+
+/// A union's generic record field: `__HITS__` picks the instance.
+const BOXED_RECORD_MAIN: &str = r"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+type Box a
+    = Box { hits : a, misses : Int, evictions : Int }
+
+main =
+    case Box { hits = __HITS__, misses = 2, evictions = 0 } of
+        Box stats ->
+            Io.println (String.fromInt stats.misses)
+";
+
+/// A union's generic record field is refused at an instance that makes it a
+/// runtime struct.
+#[test]
+fn a_union_generic_record_field_refuses_a_runtime_struct_instance() {
+    assert_refused(
+        "fold_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "1"),
+        "IPE-L0164",
+    );
+}
+
+/// The same union builds at an instance no runtime struct has.
+#[test]
+fn a_union_generic_record_field_takes_an_ordinary_instance() {
+    assert_accepted(
+        "plain_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "\"one\""),
+        "2\n",
+    );
+}
+
+/// A web app whose Model holds every serde leaf a program can name.
+const SERDE_LEAF_MODEL_MAIN: &str = r"
+module Main exposing (main)
+
+import Ipe.Decimal exposing (Decimal)
+import Ipe.Error exposing (Error, ErrorDetails, ErrorKind)
+import Ipe.Http exposing (HttpMethod)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+
+type Msg
+    = Ignored
+
+type alias Model =
+    { int : Maybe Int
+    , float : Maybe Float
+    , bool : Maybe Bool
+    , string : Maybe String
+    , char : Maybe Char
+    , unit : Maybe ()
+    , order : Maybe Order
+    , method : Maybe HttpMethod
+    , decimal : Maybe Decimal
+    , errorKind : Maybe ErrorKind
+    , error : Maybe Error
+    , errorDetails : Maybe ErrorDetails
+    , errorInfo : Maybe ErrorInfo
+    , panicInfo : Maybe PanicInfo
+    , typeInfo : Maybe TypeInfo
+    , json : Maybe Value
+    , bytes : Maybe Bytes
+    }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { int = Nothing
+      , float = Nothing
+      , bool = Nothing
+      , string = Nothing
+      , char = Nothing
+      , unit = Nothing
+      , order = Nothing
+      , method = Nothing
+      , decimal = Nothing
+      , errorKind = Nothing
+      , error = Nothing
+      , errorDetails = Nothing
+      , errorInfo = Nothing
+      , panicInfo = Nothing
+      , typeInfo = Nothing
+      , json = Nothing
+      , bytes = Nothing
+      }
+    , Cmd.none
+    )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Ignored ->
+            ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    Ui.column [] []
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+";
+
+/// Every leaf the compiler admits into a serialised Model has the serde impls
+/// the emitted session store needs.
+#[test]
+fn a_web_model_holding_every_serde_leaf_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "serde_leaf_model",
+        SERDE_LEAF_MODEL_MAIN,
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// A web app using `Ipe.Html.Events.onSubmit` with each handler shape: a payload
+/// decoder, a fixed message, a generic helper's message, and a message read from
+/// a record field (typed only after the deferred field-access pass).
+const HTML_ON_SUBMIT_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Html exposing (..)
+import Ipe.Html.Attributes exposing (..)
+import Ipe.Html.Events exposing (onSubmit)
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+
+type alias Login =
+    { name : String }
+
+type Msg
+    = Submitted Login
+    | Confirm
+
+type alias Model =
+    { sent : Bool }
+
+submitting : msg -> Html msg
+submitting done =
+    form [ onSubmit done ] [ button [ type_ "submit" ] [ text "Go" ] ]
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { sent = False }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | sent = True }, Cmd.none )
+
+        Confirm ->
+            ( { model | sent = True }, Cmd.none )
+
+htmlView : Model -> Html Msg
+htmlView _model =
+    let
+        actions =
+            { save = Confirm }
+    in
+    div []
+        [ form [ onSubmit Submitted ] [ input [ type_ "text", name "name" ] ]
+        , form [ onSubmit actions.save ] [ button [ type_ "submit" ] [ text "Save" ] ]
+        , submitting Confirm
+        ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view model =
+    Ui.html (htmlView model)
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = Confirm
+        }
+"#;
+
+/// Every `Ipe.Html.Events.onSubmit` handler shape the type checker accepts builds.
+#[test]
+fn every_html_on_submit_handler_shape_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "html_on_submit_shapes",
+        HTML_ON_SUBMIT_MAIN,
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// Literal elements of a list pattern in a constructor payload match by value:
+/// a list of another length or another element falls through to the next arm.
+#[test]
+fn literal_elements_in_a_ctor_list_pattern_build_and_run() {
+    assert_accepted(
+        "ctor_list_literal_elements",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String
+
+
+name : Maybe (List String) -> String
+name m =
+    case m of
+        Nothing ->
+            "other"
+
+        Just [ "a" ] ->
+            "one"
+
+        Just ("a" :: second :: _) ->
+            second
+
+        _ ->
+            "other"
+
+
+number : Maybe (List Int) -> String
+number m =
+    case m of
+        Nothing ->
+            "other"
+
+        Just [ 1, x ] ->
+            String.fromInt x
+
+        Just (2 :: _) ->
+            "two"
+
+        _ ->
+            "other"
+
+
+main : Task Error ()
+main =
+    Io.println
+        (String.join ","
+            [ name (Just [ "a" ])
+            , name (Just [ "a", "b" ])
+            , name (Just [ "b" ])
+            , name (Just [])
+            , number (Just [ 1, 7 ])
+            , number (Just [ 2 ])
+            , number (Just [ 3 ])
+            , number Nothing
+            ]
+        )
+"#,
+        "one,b,other,other,7,two,other,other\n",
+    );
 }

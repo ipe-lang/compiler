@@ -79,18 +79,29 @@ fn fixture(name: &str) -> String {
 // Schema contract check — applied to every line emitted by --json on failure.
 // ---------------------------------------------------------------------------
 
-/// Assert that `json` is a single well-formed JSON object carrying every field
-/// in the stable schema. A field disappearing or changing type fails here.
-fn assert_diagnostic_schema(json: &str) {
+/// Assert that `line` is one `ipe.cli.error/1` record whose `payload.diagnostic`
+/// carries every field in the stable schema. A field disappearing or changing
+/// type fails here.
+fn assert_diagnostic_schema(line: &str) {
     // Parse as real JSON first, so a future invalid-escape regression in the
     // hand-rolled writer fails here — the substring checks below would not catch
     // malformed escaping.
     let parsed: serde_json::Value =
-        serde_json::from_str(json).expect("diagnostic JSON must be well-formed JSON");
-    assert!(
-        parsed.is_object(),
-        "diagnostic JSON must be a single object, got: {json:?}"
+        serde_json::from_str(line).expect("diagnostic JSON must be well-formed JSON");
+    assert_eq!(
+        parsed.get("schema").and_then(serde_json::Value::as_str),
+        Some("ipe.cli.error/1"),
+        "got: {line:?}"
     );
+    let diagnostic = parsed
+        .get("payload")
+        .and_then(|payload| payload.get("diagnostic"))
+        .expect("a compile failure carries payload.diagnostic");
+    assert!(
+        diagnostic.is_object(),
+        "payload.diagnostic must be an object, got: {line:?}"
+    );
+    let json = diagnostic.to_string();
 
     // Required string-valued fields.
     for field in &["code", "severity", "title", "message", "explain_ref"] {
@@ -241,8 +252,11 @@ fn field_mismatch_beside_stdlib_frames_user_file() {
     let files: Vec<String> = stderr
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|diag| {
-            diag.get("primary_span")
+        .filter_map(|record| {
+            record
+                .get("payload")
+                .and_then(|payload| payload.get("diagnostic"))
+                .and_then(|diag| diag.get("primary_span"))
                 .and_then(|span| span.get("file"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)

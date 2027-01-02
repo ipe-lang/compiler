@@ -102,6 +102,7 @@ const SHARED_MODULES: &[&str] = &[
     "src/compiler/backend/rust/tests/seal_e2e/mod.rs",
     "src/compiler/backend/rust/tests/support/cfg.rs",
     "src/compiler/backend/rust/tests/support/entry.rs",
+    "src/compiler/db/tests/support/clippy_config.rs",
     "src/compiler/db/tests/support/std_root.rs",
     "src/compiler/kernels/tests/veneer_helpers.rs",
     "src/ipe-cli/tests/parity_shards/mod.rs",
@@ -117,6 +118,10 @@ const SHARED_MODULES: &[&str] = &[
 const SYNTHETIC_PATHS: &[(&str, &str)] = &[
     (".github/ci/test_change_class.py", "src/a/tests/t.rs"),
     (".github/ci/test_local_gate.py", "src/cli/tests/ssot.rs"),
+    (
+        ".github/ci/test_local_gate.py",
+        "src/core/tests/docs_scan.rs",
+    ),
     (".github/ci/test_local_gate.py", "src/core/tests/paths.rs"),
     (
         ".github/ci/test_trust_roots.py",
@@ -686,7 +691,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ),
     (
         "ipe_backend_rust",
-        "vendored_clippy_config",
+        "vendored_root_files",
         Reason::Unconsolidated,
     ),
     ("ipe_backend_rust", "wasm_dep_floor", Reason::Unconsolidated),
@@ -716,6 +721,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "link_asserted_refusals",
         Reason::Unconsolidated,
     ),
+    ("ipe_canon", "suite", Reason::AreaHarness),
     (
         "ipe_canon",
         "task_step_ctor_resolution",
@@ -754,6 +760,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("ipe_docs", "fmt_keeps_docs", Reason::Unconsolidated),
     ("ipe_docs", "html_escape_contract", Reason::Unconsolidated),
     ("ipe_docs", "string_doc_examples", Reason::Unconsolidated),
+    ("ipe_docs", "suite", Reason::AreaHarness),
     ("ipe_ffi", "closure_adapter_seal", Reason::Unconsolidated),
     ("ipe_ffi", "closure_handoff_seal", Reason::Unconsolidated),
     (
@@ -839,12 +846,14 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "run_jail_windows_e2e",
         Reason::Unconsolidated,
     ),
+    ("ipe_sandbox", "suite", Reason::AreaHarness),
     (
         "ipe_sandbox",
         "vcs_metadata_handle_scan",
         Reason::Unconsolidated,
     ),
     ("ipe_stdlib", "browser_port_tag", Reason::Unconsolidated),
+    ("ipe_stdlib", "suite", Reason::AreaHarness),
     ("ipe_types", "exhaust_fail_closed", Reason::Unconsolidated),
     ("ipe_types", "stdlib_builtin_heads", Reason::Unconsolidated),
     ("ipe_wrapper", "bundle_refusals", Reason::Unconsolidated),

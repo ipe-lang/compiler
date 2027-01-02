@@ -7,7 +7,7 @@ use core::fmt::Write as _;
 use ipe_ir::free_vars::{
     free_vars, pat_bound_symbols, pat_has_str_guard_slot, pat_moves_nested_part,
 };
-use ipe_ir::{IrType, SliceOwnership};
+use ipe_ir::{IrType, SliceOwnership, heads_slice};
 use std::collections::BTreeSet;
 
 use ipe_intern::rust_char_lit;
@@ -88,7 +88,8 @@ pub fn tuple_col_modes(arms: &[Arm], arity: usize) -> DResult<Vec<ColMode>> {
 
 /// The [`ListView`] of one list column: the arm heads `pats` matched against it.
 ///
-/// The column is a list column when some head is a slice. Its view follows the
+/// The column is a list column when some head is a slice, bare or under
+/// aliases ([`heads_slice`]). Its view follows the
 /// slices' [`SliceOwnership`], which every slice of the column, including one
 /// under an alias or or-pattern head, must share. An owned view is one slot
 /// wider than the longest slice prefix, so a closed prefix always has the
@@ -99,7 +100,7 @@ pub fn tuple_col_modes(arms: &[Arm], arity: usize) -> DResult<Vec<ColMode>> {
 /// `case` over a variable as a move only when some head moves a part, so an
 /// owned view there would move a list the counter still calls live.
 pub fn list_view<'p>(pats: impl Iterator<Item = &'p Pat> + Clone, tag: usize) -> DResult<ListView> {
-    if !pats.clone().any(|p| matches!(p, Pat::Slice { .. })) {
+    if !pats.clone().any(heads_slice) {
         return Ok(ListView::Off);
     }
     let moves = pats.clone().any(pat_moves_nested_part);
@@ -474,6 +475,32 @@ impl ArmSink {
         self.prelude.push_str(stmt);
         self.prelude.push(' ');
     }
+
+    /// Bind a string-literal leaf to a fresh `__sgN` slot and test it in the arm guard.
+    ///
+    /// Rust cannot match a `String` place against a `&str` literal pattern.
+    /// The slot always borrows the `String`, so it never moves a part out of
+    /// the scrutinee; a false guard falls through to the next arm, as the
+    /// literal would.
+    fn str_guard_slot(&mut self, lit: &str, mode: DefaultBinding) -> String {
+        let binder = format!("__sg{}", self.fresh());
+        self.guards
+            .push(format!("{binder}.as_str() == {}", rust_str_lit(lit)));
+        match mode {
+            DefaultBinding::Move => format!("ref {binder}"),
+            DefaultBinding::Ref => binder,
+        }
+    }
+}
+
+/// The binding mode Rust gives a binder at the position a pattern renders in.
+#[derive(Clone, Copy)]
+enum DefaultBinding {
+    /// Matching a value: a plain binder moves, so a borrowing one spells `ref`.
+    Move,
+    /// Matching through a reference: a plain binder already borrows, and an
+    /// explicit `ref` is rejected.
+    Ref,
 }
 
 /// How a constructor pattern's scrutinee is held, which decides how a boxed field is read.
@@ -1172,14 +1199,12 @@ fn borrow_elem(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -> DResult<String> 
                 borrow_elem(ctx, p, s)
             })
         }
+        Pat::Str(s) => Ok(sink.str_guard_slot(s, DefaultBinding::Ref)),
         // A wildcard / literal element binds nothing. A nested slice element is
         // gated at lowering (it never reaches the backend), so it needs no rebind.
-        Pat::Wildcard
-        | Pat::Int(_)
-        | Pat::Bool(_)
-        | Pat::Char(_)
-        | Pat::Str(_)
-        | Pat::Slice { .. } => render_pat(ctx, pat),
+        Pat::Wildcard | Pat::Int(_) | Pat::Bool(_) | Pat::Char(_) | Pat::Slice { .. } => {
+            render_pat(ctx, pat)
+        }
     }
 }
 
@@ -1432,9 +1457,7 @@ pub fn render_arm_pat_alias_safe(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -
     // payload → the plain renderer. A `Pat::Str` in a by-value position would
     // render as a `&str` literal pattern against an owned `String` field
     // (E0308), so its presence forces the guard walk below even when there is
-    // no alias. `pat_has_str_guard_slot` is the one classifier the lowerer's
-    // move gate (`PartialMove::of_pattern`) shares, so a guard slot minted here
-    // is always counted there as a move of its part.
+    // no alias.
     if !pat_contains_alias_in_arm(pat) && !pat_has_str_guard_slot(pat) && !pat_has_ctor_payload(pat)
     {
         return render_pat(ctx, pat);
@@ -1446,12 +1469,7 @@ pub fn render_arm_pat_alias_safe(ctx: &EmitCtx, pat: &Pat, sink: &mut ArmSink) -
         // caller ANDs the accumulated guards onto the arm — a false guard falls
         // through to the next arm, exactly matching the `case`'s literal-column
         // semantics.
-        Pat::Str(s) => {
-            let binder = format!("__sg{}", sink.fresh());
-            sink.guards
-                .push(format!("{binder}.as_str() == {}", rust_str_lit(s)));
-            Ok(binder)
-        }
+        Pat::Str(s) => Ok(sink.str_guard_slot(s, DefaultBinding::Move)),
         Pat::Alias(inner, _name) => {
             // IPE-L0128 (`gate_by_value_dispatch_needing_aliases`) guarantees
             // `inner` is dispatch-free by the time lowering succeeds; fail
@@ -1653,15 +1671,30 @@ pub fn push_binding_stmts(
 
 /// Render the open TAIL of a slice pattern — the `rest @ ..` / `..` suffix. A
 /// variable binds the remaining slice (`name @ ..`); a wildcard ignores it
-/// (`..`). The lowerer admits only these two rest shapes ([`crate`]-side
-/// `lower_rest_pat` gates the rest), so the renderer is total over them.
+/// (`..`). The lowerer admits only these two rest shapes (its
+/// `lower_rest_pat` gates the rest); any other is refused as an internal error.
 pub fn render_rest_pat(ctx: &EmitCtx, pat: &Pat) -> DResult<String> {
     match pat {
         Pat::Var(s) => Ok(format!("{} @ ..", ctx.emit_local_ident(*s)?)),
-        // A wildcard ignores the tail (`..`). No other rest shape is produced by
-        // the lowerer, so the catch-all stays total — a bare `..` ignores the
-        // tail rather than mis-rendering.
-        _ => Ok("..".to_owned()),
+        Pat::Wildcard => Ok("..".to_owned()),
+        // Rust binds a subslice only as `name @ ..`. The lowerer turns an
+        // aliased or refutable cons tail into a flat prefix plus a whole-list
+        // alias, so any other rest shape is an internal error: rendering it as
+        // `..` would drop its binders.
+        Pat::Alias(..)
+        | Pat::Int(_)
+        | Pat::Bool(_)
+        | Pat::Char(_)
+        | Pat::Str(_)
+        | Pat::Ctor { .. }
+        | Pat::Tuple(_)
+        | Pat::Record(_)
+        | Pat::Slice { .. }
+        | Pat::Or(_) => Err(Diagnostic::CompilerBug {
+            where_: "ipe_backend_rust::render_rest_pat",
+            detail: "a list tail reached the emitter as a pattern other than a name or `_`"
+                .to_owned(),
+        }),
     }
 }
 

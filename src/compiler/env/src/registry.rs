@@ -195,7 +195,7 @@ pub const BUILD_CACHE: EnvKey = EnvKey::new(
         default: "on",
         purpose: "`1`, `on`, `true` keep the incremental build cache on (the default); \
                   `0`, `off`, `false` turn it off; any other value, the empty one included, \
-                  is refused.",
+                  is refused. Release builds never use the cache.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
     },
@@ -257,20 +257,6 @@ pub const EMBED_PROFILE: EnvKey = EnvKey::new(
         default: "unset",
         purpose: "Build profile string embedded into a wrapper binary alongside \
                   `IPE_EMBED_APP`. Set by the build driver.",
-        class: Class::Tunable,
-        subsystem: Subsystem::Build,
-    },
-);
-
-/// The `IPE_EMIT_PACKAGE_NAME` setting.
-pub const EMIT_PACKAGE_NAME: EnvKey = EnvKey::new(
-    "IPE_EMIT_PACKAGE_NAME",
-    Doc {
-        default: "unset (`ipe-app`)",
-        purpose: "Overrides the emitted crate's package name for a single-file build \
-                  (validated through the package-name sanitizer), so single-file builds \
-                  sharing one cargo target keep distinct crate identities; not intended \
-                  for operator use.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
     },
@@ -456,7 +442,7 @@ pub const INDEX_DIR: EnvKey = EnvKey::new(
         default: "unset ($XDG_CACHE_HOME/ipe/index, then $HOME/.cache/ipe/index)",
         purpose: "Override the root directory of the package-index checkout used by \
                   `ipe add` / `ipe rust install`. Points to a local mirror of the \
-                  ipe-registry index. Useful for air-gapped environments. Must be an \
+                  registry index. Useful for air-gapped environments. Must be an \
                   absolute path.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
@@ -493,7 +479,7 @@ pub const PUBLISH_SIGNING_KEY: EnvKey = EnvKey::new(
 pub const REGISTRY_URL: EnvKey = EnvKey::new(
     "IPE_REGISTRY_URL",
     Doc {
-        default: "https://arthurmaciel.github.io/ipe-registry",
+        default: "https://ipe-lang.github.io/registry",
         purpose: "Base URL of the registry's static Pages read API (per-package JSON \
                   mirror + advisory index). `ipe add` and `ipe package audit` read it as \
                   a fast-path, falling back to the `IPE_INDEX_DIR` git checkout on any \
@@ -577,7 +563,8 @@ pub const TARGET: EnvKey = EnvKey::new(
     Doc {
         default: "unset (native)",
         purpose: "Cross-compilation target for `ipe dev build`/`dev run`: a triple, or \
-                  `wasm`/`wasi` as shorthands. `ipe release build` accepts only a native \
+                  `wasm`/`wasi` as shorthands, and the target `ipe type-check` judges the \
+                  program for. `ipe release build` accepts only a native \
                   triple here; its browser bundle is `web client`.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
@@ -875,7 +862,6 @@ pub const ENTRIES: &[EnvKey] = &[
     E2E_STATIC,
     EMBED_APP,
     EMBED_PROFILE,
-    EMIT_PACKAGE_NAME,
     EXHAUST_BUDGET,
     FFI_ALLOW_UNSANDBOXED,
     FFI_CPU_SECS,
@@ -952,11 +938,23 @@ impl HostKey {
 /// Cargo's home directory.
 pub const CARGO_HOME: HostKey = HostKey("CARGO_HOME");
 
+/// The program Cargo runs every `rustc` through.
+pub const RUSTC_WRAPPER: HostKey = HostKey("RUSTC_WRAPPER");
+
+/// The environment form of Cargo's `build.rustc-wrapper` setting.
+pub const CARGO_BUILD_RUSTC_WRAPPER: HostKey = HostKey("CARGO_BUILD_RUSTC_WRAPPER");
+
 /// Cargo's build directory.
 pub const CARGO_TARGET_DIR: HostKey = HostKey("CARGO_TARGET_DIR");
 
 /// rustup's home directory.
 pub const RUSTUP_HOME: HostKey = HostKey("RUSTUP_HOME");
+
+/// The toolchain `rustup` runs, over any toolchain file.
+pub const RUSTUP_TOOLCHAIN: HostKey = HostKey("RUSTUP_TOOLCHAIN");
+
+/// Cargo's switch that forbids network access.
+pub const CARGO_NET_OFFLINE: HostKey = HostKey("CARGO_NET_OFFLINE");
 
 /// The XDG user configuration base directory.
 pub const XDG_CONFIG_HOME: HostKey = HostKey("XDG_CONFIG_HOME");
@@ -964,13 +962,41 @@ pub const XDG_CONFIG_HOME: HostKey = HostKey("XDG_CONFIG_HOME");
 /// The output directory Cargo hands a build script.
 pub const OUT_DIR: HostKey = HostKey("OUT_DIR");
 
+/// The flags Cargo passes every `rustc` run.
+pub const RUSTFLAGS: HostKey = HostKey("RUSTFLAGS");
+
+/// The separator-encoded form of [`RUSTFLAGS`] Cargo prefers.
+pub const CARGO_ENCODED_RUSTFLAGS: HostKey = HostKey("CARGO_ENCODED_RUSTFLAGS");
+
+/// Windows' 32-bit program directory, where the Visual Studio installer lives.
+pub const PROGRAM_FILES_X86: HostKey = HostKey("ProgramFiles(x86)");
+
+/// Set inside a Visual Studio developer environment.
+pub const VC_INSTALL_DIR: HostKey = HostKey("VCINSTALLDIR");
+
+/// The linker Cargo is told to use for `triple`
+/// (`CARGO_TARGET_<TRIPLE>_LINKER`).
+#[must_use]
+pub fn cargo_target_linker(triple: &str) -> Option<OsString> {
+    let triple = triple.to_ascii_uppercase().replace(['-', '.'], "_");
+    crate::var_os(format!("CARGO_TARGET_{triple}_LINKER"))
+}
+
 /// Every host variable read under a fixed name.
 pub const HOST_KEYS: &[HostKey] = &[
     CARGO_HOME,
     CARGO_TARGET_DIR,
     RUSTUP_HOME,
+    RUSTUP_TOOLCHAIN,
+    CARGO_NET_OFFLINE,
     XDG_CONFIG_HOME,
     OUT_DIR,
+    RUSTFLAGS,
+    CARGO_ENCODED_RUSTFLAGS,
+    PROGRAM_FILES_X86,
+    VC_INSTALL_DIR,
+    RUSTC_WRAPPER,
+    CARGO_BUILD_RUSTC_WRAPPER,
 ];
 
 /// Whether no host key is an `IPE_` name or repeats a later one's name.

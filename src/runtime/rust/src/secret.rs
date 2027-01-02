@@ -122,6 +122,16 @@ impl Secret {
     pub(crate) const fn byte_len(&self) -> usize {
         self.0.len()
     }
+
+    /// Borrows the plaintext without copying it, the borrowing form of
+    /// [`secret_reveal`].
+    ///
+    /// Read only by the password boundary (`auth/password.rs`); a scan test
+    /// in `auth.rs` pins its callers.
+    #[cfg_attr(not(feature = "jwt"), allow(dead_code))] // only `Ipe.Auth` passwords borrow a secret
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
 }
 
 /// `Secret.fromString : String -> Secret` — THE seal. The only public

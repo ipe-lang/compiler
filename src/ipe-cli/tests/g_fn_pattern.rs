@@ -61,8 +61,12 @@ mod golden_function_field_gate;
 mod golden_function_payload_gate;
 #[path = "g_fn_pattern/golden_json_decode_nullable.rs"]
 mod golden_json_decode_nullable;
+#[path = "g_fn_pattern/golden_json_decode_object_keys.rs"]
+mod golden_json_decode_object_keys;
 #[path = "g_fn_pattern/golden_json_decode_pipeline.rs"]
 mod golden_json_decode_pipeline;
+#[path = "g_fn_pattern/golden_json_enc_canonical.rs"]
+mod golden_json_enc_canonical;
 #[path = "g_fn_pattern/golden_lambdas.rs"]
 mod golden_lambdas;
 #[path = "g_fn_pattern/golden_let_destructure.rs"]

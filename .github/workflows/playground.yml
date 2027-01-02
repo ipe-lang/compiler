@@ -15,7 +15,9 @@ name: Playground jail
 #                          test runs on wasm32 under node, proving every
 #                          nesting shape at the parser's ceiling compiles in
 #                          the engine and one level deeper is refused, never
-#                          trapped (cell in .github/ci/test-claims.yml).
+#                          trapped (cell in .github/ci/test-claims.yml). The page's compile
+#                          client is tested under node: a trapped compiler is
+#                          discarded, never asked again.
 #   playground-jail-run  — cargo nextest run -p playground-jail-runner, which
 #                          includes sandbox_security.rs (IPE_PLAYGROUND_E2E=1).
 #   playground-jail      — the required verdict over both.
@@ -99,6 +101,9 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: cargo test -p ipe-wasm --target wasm32-unknown-unknown --release --test nesting_ceiling | python3 tools/scripts/wasm-test/wasm_test_count.py 8
+
+      - name: Test the playground compile client (node)
+        run: node examples/wasm/language-playground/compile-client.test.mjs
 
       - name: Build playground-jail-runner
         run: cargo build -p playground-jail-runner

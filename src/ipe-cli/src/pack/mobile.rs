@@ -41,6 +41,7 @@ use crate::bundle_www::{
 use crate::driver::BundleProfile;
 use crate::output_dir::OwnedDir;
 use crate::project::{BundleId, MobileDelivery, ProjectManifest, PushDelivery, ScreenOrientation};
+use crate::pwa_icon::PackIcon;
 use crate::text;
 
 use super::permissions::{self, ApiLevel, Platform, RequestGroup, RuntimeRequestGroup};
@@ -147,8 +148,8 @@ pub fn resolve_os(explicit: Option<&str>) -> Result<MobileOs, MobileRefusal> {
 /// whether the app is a `Web` app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WebSpaCapability {
-    /// Whether the app's declared shape is `Web` (or unset — inference decides).
-    /// A `Terminal` / `WebView` / `Program` shape has no client-wasm SPA to host.
+    /// Whether the app's `main` pins the `Web` shape; no other shape has a
+    /// client-wasm SPA to host.
     pub shape_is_web: bool,
 }
 
@@ -159,7 +160,7 @@ pub struct WebSpaCapability {
 /// around an empty or non-existent SPA.
 ///
 /// # Errors
-/// [`MobileRefusal::NotWebShape`] when the declared shape is not `Web`.
+/// [`MobileRefusal::NotWebShape`] when the app's shape is not `Web`.
 pub const fn require_web_spa(cap: WebSpaCapability) -> Result<(), MobileRefusal> {
     if cap.shape_is_web {
         Ok(())
@@ -180,7 +181,7 @@ pub enum MobileRefusal {
     MissingOs,
     /// The mobile-OS host word named an OS outside the closed set.
     UnknownOs(String),
-    /// The app's declared shape is not `Web`, so it has no client-wasm SPA to host
+    /// The app's shape is not `Web`, so it has no client-wasm SPA to host
     /// in a webview.
     NotWebShape,
     /// The [`ManifestPin`] read after the wasm build differs from the one the
@@ -221,12 +222,12 @@ impl std::fmt::Display for MobileRefusal {
         match self {
             Self::MissingOs => write!(
                 f,
-                "error[IPE-P0020]: a mobile bundle needs an OS — \
+                "error[IPE-E0016]: a mobile bundle needs an OS — \
                  name one: `ipe dev build web client <ios|android>`"
             ),
             Self::UnknownOs(got) => write!(
                 f,
-                "error[IPE-P0021]: unknown mobile OS {got:?} \
+                "error[IPE-E0017]: unknown mobile OS {got:?} \
                  (expected `ipe dev build web client <ios|android>`)"
             ),
             Self::NotWebShape => write!(
@@ -234,7 +235,7 @@ impl std::fmt::Display for MobileRefusal {
                 "error[IPE-P0022]: `web client <ios|android>` wraps a client-wasm `Web` SPA, \
                  but this app's shape is not `Web`\n  \
                  = a mobile bundle hosts the app's browser SPA in a system webview; only a \
-                 `Web` app compiled to wasm has such a bundle. Declare a `Web` program shape, \
+                 `Web` app compiled to wasm has such a bundle. Make `main` a `Web.tea` app, \
                  or choose the matching host for this app."
             ),
             Self::ManifestChanged { moved } => write!(
@@ -4165,7 +4166,7 @@ impl std::fmt::Display for SwiftStringLiteral {
 /// Materialise `layout` as the shell `dist/<root_name>` inside the owned `dist`.
 ///
 /// Generated files are written verbatim, bundled SPA assets are read through
-/// the held `www/` and written, and the source icon is copied into place. The
+/// the held `www/` and written, and the already-read icon is written into place. The
 /// shell is built whole in a staging directory beside `dist/<root_name>` and
 /// put there in one rename ([`OwnedDir::stage_dir`]): a fresh, deterministic
 /// tree that replaces the previous shell only once complete, so a refusal at
@@ -4190,7 +4191,7 @@ impl std::fmt::Display for SwiftStringLiteral {
 /// [`CliError::Io`] naming the exact path on any filesystem failure.
 pub fn materialise(
     layout: &ShellLayout,
-    icon: Option<&Path>,
+    icon: Option<&PackIcon>,
     dist: &OwnedDir,
 ) -> Result<PathBuf, CliError> {
     let refused = |e: BundleError| CliError::Usage(crate::text::Message::relay(&e));
@@ -4227,8 +4228,8 @@ pub fn materialise(
                 out_file.write(&copied)?;
             }
             Laid::Icon => {
-                if let Some(src) = icon {
-                    out_file.copy_from(src)?;
+                if let Some(icon) = icon {
+                    out_file.write(icon.bytes())?;
                 }
             }
         }
@@ -4244,7 +4245,7 @@ enum Laid<'layout> {
     Copy(&'layout AssetPath),
     /// A policed `index.html`, already read and proven.
     Policed(String),
-    /// The source icon, copied when given.
+    /// The source icon, written when given.
     Icon,
 }
 
@@ -4329,6 +4330,20 @@ mod tests {
         SpaBundle::from_www_dir(&www).expect("collect the bundle")
     }
 
+    #[test]
+    fn an_icon_past_the_cap_is_refused() {
+        let base = scratch("icon-cap");
+        let icon = base.join("icon.png");
+        let past = usize::try_from(crate::pwa_icon::ICON_READ_CAP).expect("cap fits") + 1;
+        std::fs::write(&icon, vec![0_u8; past]).expect("icon past the cap");
+        let read = PackIcon::read(&base, &icon);
+        assert!(
+            matches!(read, Err(CliError::FileTooLarge { .. })),
+            "{read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // ── OS resolution ─────────────────────────────────────────────────────────
 
     #[test]
@@ -4341,6 +4356,7 @@ mod tests {
     fn a_bare_mobile_target_is_refused_needing_an_os() {
         let err = resolve_os(None).expect_err("a bare mobile target names no OS");
         assert_eq!(err, MobileRefusal::MissingOs);
+        assert!(err.to_string().contains("IPE-E0016"), "carries the code");
         assert!(err.to_string().contains("ios"));
     }
 

@@ -180,16 +180,41 @@ pub fn csrf_set_cookie(token: &str, base: &crate::encoding::MountBase) -> crate:
     )
 }
 
-/// Paths exempt from CSRF validation (observability paths, console prefix,
-/// SSE). GET/HEAD/OPTIONS are exempt by method, separately.
+/// The dev appearance hot-swap route.
+pub(crate) const HOT_APPEARANCE_PATH: &str = "/_ipe/hot-appearance";
+/// The dev `update`-arm transition hot-swap route.
+pub(crate) const HOT_TRANSITION_PATH: &str = "/_ipe/hot-transition";
+/// The dev additive-`Msg` hot-swap route.
+pub(crate) const HOT_MSG_PATH: &str = "/_ipe/hot-msg";
+/// The dev `subscriptions` hot-swap route.
+pub(crate) const HOT_SUBS_PATH: &str = "/_ipe/hot-subs";
+/// The dev session-`init` hot-swap route.
+pub(crate) const HOT_INIT_PATH: &str = "/_ipe/hot-init";
+/// The dev `Cmd`-wiring hot-swap route.
+pub(crate) const HOT_WIRING_PATH: &str = "/_ipe/hot-wiring";
+/// The dev build-status route the browser banner follows.
+pub(crate) const WATCH_STATUS_PATH: &str = "/_ipe/watch/status";
+
+/// Every route `ipe dev watch` drives server to server.
 ///
-/// The `/_ipe/hot-*` family (`hot-appearance`, `hot-transition`, `hot-msg`,
-/// `hot-subs`, `hot-init`, `hot-wiring`) is exempt because these are not
-/// browser-driven POSTs: each is a server-to-server call from the `ipe dev watch`
-/// process, authenticated by its own per-process `X-Ipe-Hot-Token` (a stronger
-/// control here than the browser-oriented CSRF cookie, which the watch does not
-/// hold). All these routes are mounted only under the dev overlay gate, so they do
-/// not exist at all in a production build — there is nothing to exempt there.
+/// None is a browser-driven POST: each is authenticated by the per-process
+/// `X-Ipe-Hot-Token` (a stronger control here than the browser-oriented CSRF
+/// cookie, which the watch does not hold), and each is mounted only under a
+/// dev gate, so none exists in a production build. A route is mounted by its
+/// constant here, so mounting one and exempting it are the same fact.
+const WATCH_CONTROL_PATHS: [&str; 7] = [
+    HOT_APPEARANCE_PATH,
+    HOT_TRANSITION_PATH,
+    HOT_MSG_PATH,
+    HOT_SUBS_PATH,
+    HOT_INIT_PATH,
+    HOT_WIRING_PATH,
+    WATCH_STATUS_PATH,
+];
+
+/// Paths exempt from CSRF validation (observability paths, console prefix,
+/// SSE, and the [`WATCH_CONTROL_PATHS`]). GET/HEAD/OPTIONS are exempt by
+/// method, separately.
 pub fn is_exempt_path(path: &str) -> bool {
     matches!(
         path,
@@ -199,13 +224,8 @@ pub fn is_exempt_path(path: &str) -> bool {
             | "/_ipe/buildinfo"
             | "/_ipe/sse"
             | "/_ipe/observability/ingest"
-            | "/_ipe/hot-appearance"
-            | "/_ipe/hot-transition"
-            | "/_ipe/hot-msg"
-            | "/_ipe/hot-subs"
-            | "/_ipe/hot-init"
-            | "/_ipe/hot-wiring"
-    ) || path == "/_ipe/console"
+    ) || WATCH_CONTROL_PATHS.contains(&path)
+        || path == "/_ipe/console"
         || path.starts_with("/_ipe/console/")
 }
 
@@ -485,6 +505,16 @@ mod tests {
     // The dev-only appearance-hot-swap POST is CSRF-exempt: it carries its own
     // `X-Ipe-Hot-Token` control instead of the browser CSRF cookie. An ordinary
     // app POST stays subject to CSRF.
+    #[test]
+    fn every_watch_control_route_is_csrf_exempt() {
+        for path in WATCH_CONTROL_PATHS {
+            assert!(is_exempt_path(path), "{path}");
+        }
+        assert!(is_exempt_path("/_ipe/watch/status"));
+        assert!(!is_exempt_path("/_ipe/watch/status/x"));
+        assert!(!is_exempt_path("/_ipe/watch"));
+    }
+
     #[test]
     fn hot_appearance_is_csrf_exempt_but_ordinary_posts_are_not() {
         assert!(is_exempt_path("/_ipe/hot-appearance"));

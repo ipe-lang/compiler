@@ -20,7 +20,8 @@ use crate::call::Call;
 use crate::carrier::{Carrier, ClosureSig, EnumDef, StructDef};
 use crate::diag::{Diagnostic, WireDefect};
 use crate::naming::{
-    FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_type_ceilings, wrapper_ref_name,
+    CrateLibIdent, FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_path_segments,
+    check_type_ceilings, wrapper_ref_name,
 };
 
 // ── domain layer ────────────────────────────────────────────────────────────
@@ -225,6 +226,7 @@ pub struct FnInfo {
     self_returning: bool,
     generic: Option<GenericFn>,
     call_path: String,
+    substituted: bool,
 }
 
 impl FnInfo {
@@ -363,6 +365,13 @@ impl FnInfo {
     #[must_use]
     pub fn call_path(&self) -> &str {
         &self.call_path
+    }
+
+    /// Whether the signature holds a type the inspector chose for a generic
+    /// parameter or an `impl Trait`, rather than the declared Rust type.
+    #[must_use]
+    pub const fn is_substituted(&self) -> bool {
+        self.substituted
     }
 }
 
@@ -543,11 +552,10 @@ fn is_build_identifier(s: &str) -> bool {
 /// `_bindings.rs` written into the user's crate
 /// ([`crate::bindings::emit_bindings`]). A raw, unvalidated string there
 /// would let an embedded `\n` close the comment and splice compilable Rust
-/// source into it. Every other consumer of `pkg_path` (`rust_module_name`,
-/// `rust_kernel_name`, `pkg_to_crate_import`) already maps non-alphanumerics
-/// to `_`; gating here at the decode boundary keeps the invariant enforced
-/// once, consistent with the rest of this module's parse-don't-validate
-/// newtypes.
+/// source into it. No identifier is derived from it: the module, kernel, and
+/// lib names all come from [`PackageName`]. Gating here at the decode boundary
+/// keeps the invariant enforced once, consistent with the rest of this
+/// module's parse-don't-validate newtypes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgPath(String);
 
@@ -591,6 +599,9 @@ const WRAPPER_MANIFEST_FILE: &str = "Cargo.toml";
 
 impl WrapperCratePath {
     /// Validate and wrap a wrapper-crate path.
+    ///
+    /// This is the one acceptance rule for wrapper crate paths;
+    /// [`crate::wrapper::WrapperPath`] builds on it for declarations.
     ///
     /// # Errors
     ///
@@ -873,8 +884,10 @@ impl ConstInfo {
 /// A fully-validated package inspection result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgInfo {
+    inspection_schema: u32,
     pkg_path: PkgPath,
     name: PackageName,
+    lib_ident: CrateLibIdent,
     version: CrateVersion,
     fns: Vec<FnInfo>,
     consts: Vec<ConstInfo>,
@@ -929,6 +942,13 @@ impl PkgInfo {
         Self::try_from(wire)
     }
 
+    /// The [`ipe_diagnostics::FFI_INSPECTION_SCHEMA`] the document was
+    /// written at; `0` when it carries none.
+    #[must_use]
+    pub const fn inspection_schema(&self) -> u32 {
+        self.inspection_schema
+    }
+
     /// The crate path as given to the inspector.
     #[must_use]
     pub fn pkg_path(&self) -> &str {
@@ -949,6 +969,12 @@ impl PkgInfo {
     #[must_use]
     pub const fn name_pkg(&self) -> &PackageName {
         &self.name
+    }
+
+    /// The identifier emitted Rust names this crate by.
+    #[must_use]
+    pub const fn lib_ident(&self) -> &CrateLibIdent {
+        &self.lib_ident
     }
 
     /// The exact resolved crate version (may be empty on inspector failure).
@@ -1070,7 +1096,9 @@ fn decode_declared_opaques(
 }
 
 /// `true` when `s` is `seg::…::Seg` with every segment a legal Rust
-/// identifier (ASCII letter/underscore head, alphanumeric/underscore tail).
+/// identifier (ASCII letter/underscore head, alphanumeric/underscore tail)
+/// that emitted Rust can write — never a keyword or the lone `_`
+/// ([`crate::naming::is_unnameable_path_segment`]).
 fn is_rust_path_shaped(s: &str) -> bool {
     !s.is_empty()
         && s.split("::").all(|seg| {
@@ -1079,6 +1107,7 @@ fn is_rust_path_shaped(s: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !crate::naming::is_unnameable_path_segment(seg)
         })
 }
 
@@ -1287,6 +1316,10 @@ fn param_from_wire(function: &str, w: WireParam) -> Result<Param, Diagnostic> {
     // type strings are admitted only within the length and depth ceilings.
     check_type_ceilings(&w.ty).map_err(context)?;
     check_type_ceilings(&w.ipe_type).map_err(context)?;
+    // The opaque path map reads `::`-paths out of the `type` spelling too and
+    // renders them as foreign type paths, so it meets the same segment rule
+    // as `rustType`.
+    check_path_segments(&w.ty).map_err(context)?;
     // `rustType` renders verbatim into the wrapper; validate it at decode so an
     // injection-bearing override is unrepresentable past this point. Empty ⇒
     // no override.
@@ -1313,6 +1346,7 @@ impl TryFrom<WireFunction> for FnInfo {
         };
         let name = RustIdent::parse(&w.name).map_err(&context)?;
         check_type_ceilings(&w.recv_type).map_err(&context)?;
+        check_path_segments(&w.recv_type).map_err(&context)?;
         if !w.method_name.is_empty() {
             RustIdent::parse(&w.method_name).map_err(&context)?;
         }
@@ -1364,6 +1398,7 @@ impl TryFrom<WireFunction> for FnInfo {
             self_returning: w.self_returning,
             generic,
             call_path: w.call_path,
+            substituted: w.substituted,
         })
     }
 }
@@ -1545,6 +1580,22 @@ fn decode_identity(w: &WirePkgInfo) -> Result<(PkgPath, PackageName, CrateVersio
     Ok((pkg_path, name, version))
 }
 
+/// The lib identifier of the package `name`, refusing the whole package when
+/// emitted Rust could not write it.
+fn decode_lib_ident(
+    name: &PackageName,
+    transitive_deps: &[TransitiveDep],
+) -> Result<CrateLibIdent, Diagnostic> {
+    let recorded = transitive_deps
+        .iter()
+        .rfind(|dep| dep.name == *name)
+        .map(|dep| &dep.ident);
+    CrateLibIdent::of(name, recorded).map_err(|defect| Diagnostic::WireMalformed {
+        context: format!("crate `{}`", name.as_str()),
+        defect,
+    })
+}
+
 /// Decode every wire function, collapse duplicate wrapper-reference names,
 /// and drop any def caught in a recursive define-type cycle. A defective or
 /// over-dropped binding is recorded in the returned diagnostics rather than
@@ -1688,6 +1739,7 @@ impl TryFrom<WirePkgInfo> for PkgInfo {
         let (pkg_path, name, version) = decode_identity(&w)?;
         let (fns, dropped) = decode_functions(w.functions);
         let transitive_deps = decode_transitive_deps(w.transitive_deps)?;
+        let lib_ident = decode_lib_ident(&name, &transitive_deps)?;
         let foreign_type_ids = decode_foreign_type_ids(w.foreign_type_ids);
         let declared_opaques = decode_declared_opaques(w.declared_opaques, &w.name)?;
         let features = decode_features(w.features, &w.name)?;
@@ -1697,8 +1749,10 @@ impl TryFrom<WirePkgInfo> for PkgInfo {
         let foreign_types = crate::transparency::ForeignTypeCatalog::classify(&w.types);
         let consts = decode_consts(w.constants);
         Ok(Self {
+            inspection_schema: w.schema,
             pkg_path,
             name,
+            lib_ident,
             version,
             fns,
             consts,
@@ -2434,6 +2488,101 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A bound signature naming a type through a keyword-named crate or
+    /// module (`match::Thing`, reported without `r#`) has no spelling in
+    /// emitted Rust: each string a path reaches emission from drops the
+    /// binding at decode, and a clean sibling survives.
+    #[test]
+    fn a_path_through_a_keyword_segment_drops_the_binding() {
+        let clean = json!({
+            "name": "ok",
+            "params": [{"name": "x", "type": "u64"}],
+            "results": [{"name": "", "type": "u64"}],
+            "effect": "pure"
+        });
+        let cases = [
+            json!({
+                "name": "via_rust_type",
+                "params": [{"name": "x", "type": "Thing", "rustType": "match::Thing"}],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_result_rust_type",
+                "params": [],
+                "results": [{"name": "", "type": "Thing", "rustType": "Vec<::gen::Thing>"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_foreign_type",
+                "params": [{"name": "x", "type": "::type::Thing"}],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_recv_type",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "recvType": "::self::Thing"
+            }),
+            json!({
+                "name": "via_recv_rust_type",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "recvType": "Thing",
+                "recvRustType": "::super::Thing",
+                "isField": true
+            }),
+            json!({
+                "name": "via_call_path",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "callPath": "async::run"
+            }),
+        ];
+        for case in cases {
+            let pkg =
+                decode(&base_pkg(&json!([case.clone(), clean.clone()]))).expect("package survives");
+            assert_eq!(pkg.fns().len(), 1, "{case}");
+            assert_eq!(fn_at(&pkg, 0).name(), "ok", "{case}");
+            assert!(
+                matches!(
+                    pkg.dropped().first(),
+                    Some(Diagnostic::WireMalformed {
+                        defect: WireDefect::UnnameablePathSegment { .. },
+                        ..
+                    })
+                ),
+                "{case}: {:?}",
+                pkg.dropped()
+            );
+        }
+    }
+
+    /// A declared opaque or a foreign identity entry through a keyword
+    /// segment is refused like any malformed path.
+    #[test]
+    fn declared_and_identity_paths_refuse_a_keyword_segment() {
+        let doc = pkg_with_declared_opaques(&json!({ "Connection": "::match::Client" }));
+        assert!(matches!(
+            decode(&doc),
+            Err(Diagnostic::WireMalformed { .. })
+        ));
+        let ids = std::collections::BTreeMap::from([
+            ("::dep::Client".to_owned(), "dep::Client".to_owned()),
+            ("::match::Client".to_owned(), "dep::Client".to_owned()),
+            ("::dep::Other".to_owned(), "crate::Other".to_owned()),
+        ]);
+        let kept = decode_foreign_type_ids(ids);
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["::dep::Client"]
+        );
     }
 
     #[test]

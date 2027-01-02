@@ -660,9 +660,15 @@ fn leaving_the_page_sends_pending_edits_in_order() {
 fn a_refusal_notice_stands_for_a_connection_that_is_up() {
     let source = code();
     let mapping = body_of(&source, "__ipeConnectionStatus");
+    for notice in ["refused", "recompiling", "build-failed", "build-ok"] {
+        assert!(
+            mapping.contains(&format!("__ipeStatus === \"{notice}\"")),
+            "`__ipeConnectionStatus` must read a `{notice}` notice as a connection that is up"
+        );
+    }
     assert!(
-        mapping.contains("return __ipeStatus === \"refused\" ? \"connected\" : __ipeStatus;"),
-        "`__ipeConnectionStatus` must read a refusal notice as a connection that is up"
+        mapping.contains("return notice ? \"connected\" : __ipeStatus;"),
+        "`__ipeConnectionStatus` must answer \"connected\" for a notice"
     );
     assert!(
         !source.contains("__ipeStatus === \"connected\""),
@@ -693,10 +699,47 @@ fn a_refusal_notice_stands_for_a_connection_that_is_up() {
     );
 }
 
+/// A dev build notice stands until a build result resolves it: a recovered
+/// connection draws it again, and only the stream's build result clears it
+/// (CI job `test`).
+#[test]
+fn a_build_notice_stands_until_a_good_build() {
+    let source = code();
+    let setter = body_of(&source, "__ipeSetStatus");
+    assert!(
+        setter.contains(
+            "if (build !== null && (state === \"connected\" || state === build.state)) { state = build.state; msg = build.msg; }"
+        ),
+        "`__ipeSetStatus` must draw a standing build notice over \"connected\""
+    );
+    let notice = body_of(&source, "__ipeSetBuildNotice");
+    assert!(
+        notice.contains("__ipeBuildStanding = { state: state, msg: msg };"),
+        "`__ipeSetBuildNotice` must record the notice as standing"
+    );
+    for drawn in [
+        "__ipeSetBuildNotice(\"recompiling\", \"Recompiling app\")",
+        "__ipeSetBuildNotice(\"build-failed\", \"Recompilation failed",
+        "data.ok === true && __ipeBuildStanding !== null",
+    ] {
+        assert!(source.contains(drawn), "client.js must contain `{drawn}`");
+    }
+    assert!(
+        !source.contains("__ipeSetStatus(\"build-failed\""),
+        "a failure drawn outside `__ipeSetBuildNotice` is wiped by the next \"connected\""
+    );
+    assert_eq!(
+        source.matches("__ipeBuildStanding = null").count(),
+        2,
+        "only the declaration and a good build result clear a standing notice"
+    );
+}
+
 /// Every pending field value ends on a message the server sends, so the
 /// view's value reaches a field once the user's edit has landed (CI job
-/// `test`). The ends are the accept, the stale answer, and a stream frame of
-/// this tab's own event; no end waits on an ack field the server never writes.
+/// `test`). The ends are the stale answer, a stream frame of this tab's own
+/// event, and a full render after the accept; no end waits on an ack field
+/// the server never writes.
 #[test]
 fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     let source = code();
@@ -706,24 +749,30 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     );
     let entry = body_of(&source, "__ipeInputEntry");
     assert!(
-        entry.contains("liveValue: \"\", edited: false, pendingSeq: 0, refusedValue: null"),
-        "an input entry holds its live value, its edit flag, its pending seq and its refused value"
+        entry.contains(
+            "liveValue: \"\", edited: false, pendingSeq: 0, refusedValue: null, posts: false, node: null"
+        ),
+        "an input entry holds its live value, edit flag, pending seq, refused value, posting flag and node"
     );
     let stamp = body_of(&source, "__ipeStampEdited");
     assert!(
-        stamp.contains("if (!e.edited) continue; e.pendingSeq = seq; e.edited = false;"),
-        "an event stamps the fields edited since the last event, never by their value"
+        stamp.contains(
+            "if (!e.edited) continue; if (!e.posts && !(carried && carried.indexOf(ids[i]) !== -1)) continue; e.pendingSeq = seq; e.edited = false;"
+        ),
+        "an event stamps the edited fields whose values it carries, never by their value"
     );
     let send = body_of(&source, "__ipeSendEvent");
     assert!(
-        send.contains("__ipeStampEdited(mySeq); var snapshot = __ipeInputsSnapshot();"),
+        send.contains(
+            "__ipeStampEdited(mySeq, opts.carries); var snapshot = __ipeInputsSnapshot();"
+        ),
         "`__ipeSendEvent` stamps the edited fields before it reads the snapshot"
     );
     let snapshot = body_of(&source, "__ipeInputsSnapshot");
     assert!(
-        snapshot.contains("if (e.pendingSeq === 0) continue;")
+        snapshot.contains("if (!e.posts || e.pendingSeq <= __ipeAckedSeq) continue;")
             && snapshot.contains("out[ids[i]] = {value: e.liveValue, seq: e.pendingSeq};"),
-        "the snapshot carries pending values only"
+        "the snapshot carries the posting values the server has not accepted"
     );
     let retire = body_of(&source, "__ipeRetirePending");
     assert!(
@@ -737,9 +786,9 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     );
     assert!(
         answer.contains(
-            "if (ipeMark === \"1\" && typeof data.seq === \"number\") __ipeRetirePending(body.seq);"
+            "if (ipeMark !== \"1\" || typeof data.seq !== \"number\") return; if (!__ipeTabId) __ipeRetirePending(body.seq); else if (body.seq > __ipeAckedSeq) __ipeAckedSeq = body.seq;"
         ),
-        "a marked accept ends the values its event carried, by this tab's seq for it"
+        "a marked accept records this tab's seq for the event; only a page no frame names ends values on it"
     );
     let own = body_of(&source, "__ipeRetireOwnFrame");
     assert!(
@@ -748,13 +797,72 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
         "a stream frame ends only this tab's own event's values"
     );
     assert!(
-        source.matches("__ipeRetireOwnFrame(frame);").count() == 2,
-        "both stream render frames, `patch` and `patches`, end this tab's own event's values"
+        source.contains("__ipeRetireOwnFrame(frame); if (step === \"behind\") {"),
+        "a `patches` frame ends this tab's own event's values, adopted or resynced"
     );
+    assert!(
+        source.contains("__ipeRetirePending(__ipeAckedSeq); if (!frame.body) return;"),
+        "a full `patch` frame ends every accepted value: it names no tab"
+    );
+}
+
+/// One rule decides who owns a field's value: the browser while the server has
+/// not answered the user's edit, the view otherwise (CI job `test`). Focus
+/// alone holds nothing, so the render that answers a submit reaches the field
+/// the user is still in.
+#[test]
+fn the_view_owns_a_field_once_the_users_edit_is_answered() {
+    let source = code();
     let dirty = body_of(&source, "__ipeIsDirty");
     assert!(
-        dirty.contains("if (e && e.pendingSeq > 0) return true;"),
-        "a field is the user's while its value is pending"
+        !dirty.contains("if (el === __ipeDoc.active()) return true;"),
+        "focus alone must not hold a field against the server's render"
+    );
+    assert!(
+        dirty.contains("if (e.pendingSeq > __ipeAckedSeq) return true;")
+            && dirty.contains("if (e.pendingSeq > 0) return inside;"),
+        "a field is the user's while its value is unanswered"
+    );
+    let swap = body_of(&source, "__ipeSwapPreservingFocus");
+    assert!(
+        swap.contains(
+            "var usersValue = __ipeIsDirty(live) || __ipePlaceholderUncontrolled(placeholder);"
+        ) && swap.contains("if (!usersValue) __ipeWriteViewValue(placeholder, live);"),
+        "a swap that keeps a field's node writes the view's value unless the user owns it"
+    );
+    let write = body_of(&source, "__ipeWriteViewValue");
+    assert!(
+        write.contains("live.value = placeholder.value;")
+            && write.contains("__ipeResyncField(live);"),
+        "the view's value is written to the kept node and re-read into its entry"
+    );
+}
+
+/// A field with no `input` handler hands its value to the server only in its
+/// `change` or its form's `submit`, so those events name it (CI job `test`).
+/// Unnamed, its value is never answered and the render after a submit cannot
+/// reach it while it holds focus.
+#[test]
+fn a_change_or_submit_names_the_fields_it_carries() {
+    let source = code();
+    assert!(
+        source.contains(
+            "__ipeDoc.on(\"input\", function(ev) { __ipeRecordEdit(ev.target); }, true);"
+        ),
+        "every field's edit is recorded, a bound handler or not"
+    );
+    let carried = body_of(&source, "__ipeCarriedFields");
+    assert!(
+        carried.contains("ev.type === \"change\" ? [ev.target]")
+            && carried.contains("ev.type === \"submit\" ? __ipeNode.controls(ev.target) : null"),
+        "a change carries its field, a submit every field of its form"
+    );
+    let bind = body_of(&source, "__ipeBindOne");
+    assert!(
+        bind.contains(
+            "var carries = __ipeCarriedFields(ev); __ipeSend(msgName, args, hid, { epoch: epoch, focus: focus, carries: carries });"
+        ),
+        "a bound `change` or `submit` sends the fields it carries"
     );
 }
 
@@ -887,6 +995,59 @@ mod field_keep_parity {
                 !CLIENT_JS.contains(spelled),
                 "client.js spells `{spelled}` instead of reading the declared table"
             );
+        }
+    }
+
+    /// The client's swap runs `dom::keep::keep`'s ownership rule, the one the
+    /// wasm client runs: `usersValue` is `dom::keep::owner` (`__ipeIsDirty` is
+    /// an unanswered edit, an uncontrolled placeholder an uncontrolled field),
+    /// a field neither focused nor the user's is rebuilt, and a kept field the
+    /// view owns takes the view's value. Every case of the rule, read off the
+    /// client's own lines, must agree with `keep`; the attribute patch drops
+    /// authority writes exactly while the user owns a field the view controls.
+    #[test]
+    fn client_swap_runs_the_runtimes_ownership_rule() {
+        use ipe_runtime_rust::dom::keep::{Control, Edit, Field, Keep, Owner, keep, owner};
+
+        let swap = super::body_of(&super::code(), "__ipeSwapPreservingFocus");
+        for line in [
+            "var usersValue = __ipeIsDirty(live) || __ipePlaceholderUncontrolled(placeholder);",
+            "if (!isFocused && !usersValue) {",
+            "if (!usersValue) __ipeWriteViewValue(placeholder, live);",
+        ] {
+            assert!(swap.contains(line), "client.js's swap must hold `{line}`");
+        }
+        let patch = super::body_of(&super::code(), "__ipeApplyPatches");
+        assert!(
+            patch.contains("var dirty = __ipeIsDirty(el);")
+                && patch.contains("if (dirty && authority) continue;"),
+            "client.js's attribute patch drops authority writes while the user owns the field"
+        );
+        for focused in [false, true] {
+            for edit in [Edit::Unanswered, Edit::Answered] {
+                for control in [Control::Controlled, Control::Uncontrolled] {
+                    let dirty = edit == Edit::Unanswered;
+                    let uncontrolled = control == Control::Uncontrolled;
+                    let users_value = dirty || uncontrolled;
+                    // `if (!isFocused && !usersValue)` rebuilds; a kept field
+                    // writes the view's value `if (!usersValue)`.
+                    let client = match (focused, users_value) {
+                        (_, true) => Keep::Field(Field::Input, Owner::User),
+                        (true, false) => Keep::Field(Field::Input, Owner::View),
+                        (false, false) => Keep::Rebuild,
+                    };
+                    assert_eq!(
+                        keep("input", focused, || edit, |_| control),
+                        client,
+                        "focused {focused}, {edit:?}, {control:?}"
+                    );
+                    assert_eq!(
+                        owner(edit, Control::Controlled) == Owner::User,
+                        dirty,
+                        "an authority patch is dropped exactly while the edit is unanswered"
+                    );
+                }
+            }
         }
     }
 }

@@ -175,7 +175,10 @@ impl Builder<'_> {
                         args: vec![t],
                     };
                     let mut req_fields = BTreeMap::new();
-                    req_fields.insert(self.builtins.field_symbol(FieldTag::HttpBody), string());
+                    req_fields.insert(
+                        self.builtins.field_symbol(FieldTag::HttpBody),
+                        mk(self.builtins.bytes),
+                    );
                     req_fields.insert(
                         self.builtins.field_symbol(FieldTag::HttpHeaders),
                         list(Ty::Tuple(vec![string(), string()])),

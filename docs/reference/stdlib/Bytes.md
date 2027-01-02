@@ -130,6 +130,33 @@ RFC 4648 base-32 encode: upper-case and unpadded.
 
     toBase32 (fromString "foo") == "MZXW6"
 
+## `fromBase64Url`
+
+```ipe
+fromBase64Url : String -> Maybe Bytes
+```
+
+Strict unpadded base64url decode (RFC 4648 §5) — the encoding of JWT
+parts, PKCE challenges and URL tokens.
+
+Each accepted string has exactly one byte meaning, so `Nothing` is returned
+for any `=`, any character outside `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`
+(including `+`, `/` and whitespace), a length of 1 more than a multiple of
+4, and non-zero unused bits in the last character.
+
+    fromBase64Url "Zm9v" == Just (fromString "foo")
+    fromBase64Url "Zg==" == Nothing
+
+## `toBase64Url`
+
+```ipe
+toBase64Url : Bytes -> String
+```
+
+Base64url encode (RFC 4648 §5): the `-_` alphabet, unpadded.
+
+    toBase64Url (fromString "f") == "Zg"
+
 ## `fromList`
 
 ```ipe

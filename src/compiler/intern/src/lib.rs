@@ -8,8 +8,9 @@ mod rust_keywords;
 mod rust_literal;
 mod stdlib_name;
 pub use ffi_scope::{
-    ERROR_USE_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, OK_RES_ITEM, RECURSION_GUARD_ITEM,
-    RUNTIME_GLOB_ITEM, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope, ffi_task_type,
+    ERROR_USE_ITEM, FFI_MOD_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, OK_RES_ITEM,
+    RECURSION_GUARD_ITEM, RUNTIME_GLOB_ITEM, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope,
+    ffi_package_module, ffi_task_type,
 };
 pub use rust_keywords::{RUST_KEYWORDS, is_rust_keyword};
 pub use rust_literal::{
@@ -96,6 +97,8 @@ synth_stems! {
     NestedStrLit => "nstrlit_",
     /// A tuple element binder.
     TupleElem => "telem_",
+    /// The binder of one field of an expanded `Form.fields` record.
+    FormField => "form_",
 }
 
 /// Every [`SynthStem`] spelling, in `SynthStem::ALL` order.
@@ -190,7 +193,7 @@ impl Interner {
             return Ok(sym);
         }
         let id = u32::try_from(self.strings.len()).map_err(|_| Diagnostic::CompilerBug {
-            where_: "intern",
+            where_: "intern.capacity",
             detail: "symbol table exhausted (u32::MAX identifiers)".to_owned(),
         })?;
         let sym = Symbol(id);
@@ -198,7 +201,7 @@ impl Interner {
             .ok()
             .and_then(|len| self.held_bytes.checked_add(len))
             .ok_or_else(|| Diagnostic::CompilerBug {
-                where_: "intern",
+                where_: "intern.capacity",
                 detail: "interned byte count exceeds u64::MAX".to_owned(),
             })?;
         self.held_bytes = held_bytes;
@@ -668,6 +671,7 @@ mod tests {
             (SynthStem::NestedCons, "ncons_0"),
             (SynthStem::NestedStrLit, "nstrlit_0"),
             (SynthStem::TupleElem, "telem_0"),
+            (SynthStem::FormField, "form_0"),
         ];
         let covered: Vec<SynthStem> = pinned.iter().map(|&(stem, _)| stem).collect();
         assert_eq!(

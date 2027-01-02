@@ -1,0 +1,31 @@
+-- | Limit how often something may happen, per key.
+--
+-- Each pair of a limit name and a key, such as a user name, has its own bucket
+-- of tokens. A call takes one token; the bucket refills at a steady rate.
+--
+-- ```ipe
+-- import Ipe.Server.RateLimit as RateLimit
+--
+--
+-- mayTryLogin : String -> Bool
+-- mayTryLogin user =
+--     RateLimit.allow "login" user 5 1
+-- ```
+--
+-- The buckets live in the server's memory: they empty on restart, and each
+-- instance of an app counts on its own. To limit whole requests by client
+-- address, use `Middleware.withRateLimit` from `Ipe.Server.Middleware`.
+module RateLimit exposing
+    ( allow
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Take a token for a key, and give `False` when none is left.
+--
+-- The arguments are the limit's name, the key, the number of tokens a full
+-- bucket holds, and how many tokens return each second.
+allow =
+    Kernel.kernel "RateLimit_allow"

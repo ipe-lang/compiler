@@ -1,7 +1,7 @@
 //! `Ipe.Http.Server` request-accessor clone-emit golden.
 //!
 //! This test pins the `.clone()` insertion behaviour for request accessor
-//! kernels (`Server.body` / `Server.path` / `Server.method` /
+//! kernels (`Server.body` / `Server.bodyBytes` / `Server.path` / `Server.method` /
 //! `Server.header` / `Server.queryParam` / `Server.getCookie` /
 //! `Server.param`).
 //!
@@ -58,7 +58,7 @@ fn server_request_accessor_emit_inserts_clone() {
     let built = crate::support::build_golden(&golden_project, &out, &runtime);
     assert!(
         built.is_ok(),
-        "ipe::build failed for server_request_accessors: {:?}",
+        "ipe::build_project failed for server_request_accessors: {:?}",
         built.err()
     );
 

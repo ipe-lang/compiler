@@ -7,14 +7,16 @@
 //! function slots directly, through a `let` alias, a `case` binder, an `if`,
 //! a pipe, and a partial application. The fixture
 //! `fn_carrier_unification_generic` passes a stored read through a user
-//! generic def, which `ipe` refuses before it can emit one.
+//! generic def, and `fn_carrier_unification_tuple` through `Tuple.first`,
+//! each of which `ipe` refuses before it can emit one.
 //!
 //! The fixture `fn_carrier_frontier` meets a stored read with a direct
 //! function at every carrier frontier: a def return, an `if`/`case` join, a
 //! piped kernel call, a kernel scheme variable two arguments bind, and a
 //! variable under a `Task` result. The fixture `fn_carrier_conflict` joins two
 //! `Maybe` payloads on different carriers, which no conversion reconciles, so
-//! `ipe` refuses it. The fixture `fn_carrier_partial_moves_payload` applies a
+//! `ipe` refuses it. The fixture `fn_carrier_param_join` joins a function def
+//! parameter with a stored read. The fixture `fn_carrier_partial_moves_payload` applies a
 //! `let`-bound partial to a non-`Clone` `Maybe` parameter at a function slot,
 //! which `ipe` refuses with IPE-L0126 because the partial moves the payload.
 //!
@@ -205,17 +207,12 @@ fn payload_carrier_conflict_is_refused() {
     );
 }
 
-/// A stored function read passed through a user generic def is refused by
-/// `ipe` with IPE-L0107, never emitted with its `Arc` carrier as the def's
-/// generic result into a direct function slot.
-#[test]
-fn stored_read_through_a_user_generic_def_is_refused() {
-    let dir = "fn_carrier_unification_generic";
-    let golden = golden_dir(dir);
-    let out = crate::support::scratch_root().join("ipec_i3344_generic");
+/// Assert `ipe` refuses the fixture `dir` with IPE-L0107, building into `out_name`.
+fn assert_generic_slot_refused(dir: &str, out_name: &str) {
+    let out = crate::support::scratch_root().join(out_name);
     e2e_support::scratch::fresh(&out);
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let built = crate::support::build_golden(&golden, &out, &runtime);
+    let built = crate::support::build_golden(&golden_dir(dir), &out, &runtime);
     let got = match &built {
         Err(CliError::Pipeline { diag, .. }) => Some(diag.code()),
         _ => None,
@@ -225,6 +222,20 @@ fn stored_read_through_a_user_generic_def_is_refused() {
         Some(ipe_diagnostics::IPE_L0107),
         "`{dir}` must fail closed with IPE-L0107; got build result: {built:?}"
     );
+}
+
+/// A stored function read passed through a user generic def is refused by
+/// `ipe` with IPE-L0107, never emitted with its `Arc` carrier as the def's
+/// generic result into a direct function slot.
+#[test]
+fn stored_read_through_a_user_generic_def_is_refused() {
+    assert_generic_slot_refused("fn_carrier_unification_generic", "ipec_i3344_generic");
+}
+
+/// The same refusal through the stdlib's `Tuple.first`.
+#[test]
+fn stored_read_through_tuple_first_is_refused() {
+    assert_generic_slot_refused("fn_carrier_unification_tuple", "ipec_i3344_tuple");
 }
 
 const PARTIAL_FN_RESULT: &str = "fn_partial_fn_result";
@@ -290,6 +301,41 @@ fn partial_with_fn_result_builds_and_runs() {
         PARTIAL_FN_RESULT_STDOUT,
         "{PARTIAL_FN_RESULT}: emitted crate built (SEAL held) but ran to the wrong output"
     );
+}
+
+const PARAM_JOIN: &str = "fn_carrier_param_join";
+
+/// The parameter-join fixture's stdout: one count per case.
+const PARAM_JOIN_STDOUT: &str = "3 1 1 3 3 1 3 3 1 3 1";
+
+/// A function def parameter joined with a stored read converts the read to
+/// the parameter's carrier, at a kernel slot, through a `let`, nested in
+/// another join, in a closure capturing the parameter, and at a def return:
+/// the crate builds and runs to the expected output (THE SEAL).
+#[test]
+fn param_join_with_a_stored_read_builds_and_runs() {
+    let out = crate::support::scratch_root().join("ipec_i3344_param_join_run");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = crate::support::build_golden(&golden_dir(PARAM_JOIN), &out, &runtime);
+    assert!(
+        built.is_ok(),
+        "{PARAM_JOIN}: ipe must accept the fixture; got {built:?}"
+    );
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted(PARAM_JOIN, &out);
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "{PARAM_JOIN}: emitted crate must build and exit 0; stdout:\n{}",
+            outcome.stdout
+        );
+        assert_eq!(
+            outcome.stdout.trim_end(),
+            PARAM_JOIN_STDOUT,
+            "{PARAM_JOIN}: emitted crate built (SEAL held) but ran to the wrong output"
+        );
+    }
 }
 
 const PARTIAL_MOVES_PAYLOAD: &str = "fn_carrier_partial_moves_payload";

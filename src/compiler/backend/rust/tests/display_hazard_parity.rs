@@ -1,24 +1,21 @@
-//! The runtime display sanitiser and the compiler's source hazard table name one set.
+//! The runtime display sanitiser and the compiler's terminal hazard set name one set.
 //!
 //! Neither crate can import the other, and this crate already sees both, so the
-//! pin lives here: removing an entry from either table turns a test red. The
-//! control roles are pinned inside `ipe_diagnostics` by a build-time assert, so
-//! this file compares the non-control entries. CI job `test-run`.
+//! pin lives here: widening or narrowing either set turns a test red. CI job
+//! `test-run`.
 
-use ipe_diagnostics::terminal::SourceHazard;
-use ipe_runtime_rust::tui::cell::{BIDI_AND_SEPARATOR_HAZARDS, sanitize_rune};
+use ipe_diagnostics::terminal::{SourceHazard, is_display_hazard};
+use ipe_runtime_rust::tui::cell::{self, sanitize_rune};
 
-/// The runtime bidi and separator table holds exactly the non-control source hazards.
+/// The runtime cell hazard set is the compiler's terminal set, char for char.
 #[test]
-fn runtime_bidi_table_is_the_source_non_control_hazard_set() -> Result<(), String> {
+fn runtime_cell_set_is_the_compiler_terminal_set() -> Result<(), String> {
     for c in char::MIN..=char::MAX {
-        let source = SourceHazard::of(c).is_some() && !c.is_control();
-        let runtime = BIDI_AND_SEPARATOR_HAZARDS
-            .iter()
-            .any(|range| range.contains(&c));
-        if source != runtime {
+        let compiler = is_display_hazard(c);
+        let runtime = cell::is_display_hazard(c);
+        if compiler != runtime {
             return Err(format!(
-                "U+{:04X}: source table {source}, runtime table {runtime}",
+                "U+{:04X}: compiler set {compiler}, runtime cell set {runtime}",
                 u32::from(c)
             ));
         }

@@ -11,30 +11,30 @@
 -- `andThen` chains a step that may itself be absent, and `withDefault`
 -- supplies a fallback when the value is missing.
 --
--- Example:
+-- Reach for `Maybe` when "no value" is a normal answer and needs no
+-- explanation: an empty list, a missing key, text that is not a number. When
+-- the caller needs to know why there is no value, return `Result` instead,
+-- whose `Err` carries the reason. `map2` to `map5` combine several optional
+-- values into one, which is `Nothing` as soon as any of them is, and
+-- `combine` does the same for a whole list of them.
 --
---     import Ipe.Maybe as Maybe exposing (Maybe(..))
---     import Ipe.List as List
+-- ```ipe
+-- import Ipe.List as List
 --
---     -- The first even number, defaulting to 0 when there is none.
---     firstEven : List Int -> Int
---     firstEven numbers =
---         List.find (\n -> modBy 2 n == 0) numbers
---             |> Maybe.withDefault 0
+-- firstEven : List Int -> Int
+-- firstEven numbers =
+--     List.find (\n -> modBy 2 n == 0) numbers
+--         |> Maybe.withDefault 0
 --
---     firstEven [ 1, 3, 4, 7 ] == 4
---     firstEven [ 1, 3, 5 ] == 0
+-- firstEven [ 1, 3, 4, 7 ] --> 4
+-- firstEven [ 1, 3, 5 ] --> 0
+-- ```
 --
 -- `Maybe a`, `Just`, and `Nothing` are built in — no import brings them into
--- scope, though `exposing (Maybe(..))` above lets you write the constructors
--- unqualified.
+-- scope, though `exposing (Maybe(..))` on an import of this module lets you
+-- write the constructors unqualified.
 --
 -- See also: `Ipe.Result` (a failure that also carries an error), `Ipe.List`.
-
--- The `Maybe` type and its `Just` / `Nothing` constructors are kernel-anchored
--- so the type system and the runtime representation stay in lockstep; each
--- combinator below is a point-free `Kernel.kernel` alias to its registered
--- runtime implementation.
 module Ipe.Maybe exposing
     ( Maybe(..)
     , withDefault

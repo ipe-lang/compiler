@@ -7,7 +7,7 @@ composition of these builders, not markup you write by hand.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **Layout is composition, not markup.** `row` places its children along the
   horizontal axis, `column` along the vertical, and `el` wraps a single child.
@@ -23,6 +23,14 @@ Three knots.
   an element. When the event fires in the browser, the runtime routes that exact
   `Msg` back through your `update`. The view is a pure function of the model; the
   only way it changes is a `Msg` updating the model.
+- **Your styles beat the runtime's.** Every style the runtime writes sits in the
+  CSS cascade layer `ipe`, declared first on every page, so any stylesheet of
+  yours, layered or not, wins over it. A page built with `Ipe.Html` alone keeps
+  the browser's default styles; `Ui.layout` adds the neutralised defaults its
+  layout model needs. To use an existing design system, serve its stylesheet
+  from the app's own origin and link it with `Head.link`
+  ([web page head](web-head.md)). Cascade layers need Chromium 99, Firefox 97,
+  or Safari 15.4 or newer; on Android, an up-to-date System WebView.
 
 ## A worked example: a counter view
 
@@ -125,18 +133,23 @@ a drop that only a change outside the focused control's ancestors caused (a
 sibling's class that hides it through a CSS selector), and a browser that
 drops focus without raising `focusout`.
 
-**Frames.** A framed document never shares the app's origin, so it cannot
+**Frames.** A framed document does not share the app's origin, so it cannot
 reach the page, its storage, or its session. Every `Html.iframe` is sandboxed:
 the runtime paints `sandbox` on it at every render and patch, keeping only the
-browser's known tokens, and always removes `allow-same-origin` and
+browser's known tokens, and removes `allow-same-origin` and
 `allow-popups-to-escape-sandbox`. Opt a frame into other tokens with
 `Attr.attribute "sandbox" "allow-scripts allow-forms"`. An `embed` with a
 `src`, an `object` with a `data`, or a `frame` with a `src` renders nothing,
 since the browser gives them no sandbox; use `iframe`. Framed content in
 `Ipe.Html.Unsafe.unsafeRaw` markup is the author's to sandbox.
 
+A served web page may trust a framed origin by listing it in
+[`delivery.frameOrigins`](package.md#web-delivery-wasm-and-delivery). A frame
+of a listed origin keeps its own origin: it keeps the two tokens above when
+they are written, and an `embed` or `object` may load from it.
+
 **Focus ring.** The runtime injects a visible focus ring — a 3 px solid accent
-outline with a white halo — into every page via the global CSS reset. The ring
+outline with a white halo — into every page, in the `ipe` layer. The ring
 appears only on `:focus-visible` (keyboard focus), not on mouse clicks. It meets
 the WCAG 2.2 non-text contrast requirement (3:1) against any background through
 the two-layer technique: the accent ring on light backgrounds, the white halo on

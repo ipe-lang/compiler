@@ -116,7 +116,9 @@ use ipe_intern::{Interner, SerdeInternerGuard};
 use ipe_ir::Program;
 
 use crate::output_dir::OwnedDir;
-use crate::remote_ingest::{IngestLimit, LocalRefusal, LocalSource, PACKAGE_SOURCE, TreeCeiling};
+use crate::remote_ingest::{
+    IngestLimit, LocalRefusal, LocalSource, PACKAGE_SOURCE, ToolConfigDir, TreeCeiling,
+};
 use crate::secret_file::OwnerDir;
 use crate::toolchain::RustcVersion;
 use sha2::{Digest, Sha256};
@@ -168,7 +170,11 @@ pub enum TreeHashError {
 impl From<TreeHashError> for crate::CliError {
     fn from(err: TreeHashError) -> Self {
         match err {
-            TreeHashError::Io { path, source } => Self::Io { path, source },
+            TreeHashError::Io { path, source } => Self::Io {
+                role: crate::PathRole::Project,
+                path,
+                source,
+            },
             TreeHashError::Exceeded(refusal) => Self::LocalLimitExceeded(refusal),
         }
     }
@@ -181,6 +187,20 @@ impl std::fmt::Display for TreeHashError {
             Self::Exceeded(refusal) => refusal.fmt(f),
         }
     }
+}
+
+/// Which hidden directories a tree walk refuses or leaves unwalked.
+///
+/// No walk hashes a hidden directory's content, so the policy never changes
+/// the digest of a tree it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenPolicy {
+    /// The author's live tree: ipe's cache directory is gate-owned build
+    /// output and is not walked.
+    Snapshot,
+    /// A fetched package tree: a tool-configuration directory at its root
+    /// ([`ToolConfigDir`]) refuses.
+    Fetched,
 }
 
 /// A path relative to the hashed tree's root, parsed once as it is walked.
@@ -216,12 +236,16 @@ impl TreePath {
         Ok(Self(joined))
     }
 
+    /// The last component; empty for the root.
+    fn name(&self) -> &str {
+        self.0
+            .rsplit_once('/')
+            .map_or(self.0.as_str(), |(_, name)| name)
+    }
+
     /// Whether the last component is hidden (dot-prefixed).
     fn is_hidden(&self) -> bool {
-        self.0
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.starts_with('.'))
+        self.name().starts_with('.')
     }
 
     const fn as_str(&self) -> &str {
@@ -288,12 +312,37 @@ pub fn hash_tree_within(root: &Path, ceiling: &TreeCeiling) -> Result<String, Tr
 pub struct TreeDigest(Sha256);
 
 impl TreeDigest {
-    /// Walk and hash the tree at `root` under `ceiling`.
+    /// Walk and hash the author's tree at `root` under `ceiling`
+    /// ([`HiddenPolicy::Snapshot`]).
     ///
     /// # Errors
     /// As [`hash_tree`].
     pub fn of_tree_within(root: &Path, ceiling: &TreeCeiling) -> Result<Self, TreeHashError> {
         tree_hasher_within(root, ceiling).map(Self)
+    }
+
+    /// Walk and hash the fetched package tree at `root` under `ceiling`
+    /// ([`HiddenPolicy::Fetched`]).
+    ///
+    /// # Errors
+    /// As [`hash_tree`], and on a tool-configuration directory at the root.
+    pub fn of_fetched_within(root: &Path, ceiling: &TreeCeiling) -> Result<Self, TreeHashError> {
+        walk_within(root, ceiling, HiddenPolicy::Fetched, |_| None)
+            .map(|walked| Self(walked.hasher))
+    }
+
+    /// [`TreeDigest::of_fetched_within`] over the tree `held` holds, shown as
+    /// `shown` in an error.
+    ///
+    /// # Errors
+    /// As [`TreeDigest::of_fetched_within`].
+    pub fn of_fetched_held(
+        held: &HeldDir,
+        shown: &Path,
+        ceiling: &TreeCeiling,
+    ) -> Result<Self, TreeHashError> {
+        walk_from(held, shown, ceiling, HiddenPolicy::Fetched, |_| None)
+            .map(|walked| Self(walked.hasher))
     }
 
     /// A copy of the un-finalized hasher, for an API that finalizes it itself —
@@ -319,7 +368,7 @@ impl TreeDigest {
 /// # Errors
 /// As [`hash_tree`].
 fn tree_hasher_within(root: &Path, ceiling: &TreeCeiling) -> Result<Sha256, TreeHashError> {
-    walk_within(root, ceiling, |_| None).map(|walked| walked.hasher)
+    walk_within(root, ceiling, HiddenPolicy::Snapshot, |_| None).map(|walked| walked.hasher)
 }
 
 /// What one budgeted walk produced: the un-finalized hasher and what it kept.
@@ -345,11 +394,28 @@ struct Walked {
 fn walk_within(
     root: &Path,
     ceiling: &TreeCeiling,
+    policy: HiddenPolicy,
     keep: impl Fn(&str) -> Option<u64>,
 ) -> Result<Walked, TreeHashError> {
     let held = HeldDir::open_root(root).map_err(|refusal| tree_io(root, refusal.into_io()))?;
-    let (files, dirs) = walk_tree(&held, root, ceiling)?;
-    let (hasher, kept) = hash_walked(&held, root, &files, ceiling, keep)?;
+    walk_from(&held, root, ceiling, policy, keep)
+}
+
+/// [`walk_within`] from the already-held root `held`, shown as `shown` in an error.
+///
+/// Nothing is opened through `shown`; every entry is reached from `held`.
+///
+/// # Errors
+/// As [`hash_tree`].
+fn walk_from(
+    held: &HeldDir,
+    shown: &Path,
+    ceiling: &TreeCeiling,
+    policy: HiddenPolicy,
+    keep: impl Fn(&str) -> Option<u64>,
+) -> Result<Walked, TreeHashError> {
+    let (files, dirs) = walk_tree(held, shown, ceiling, policy)?;
+    let (hasher, kept) = hash_walked(held, shown, &files, ceiling, keep)?;
     Ok(Walked {
         hasher,
         kept,
@@ -358,7 +424,7 @@ fn walk_within(
 }
 
 /// What a walk keeps of one file whose bytes the caller asked for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeptFile {
     /// The file's bytes, exactly those hashed into the tree digest.
     Bytes(Vec<u8>),
@@ -401,20 +467,41 @@ impl TreeCapture {
     }
 }
 
-/// Walk the tree at `root` once, hashing it and keeping the files `keep` names.
-///
-/// `keep` maps a tree-relative path to the byte cap its file is kept under
-/// (`None`: hashed only). A file past its cap is recorded as
-/// [`KeptFile::Oversize`] and still hashed.
+/// [`capture_tree_from`] the tree at `root`, opened here, under the snapshot's
+/// hidden-entry policy.
 ///
 /// # Errors
 /// As [`hash_tree`].
+#[cfg(test)]
 pub fn capture_tree_within(
     root: &Path,
     ceiling: &TreeCeiling,
     keep: impl Fn(&str) -> Option<u64>,
 ) -> Result<TreeCapture, TreeHashError> {
-    let Walked { hasher, kept, dirs } = walk_within(root, ceiling, keep)?;
+    let held = HeldDir::open_root(root).map_err(|refusal| tree_io(root, refusal.into_io()))?;
+    capture_tree_from(&held, root, ceiling, HiddenPolicy::Snapshot, keep)
+}
+
+/// Walk the tree under the already-held root `held`, shown as `shown` in an
+/// error, once, hashing it and keeping the files `keep` names.
+///
+/// `keep` maps a tree-relative path to the byte cap its file is kept under
+/// (`None`: hashed only). A file past its cap is recorded as
+/// [`KeptFile::Oversize`] and still hashed.
+///
+/// The walk starts at the handle, never at a path: a caller that reached the
+/// tree one held component at a time captures exactly the directory it holds.
+///
+/// # Errors
+/// As [`hash_tree`].
+pub fn capture_tree_from(
+    held: &HeldDir,
+    shown: &Path,
+    ceiling: &TreeCeiling,
+    policy: HiddenPolicy,
+    keep: impl Fn(&str) -> Option<u64>,
+) -> Result<TreeCapture, TreeHashError> {
+    let Walked { hasher, kept, dirs } = walk_from(held, shown, ceiling, policy, keep)?;
     Ok(TreeCapture {
         digest: TreeDigest(hasher),
         kept,
@@ -440,6 +527,7 @@ fn walk_tree(
     dir: &HeldDir,
     root: &Path,
     ceiling: &TreeCeiling,
+    policy: HiddenPolicy,
 ) -> Result<(Vec<WalkedFile>, BTreeSet<TreePath>), TreeHashError> {
     let mut files = Vec::new();
     let mut dirs = BTreeSet::new();
@@ -447,11 +535,12 @@ fn walk_tree(
     let mut walk = Walk {
         root,
         ceiling,
+        policy,
         out: &mut files,
         dirs: &mut dirs,
         seen: &mut seen,
     };
-    walk.collect(dir, &TreePath::root(), &[], 0)?;
+    walk.collect(dir, &TreePath::root(), &[], 0, Listing::Hashed)?;
     // Sort by the relative path so the hash is independent of directory-read
     // order (which the OS does not guarantee).
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -637,12 +726,14 @@ fn size_changed(shown: &Path, rel: &str, declared: u64) -> TreeHashError {
 
 /// One depth-first walk of a held tree, collecting every regular file it lists.
 ///
-/// Hidden (dot-prefixed) directories are skipped. These hold VCS and local
-/// tooling metadata — `.git`, a code indexer's `.tokensave`, an editor's
-/// `.vscode`/`.idea` — never a package's published source, which lives in named
-/// directories. Excluding them keeps the content hash a function of the source
-/// alone, so a fetched checkout hashes identically no matter what local tools
-/// have dropped a scratch directory into it.
+/// A hidden (dot-prefixed) directory holds VCS and local tooling metadata,
+/// never a package's published source, so nothing under one is collected: the
+/// content hash is a function of the source alone, and a fetched checkout
+/// hashes identically no matter what local tools have dropped a scratch
+/// directory into it. Every entry under one is still judged by kind and
+/// counted against the ceilings, so no link or special file hides there. Two
+/// directories are not walked: `.git`, the fetch's own bookkeeping, and, in an
+/// author's live tree, ipe's cache directory ([`HiddenPolicy`]).
 ///
 /// A published package source holds only plain files and directories, so every
 /// other entry is refused rather than silently left out of the hash (which
@@ -659,19 +750,22 @@ fn size_changed(shown: &Path, rel: &str, declared: u64) -> TreeHashError {
 struct Walk<'a> {
     root: &'a Path,
     ceiling: &'a TreeCeiling,
+    policy: HiddenPolicy,
     out: &'a mut Vec<WalkedFile>,
     dirs: &'a mut BTreeSet<TreePath>,
     seen: &'a mut u64,
 }
 
 impl Walk<'_> {
-    /// Collect the regular files below the held `dir`, which `rel` and `names` reach from the root.
+    /// Walk the held `dir`, which `rel` and `names` reach from the root,
+    /// collecting its regular files and directories when `listing` hashes them.
     fn collect(
         &mut self,
         dir: &HeldDir,
         rel: &TreePath,
         names: &[EntryName],
         depth: u32,
+        listing: Listing,
     ) -> Result<(), TreeHashError> {
         if depth > self.ceiling.depth() {
             return Err(tree_exceeded(IngestLimit::Depth(self.ceiling.depth())));
@@ -699,27 +793,77 @@ impl Walk<'_> {
                 }
                 FileKind::Dir => {
                     let child = rel.child(&name)?;
-                    if child.is_hidden() {
+                    let Some(below) = self.listing_of(&child, depth, listing)? else {
                         continue;
-                    }
+                    };
                     let held = dir.child_dir(&name).map_err(|refusal| {
                         tree_refusal(&self.root.join(child.as_str()), refusal, self.ceiling)
                     })?;
                     let child_names = extended(names, name);
-                    self.collect(&held, &child, &child_names, depth.saturating_add(1))?;
-                    self.dirs.insert(child);
+                    self.collect(&held, &child, &child_names, depth.saturating_add(1), below)?;
+                    if below == Listing::Hashed {
+                        self.dirs.insert(child);
+                    }
                 }
                 FileKind::Regular => {
-                    let child = rel.child(&name)?;
-                    self.out.push(WalkedFile {
-                        rel: child,
-                        names: extended(names, name),
-                    });
+                    if listing == Listing::Hashed {
+                        let child = rel.child(&name)?;
+                        self.out.push(WalkedFile {
+                            rel: child,
+                            names: extended(names, name),
+                        });
+                    }
                 }
             }
         }
         Ok(())
     }
+
+    /// How to walk the directory `child`, found `depth` levels below the root
+    /// in a directory walked as `parent`: `None` when it is not walked.
+    ///
+    /// Tool-configuration names are matched without regard to ASCII case, as a
+    /// case-insensitive file system would hand them to the tool.
+    fn listing_of(
+        &self,
+        child: &TreePath,
+        depth: u32,
+        parent: Listing,
+    ) -> Result<Option<Listing>, TreeHashError> {
+        let name = child.name();
+        if name == ".git" {
+            return Ok(None);
+        }
+        match self.policy {
+            HiddenPolicy::Snapshot => {
+                if name == ToolConfigDir::Ipe.name() {
+                    return Ok(None);
+                }
+            }
+            HiddenPolicy::Fetched => {
+                let tool = [ToolConfigDir::Ipe, ToolConfigDir::Cargo]
+                    .into_iter()
+                    .find(|tool| depth == 0 && name.eq_ignore_ascii_case(tool.name()));
+                if let Some(tool) = tool {
+                    return Err(tree_exceeded(IngestLimit::ToolConfigDir(tool)));
+                }
+            }
+        }
+        Ok(Some(if child.is_hidden() {
+            Listing::KindsOnly
+        } else {
+            parent
+        }))
+    }
+}
+
+/// Whether a walk collects what it lists in a directory or only judges kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// Files are hashed and directories recorded.
+    Hashed,
+    /// Under a hidden directory: kinds are judged, nothing is collected.
+    KindsOnly,
 }
 
 /// `names` followed by `name`.
@@ -861,7 +1005,9 @@ fn compiler_revision_hash() -> Option<String> {
 /// `None` when the query is refused: `rustc` is missing, crosses its ceiling,
 /// exits non-zero, or prints a report [`RustcVersion::parse`] refuses.
 fn toolchain_fingerprint_hash() -> Option<String> {
-    RustcVersion::active().ok().map(toolchain_fingerprint_of)
+    crate::toolchain::ProbeDir::operator()
+        .and_then(|dir| RustcVersion::active(&dir).ok())
+        .map(toolchain_fingerprint_of)
 }
 
 /// The fingerprint of `version`'s exact report bytes.
@@ -958,7 +1104,9 @@ impl CacheSite {
     fn read(&self, epoch: &str, file_name: &str) -> Option<Vec<u8>> {
         match self {
             Self::InOutput { out_dir, salt } => {
-                let out = crate::output_dir::held::HeldDir::open(out_dir).ok()??;
+                let out =
+                    crate::output_dir::held::HeldDir::open(out_dir, crate::PathRole::BuildOutput)
+                        .ok()??;
                 read_in_owned(
                     &out,
                     &[CACHE_DIR_NAME, salt.as_str(), epoch, file_name],
@@ -1320,7 +1468,7 @@ fn write_entry(cache_root: &Path, epoch: &str, file_name: &str, bytes: &[u8]) {
     {
         return;
     }
-    let Ok(Some(root)) = HeldDir::open(cache_root) else {
+    let Ok(Some(root)) = HeldDir::open(cache_root, crate::PathRole::Cache) else {
         return;
     };
     level_held(root.path());
@@ -1946,9 +2094,9 @@ mod tests {
             }),
             flip("wasm_hydrate_mode", |s| s.wasm_hydrate_mode = true),
             flip("runtime_dep", |s| {
-                s.runtime_dep = Some(RuntimeDep {
-                    content: ipe_backend_rust::RuntimeContentId::from_digest_bytes([1; 16]),
-                });
+                s.runtime_dep = Some(RuntimeDep::bundled(
+                    ipe_backend_rust::RuntimeContentId::from_digest_bytes([1; 16]),
+                ));
             }),
             flip("debugger", |s| s.debugger = true),
             flip("crate_name", |s| {
@@ -2842,6 +2990,7 @@ mod tests {
         Ok(Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![Module {
                 name: ModPath(vec![main_mod]),
                 types: vec![TypeDef::Enum(EnumDef {
@@ -3462,6 +3611,92 @@ mod tests {
         );
     }
 
+    /// The limit both the author's walk and a fetched walk of `base` refuse on.
+    #[cfg(unix)]
+    fn refused_by_both_walks(base: &Path) -> [Option<IngestLimit>; 2] {
+        [
+            TreeDigest::of_tree_within(base, PACKAGE_SOURCE.tree()),
+            TreeDigest::of_fetched_within(base, PACKAGE_SOURCE.tree()),
+        ]
+        .map(|walk| match walk {
+            Err(TreeHashError::Exceeded(refusal)) => Some(refusal.limit),
+            _ => None,
+        })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_inside_a_hidden_dir_refuses_the_tree() {
+        let base = two_file_tree("hidden-link");
+        let deep = base.join(".github").join("workflows");
+        std::fs::create_dir_all(&deep).expect("hidden dirs");
+        std::os::unix::fs::symlink(base.join("Main.ipe"), deep.join("link")).expect("link");
+
+        let limits = refused_by_both_walks(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(limits, [Some(IngestLimit::Symlink); 2]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_fifo_inside_a_hidden_dir_refuses_the_tree() {
+        let base = two_file_tree("hidden-fifo");
+        std::fs::create_dir_all(base.join(".vscode")).expect("hidden dir");
+        make_fifo(&base.join(".vscode").join("pipe"));
+
+        let limits = refused_by_both_walks(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(limits, [Some(IngestLimit::SpecialFile); 2]);
+    }
+
+    #[test]
+    fn a_committed_cargo_dir_refuses_a_fetched_tree() {
+        let base = two_file_tree("committed-cargo");
+        std::fs::create_dir_all(base.join(".cargo")).expect("tool dir");
+        std::fs::write(base.join(".cargo").join("config.toml"), b"[build]\n").expect("config");
+
+        let fetched = TreeDigest::of_fetched_within(&base, PACKAGE_SOURCE.tree())
+            .map(|digest| digest.to_hex());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            matches!(&fetched, Err(TreeHashError::Exceeded(refusal))
+                if refusal.limit == IngestLimit::ToolConfigDir(ToolConfigDir::Cargo)),
+            "{fetched:?}"
+        );
+    }
+
+    #[test]
+    fn a_committed_ipe_dir_refuses_a_fetched_tree() {
+        for spelled in [".ipe", ".IPE"] {
+            let base = two_file_tree("committed-ipe");
+            std::fs::create_dir_all(base.join(spelled)).expect("tool dir");
+
+            let fetched = TreeDigest::of_fetched_within(&base, PACKAGE_SOURCE.tree())
+                .map(|digest| digest.to_hex());
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(
+                matches!(&fetched, Err(TreeHashError::Exceeded(refusal))
+                    if refusal.limit == IngestLimit::ToolConfigDir(ToolConfigDir::Ipe)),
+                "{spelled}: {fetched:?}"
+            );
+        }
+    }
+
+    /// Hidden entries are judged, never hashed: the digest is the one of the
+    /// tree without them, and an author's cache directory is not walked.
+    #[test]
+    fn hidden_dir_content_does_not_change_the_digest() {
+        let base = two_file_tree("hidden-digest");
+        let before = hash_tree(&base);
+        for hidden in [".github", "sub/.cargo", ".git", ".ipe"] {
+            std::fs::create_dir_all(base.join(hidden).join("inner")).expect("hidden dirs");
+            std::fs::write(base.join(hidden).join("inner").join("file"), b"x").expect("write");
+        }
+        let after = hash_tree(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(before.expect("before"), after.expect("after"));
+    }
+
     /// A fresh test root holding `Main.ipe` and `sub/Helper.ipe`.
     fn two_file_tree(tag: &str) -> PathBuf {
         let base = ipe_test_temp::temp_root().join(format!(
@@ -3482,7 +3717,8 @@ mod tests {
     #[cfg(unix)]
     fn walked(base: &Path) -> (HeldDir, Vec<WalkedFile>) {
         let held = HeldDir::open_root(base).expect("hold the tree root");
-        let (files, _) = walk_tree(&held, base, PACKAGE_SOURCE.tree()).expect("walk the tree");
+        let (files, _) = walk_tree(&held, base, PACKAGE_SOURCE.tree(), HiddenPolicy::Snapshot)
+            .expect("walk the tree");
         (held, files)
     }
 
@@ -3612,6 +3848,32 @@ mod tests {
             kept.get("sub/Helper.ipe"),
             Some(&KeptFile::Bytes(b"module Helper\n".to_vec()))
         );
+    }
+
+    /// A capture from a held root equals the capture through the path, and keeps the pinned digest.
+    #[test]
+    fn capture_tree_from_a_held_root_equals_capture_tree_within() {
+        let base = two_file_tree("capture-from");
+        let held = HeldDir::open_root(base.as_path()).expect("open the fixture root");
+        let from = capture_tree_from(
+            &held,
+            &base,
+            PACKAGE_SOURCE.tree(),
+            HiddenPolicy::Snapshot,
+            |_| Some(1024),
+        );
+        let within = capture_tree_within(&base, PACKAGE_SOURCE.tree(), |_| Some(1024));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
+        let (from_digest, from_kept) = from.expect("capture from ok").into_parts();
+        let (within_digest, within_kept) = within.expect("capture within ok").into_parts();
+        assert_eq!(from_digest.to_hex(), within_digest.to_hex());
+        assert_eq!(
+            from_digest.to_hex(),
+            "167b37abffdcb99712c3a6b27bc51955e3aed6248c244f2059772190bb62d466",
+            "the held-root walk must not move the golden digest stream"
+        );
+        assert_eq!(from_kept, within_kept);
     }
 
     /// A file past its keep cap is hashed but never held: it is reported oversize, with the same digest.
@@ -3856,7 +4118,7 @@ mod tests {
         let out = owned.path().to_path_buf();
         let aside = base.join("aside");
 
-        let marked = crate::output_dir::held::HeldDir::open(&out)
+        let marked = crate::output_dir::held::HeldDir::open(&out, crate::PathRole::BuildOutput)
             .expect("hold out")
             .expect("out exists");
         let unswapped = read_in_owned(&marked, &parts, 64);

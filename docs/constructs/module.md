@@ -18,7 +18,14 @@ module MyModule exposing (..)
 ```
 
 ```ipe
-module MyModule exposing (MyType, myFunction, MyType(..))
+module MyModule exposing (MyType(..), myFunction)
+
+type MyType
+    = MyValue
+
+myFunction : MyType
+myFunction =
+    MyValue
 ```
 
 ## Exposing everything
@@ -69,6 +76,10 @@ area shape =
             helper s
 ```
 
+Every listed name must be declared in this module. A misspelt name, a
+constructor listed on its own, or a name imported from another module is
+IPE-N0062: a module exports only what it declares.
+
 ## Exposing constructors
 
 To let importers pattern-match on a union type's constructors, expose them with
@@ -76,6 +87,19 @@ To let importers pattern-match on a union type's constructors, expose them with
 
 ```ipe
 module Geometry exposing (Shape(..), area)
+
+type Shape
+    = Circle Float
+    | Square Float
+
+area : Shape -> Float
+area shape =
+    case shape of
+        Circle r ->
+            3.14159 * r * r
+
+        Square s ->
+            s * s
 ```
 
 Without `(..)`, importers see `Shape` as an opaque type — they can hold values

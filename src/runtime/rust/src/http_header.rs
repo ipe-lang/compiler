@@ -418,10 +418,34 @@ fn origin_host_mismatch(origin: &str, authority: Option<RequestAuthority<'_>>) -
     let Some(authority) = authority else {
         return true;
     };
-    let (scheme, origin_authority) = origin.split_once("://").unwrap_or(("", origin));
+    let Some((scheme, origin_authority)) = parse_web_origin(origin) else {
+        return true;
+    };
     let origin_host = strip_default_port(origin_authority, scheme);
     let host_host = strip_default_port(authority.as_str(), scheme);
-    origin_host != host_host
+    !origin_host.eq_ignore_ascii_case(host_host)
+}
+
+/// An `Origin` serialisation as its canonical scheme (`"http"`/`"https"`) and
+/// its authority, or `None` when no page served over HTTP sends it.
+///
+/// The scheme matches in any case; a missing `://`, any other scheme (`null`,
+/// `ws`, `file`), an empty authority, or one carrying userinfo, a path, a
+/// query, a fragment or whitespace is no web origin, so the caller treats it
+/// as cross-origin rather than comparing raw text.
+#[cfg(feature = "server")]
+fn parse_web_origin(origin: &str) -> Option<(&'static str, &str)> {
+    let (scheme, authority) = origin.split_once("://")?;
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let well_formed =
+        !authority.is_empty() && !authority.contains(['/', '@', '?', '#', ' ', '\t', '\\']);
+    well_formed.then_some((scheme, authority))
 }
 
 /// RFC 6265 cookie name and value grammar, held in types.
@@ -966,6 +990,34 @@ mod tests {
         assert!(mismatch("https://evil.example", Some("")));
         assert!(mismatch("https://victim.example", Some("victim.example:0")));
         assert!(origin_host_mismatch("https://victim.example", None));
+    }
+
+    /// Only an `http`/`https` origin with a bare authority is compared, its
+    /// scheme and host in any case: no scheme, another scheme, userinfo or a
+    /// path is cross-origin, never a raw-text match.
+    #[cfg(feature = "server")]
+    #[test]
+    fn origin_host_mismatch_refuses_a_non_web_origin() {
+        for origin in [
+            "victim.example",
+            "ws://victim.example",
+            "foo://victim.example",
+            "null",
+            "https://",
+            "https://user@victim.example",
+            "https://victim.example/",
+            "https://victim.example?x",
+        ] {
+            assert!(mismatch(origin, Some("victim.example")), "{origin}");
+        }
+        assert!(!mismatch(
+            "HTTPS://VICTIM.example:443",
+            Some("victim.example")
+        ));
+        assert!(!mismatch(
+            "Http://victim.example",
+            Some("Victim.Example:80")
+        ));
     }
 
     /// The request fold of `entries`, appended in order.

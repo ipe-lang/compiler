@@ -543,6 +543,15 @@ pub const SUPPLY_CHAIN_SCAN_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
     wall: LocalWall::of_remote(INDEX_CLONE.wall),
 });
 
+/// The ceilings of a `cargo metadata` that may fetch the graph it resolves.
+///
+/// Its stdout is held to 16 MiB and its run to ten minutes, the wall of
+/// [`INDEX_CLONE`].
+pub const RESOLUTION_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
+    stdout_bytes: ByteBudget::of::<{ 16 * MIB }>(),
+    wall: LocalWall::of_remote(INDEX_CLONE.wall),
+});
+
 /// The ceilings of a `rustc -vV` query.
 ///
 /// Its stdout (a handful of `key: value` lines) is held to 64 KiB and its run
@@ -1259,13 +1268,39 @@ pub enum IngestLimit {
     Symlink,
     /// A ref advertisement line that is not a SHA and a safe tag or branch name.
     MalformedRef,
+    /// A tool-configuration directory at the root of a fetched package tree.
+    ToolConfigDir(ToolConfigDir),
+}
+
+/// A directory a tool on the package path reads its configuration from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolConfigDir {
+    /// ipe's own `.ipe`.
+    Ipe,
+    /// Cargo's `.cargo`.
+    Cargo,
+}
+
+impl ToolConfigDir {
+    /// The directory's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipe => ipe_ffi::driver::CACHE_NAMESPACE_DIR,
+            Self::Cargo => ".cargo",
+        }
+    }
 }
 
 impl IngestLimit {
     /// Whether this names an entry the walk refuses by its shape rather than a crossed ceiling.
     const fn is_shape(self) -> bool {
         match self {
-            Self::NonUtf8Name | Self::SpecialFile | Self::Symlink | Self::MalformedRef => true,
+            Self::NonUtf8Name
+            | Self::SpecialFile
+            | Self::Symlink
+            | Self::MalformedRef
+            | Self::ToolConfigDir(_) => true,
             Self::Bytes(_) | Self::Entries(_) | Self::Depth(_) | Self::Time(_) => false,
         }
     }
@@ -1285,6 +1320,7 @@ impl std::fmt::Display for IngestLimit {
             Self::SpecialFile => f.write_str("a special file (FIFO, socket or device)"),
             Self::Symlink => f.write_str("a symbolic link"),
             Self::MalformedRef => f.write_str("a malformed or unsafe ref advertisement"),
+            Self::ToolConfigDir(dir) => write!(f, "a committed `{}` directory", dir.name()),
         }
     }
 }
@@ -1358,6 +1394,8 @@ impl From<IngestRefusal> for CliError {
 pub enum LocalSource {
     /// A package source tree on disk being hashed.
     PackageTree,
+    /// A delivered release artifact being measured.
+    ArtifactTree,
     /// A `git` query on a local repository.
     GitQuery,
     /// An offline `cargo update --workspace` narrowing a seeded lock from the local registry cache.
@@ -1392,6 +1430,7 @@ impl std::fmt::Display for LocalSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::PackageTree => "package source tree",
+            Self::ArtifactTree => "release artifact",
             Self::GitQuery => "git query",
             Self::LockResolve => "offline cargo lock resolve",
             Self::LockFetch => "cargo lock resolve",
@@ -2934,7 +2973,6 @@ mod relay {
 
     use rustix::process::Signal;
     use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP};
-    use signal_hook::iterator::Signals;
 
     use crate::terminate::{Effect, Handling, Inherited};
 
@@ -2984,18 +3022,11 @@ mod relay {
     fn install() -> Result<(), std::io::ErrorKind> {
         let steps = plan(crate::terminate::inherited());
         let wanted: Vec<c_int> = steps.iter().map(|step| step.signal).collect();
-        let mut signals = Signals::new(&wanted).map_err(|e| e.kind())?;
-        std::thread::Builder::new()
-            .name("ipe-transfer-signals".to_owned())
-            .spawn(move || {
-                for signal in signals.forever() {
-                    if let Some(step) = steps.iter().find(|step| step.signal == signal) {
-                        dispatch(*step);
-                    }
-                }
-            })
-            .map(drop)
-            .map_err(|e| e.kind())
+        crate::terminate::answer_signals("ipe-transfer-signals", &wanted, move |signal| {
+            if let Some(step) = steps.iter().find(|step| step.signal == signal) {
+                dispatch(*step);
+            }
+        })
     }
 
     /// Act on one relayed signal.
@@ -3005,11 +3036,13 @@ mod relay {
             Effect::Stops => super::group::signal_all(Signal::STOP),
             Effect::Continues => super::group::signal_all(Signal::CONT),
         }
-        match step.handling {
-            Handling::RelayThenDefault => {
-                let _ = signal_hook::low_level::emulate_default_handler(step.signal);
+        if crate::terminate::takes_default(step.handling, step.effect) {
+            match step.effect {
+                Effect::Ends => crate::terminate::end_by(step.signal),
+                Effect::Stops | Effect::Continues => {
+                    let _ = signal_hook::low_level::emulate_default_handler(step.signal);
+                }
             }
-            Handling::RelayOnly | Handling::Unregistered => {}
         }
     }
 
@@ -3770,6 +3803,30 @@ impl IsolatedHostVar {
         Self::GitSslCaPath,
     ];
 
+    /// Whether the variable steers how a child reaches the network.
+    const fn reaches_the_network(self) -> bool {
+        match self {
+            Self::HttpProxy
+            | Self::HttpsProxy
+            | Self::HttpsProxyUpper
+            | Self::AllProxy
+            | Self::AllProxyUpper
+            | Self::NoProxy
+            | Self::NoProxyUpper
+            | Self::SslCertFile
+            | Self::SslCertDir
+            | Self::GitSslCaInfo
+            | Self::GitSslCaPath => true,
+            Self::Path
+            | Self::SystemRoot
+            | Self::SshAuthSock
+            | Self::Lang
+            | Self::LcAll
+            | Self::LcMessages
+            | Self::Language => false,
+        }
+    }
+
     /// The variable's name and its host value, `None` when the host leaves it unset.
     fn read(self) -> (&'static str, Option<std::ffi::OsString>) {
         match self {
@@ -3810,6 +3867,15 @@ fn isolated_host_env() -> Vec<(&'static str, std::ffi::OsString)> {
         .chain([isolated_home_env(home)])
         .filter_map(|(name, value)| value.map(|value| (name, value)))
         .collect()
+}
+
+/// The host's proxy and TLS trust variables, for a gate child that fetches.
+pub fn host_network_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    IsolatedHostVar::ALL
+        .into_iter()
+        .filter(|var| var.reaches_the_network())
+        .map(IsolatedHostVar::read)
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
 }
 
 /// The entry that writes the validated `home` into an isolated git's environment.
@@ -4147,8 +4213,8 @@ mod tests {
         IngestLimit, IngestRefusal, IngestSource, InheritedInput, InheritedRole, LocalRefusal,
         LocalSource, LocalWall, MAX_REMOTE_BYTES, MAX_REMOTE_ENTRIES, MAX_WALL_SECS, Mode,
         PACKAGE_SOURCE, PackageName, RefsCeiling, RunError, Staging, Stream, TOOL_QUERY_LIMITS,
-        Transfer, TreeCeiling, Usage, WallBudget, capture, curl_limit_args, curl_refusal, measure,
-        read_capped, run_core, run_inherited, run_local_fed,
+        ToolConfigDir, Transfer, TreeCeiling, Usage, WallBudget, capture, curl_limit_args,
+        curl_refusal, measure, read_capped, run_core, run_inherited, run_local_fed,
     };
     use std::io::Read;
     use std::process::Command;
@@ -4491,6 +4557,10 @@ mod tests {
             (IngestLimit::SpecialFile, "special file"),
             (IngestLimit::Symlink, "symbolic link"),
             (IngestLimit::MalformedRef, "malformed or unsafe ref"),
+            (
+                IngestLimit::ToolConfigDir(ToolConfigDir::Cargo),
+                "a committed `.cargo` directory",
+            ),
         ];
         for (limit, phrase) in cases {
             assert!(limit.to_string().contains(phrase), "{limit}");

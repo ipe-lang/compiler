@@ -66,15 +66,17 @@ fn i193_update_base_ipec_accepts_and_clones_consuming_use() {
         emitted.contains("__ipe_rec"),
         "emitted main.rs must contain __ipe_rec (record update block); got:\n{emitted}"
     );
-    // At least two `model.clone()` occurrences: the access `(model.clone()).tag`
-    // AND the consuming `describe(model.clone())` argument.  A bare `model` move
-    // for either of those (ordered before the update base) would drop this count
-    // below 2 and cause E0382.
-    let clone_hits = emitted.matches("model.clone()").count();
+    // The access borrows its base `(&model).tag`, and the consuming
+    // `describe(model.clone())` argument keeps its own copy. A bare `model` move
+    // for either of those (ordered before the update base) would cause E0382.
     assert!(
-        clone_hits >= 2,
-        "expected >= 2 `model.clone()` occurrences (access + consuming arg); \
-         found {clone_hits}. A regression makes an earlier use a bare move → E0382. \
+        emitted.contains("(&model).tag.clone()"),
+        "the field read must borrow `model`, not clone the whole record. \
+         Emitted:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("model.clone()"),
+        "the consuming argument must clone `model`; a bare move there is E0382. \
          Emitted:\n{emitted}"
     );
 }

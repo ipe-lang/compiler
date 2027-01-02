@@ -21,10 +21,12 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -659,6 +661,7 @@ DISK_E2E_STEPS = [
     {"name": "unpack", "run": es.EXTRACT_RUN},
     {"name": "floor", "run": es.DISK_FLOOR_INVOCATION},
     {"name": "shard", "env": {"IPE_E2E": "1", es.SHARED_TARGET_VAR: SHARED, **es.SHARD_ENV}, "run": es.RUN_COMMAND},
+    {"name": "census", "if": "always()", "env": {es.SHARED_TARGET_VAR: SHARED}, "run": es.CENSUS_INVOCATION},
 ]
 
 
@@ -777,6 +780,30 @@ class DiskOrderLintTest(unittest.TestCase):
     def test_lint_refuses_step_order_drift(self) -> None:
         self.assertTrue(_order_refused(lambda s: s.insert(5, s.pop(4)) or s.insert(1, s.pop(4)), "out of order"))
         self.assertTrue(_order_refused(lambda s: s.insert(1, s.pop(2)), "out of order"))
+
+    def test_lint_refuses_census_before_the_shard(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s.insert(5, s.pop(6)), "the census runs out of order"))
+
+    def test_lint_refuses_census_without_always(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s[6].pop("if"), "if: always()"))
+        self.assertTrue(_order_refused(lambda s: s[6].update({"if": "success()"}), "if: always()"))
+        self.assertTrue(_order_refused(lambda s: s[6].update({"continue-on-error": True}), "no `continue-on-error`"))
+
+    def test_lint_refuses_a_missing_doubled_or_drifted_census(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s.pop(6), "be the census, found 0"))
+        self.assertTrue(_order_refused(lambda s: s.append(dict(s[6])), "be the census, found 2"))
+        drifted = f"python3 {es.DISK_SCRIPT} --census /tmp"
+        self.assertTrue(_order_refused(lambda s: s[6].update(run=drifted), "the census must run exactly"))
+
+    def test_lint_refuses_census_counting_the_shared_target(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s[6].pop("env"), "excluded, never counted"))
+        other = "${{ github.workspace }}/.cache/other"
+        self.assertTrue(_order_refused(lambda s: s[6].update(env={es.SHARED_TARGET_VAR: other}), "excluded, never counted"))
+
+    def test_census_invocation_is_the_scripts_own_mode(self) -> None:
+        argv = shlex.split(es.CENSUS_INVOCATION)
+        self.assertEqual(argv[:3], ["python3", es.DISK_SCRIPT, "--census"])
+        self.assertGreaterEqual(len(argv), 4, "the census needs at least one root")
 
     def test_lint_refuses_a_missing_or_doubled_step(self) -> None:
         for i, what in ((1, "free-disk"), (3, "unpack-then-delete"), (4, "disk floor")):
@@ -983,6 +1010,52 @@ class CensusTest(unittest.TestCase):
             _tree(outside, "t")
             os.symlink(outside, os.path.join(root, "out"))
             self.assertEqual(_census([root], {})[0], 0)
+
+    def test_census_refuses_an_unreadable_directory_of_its_own(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads every directory")
+        with tempfile.TemporaryDirectory() as root:
+            locked = os.path.join(root, "locked")
+            os.makedirs(locked)
+            os.chmod(locked, 0)
+            try:
+                self.assertFalse(ed.foreign_sealed(locked))
+                rc, err = _census([root], {})
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertEqual(rc, 1)
+            self.assertIn(f"unproven: {locked}: unreadable", err)
+
+    def test_census_skips_only_an_unreadable_directory_proven_foreign(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads every directory")
+        with tempfile.TemporaryDirectory() as root:
+            locked = os.path.join(root, "system-private")
+            os.makedirs(locked)
+            os.chmod(locked, 0)
+            try:
+                found, unproven = ed.census_walk([root], [], sealed=lambda p: p == locked)
+                refused = ed.census_walk([root], [], sealed=lambda _p: False)
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertEqual((found, unproven), ([], []))
+            self.assertEqual(refused[1], [f"{locked}: unreadable (Permission denied)"])
+
+    def test_a_directory_of_another_user_without_search_access_is_foreign(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root may search every directory")
+        with tempfile.TemporaryDirectory() as own:
+            self.assertFalse(ed.foreign_sealed(own))
+            other = os.geteuid() + 1
+            for mode, sealed in ((0o000, True), (0o600, True), (0o100, False), (0o500, False)):
+                os.chmod(own, mode)
+                try:
+                    with mock.patch.object(ed.os, "geteuid", return_value=other):
+                        self.assertEqual(ed.foreign_sealed(own), sealed, oct(mode))
+                finally:
+                    os.chmod(own, 0o700)
+        self.assertFalse(ed.foreign_sealed("/"))
+        self.assertFalse(ed.foreign_sealed(os.path.join(tempfile.gettempdir(), "missing-census-dir")))
 
     def test_census_depth_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as root:

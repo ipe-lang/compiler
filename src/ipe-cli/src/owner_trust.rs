@@ -1,12 +1,11 @@
 //! Owner trust: admitting only discovered files no other local user can write.
 //!
-//! An FFI cache compiles unsandboxed into the crate and a `package.ipe` steers
-//! the whole build, so either one planted by another user is a code-injection
-//! vector. Discovery admits them only when the invoking user owns them and no
-//! other user can write them. The FFI cache is walked component by component
-//! through held, no-follow directory handles, and every artifact is read
-//! through the handle that passed the check, so no path swap between check and
-//! use can redirect a read.
+//! An FFI cache compiles unsandboxed into the crate, so one planted by another
+//! user is a code-injection vector. Discovery admits it only when the invoking
+//! user owns it and no other user can write it. The cache is walked component
+//! by component through held, no-follow directory handles, and every artifact
+//! is read through the handle that passed the check, so no path swap between
+//! check and use can redirect a read.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -140,27 +139,12 @@ pub const fn link_owner_admitted(owner_uid: u32, invoker: Invoker) -> bool {
     owner_uid == invoker.uid || owner_uid == ROOT_UID
 }
 
-/// What a failed trust check guarded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrustSubject {
-    /// A discovered `package.ipe`.
-    Manifest,
-    /// The FFI artifact cache or the catalog loaded from it.
-    Ffi,
-}
-
-/// A discovered manifest or FFI cache refused because it failed a trust check.
+/// A discovered FFI cache or wrapper refused because it failed a trust check.
 ///
 /// Each variant names the refused entry; [`TrustRefusal::message`] is its
 /// user-facing text.
 #[derive(Debug)]
 pub enum TrustRefusal {
-    /// The discovered manifest is a symbolic link.
-    ManifestSymlink(PathBuf),
-    /// Another user can write or replace the discovered manifest.
-    ManifestUntrusted(PathBuf),
-    /// This host has no owner check, so the discovered manifest is not obeyed.
-    ManifestUnverifiable(PathBuf),
     /// This host has no owner check, so the FFI cache is not loaded.
     FfiCacheUnverifiable(PathBuf),
     /// An FFI cache artifact is a symbolic link.
@@ -202,33 +186,10 @@ pub enum TrustRefusal {
 }
 
 impl TrustRefusal {
-    /// Whether the refused entry is a manifest or part of the FFI cache.
-    #[must_use]
-    pub const fn subject(&self) -> TrustSubject {
-        match self {
-            Self::ManifestSymlink(_)
-            | Self::ManifestUntrusted(_)
-            | Self::ManifestUnverifiable(_) => TrustSubject::Manifest,
-            Self::FfiCacheUnverifiable(_)
-            | Self::FfiCacheSymlink(_)
-            | Self::FfiCacheEscapes(_)
-            | Self::FfiCacheUntrusted(_)
-            | Self::FfiCacheNotRegular(_)
-            | Self::FfiCacheTooManyEntries { .. }
-            | Self::FfiCatalog(_)
-            | Self::FfiReservedModule { .. }
-            | Self::FfiReservedWrapperPrefix { .. }
-            | Self::FfiWrapperMoved { .. } => TrustSubject::Ffi,
-        }
-    }
-
     /// The refusal's user-facing text, naming the refused entry and the fix.
     #[must_use]
     pub fn message(&self) -> text::Message {
         match self {
-            Self::ManifestSymlink(path) => text::msg::manifest_symlink(&path.display()),
-            Self::ManifestUntrusted(path) => text::msg::manifest_untrusted(&path.display()),
-            Self::ManifestUnverifiable(path) => text::msg::manifest_unverifiable(&path.display()),
             Self::FfiCacheUnverifiable(path) => text::msg::ffi_cache_unverifiable(&path.display()),
             Self::FfiCacheSymlink(path) => text::msg::ffi_cache_symlink(&path.display()),
             Self::FfiCacheEscapes(path) => text::msg::ffi_cache_escapes(&path.display()),
@@ -287,70 +248,6 @@ impl From<CacheLoadError> for CliError {
     }
 }
 
-/// Refuse a discovered `package.ipe` another user could have written or replaced.
-///
-/// A manifest found by walking up from an entry file was not named by the
-/// user, so it is obeyed only when the invoker owns it, it is a regular file
-/// rather than a link, no other user can write it, and no other user can
-/// replace it in its directory.
-///
-/// # Errors
-///
-/// [`CliError::TrustRefused`] naming the refused manifest; [`CliError::Io`]
-/// when it cannot be inspected.
-#[cfg(unix)]
-pub fn admit_discovered_manifest(manifest: &Path) -> Result<(), CliError> {
-    let invoker = Invoker::current();
-    let io = |path: &Path, source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let untrusted =
-        || CliError::TrustRefused(TrustRefusal::ManifestUntrusted(manifest.to_path_buf()));
-    let meta = std::fs::symlink_metadata(manifest).map_err(|e| io(manifest, e))?;
-    if meta.file_type().is_symlink() {
-        return Err(CliError::TrustRefused(TrustRefusal::ManifestSymlink(
-            manifest.to_path_buf(),
-        )));
-    }
-    if !meta.is_file() || breach(Stamp::of(&meta), invoker).is_some() {
-        return Err(untrusted());
-    }
-    let dir = manifest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let dir_meta = std::fs::metadata(dir).map_err(|e| io(dir, e))?;
-    if container_breach(Stamp::of(&dir_meta), invoker).is_some() {
-        return Err(untrusted());
-    }
-    Ok(())
-}
-
-/// Off Unix no portable owner check exists, so every discovered manifest is refused.
-///
-/// # Errors
-///
-/// Always [`CliError::TrustRefused`] naming the manifest (see [`refuse_unverifiable_manifest`]).
-#[cfg(not(unix))]
-pub fn admit_discovered_manifest(manifest: &Path) -> Result<(), CliError> {
-    refuse_unverifiable_manifest(manifest)
-}
-
-/// The refusal of a discovered `package.ipe` on a host with no owner check.
-///
-/// Every platform compiles this, so its refusal is exercised everywhere, not
-/// only where it is the discovery rule.
-///
-/// # Errors
-///
-/// Always [`CliError::TrustRefused`] naming the manifest and the explicit-directory fix.
-pub fn refuse_unverifiable_manifest(manifest: &Path) -> Result<(), CliError> {
-    Err(CliError::TrustRefused(TrustRefusal::ManifestUnverifiable(
-        manifest.to_path_buf(),
-    )))
-}
-
 /// The FFI cache below `anchor`, built from [`FFI_CACHE_COMPONENTS`] one component at a time.
 fn cache_below(anchor: &Path) -> PathBuf {
     let mut candidate = anchor.to_path_buf();
@@ -383,6 +280,7 @@ pub fn refuse_unverifiable_cache(anchor: &Path) -> Result<(), CliError> {
             Ok(())
         }
         Err(source) => Err(CliError::Io {
+            role: crate::PathRole::Cache,
             path: candidate,
             source,
         }),
@@ -479,6 +377,7 @@ mod held {
         match entry_type(parent, name) {
             Ok(None) => Ok(None),
             Ok(Some(FileType::Directory)) | Err(_) => Err(CliError::Io {
+                role: crate::PathRole::Cache,
                 path: shown.to_path_buf(),
                 source: open_err.into(),
             }),
@@ -522,6 +421,7 @@ mod held {
             Err(e) if e == Errno::NOENT => return Ok(None),
             Err(e) => {
                 return Err(CliError::Io {
+                    role: crate::PathRole::Cache,
                     path: anchor.to_path_buf(),
                     source: e.into(),
                 });
@@ -570,6 +470,7 @@ mod held {
                 return Ok(None);
             };
             let meta = dir.metadata().map_err(|source| CliError::Io {
+                role: crate::PathRole::Cache,
                 path: shown.clone(),
                 source,
             })?;
@@ -601,6 +502,7 @@ mod held {
     /// directory cannot be listed.
     pub fn list_capped(dir: &File, path: &Path, cap: usize) -> Result<Vec<String>, CliError> {
         let io = |e: Errno| CliError::Io {
+            role: crate::PathRole::Cache,
             path: path.to_path_buf(),
             source: e.into(),
         };
@@ -645,6 +547,7 @@ mod held {
             let refuse = |err| Err(CacheLoadError::Cli(err));
             let io = |source: std::io::Error| {
                 CacheLoadError::Cli(CliError::Io {
+                    role: crate::PathRole::Cache,
                     path: path.clone(),
                     source,
                 })
@@ -676,8 +579,8 @@ mod held {
                     path.clone(),
                 )));
             }
-            prove_regular(file, &path)
-                .and_then(|file| read_proven(file, &path, FFI_CACHE_CAP))
+            prove_regular(crate::PathRole::Cache, file, &path)
+                .and_then(|file| read_proven(crate::PathRole::Cache, file, &path, FFI_CACHE_CAP))
                 .map(Some)
                 .map_err(CacheLoadError::Cli)
         }

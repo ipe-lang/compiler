@@ -7,16 +7,13 @@
 Ipe.Browser.Channel — a session-stream for cross-tab message exchange over
 the `BroadcastChannel` API, via `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: outbound `JsCmd` frames open a named channel, send typed message
-payloads, and close it; inbound `JsMsg` frames carry received message payloads
-or typed error variants. Both cross the same seal codec and fail-closed port
-discipline as every other port; there is no second transport.
+Outbound `JsCmd` frames open a named channel, send typed message payloads,
+and close it; inbound `JsMsg` frames carry received message payloads or
+typed error variants.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:channel` (import-derived, keyed on the canonical `Ipe.Browser.Channel`
-path prefix via `WebCapability::for_browser_module`, alias-immune); only the
-top-level app's `[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:channel`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -24,7 +21,7 @@ The two layers:
   * this module is the high-level layer: `open` starts the channel session as
     an outbound `Cmd`, `send` posts a message, `close` tears it down, and
     `messages` is the inbound subscription folding the narrow `JsMsg` into a
-    typed `ChannelEvent`. The inbound `case` is EXHAUSTIVE: an unavailability
+    typed `ChannelEvent`. The inbound `case` is exhaustive: an unavailability
     becomes a typed variant, never a silently dropped frame.
 
 ## `ChannelEvent`
@@ -51,7 +48,8 @@ The channel name is a plain string identifier; the JS host creates a
 immediately with `Unavailable` rather than silently failing.
 
 Importing this module discloses `js-port:channel`; the app must grant it
-with `accepts = [ JsPort Channel ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort Channel ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `send`
 
@@ -83,5 +81,5 @@ messages : (ChannelEvent -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a `ChannelEvent`.
+dropped whole. A decoded `JsMsg` is folded into a `ChannelEvent`.
 

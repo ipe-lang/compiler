@@ -350,6 +350,14 @@ impl Screen {
         out
     }
 
+    /// Write the screen as progress chatter to `w`, the writer standing for its stream.
+    ///
+    /// # Errors
+    /// The writer's own refusal.
+    pub fn emit_chatter_into<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(self.render_chatter(claim_header()).as_bytes())
+    }
+
     /// Write the screen to its stream as progress chatter.
     ///
     /// A step line of a running command continues the output under the header
@@ -836,6 +844,7 @@ mod tests {
     #[test]
     fn a_hostile_path_cannot_inject_escapes() {
         let io = CliError::Io {
+            role: crate::PathRole::Entry,
             path: std::path::PathBuf::from(format!("/tmp/{HOSTILE}.ipe")),
             source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         };

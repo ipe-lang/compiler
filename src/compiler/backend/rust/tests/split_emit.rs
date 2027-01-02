@@ -145,6 +145,7 @@ fn build_two_module(interner: &mut Interner) -> DResult<(Program, ModPath, ModPa
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         },
         lib_home,
@@ -191,6 +192,7 @@ fn build_two_module_db(interner: &mut Interner) -> DResult<(Program, ModPath, Mo
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![module],
         },
         lib_home,
@@ -407,24 +409,23 @@ fn a_task_entry_blocks_on_in_both_layouts() -> DResult<()> {
     Ok(())
 }
 
-/// An `ipe_main` the IR names no entry for is refused in both layouts, for
-/// every run form: the epilogue would call a function the program does not
-/// name as its entry. The refusal is an `ipe`-time `CompilerBug`, never a
-/// crate `cargo` refuses.
+/// A `main` the IR names no entry for is refused in both layouts, for every run
+/// form, as a program with no `main` (`IPE-L0136`): a value's spelling never
+/// makes it the entry.
 #[test]
-fn an_ipe_main_without_an_ir_entry_is_a_compiler_bug() {
+fn a_main_the_ir_names_no_entry_for_is_refused_with_l0136() {
     for ret in [IrType::WorkerApp, IrType::Unit] {
         for split in [true, false] {
             let got = entry_main_rs(&ret, split, false);
             assert!(
                 matches!(
                     got,
-                    Err(ipe_diagnostics::Diagnostic::CompilerBug {
-                        where_: "ipe_backend_rust::project::program_entry",
+                    Err(ipe_diagnostics::Diagnostic::Lower {
+                        msg: ipe_diagnostics::LowerError::MissingEntryMain,
                         ..
                     })
                 ),
-                "an IR/`ipe_main` disagreement must be refused ({ret:?}, split: {split}): {got:?}"
+                "a `main` with no IR entry must be refused ({ret:?}, split: {split}): {got:?}"
             );
         }
     }
@@ -480,11 +481,10 @@ fn a_program_without_main_is_refused_with_l0136() -> DResult<()> {
     Ok(())
 }
 
-/// A lowered entry that is not the function rendered as `ipe_main` is refused
-/// in both layouts: the run form would be read from one function while the
-/// epilogue calls another.
+/// An IR entry with no run form is refused in both layouts as an `ipe`-time
+/// `CompilerBug`, never a crate `cargo` refuses.
 #[test]
-fn an_entry_other_than_ipe_main_is_a_compiler_bug() -> DResult<()> {
+fn a_non_runnable_entry_is_a_compiler_bug() -> DResult<()> {
     for split in [true, false] {
         let mut interner = Interner::new();
         let (mut program, lib_home, main_home) = build_two_module(&mut interner)?;
@@ -503,32 +503,48 @@ fn an_entry_other_than_ipe_main_is_a_compiler_bug() -> DResult<()> {
             matches!(
                 got,
                 Err(ipe_diagnostics::Diagnostic::CompilerBug {
-                    where_: "ipe_backend_rust::EmitCtx::build::entry_is_ipe_main",
+                    where_: "ipe_ir::ProgramEntry::of_root",
                     ..
                 })
             ),
-            "an entry `ipe_main` does not name must be refused (split: {split}): {:?}",
+            "a non-runnable entry must be refused (split: {split}): {:?}",
             got.as_ref().err()
         );
     }
     Ok(())
 }
 
-/// The single-file emit refuses an `ipe_main` signature that renders a shape app
-/// the IR names no entry for: the IR run form and the emitted signature are two
-/// independent witnesses, and their disagreement is a `CompilerBug`, never an
-/// entry line `cargo` refuses.
+/// The IR entry, not a spelling, takes the name the epilogue calls: an entry
+/// other than `Main.main` renders as `ipe_main`, and `Main.main` renders under
+/// its own module-qualified name.
 #[test]
-fn a_shape_signature_without_an_ir_entry_is_a_compiler_bug() {
-    let got = entry_main_rs(&IrType::WorkerApp, false, false);
-    assert!(
-        matches!(
-            got,
-            Err(ipe_diagnostics::Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::project::program_entry",
-                ..
-            })
-        ),
-        "an IR/signature disagreement must be refused: {got:?}"
-    );
+fn the_ir_entry_takes_the_entry_name_whatever_its_spelling() -> DResult<()> {
+    for split in [true, false] {
+        let mut interner = Interner::new();
+        let (mut program, lib_home, main_home) = build_two_module(&mut interner)?;
+        for module in &mut program.modules {
+            module.entry = Some(FuncId::from_raw(0));
+            for func in &mut module.funcs {
+                if func.id == FuncId::from_raw(0) {
+                    func.ret = IrType::Unit;
+                    func.body = Expr::Unit;
+                }
+                if !split && func.home == lib_home {
+                    func.home = main_home.clone();
+                }
+            }
+        }
+        let project = RustBackend::new(&interner).emit(&program)?;
+        let all: String = project.files.values().map(String::as_str).collect();
+        assert_eq!(
+            all.matches("fn ipe_main(").count(),
+            1,
+            "exactly the entry is `ipe_main` (split: {split}):\n{all}"
+        );
+        assert!(
+            all.contains("fn main_main("),
+            "`Main.main` keeps its own name (split: {split}):\n{all}"
+        );
+    }
+    Ok(())
 }

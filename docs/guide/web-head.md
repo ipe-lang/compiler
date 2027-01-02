@@ -5,7 +5,8 @@ SEO meta tags, Open Graph properties, the canonical link, the theme colour, an
 RSS discovery link. A web app supplies them through the optional
 `head : Model -> List (Html msg)` field on its `Web.tea` config; the runtime calls
 it once per full page load and splices the rendered tags into `<head>`, after the
-required charset/viewport tags and before the style reset.
+required charset/viewport tags and after the runtime's own style, which declares
+the `ipe` cascade layer first.
 
 ## The mental model
 

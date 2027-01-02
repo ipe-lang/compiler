@@ -7,16 +7,13 @@
 Ipe.Browser.Vibration — drive the device vibration actuator over `Ipe.Ffi.Js`
 ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: outbound `JsCmd`s (`vibrate` / `pattern` / `cancel`) request an
-actuator operation, and an inbound `JsMsg` carries the acknowledgement or a
-typed unavailability. Both cross the same seal codec and fail-closed port
-discipline as every other port; there is no second transport.
+Outbound `JsCmd`s (`vibrate` / `pattern` / `cancel`) request an actuator
+operation, and an inbound `JsMsg` carries the acknowledgement or a typed
+unavailability.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:vibration`
-(import-derived, keyed on the canonical `Ipe.Browser.Vibration` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:vibration`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -25,7 +22,7 @@ The two layers:
   * this module is the high-level layer: `vibrate` / `pattern` / `cancel` are
     `Cmd`-shaped (fire-and-forget), and `acknowledgements` is the inbound
     subscription folding the narrow `JsMsg` into a typed `Result Error ()`. The
-    inbound `case` is EXHAUSTIVE: an unavailability becomes a typed `Err`, never
+    inbound `case` is exhaustive: an unavailability becomes a typed `Err`, never
     a silently dropped variant.
 
 ## `vibrate`
@@ -39,7 +36,8 @@ actuator traps to a typed inbound result on the `acknowledgements` subscription,
 never a panic.
 
 Importing this module discloses `js-port:vibration`; the app must grant it with
-`accepts = [ JsPort Vibration ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Vibration ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `pattern`
 
@@ -68,6 +66,6 @@ acknowledgements : (Result Error () -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error ()` — a `Vibrated` becomes `Ok`, an unavailability a typed `Err`.
 

@@ -23,7 +23,9 @@ use ipe_runtime_rust::csp::{BundleWorker, ContentSecurityPolicy};
 use ipe_runtime_rust::encoding::{BundlePath, FrameOriginEntries, MountBase, ServerOrigins};
 
 use crate::EmitCtx;
+use crate::crate_refs;
 use crate::crate_specs::{self, TokioFeature};
+use crate::dependency_req::DependencyReq;
 use crate::emit_expr::emit_func;
 use crate::emit_types::{emit_enum, emit_record_struct, emit_row_witnesses};
 use crate::items::Items;
@@ -46,20 +48,23 @@ pub const CARGO_TOML: &str = include_str!("../templates/Cargo.toml");
 
 /// The dependency-model project `Cargo.toml`
 /// ([`crate::RustBackend::with_runtime_dep`]): the user-crate manifest that
-/// declares the runtime as a relative path dependency (`ipe_runtime_dep/`)
-/// instead of vendoring its source into `src/ipe_runtime/`. One placeholder is
-/// substituted by [`dep_model_cargo_toml`]: `__IPE_RUNTIME_FEATURES__` (the
-/// [`crate::runtime_features`] selection). The third-party dependency set the
+/// declares the runtime as a path dependency instead of vendoring its source
+/// into `src/ipe_runtime/`. Two placeholders are substituted by
+/// [`dep_model_cargo_toml`]: `__IPE_RUNTIME_FEATURES__` (the
+/// [`crate::runtime_features`] selection) and [`RUNTIME_PATH_ANCHOR`] (the
+/// [`crate::RuntimeDepPlacement`] path). The third-party dependency set the
 /// vendored template carries is gone — the runtime crate's own manifest is the
 /// single place declaring those versions, pulled transitively by the selected
-/// features. The driver materialises the runtime source tree into
-/// `ipe_runtime_dep/` alongside the emitted crate so the relative path resolves
-/// in any build environment.
+/// features.
 const CARGO_DEP_TOML: &str = include_str!("../templates/Cargo.dep.toml");
+
+/// The anchor, inside a quoted `path = "..."` value, both dependency-model
+/// templates carry for the runtime crate's [`crate::RuntimeDepPlacement`].
+const RUNTIME_PATH_ANCHOR: &str = "__IPE_RUNTIME_PATH__";
 
 /// The dependency-model project `Cargo.toml` for the browser-WASM target. The
 /// wasm counterpart of [`CARGO_DEP_TOML`]: the runtime is the SAME `ipe_runtime`
-/// relative path dependency (`ipe_runtime_dep/`), feature-selected from the
+/// path dependency ([`crate::RuntimeDepPlacement`]), feature-selected from the
 /// [`crate::runtime_features`] SSOT (whose `wasm-client` floor pulls the whole
 /// closed browser module set and its glue crates transitively). One placeholder
 /// is substituted by [`dep_model_wasm_cargo_toml`]. Beyond the runtime it
@@ -91,6 +96,20 @@ const RUNTIME_CONFIG_RS: &str = include_str!("../templates/ipe_runtime/config.rs
 /// expectation in the emitted project. Embedded from the runtime file itself, so
 /// the two cannot drift.
 const RUNTIME_CLIPPY_TOML: &str = include_str!("../../../../../src/runtime/rust/clippy.toml");
+
+/// The runtime crate's build script, vendored at the emitted project root.
+///
+/// It is the one declarer of the custom cfgs the runtime sources test
+/// (`ipe_asan`) and the one place that sets them, so a vendored build sets each
+/// exactly when the runtime crate would. Embedded from the runtime file itself.
+const RUNTIME_BUILD_RS: &str = include_str!("../../../../../src/runtime/rust/build.rs");
+
+/// The runtime crate root's inner attributes that consume a build-script cfg.
+///
+/// A vendored emit replaces the runtime `mod.rs`, so these move to the app
+/// crate root (`src/main.rs`). A test holds this list equal to the runtime
+/// `mod.rs` lines naming a cfg the runtime build script declares.
+const RUNTIME_CRATE_ROOT_ATTRS: &[&str] = &["#![cfg_attr(ipe_asan, feature(sanitize))]"];
 
 /// The repository toolchain pin, the SSOT of every emitted `rust-version`.
 const RUST_TOOLCHAIN_TOML: &str = include_str!("../../../../../rust-toolchain.toml");
@@ -219,13 +238,36 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Insert [`RUNTIME_CLIPPY_TOML`] at the project root of a vendored-runtime emit.
+/// Carry the runtime crate's root facts into a vendored-runtime emit.
+///
+/// Writes [`RUNTIME_CLIPPY_TOML`] and [`RUNTIME_BUILD_RS`] at the project root
+/// and places [`RUNTIME_CRATE_ROOT_ATTRS`] at the top of `src/main.rs`, after
+/// its leading line comments: an inner attribute may precede every other inner
+/// attribute and item, so the placement is legal whatever follows.
 ///
 /// # Errors
 ///
-/// Propagates a [`Diagnostic`] from building the fixed relative path.
-fn insert_vendored_runtime_clippy_config(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
+/// Propagates a [`Diagnostic`] from building a fixed relative path, and
+/// returns [`Diagnostic::CompilerBug`] when `files` holds no `src/main.rs`.
+fn insert_vendored_runtime_root_files(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
     files.insert(RelPath::new("clippy.toml")?, RUNTIME_CLIPPY_TOML.to_owned());
+    files.insert(RelPath::new("build.rs")?, RUNTIME_BUILD_RS.to_owned());
+    let main_rs = files
+        .get_mut(&RelPath::new("src/main.rs")?)
+        .ok_or_else(|| Diagnostic::CompilerBug {
+            where_: "ipe_backend_rust::project::insert_vendored_runtime_root_files",
+            detail: "a vendored emit carries no `src/main.rs` crate root".to_owned(),
+        })?;
+    let header_len: usize = main_rs
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("//") && !line.starts_with("//!"))
+        .map(str::len)
+        .sum();
+    let attrs: String = RUNTIME_CRATE_ROOT_ATTRS
+        .iter()
+        .flat_map(|attr| [*attr, "\n"])
+        .collect();
+    main_rs.insert_str(header_len, &attrs);
     Ok(())
 }
 
@@ -255,8 +297,10 @@ default = []
 
 [lib]
 # Browser WASM module. Same source layout as the binary targets; the crate
-# root stays `src/main.rs`.
-name = "ipe_app"
+# root stays `src/main.rs`. No `name`: cargo names the module after the
+# per-project package name, so no two crates sharing a build directory write
+# the same module file. The bundle's own name is fixed by `wasm-bindgen
+# --out-name`.
 crate-type = ["cdylib"]
 path = "src/main.rs"
 
@@ -264,7 +308,6 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
-serde_urlencoded = "0.7"
 regex = "1"
 unicode-general-category = "1"
 base64 = "0.22"
@@ -324,13 +367,10 @@ lto = true
 panic = "abort"
 strip = true
 
-# The custom cfg names the vendored sources test, mirroring the
-# `cargo::rustc-check-cfg` lines of the runtime crate's `build.rs`. This crate
-# has no build script, so each stays unset (off) and is only declared here.
-# `wasm_vendored_cargo_toml` adds the runtime feature names this crate leaves
-# off, known to rustc but not selectable.
+# The runtime features this crate leaves off: known to rustc, so a source gate
+# naming one is no unexpected cfg, but not selectable with `--features`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [] }
 
 # Detach this generated crate from any ancestor cargo workspace so it builds
 # hermetically even when emitted inside another workspace tree.
@@ -351,11 +391,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }
 /// CONSTRUCTION (Layer 3 of the security gate).
 const WASM_RUNTIME_MOD_RS: &str = "\
 // GENERATED by Ipê — do not edit (browser-WASM module set)
-// `web::route` is the pure URL-pattern matcher shared with the server; it has
-// no server/tokio dependencies and compiles cleanly on wasm32. The rest of the
-// `web` module (axum, SSE, session store, …) is absent — no `pub mod web;` here.
+// `web::route` is the pure URL-pattern matcher shared with the server, and
+// `web::style_inject` writes the `Ipe.Ui` style blocks of a view; neither has a
+// server/tokio dependency. The rest of the `web` module (axum, SSE, session
+// store, …) is absent — no `pub mod web;` here.
 pub mod web {
     pub mod route;
+    pub mod style_inject;
 }
 pub mod basics;
 pub mod bitwise;
@@ -412,6 +454,7 @@ pub mod stringify;
 pub mod system;
 pub mod telemetry;
 pub mod csp;
+pub mod page_style;
 pub mod frames;
 pub mod entropy;
 pub mod time;
@@ -710,7 +753,11 @@ fn unclassified_wrapper(path: &str) -> Diagnostic {
 /// trip while building it is a trap under the installed panic hook.
 macro_rules! wasm_deferred_entry {
     () => {
-        "let entry: IpeTask<()> = Box::pin(async { ipe_main().await });"
+        concat!(
+            "let entry: IpeTask<()> = Box::pin(async { ",
+            crate::naming::entry_fn!(),
+            "().await });"
+        )
     };
 }
 const WASM_DEFERRED_ENTRY: &str = wasm_deferred_entry!();
@@ -788,6 +835,7 @@ fn listed_wasm_entry() -> DResult<String> {
         imported_web_capabilities: std::collections::BTreeSet::from([
             ipe_kernels::WebCapability::Camera,
         ]),
+        effect_demands: Vec::new(),
     };
     let interner = ipe_intern::Interner::new();
     let ctx = EmitCtx::build(&interner, &program, settings)?;
@@ -810,7 +858,10 @@ fn listed_wasm_entry() -> DResult<String> {
 /// `MainHydrationState`, etc.). Interpolating it — rather than hardcoding a
 /// convention name the record-alias emitter never produces — is what makes the
 /// emitted crate compile (issue #224).
-fn wasm_hydrate_entry(hydration_state_ty: &str) -> String {
+///
+/// `base_lit` is the Rust string literal of the mount base the shell is served
+/// at, the adoption's first argument, so the adopted page's links carry it.
+fn wasm_hydrate_entry(hydration_state_ty: &str, base_lit: &str) -> String {
     // The app's `view : Model -> Element Msg` is adapted to the `Html` the wasm
     // sink mounts through the SAME `ui_layout` wrap the regular Web entry uses —
     // `wasm_adopt_app`'s `FView` bound is `Fn(Model) -> Html<Msg>`, and a raw
@@ -826,6 +877,7 @@ pub fn hydrate(model_json: &str) {{
             let adopt: ipe_runtime::IpeTask<String, ()> = Box::pin(async move {{
                 let model = crate::main_from_hydration_state(hs);
                 ipe_runtime::wasm::wasm_adopt_app::<String, _, _, _, _, _>(
+                    {base_lit},
                     model,
                     crate::main_update,
                     {wrapped_view},
@@ -878,7 +930,10 @@ fn epilogue_wasm(ctx: &EmitCtx) -> DResult<String> {
     if ctx.wasm_hydrate_mode
         && let Some(ty) = ctx.hydration_state_rust_name.as_deref()
     {
-        out.push(&wasm_hydrate_entry(ty));
+        out.push(&wasm_hydrate_entry(
+            ty,
+            &ipe_intern::rust_str_lit(ctx.mount_base.prefix()),
+        ));
     }
     Ok(out.render())
 }
@@ -898,6 +953,9 @@ fn assert_wasm_admissible(ctx: &EmitCtx) -> DResult<()> {
         ("db", ctx.uses_db),
         ("server", ctx.uses_server),
         ("tui", ctx.uses_tui),
+        // A line app links the terminal module too; a terminal view type with
+        // no kernel behind it leaves `tui` unset when the program is a line app.
+        ("console", ctx.uses_console),
         ("webview", ctx.uses_webview),
         ("email", ctx.uses_email),
         ("auth", ctx.uses_auth),
@@ -1083,9 +1141,14 @@ const RUNTIME_MOD_RS_CSV_APPEND: &str = "pub mod csv;\npub use csv::*;\n";
 // statement.
 
 /// `fn main`'s entry line in the epilogue, matched as a whole trimmed line.
-const SHAPE_APP_BLOCK_ON_ANCHOR: &str = "match block_on_entry(ipe_main) {";
+const SHAPE_APP_BLOCK_ON_ANCHOR: &str =
+    concat!("match block_on_entry(", crate::naming::entry_fn!(), ") {");
 /// Replacement: the shape-app entry, which builds and drives the leaf.
-const SHAPE_APP_RUN_BLOCKING: &str = "match run_blocking_entry(ipe_main) {";
+const SHAPE_APP_RUN_BLOCKING: &str = concat!(
+    "match run_blocking_entry(",
+    crate::naming::entry_fn!(),
+    ") {"
+);
 
 // The template carries the entry line exactly once and never the shape-app
 // spelling, so the switch has exactly one line to swap and the switched output
@@ -1182,6 +1245,18 @@ fn switch_shape_app_entry(out: &str, where_: &'static str) -> Result<String, Dia
     Ok(switched)
 }
 
+/// The emitted signature of the entry function returning the shape leaf `$leaf`.
+macro_rules! shape_app_signature {
+    ($leaf:literal) => {
+        concat!(
+            "fn ",
+            crate::naming::entry_fn!(),
+            "() -> ipe_runtime::tea::",
+            $leaf
+        )
+    };
+}
+
 /// `ipe_main`'s rendered signature for each shape-app leaf.
 ///
 /// The entry switch is decided from the IR ([`ipe_ir::EntryRun`]); these
@@ -1189,11 +1264,11 @@ fn switch_shape_app_entry(out: &str, where_: &'static str) -> Result<String, Dia
 /// with it, so a drift between the IR's run form and the emitted signature is a
 /// `CompilerBug` at `ipe` time, never an entry line `cargo` refuses.
 const SHAPE_APP_RETURN_TYPES: &[&str] = &[
-    "fn ipe_main() -> ipe_runtime::tea::WebViewApp",
-    "fn ipe_main() -> ipe_runtime::tea::WebApp",
-    "fn ipe_main() -> ipe_runtime::tea::TuiApp",
-    "fn ipe_main() -> ipe_runtime::tea::CliApp",
-    "fn ipe_main() -> ipe_runtime::tea::WorkerApp",
+    shape_app_signature!("WebViewApp"),
+    shape_app_signature!("WebApp"),
+    shape_app_signature!("TuiApp"),
+    shape_app_signature!("CliApp"),
+    shape_app_signature!("WorkerApp"),
 ];
 
 // ── Ipe.Encoding / Ipe.Bytes — base64 / hex / percent codecs ─────────────────
@@ -1303,28 +1378,14 @@ const RUNTIME_MOD_RS_JWT_APPEND: &str = "pub mod jwt;\npub use jwt::*;\n";
 /// kernels (`Auth.hashPassword` / `verifyPassword` / `signToken` /
 /// `verifyToken` / `register` / `login` / `setRole` etc.).
 ///
-/// `auth.rs` requires `bcrypt` (password hashing) and `uuid` (session ids), the
-/// two crates its [`MOD_APPENDS`] row names, and
-/// reaches `crate::jwt` for JWT signing/verification. The `jwt` module and its
+/// `auth.rs` requires `argon2`, `bcrypt` and `icu_normalizer` (password
+/// hashing) and `uuid` (session ids), the crates its [`MOD_APPENDS`] row names,
+/// and reaches `crate::jwt` for JWT signing/verification. The `jwt` module and its
 /// `jsonwebtoken` dependency are gated (see [`RUNTIME_MOD_RS_JWT_APPEND`] /
 /// [`jwt_cargo_toml`]), so the backend force-declares `jwt` alongside `auth`
 /// via [`EmitCtx::reaches_jwt`]; this append handles only the `auth` module
 /// declaration itself.
 const RUNTIME_MOD_RS_AUTH_APPEND: &str = "pub mod auth;\npub use auth::*;\n";
-
-/// Lines appended to `ipe_runtime/mod.rs` when the program uses
-/// `Ipe.Auth.subject` (or another `Principal`-touching kernel).
-///
-/// `principal.rs` (the opaque authenticated-subject newtype + its read
-/// accessors `principal_subject` / `principal_claim` / `principal_has_role` /
-/// `principal_member_of`) is vendored into every emitted crate but declared only
-/// on demand — a pure-CLI program that never reads a `Principal` keeps it out of
-/// the module namespace (`dead_code`). Every accessor emitted as a bare kernel
-/// name (`kernel_name` → `def().runtime_fn`) must be re-exported here, or the
-/// emitted `main.rs` call fails E0425 despite `ipe` exit 0 (SEAL breach).
-const RUNTIME_MOD_RS_PRINCIPAL_APPEND: &str = "pub mod principal;\npub use principal::{\
-    Principal, principal_claim, principal_has_role, principal_member_of, principal_subject,\
-};\n";
 
 /// Lines appended to `ipe_runtime/mod.rs` when the program uses authenticated
 /// routes (`Ipe.Auth.subject` / an `authed_route` surface).
@@ -1333,9 +1394,8 @@ const RUNTIME_MOD_RS_PRINCIPAL_APPEND: &str = "pub mod principal;\npub use princ
 /// vendored into every emitted crate but declared only when the authed-route
 /// surface is in use — the store's `is_revoked` query is called from `server.rs`'s
 /// `authed_route` middleware, which is compiled in whenever a `Principal` is in
-/// scope. `revocation.rs` depends only on `crate::principal` (appended by
-/// [`RUNTIME_MOD_RS_PRINCIPAL_APPEND`] under the same gate) and `super::*`
-/// (the base module set) — no additional dependencies.
+/// scope. `revocation.rs` depends only on `crate::principal` and `super::*`
+/// (both in the base module set) — no additional dependencies.
 const RUNTIME_MOD_RS_REVOCATION_APPEND: &str = "pub mod revocation;\npub use revocation::*;\n";
 
 // ── Ipe.WebSocket — outbound WebSocket client ──────────────────────────
@@ -1563,10 +1623,10 @@ const RUNTIME_MOD_RS_TUI_APPEND: &str = "pub mod terminal_access;\n\
      #[cfg(feature = \"tui\")]\npub mod tui;\n\
      #[cfg(feature = \"tui\")]\npub use tui::{tui_app, tui_app_ui};\n";
 
-// ── Ipe.WebView / Ipe.WebView ───────────────────────────────────────────────
+// ── `web desktop` webview ───────────────────────────────────────────────────
 
-/// Lines appended to `ipe_runtime/mod.rs` when the program uses Ipe.WebView /
-/// Ipe.WebView app-entry kernels.
+/// Lines appended to `ipe_runtime/mod.rs` when the program builds a
+/// `web desktop` app (webview app entry).
 ///
 /// `webview.rs` is gated by the `webview` Cargo feature in the runtime source
 /// (wry + tao deps). This addition wires `webview::webview_app` and
@@ -1627,14 +1687,8 @@ const RUNTIME_MOD_RS_LITERAL_TABLE_APPEND: &str = "#[cfg(any(feature = \"web-cor
 /// `sub_subscribe_topic` is the `Sub.subscribeTopic` runtime kernel; it
 /// lives in `web/pubsub.rs` because it needs the session-aware broker.
 ///
-/// `WebReq` MUST be re-exported here (transitive-closure invariant). The
-/// runtime's `db.rs` module contains a `#[cfg(feature = "web")] impl IpeRow for
-/// super::WebReq` block — `super::WebReq` means `ipe_runtime::WebReq`. In the
-/// real runtime source `mod.rs` uses `pub use web::*;` which surfaces `WebReq`
-/// (via `web/mod.rs`'s own `pub use req::*;`), but the emitted project uses a
-/// selective export list.  Without `WebReq` here, any program that uses BOTH Db
-/// and Web kernels fails with E0412 (`WebReq in super` not found) at
-/// `db.rs:impl IpeRow for super::WebReq`.
+/// `WebReq` is re-exported at the crate root, as `mod.rs` in the runtime source
+/// surfaces it through `pub use web::*;`.
 ///
 /// The `route` sub-module is referenced by path (`ipe_runtime::web::route::Route`)
 /// not via `pub use web::*;` (to avoid surfacing the internal `store` / `req`
@@ -1671,28 +1725,27 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 /// a turbofish annotation. `auth_verify_token` is the exception: its error is
 /// the closed, payload-free `ipe_runtime::IpeAuthError`.
 ///
-/// `auth_sign_token` / `auth_verify_token` take a Ipê-typed
-/// `ipe_runtime::secret::Secret` (not `String`) at this boundary — "secrets
-/// are typed, never `fmt`-stringified" (`PRINCIPLES.md`). The wrapper reveals
-/// it via `ipe_runtime::secret::secret_reveal` immediately before delegating
-/// to the runtime's `String`-typed `ipe_runtime::auth::{auth_sign_token,
-/// auth_verify_token}` — the runtime crate's own low-level signature is left
-/// unchanged (it has no dependency on `secret.rs`); the typed boundary lives
-/// entirely at this Ipê-facing wrapper, matching the fix spec's design.
+/// Every password and signing key crosses this boundary as a Ipê-typed
+/// `ipe_runtime::secret::Secret`, never a `String` ("secrets are typed, never
+/// `fmt`-stringified", `PRINCIPLES.md`). The password wrappers hand the
+/// `Secret` to the runtime unrevealed, so no unzeroized copy is made.
+/// `auth_sign_token` / `auth_verify_token` reveal the key via
+/// `ipe_runtime::secret::secret_reveal` immediately before delegating to the
+/// runtime's `String`-typed kernels.
 ///
 /// The db-backed wrappers live in [`AUTH_DB_WRAPPERS`], chosen at emit time.
 const AUTH_WRAPPERS: &str = "\
-pub fn auth_hash_password(pw: String) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, String> {\n    \
     ipe_runtime::auth::auth_hash_password(pw)\n\
 }\n\n\
-pub fn auth_hash_password_cost(pw: String, cost: i64) -> IpeResult<IpeError, String> {\n    \
-    ipe_runtime::auth::auth_hash_password_cost(pw, cost)\n\
+pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeResult<IpeError, String> {\n    \
+    ipe_runtime::auth::auth_hash_password_bcrypt(pw, cost)\n\
 }\n\n\
-pub fn auth_verify_password(pw: String, hash: String) -> IpeResult<IpeError, bool> {\n    \
+pub fn auth_verify_password(pw: ipe_runtime::secret::Secret, hash: String) -> IpeResult<IpeError, bool> {\n    \
     ipe_runtime::auth::auth_verify_password(pw, hash)\n\
 }\n\n\
-pub fn auth_password_strength(pw: String) -> IpeResult<IpeError, String> {\n    \
-    ipe_runtime::auth::auth_password_strength(pw)\n\
+pub fn auth_check_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, ()> {\n    \
+    ipe_runtime::auth::auth_check_password(pw)\n\
 }\n\n\
 pub fn auth_sign_token(\n    \
     secret: ipe_runtime::secret::Secret, claims: HashMap<String, String>, expiry_seconds: i64,\n\
@@ -1714,10 +1767,10 @@ pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> 
 /// dependency model declares no `db` feature, and a source gate there would
 /// silently compile the wrappers out.
 const AUTH_DB_WRAPPERS: &str = "\
-pub fn auth_register(conn: Db, email: String, password: String) -> IpeTask<i64> {\n    \
+pub fn auth_register(conn: Db, email: String, password: ipe_runtime::secret::Secret) -> IpeTask<i64> {\n    \
     ipe_runtime::auth::auth_register(conn, email, password)\n\
 }\n\n\
-pub fn auth_login(conn: Db, email: String, password: String) -> IpeTask<i64> {\n    \
+pub fn auth_login(conn: Db, email: String, password: ipe_runtime::secret::Secret) -> IpeTask<i64> {\n    \
     ipe_runtime::auth::auth_login(conn, email, password)\n\
 }\n\n\
 pub fn auth_set_role(conn: Db, user_id: i64, role: String) -> IpeTask<()> {\n    \
@@ -2066,47 +2119,6 @@ fn open_main_with(fixed: &str, statement: &str) -> DResult<String> {
     Ok(format!("{head}{statement}{tail}"))
 }
 
-/// The program's one entry, the fact the epilogue's `fn main` is rendered from.
-///
-/// Two witnesses must agree: the IR's [`ipe_ir::ProgramEntry`] (from
-/// `Module.entry`) and the function rendered as [`naming::ENTRY_FN`], the
-/// name the epilogue calls. A program with neither has no `main`: the user
-/// is told so at `ipe` time by [`ipe_ir::EntryRefusal::diagnostic`]
-/// (`IPE-L0136`), the refusal `ipe type-check` gives a program root through
-/// [`ipe_ir::ProgramEntry::of_root`], never by `cargo` failing to find
-/// `ipe_main`.
-///
-/// # Errors
-/// `IPE-L0136` for a program with no entry and no function rendered as
-/// `ipe_main`; [`Diagnostic::CompilerBug`] when the two witnesses disagree or
-/// the IR entry is malformed.
-pub fn program_entry(ctx: &EmitCtx, program: &Program) -> DResult<ipe_ir::ProgramEntry> {
-    let rendered_entry = program
-        .modules
-        .iter()
-        .flat_map(|module| &module.funcs)
-        .find(|func| ctx.func_names.get(&func.id).map(String::as_str) == Some(naming::ENTRY_FN))
-        .map(|func| func.id);
-    let bug = |detail: String| Diagnostic::CompilerBug {
-        where_: "ipe_backend_rust::project::program_entry",
-        detail,
-    };
-    match (ipe_ir::ProgramEntry::of(program), rendered_entry) {
-        (Ok(entry), Some(rendered)) if rendered == entry.func() => Ok(entry),
-        (Ok(entry), rendered) => Err(bug(format!(
-            "the IR entry {:?} is not the function rendered as `{}` ({rendered:?})",
-            entry.func(),
-            naming::ENTRY_FN
-        ))),
-        (Err(refusal @ ipe_ir::EntryRefusal::Missing), None) => Err(refusal.diagnostic()),
-        (Err(refusal), rendered) => Err(bug(format!(
-            "the program entry is refused ({refusal:?}) while the function rendered as \
-             `{}` is {rendered:?}",
-            naming::ENTRY_FN
-        ))),
-    }
-}
-
 /// The fixed epilogue for the program's target: the native `fn main`, or the
 /// wasm-bindgen entry.
 ///
@@ -2141,7 +2153,7 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
     check_hydration_state_fields(ctx, program)?;
     // The one entry fact both layouts render `fn main` from; a program with
     // no `main` stops here, before any Rust is written.
-    let entry = program_entry(ctx, program)?;
+    let entry = ipe_ir::ProgramEntry::of_root(program)?;
 
     // Partition every user item by the Rust file it belongs in. The
     // number of DISTINCT `RustFileId::IpeModule` buckets — NEVER counting the
@@ -2323,7 +2335,8 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
                     where_: "ipe_backend_rust::project::emit_program::shape_app_entry_switch",
                     detail: format!(
                         "shape-app entry-switch: the IR entry run form says shape app = \
-                         {shape_app}, the emitted `ipe_main` signature says {renders_shape_app}"
+                         {shape_app}, the emitted `{}` signature says {renders_shape_app}",
+                        naming::ENTRY_FN
                     ),
                 });
             }
@@ -2451,7 +2464,7 @@ fn dep_model_cargo_toml(ctx: &EmitCtx) -> DResult<String> {
     // on `ipe_runtime`, whose `serde` is a private dependency not re-exported — so
     // the app must declare its own `serde`. Pin + feature match the vendored
     // `templates/Cargo.toml`. This covers BOTH browser shapes: Ipe.Web derives
-    // serde on its Model, and Ipe.WebView derives it on a `CustomElement.node`'s down/up
+    // serde on its Model, and a `web desktop` app derives it on a `CustomElement.node`'s down/up
     // seal types (its Model bound is only `Clone + Send`, but the widget seam
     // still routes through `ui_widget_`'s serde bounds). Gating solely on
     // `uses_web` leaves a WebView-widget manifest serde-free while its `main.rs`
@@ -2510,24 +2523,26 @@ fn dep_model_wasm_cargo_toml(ctx: &EmitCtx) -> DResult<String> {
 /// crate's canonical order. The join is correct for any arity (no trailing
 /// comma), including the empty native selection.
 ///
-/// The runtime crate path is a fixed relative `ipe_runtime_dep` embedded in the
-/// template; no path substitution is performed here. The driver materialises the
-/// runtime source tree into `ipe_runtime_dep/` alongside the emitted crate so
-/// the reference resolves in any environment (cross-compiler container, offline
-/// build, CI) without a host-absolute path.
+/// The runtime crate path is the dependency's [`crate::RuntimeDepPlacement`]:
+/// the relative `ipe_runtime_dep` the driver bundles beside the crate, or the
+/// absolute shared runtime directory.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the features
-/// placeholder is absent from `template` — a drifted manifest template,
-/// surfaced loudly rather than emitting a manifest that names no runtime.
+/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if a placeholder is
+/// absent from `template` — a drifted manifest template, surfaced loudly rather
+/// than emitting a manifest that names no runtime.
 fn substitute_program_features(
     template: &str,
     ctx: &EmitCtx,
     where_: &'static str,
 ) -> DResult<String> {
     let features = crate::runtime_features::runtime_features(ctx);
-    substitute_dep_manifest_anchors(template, &features.as_feature_names(), where_)
+    let placement = ctx
+        .runtime_dep
+        .as_ref()
+        .map_or(&crate::RuntimeDepPlacement::Bundled, |dep| &dep.placement);
+    substitute_dep_manifest_anchors(template, &features.as_feature_names(), placement, where_)
 }
 
 /// Render the native dependency-model `Cargo.toml` ([`CARGO_DEP_TOML`]) with
@@ -2540,18 +2555,30 @@ fn substitute_program_features(
 ///
 /// As [`substitute_dep_manifest_anchors`].
 pub fn dep_manifest_selecting(features: &[&str], where_: &'static str) -> DResult<String> {
-    substitute_dep_manifest_anchors(CARGO_DEP_TOML, features, where_)
+    substitute_dep_manifest_anchors(
+        CARGO_DEP_TOML,
+        features,
+        &crate::RuntimeDepPlacement::Bundled,
+        where_,
+    )
 }
 
 /// Substitute the `__IPE_RUNTIME_FEATURES__` anchor in `template` with
-/// `features`, quoted and comma-separated.
+/// `features`, quoted and comma-separated, then the one
+/// `__IPE_RUNTIME_PATH__` anchor with `placement`'s path, escaped as a TOML
+/// basic-string body.
+///
+/// The features go first: their names are a closed set that cannot spell the
+/// path anchor, while a path's text is free and is spliced last, once.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the anchor is absent.
+/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the features
+/// anchor is absent or the path anchor does not occur exactly once.
 fn substitute_dep_manifest_anchors(
     template: &str,
     features: &[&str],
+    placement: &crate::RuntimeDepPlacement,
     where_: &'static str,
 ) -> DResult<String> {
     const FEATURES_ANCHOR: &str = "__IPE_RUNTIME_FEATURES__";
@@ -2568,7 +2595,20 @@ fn substitute_dep_manifest_anchors(
             detail: format!("dep-model manifest template lost the {FEATURES_ANCHOR:?} anchor"),
         });
     }
-    Ok(template.replace(FEATURES_ANCHOR, &feature_list))
+    let selected = template.replace(FEATURES_ANCHOR, &feature_list);
+    let Some((head, tail)) = selected
+        .split_once(RUNTIME_PATH_ANCHOR)
+        .filter(|(_, tail)| !tail.contains(RUNTIME_PATH_ANCHOR))
+    else {
+        return Err(Diagnostic::CompilerBug {
+            where_,
+            detail: format!(
+                "dep-model manifest template must carry the {RUNTIME_PATH_ANCHOR:?} anchor exactly once"
+            ),
+        });
+    };
+    let path = SafeTomlString::escape(placement.manifest_path());
+    Ok(format!("{head}{}{tail}", path.as_body()))
 }
 
 /// Insert the app-crate `serde` dependency (version + `derive` feature identical
@@ -2718,14 +2758,17 @@ fn insert_wasm_shared_files(
     );
     // The static browser shell. Every script is external, so the policy needs
     // no inline script allowance. The classic glue script runs during parsing,
-    // before the deferred boot module.
+    // before the deferred boot module. The page sheet is the first `<style>`,
+    // so `ipe` is the first declared cascade layer.
     files.insert(
         RelPath::new("www/index.html")?,
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
             .to_owned()
             + &ContentSecurityPolicy::bundle(servers, frames, worker).meta_element()
-            + "<title>Ip\u{ea} App</title>\n</head>\n<body>\n"
+            + "<style>"
+            + ipe_runtime_rust::page_style::PAGE_CSS
+            + "</style>\n<title>Ip\u{ea} App</title>\n</head>\n<body>\n"
             + &shell_port_glue_script(
                 &base.url_of(&glue),
                 &ipe_runtime_rust::js_port_glue::port_glue_integrity(),
@@ -2736,12 +2779,33 @@ fn insert_wasm_shared_files(
     files.insert(
         RelPath::new("www/boot.js")?,
         shell_boot_js(
-            &base.url_of(&shell_path("pkg/ipe_app.js")?),
-            &base.url_of(&shell_path("pkg/ipe_app_bg.wasm")?),
+            &base.url_of(&shell_path(&format!("pkg/{BROWSER_BUNDLE_GLUE_FILE}"))?),
+            &base.url_of(&shell_path(&format!("pkg/{BROWSER_BUNDLE_MODULE_FILE}"))?),
         ),
     );
     Ok(())
 }
+
+/// The name every browser bundle carries, whatever its crate's module name.
+macro_rules! browser_bundle_name {
+    () => {
+        "ipe_app"
+    };
+}
+
+/// The name `wasm-bindgen` gives every browser bundle (`--out-name`).
+///
+/// The cargo module a browser crate links is named after its per-project
+/// package name, so no two crates sharing a build directory write one file;
+/// the bundle built from it is renamed to this fixed name, which the boot
+/// script loads.
+pub const BROWSER_BUNDLE_NAME: &str = browser_bundle_name!();
+
+/// The JS glue file of a browser bundle, under its `pkg/`.
+pub const BROWSER_BUNDLE_GLUE_FILE: &str = concat!(browser_bundle_name!(), ".js");
+
+/// The wasm module file of a browser bundle, under its `pkg/`.
+pub const BROWSER_BUNDLE_MODULE_FILE: &str = concat!(browser_bundle_name!(), "_bg.wasm");
 
 /// The bundle path of one fixed shell file.
 ///
@@ -2960,7 +3024,7 @@ struct ModAppend {
     /// names: the vendored manifest declares each exactly when some row naming
     /// it is declared, so a program never carries a dependency no compiled
     /// module uses.
-    deps: &'static [crate_specs::CrateSpec],
+    deps: &'static [crate_specs::PinnedCrate],
 }
 
 /// The ordered vendored-runtime `pub mod` append walk, ONE row per module.
@@ -2991,12 +3055,12 @@ const MOD_APPENDS: &[ModAppend] = &[
     ModAppend {
         gate: |ctx| ctx.uses_regex,
         append: RUNTIME_MOD_RS_REGEX_APPEND,
-        deps: &[crate_specs::REGEX],
+        deps: &[crate_specs::PinnedCrate::plain(crate_specs::REGEX)],
     },
     ModAppend {
         gate: |ctx| ctx.reaches_uuid(),
         append: RUNTIME_MOD_RS_UUID_APPEND,
-        deps: &[crate_specs::UUID],
+        deps: &[crate_specs::PinnedCrate::plain(crate_specs::UUID)],
     },
     ModAppend {
         gate: |ctx| ctx.reaches_random(),
@@ -3088,18 +3152,12 @@ const MOD_APPENDS: &[ModAppend] = &[
     ModAppend {
         gate: |ctx| ctx.uses_auth || ctx.reaches_jwt(),
         append: RUNTIME_MOD_RS_AUTH_APPEND,
-        deps: &[crate_specs::BCRYPT, crate_specs::UUID],
-    },
-    ModAppend {
-        gate: |ctx| {
-            ctx.uses_principal
-                || ctx.uses_server
-                || ctx.uses_web
-                || ctx.uses_db
-                || ctx.reaches_jwt()
-        },
-        append: RUNTIME_MOD_RS_PRINCIPAL_APPEND,
-        deps: &[],
+        deps: &[
+            crate_specs::PinnedCrate::plain(crate_specs::BCRYPT),
+            crate_specs::PinnedCrate::plain(crate_specs::UUID),
+            crate_specs::ARGON2,
+            crate_specs::ICU_NORMALIZER,
+        ],
     },
     ModAppend {
         gate: |ctx| ctx.declares_revocation(),
@@ -3196,7 +3254,6 @@ const ALL_MOD_APPEND_TEXTS: &[&str] = &[
     RUNTIME_MOD_RS_SERVER_APPEND,
     RUNTIME_MOD_RS_WEBSOCKET_APPEND,
     RUNTIME_MOD_RS_AUTH_APPEND,
-    RUNTIME_MOD_RS_PRINCIPAL_APPEND,
     RUNTIME_MOD_RS_REVOCATION_APPEND,
     RUNTIME_MOD_RS_EMAIL_APPEND,
     RUNTIME_MOD_RS_LOCALE_APPEND,
@@ -3290,6 +3347,17 @@ pub fn assemble_project_files(
     Ok(project)
 }
 
+/// The Rust sources of a bodiless emit: an empty `src/main.rs` crate root, the
+/// one file a vendored assembly carries the runtime crate-root attributes into.
+#[cfg(test)]
+#[allow(clippy::expect_used)] // a fixed relative path is valid
+pub fn bare_crate_root() -> Vec<(RelPath, String)> {
+    vec![(
+        RelPath::new("src/main.rs").expect("a fixed relative path is valid"),
+        String::new(),
+    )]
+}
+
 /// Refuse a `--debugger` emit under the vendored model.
 ///
 /// The vendored module tree declares no `debugger` module and its manifest never
@@ -3379,11 +3447,11 @@ fn assemble_project_text(
         )?;
 
         if ctx.runtime_dep.is_some() {
-            // Dependency model: the runtime is a relative path dependency selected
-            // by the SSOT `wasm-client` floor (+ any browser-admissible surface),
-            // built for wasm32 by cargo. The bundled source lives at
-            // `ipe_runtime_dep/` (written by the driver) — no host-absolute path
-            // dependency. The crate-root `pub mod ipe_runtime;` (vendored-source
+            // Dependency model: the runtime is a path dependency selected by the
+            // SSOT `wasm-client` floor (+ any browser-admissible surface), built
+            // for wasm32 by cargo, at the placement the settings carry: bundled
+            // at `ipe_runtime_dep/` (written by the driver) or the user's shared
+            // runtime directory. The crate-root `pub mod ipe_runtime;` (vendored-source
             // declaration) is dropped; `pub use ipe_runtime::*;` and every
             // `ipe_runtime::…` path resolve against the extern crate. `env_public`
             // moves to a user-crate module, matching the native dep-model relocation.
@@ -3414,7 +3482,7 @@ fn assemble_project_text(
             WASM_RUNTIME_MOD_RS.to_owned()
         };
         files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, wasm_mod_rs);
-        insert_vendored_runtime_clippy_config(&mut files)?;
+        insert_vendored_runtime_root_files(&mut files)?;
         files.insert(
             RelPath::new("src/ipe_runtime/config.rs")?,
             RUNTIME_CONFIG_RS.to_owned(),
@@ -3442,8 +3510,9 @@ fn assemble_project_text(
     }
 
     // ── Native dependency-model branch ───────────────────────────────────────
-    // The runtime is a relative path dependency pointing to `ipe_runtime_dep/`,
-    // which the driver writes alongside the emitted crate. The manifest declares
+    // The runtime is a path dependency at the placement the settings carry:
+    // `ipe_runtime_dep/`, which the driver writes beside the emitted crate, or
+    // the user's shared runtime directory. The manifest declares
     // `ipe_runtime` with the SSOT-selected features (which pull the gated
     // third-party crates transitively — the per-surface manifest augmenters
     // below are REPLACED by that feature list). No `src/ipe_runtime/` tree is
@@ -3495,8 +3564,11 @@ fn assemble_project_text(
                     where_: "ipe_backend_rust::project::assemble_project_files",
                     detail: "no src/main.rs in the assembled file set".to_owned(),
                 })?;
-            main.push_str("\nmod ffi;\n");
-            cargo_toml = ffi_cargo_toml(&cargo_toml, ctx)?;
+            main.push('\n');
+            main.push_str(ipe_intern::FFI_MOD_ITEM);
+            main.push('\n');
+            cargo_toml =
+                ffi_dependencies_cargo_toml(&cargo_toml, &named_ffi_dep_lines(ffi, &files))?;
         }
         // Co-located WASI shares this native emission; its wasip1 link needs the
         // mold-escaping target-scoped config the browser wasm emit also carries.
@@ -3749,14 +3821,6 @@ fn assemble_project_text(
         }
         mod_rs
     };
-    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
-    // versions + effective feature sets, pre-merged by the driver).
-    let ffi_dep_lines = if ctx.uses_ffi {
-        Some(ffi_emit(ctx)?.dep_lines.as_slice())
-    } else {
-        None
-    };
-    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines)?;
 
     let mut files = BTreeMap::new();
     // The emitted Rust source files: `src/main.rs` always, plus one
@@ -3767,7 +3831,7 @@ fn assemble_project_text(
         files.insert(path, text);
     }
     files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, runtime_mod_rs);
-    insert_vendored_runtime_clippy_config(&mut files)?;
+    insert_vendored_runtime_root_files(&mut files)?;
     files.insert(
         RelPath::new("src/ipe_runtime/config.rs")?,
         runtime_config_rs,
@@ -3812,13 +3876,24 @@ fn assemble_project_text(
                 where_: "ipe_backend_rust::project::assemble_project_files",
                 detail: "no src/main.rs in the assembled file set".to_owned(),
             })?;
-        main.push_str("\nmod ffi;\n");
+        main.push('\n');
+        main.push_str(ipe_intern::FFI_MOD_ITEM);
+        main.push('\n');
     }
     // Co-located WASI shares this native emission; its wasip1 link needs the
     // mold-escaping target-scoped config the browser wasm emit also carries.
     if ctx.target == ipe_ir::Target::WasmWasi {
         insert_wasi_linker_config(&mut files)?;
     }
+    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
+    // versions + effective feature sets, pre-merged by the driver), read after
+    // the wrapper shake so only crates the emitted sources name are declared.
+    let ffi_dep_lines = if ctx.uses_ffi {
+        Some(named_ffi_dep_lines(ffi_emit(ctx)?, &files))
+    } else {
+        None
+    };
+    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines.as_deref())?;
     let cargo_toml = apply_cargo_name(&cargo_toml, &safe_name);
     let assets = install_assets(&ctx.served_install, &files)?;
     Ok(EmittedProject {
@@ -3906,7 +3981,7 @@ const fn is_non_serde_leaf(ty: &IrType) -> bool {
         | IrType::Task(_)
         | IrType::Cmd(_)
         | IrType::Sub(_)
-        | IrType::Decoder(_)
+        | IrType::Decoder { .. }
         | IrType::Db
         | IrType::ServerRequest
         | IrType::ServerResponse
@@ -3963,6 +4038,10 @@ const fn is_non_serde_leaf(ty: &IrType) -> bool {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` — not serde; rejected in a HydrationState record.
         | IrType::Locale
@@ -4112,7 +4191,7 @@ fn hydration_target_field_types<'p>(
 /// `epilogue` rendering, and the shape-app entry-switch assertion.
 pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
     check_hydration_state_fields(ctx, program)?;
-    let entry = program_entry(ctx, program)?;
+    let entry = ipe_ir::ProgramEntry::of_root(program)?;
 
     // The same one-joiner layout as the single-file path, minus the user
     // functions (they are `emit_module_file`'s).
@@ -4142,45 +4221,20 @@ pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
     file.push(&epilogue_for_target(ctx, entry)?);
     let mut out = file.render();
 
-    // Shape-app entry switch in the spine (Native and WASI): `ipe_main` lives
-    // in a module file, so the run form is read from the IR — the same
-    // `EntryRun` the single-file layout and the lowerer's admissibility read.
-    // A `Server.listen [ Server.mountApp (Web.embed { … }) … ]` program sets
-    // `uses_web` yet its `main` returns a task, so it runs as a task.
+    // Shape-app entry switch in the spine (Native and WASI): the entry
+    // function lives in a module file, so the run form is read from the IR, the
+    // same `EntryRun` the single-file layout and the lowerer's admissibility
+    // read. A `Server.listen [ Server.mountApp (Web.embed { … }) … ]` program
+    // sets `uses_web` yet its `main` returns a task, so it runs as a task.
     if matches!(
         ctx.target,
         ipe_ir::Target::Native | ipe_ir::Target::WasmWasi
-    ) {
-        let main_returns_shape_leaf = entry.run() == ipe_ir::EntryRun::ShapeApp;
-        // The independent second witness, as in the single-file layout: the
-        // run form of the function rendered as `ipe_main`, found by its
-        // emitted name rather than through `Module.entry`.
-        let renders_shape_app = program
-            .modules
-            .iter()
-            .flat_map(|module| &module.funcs)
-            .find(|func| {
-                ctx.func_names.get(&func.id).map(String::as_str) == Some(crate::naming::ENTRY_FN)
-            })
-            .is_some_and(|func| {
-                ipe_ir::EntryRun::of(&func.ret) == Some(ipe_ir::EntryRun::ShapeApp)
-            });
-        if main_returns_shape_leaf != renders_shape_app {
-            return Err(Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
-                detail: format!(
-                    "shape-app entry-switch: the IR entry run form says shape app = \
-                     {main_returns_shape_leaf}, the function rendered as `ipe_main` says \
-                     {renders_shape_app}"
-                ),
-            });
-        }
-        if main_returns_shape_leaf {
-            out = switch_shape_app_entry(
-                &out,
-                "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
-            )?;
-        }
+    ) && entry.run() == ipe_ir::EntryRun::ShapeApp
+    {
+        out = switch_shape_app_entry(
+            &out,
+            "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
+        )?;
     }
 
     Ok(out)
@@ -4434,6 +4488,14 @@ fn db_cargo_toml(base: &str, driver: crate::DbDriver) -> DResult<String> {
             detail: format!("Cargo.toml anchor {DEFAULT_LINE:?} not found — golden drifted"),
         });
     }
+    for feature in ["db", "secret"] {
+        require_declared(
+            base,
+            FEATURES_TABLE,
+            feature,
+            "ipe_backend_rust::project::db_cargo_toml",
+        )?;
+    }
     append_dependencies(
         &step1,
         &sqlx_line,
@@ -4476,33 +4538,8 @@ fn server_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::TOWER.name,
         crate_specs::TOWER.version,
     );
-    let promoted = promote_declared_feature(base, "server", WHERE)?;
+    let promoted = promote_default_feature(base, "server", WHERE)?;
     append_dependencies(&promoted, &server_deps, WHERE)
-}
-
-/// Promote `feature` into `default`, refusing a feature the base manifest does
-/// not declare.
-///
-/// Every gate name the emitted sources test is declared once, inert, by the
-/// base manifest; an augmenter only switches it on. A missing declaration is a
-/// drifted base template, surfaced as [`Diagnostic::CompilerBug`] rather than
-/// a `default` entry naming an unknown feature.
-///
-/// # Errors
-///
-/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the base
-/// does not declare `feature` or the `default` anchor is absent.
-fn promote_declared_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
-    let declaration = format!("\n{feature} = [");
-    if !base.contains(&declaration) {
-        return Err(Diagnostic::CompilerBug {
-            where_,
-            detail: format!(
-                "base Cargo.toml does not declare feature `{feature}` — golden drifted"
-            ),
-        });
-    }
-    promote_default_feature(base, feature, where_)
 }
 
 /// Promote every feature the runtime crate turns on for `features` that the
@@ -4523,7 +4560,7 @@ fn runtime_projection_cargo_toml(
         .vendored_features()
         .into_iter()
         .try_fold(base.to_owned(), |toml, feature| {
-            promote_declared_feature(&toml, feature, WHERE)
+            promote_default_feature(&toml, feature, WHERE)
         })
 }
 
@@ -4531,10 +4568,10 @@ fn runtime_projection_cargo_toml(
 /// table carries before rendering.
 const WASM_FEATURES_ANCHOR: &str = "default = []";
 
-/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`]: its custom-cfg
-/// declarations, before the feature names the crate leaves off join them.
-const WASM_CHECK_CFG_ANCHOR: &str =
-    r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`], before the feature
+/// names the crate leaves off fill its list. Custom cfgs are declared by the
+/// vendored build script alone.
+const WASM_CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn", check-cfg = [] }"#;
 
 /// A feature name in cargo's grammar, `[A-Za-z0-9_][A-Za-z0-9_+-]*`.
 ///
@@ -4634,7 +4671,7 @@ fn wasm_vendored_cargo_toml(
             .map(|name| json_string(name.0))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{head}, 'cfg(feature, values({values}))'] }}")
+        format!("{head}'cfg(feature, values({values}))'] }}")
     };
     let mut rendered = String::with_capacity(template.len() + check_cfg_line.len() * 2);
     let mut table = "";
@@ -4780,14 +4817,9 @@ fn append_dependencies(base: &str, deps: &str, where_: &'static str) -> DResult<
 fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
     let mut named: Vec<&str> = Vec::new();
     let mut lines = String::new();
-    for spec in rows.iter().flat_map(|row| row.deps) {
-        if !named.contains(&spec.name) {
-            named.push(spec.name);
-            let pinned = crate_specs::PinnedCrate {
-                spec: *spec,
-                default_features: true,
-                features: &[],
-            };
+    for pinned in rows.iter().flat_map(|row| row.deps) {
+        if !named.contains(&pinned.spec.name) {
+            named.push(pinned.spec.name);
             lines.push_str(&pinned.dependency_line(&[]));
             lines.push('\n');
         }
@@ -4808,8 +4840,7 @@ fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
 /// The crate is required because the runtime's `web` feature enables code
 /// that imports it (`web/store.rs`). The emitted project vendors the runtime
 /// source directly, so it must appear as an explicit `[dependencies]` entry in
-/// the emitted manifest. `serde_urlencoded` rides the `web-core` feature
-/// `web` implies.
+/// the emitted manifest.
 ///
 /// The base manifest already declares `web = []` as a non-default feature
 /// (present in the golden's `[features]` section).  This function promotes
@@ -4824,8 +4855,7 @@ fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
 /// Returns [`Diagnostic::CompilerBug`] if any anchor is absent — a
 /// golden-drift invariant violation.
 fn web_cargo_toml(base: &str) -> DResult<String> {
-    // All consts must precede the first `let` — `items_after_statements` (pedantic).
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::web_cargo_toml";
     // `async-trait` is pulled by the runtime's `live` feature gate; the emitted
     // project vendors the runtime source directly, so it must appear as an
     // explicit `[dependencies]` entry.
@@ -4835,10 +4865,6 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
     // cfg-gated declaration covers every need — adding it again would emit a
     // duplicate `rustix` key and produce invalid TOML.
     // Versions + names from the SSOT; this is a bare `name = "ver"` dep.
-    // `serde_urlencoded` is NOT appended here: the base manifest's `web-core`
-    // feature, which `web` implies, turns it on for its one user, the
-    // `web-core`-gated `dom/form.rs`. `rustix` is NOT appended either — see the
-    // note above.
     let web_deps = format!(
         "{} = \"{}\"\n\n",
         crate_specs::ASYNC_TRAIT.name,
@@ -4846,32 +4872,10 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
     );
 
     // Step 1 — promote the `live` feature.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::web_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::web_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "web""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    let step1 = promote_default_feature(base, "web", WHERE)?;
 
     // Step 2 — inject live-specific deps to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &web_deps,
-        "ipe_backend_rust::project::web_cargo_toml",
-    )
+    append_dependencies(&step1, &web_deps, WHERE)
 }
 
 /// Build the tui-enabled `Cargo.toml` from the given base manifest by:
@@ -4891,8 +4895,7 @@ fn web_cargo_toml(base: &str) -> DResult<String> {
 /// golden-drift invariant violation (fail-loud, never a silent no-op that
 /// ships a broken manifest).
 fn tui_cargo_toml(base: &str) -> DResult<String> {
-    // All anchor consts must precede the first `let` statement.
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::tui_cargo_toml";
     // Versions + names from the SSOT; `tui_deps` are bare `name = "ver"` lines.
     let tui_deps = format!(
         "{} = \"{}\"\n{} = \"{}\"\n\n",
@@ -4902,34 +4905,11 @@ fn tui_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::UNICODE_WIDTH.version,
     );
 
-    // Step 1 — promote the `tui` feature (generic closing-`]` anchor, same
-    // strategy as server_cargo_toml / web_cargo_toml).
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::tui_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::tui_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "tui""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    // Step 1 — promote the `tui` feature.
+    let step1 = promote_default_feature(base, "tui", WHERE)?;
 
     // Step 2 — append crossterm + unicode-width to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &tui_deps,
-        "ipe_backend_rust::project::tui_cargo_toml",
-    )
+    append_dependencies(&step1, &tui_deps, WHERE)
 }
 
 /// Build the webview-enabled `Cargo.toml` from the given base manifest by:
@@ -4955,7 +4935,6 @@ fn tui_cargo_toml(base: &str) -> DResult<String> {
 /// no-op that ships a broken manifest or links the wrong backend).
 fn webview_cargo_toml(base: &str) -> DResult<String> {
     const WHERE: &str = "ipe_backend_rust::project::webview_cargo_toml";
-    const DEFAULT_PREFIX: &str = "default = [";
     const WEBVIEW_INERT: &str = "webview = []";
     const WEBVIEW_ACTIVE: &str = r#"webview = ["webview-shell", "web-core"]"#;
     const SHELL_INERT: &str = r#"webview-shell = ["browser-open"]"#;
@@ -4977,30 +4956,12 @@ fn webview_cargo_toml(base: &str) -> DResult<String> {
         optional(crate_specs::TAO)
     );
 
-    // Step 1 — promote `webview` to the default feature list (generic
-    // closing-`]` anchor, same strategy as server/live/tui_cargo_toml).
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: WHERE,
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: WHERE,
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    // The server-free render core (`web-core`) rides alongside `webview`: the
-    // native backend renders through `crate::dom` + `style_inject` + `page_shell`
-    // over a local IPC bridge, with NO axum `server` and NO `web` surface.
-    step1.push_str(r#", "web-core", "webview""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    // Step 1 — promote `webview` to the default feature list. The server-free
+    // render core (`web-core`) rides alongside it: the native backend renders
+    // through `crate::dom` + `style_inject` + `page_shell` over a local IPC
+    // bridge, with NO axum `server` and NO `web` surface.
+    let step0 = promote_default_feature(base, "web-core", WHERE)?;
+    let step1 = promote_default_feature(&step0, "webview", WHERE)?;
 
     // Step 2 — wire the feature edges, each anchor matched as a whole line so a
     // comment naming it is never the one rewritten.
@@ -5099,7 +5060,7 @@ fn replace_feature_line(
 /// golden-drift invariant violation (fail-loud, never a silent no-op that ships
 /// a manifest where `ws_client` compiles without `tokio-tungstenite`).
 fn websocket_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
+    const WHERE: &str = "ipe_backend_rust::project::websocket_cargo_toml";
     let ws_dep: String = [
         crate_specs::TOKIO_TUNGSTENITE,
         crate_specs::TOKIO_RUSTLS,
@@ -5111,32 +5072,10 @@ fn websocket_cargo_toml(base: &str) -> DResult<String> {
     .collect();
 
     // Step 1 — promote `websocket_client` to the default feature list.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::websocket_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::websocket_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    let mut step1 = String::with_capacity(base.len() + 64);
-    step1.push_str(base.get(..close).unwrap_or(""));
-    step1.push_str(r#", "websocket_client""#);
-    step1.push_str(base.get(close..).unwrap_or(""));
+    let step1 = promote_default_feature(base, "websocket_client", WHERE)?;
 
     // Step 2 — append the socket and TLS crates to the `[dependencies]` table.
-    append_dependencies(
-        &step1,
-        &ws_dep,
-        "ipe_backend_rust::project::websocket_cargo_toml",
-    )
+    append_dependencies(&step1, &ws_dep, WHERE)
 }
 
 /// Build the HTTP-client-enabled `Cargo.toml` by adding the `reqwest`
@@ -5168,42 +5107,94 @@ fn http_client_cargo_toml(base: &str) -> DResult<String> {
     promote_default_feature(&result, "http_client", WHERE)
 }
 
-/// Add `feature` to the vendored manifest's `default = [...]` list.
+/// Add `feature` to the manifest's `default = [...]` list, refusing a feature
+/// its `[features]` table does not declare.
 ///
-/// Idempotent: a no-op when the list already names `feature`. Used by the
-/// augmenters whose runtime module the vendored source gates on a feature of
-/// the same name, so the emitted crate turns the gate on without a
-/// `--features` flag.
+/// Every gate name the emitted sources test is declared once, inert, by the
+/// base manifest; an augmenter only switches it on. Every augmenter promotes
+/// through here, so a drifted base template is refused at emit time rather than
+/// naming an unknown feature to cargo. Idempotent.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the
-/// `default = [` anchor or its closing `]` is absent — a golden-drift invariant
-/// violation, never a silent no-op.
-fn promote_default_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
+/// Returns [`Diagnostic::CompilerBug`] (attributed to `where_`) when the base
+/// does not declare `feature`, or the `default` list is absent or unclosed.
+pub fn promote_default_feature(base: &str, feature: &str, where_: &'static str) -> DResult<String> {
+    require_declared(base, FEATURES_TABLE, feature, where_)?;
+    append_default_entry(base, feature, where_)
+}
+
+/// Switch on the optional dependency `key` with a `dep:` entry in `default`.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic::CompilerBug`] when `[dependencies]` has no `key` entry,
+/// or the `default` list is absent or unclosed.
+fn activate_optional_dependency(base: &str, key: &str, where_: &'static str) -> DResult<String> {
+    require_declared(base, "[dependencies]", key, where_)?;
+    append_default_entry(base, &format!("dep:{key}"), where_)
+}
+
+/// The header of a manifest's feature table.
+const FEATURES_TABLE: &str = "[features]";
+
+/// Refuse a name the `table` of `manifest` does not declare.
+///
+/// The match is a whole key of that one table, never a substring of the text.
+fn require_declared(manifest: &str, table: &str, name: &str, where_: &'static str) -> DResult<()> {
+    if dependency_keys(manifest, table).contains(name) {
+        return Ok(());
+    }
+    Err(Diagnostic::CompilerBug {
+        where_,
+        detail: format!("base Cargo.toml `{table}` does not declare `{name}` — golden drifted"),
+    })
+}
+
+/// The byte span between the brackets of the manifest's `default = [...]` list.
+///
+/// Anchored on the `default = [` that begins a line, so a comment naming the
+/// list is never the one rewritten.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic::CompilerBug`] when the list is absent or unclosed.
+pub fn default_list_span(manifest: &str, where_: &'static str) -> DResult<std::ops::Range<usize>> {
     const DEFAULT_PREFIX: &str = "default = [";
-    let pfx = base
-        .find(DEFAULT_PREFIX)
+    let start = manifest
+        .match_indices(DEFAULT_PREFIX)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            manifest
+                .get(..at)
+                .is_some_and(|head| head.is_empty() || head.ends_with('\n'))
+        })
+        .map(|at| at + DEFAULT_PREFIX.len())
         .ok_or_else(|| Diagnostic::CompilerBug {
             where_,
             detail: format!("Cargo.toml anchor `{DEFAULT_PREFIX}` not found — golden drifted"),
         })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let close = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .map(|rel| search_from + rel)
+    let close = manifest
+        .get(start..)
+        .and_then(|rest| rest.find(']'))
+        .map(|rel| start + rel)
         .ok_or_else(|| Diagnostic::CompilerBug {
             where_,
             detail: "default feature list has no closing ']' — golden drifted".to_owned(),
         })?;
+    Ok(start..close)
+}
+
+/// Append `entry` to the `default` list; a no-op when the list already names it.
+fn append_default_entry(base: &str, entry: &str, where_: &'static str) -> DResult<String> {
+    let span = default_list_span(base, where_)?;
     let split = || Diagnostic::CompilerBug {
         where_,
         detail: "default feature list is not on a char boundary".to_owned(),
     };
-    let (head, tail) = base.split_at_checked(close).ok_or_else(split)?;
-    let list = head.get(search_from..).ok_or_else(split)?;
-    let quoted = format!("\"{feature}\"");
+    let (head, tail) = base.split_at_checked(span.end).ok_or_else(split)?;
+    let list = head.get(span.start..).ok_or_else(split)?;
+    let quoted = format!("\"{entry}\"");
     if list.contains(&quoted) {
         return Ok(base.to_owned());
     }
@@ -5280,15 +5271,16 @@ fn locale_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::ICU_LOCALE_CORE.version,
     );
 
-    if !base.contains(INERT) {
+    // Promotion refuses a manifest that does not declare the feature.
+    let promoted = promote_default_feature(base, "locale", WHERE)?;
+    if !promoted.contains(INERT) {
         return Err(Diagnostic::CompilerBug {
             where_: WHERE,
             detail: format!("Cargo.toml anchor {INERT:?} not found — golden drifted"),
         });
     }
-    let upgraded = base.replacen(INERT, ACTIVE, 1);
-    let promoted = promote_declared_feature(&upgraded, "locale", WHERE)?;
-    append_dependencies(&promoted, &icu_deps, WHERE)
+    let upgraded = promoted.replacen(INERT, ACTIVE, 1);
+    append_dependencies(&upgraded, &icu_deps, WHERE)
 }
 
 /// Build the URL-enabled `Cargo.toml` by appending the `url` dependency to the
@@ -5407,7 +5399,7 @@ fn csv_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::CSV.name,
         crate_specs::CSV.version,
     );
-    let promoted = promote_declared_feature(base, "csv", WHERE)?;
+    let promoted = promote_default_feature(base, "csv", WHERE)?;
     append_dependencies(&promoted, &deps, WHERE)
 }
 
@@ -5457,6 +5449,13 @@ fn crypto_core_heavy_cargo_toml(base: &str) -> DResult<String> {
     // its slot in `[dependencies]` is unchanged for a crypto-using program.
     const ZEROIZE_ANCHOR: &str = "zeroize = \"1\"\n";
     let rsa_dep = format!("{}\n", crate_specs::RSA.dependency_line(&[]));
+
+    require_declared(
+        base,
+        FEATURES_TABLE,
+        "crypto",
+        "ipe_backend_rust::project::crypto_core_heavy_cargo_toml",
+    )?;
 
     // Step 1 — insert `"crypto"` into the default feature list. Anchor on
     // `"tokio"` when present (keeping the `["tokio", "crypto", "json"]` order
@@ -5625,6 +5624,12 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
     if !base.contains(DEFAULT_ANCHOR) {
         return Err(bug(DEFAULT_ANCHOR));
     }
+    require_declared(
+        base,
+        FEATURES_TABLE,
+        "tokio",
+        "ipe_backend_rust::project::async_runtime_cargo_toml",
+    )?;
     let step1 = base.replacen(DEFAULT_ANCHOR, DEFAULT_RESTORED, 1);
 
     // Step 2 — insert the `tokio` dependency immediately before `dlmalloc`.
@@ -5638,11 +5643,12 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
     Ok(step2)
 }
 
-/// Build the heavy-`Ipe.Crypto`-enabled `Cargo.toml` by appending the five
+/// Build the heavy-`Ipe.Crypto`-enabled `Cargo.toml` by appending the six
 /// crypto-exclusive dependencies to the `[dependencies]` table.
 ///
 /// `crypto.rs` (the gated heavy `Ipe.Crypto` kernels) is the sole consumer of
-/// `sha1`, `md-5`, `aes-gcm`, `chacha20poly1305`, and `pbkdf2`. These are leaves
+/// `sha1`, `md-5`, `aes-gcm`, `chacha20poly1305`, `pbkdf2`, and `x509-cert`.
+/// These are leaves
 /// — a program using only the `crypto_core` floor (SHA-2 / HMAC / entropy pair)
 /// pulls none of them. `sha2` / `hmac` / `subtle` stay unconditional in the base
 /// manifest because always-on surfaces (`secret.rs`, `db.rs`, `web`, `email`)
@@ -5658,7 +5664,7 @@ fn async_runtime_cargo_toml(base: &str, tokio: &BTreeSet<TokioFeature>) -> DResu
 /// a golden-drift invariant violation (fail-loud, never a silent no-op).
 fn crypto_cargo_toml(base: &str) -> DResult<String> {
     let deps = format!(
-        "{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n\n",
+        "{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{} = \"{}\"\n{}\n\n",
         crate_specs::SHA1.name,
         crate_specs::SHA1.version,
         crate_specs::MD5.name,
@@ -5669,6 +5675,7 @@ fn crypto_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::CHACHA20POLY1305.version,
         crate_specs::PBKDF2.name,
         crate_specs::PBKDF2.version,
+        crate_specs::X509_CERT.dependency_line(&[]),
     );
     append_dependencies(base, &deps, "ipe_backend_rust::project::crypto_cargo_toml")
 }
@@ -5701,7 +5708,7 @@ fn jwt_cargo_toml(base: &str) -> DResult<String> {
         crate_specs::JSONWEBTOKEN.name,
         crate_specs::JSONWEBTOKEN.version,
     );
-    let promoted = promote_declared_feature(base, "jwt", WHERE)?;
+    let promoted = promote_default_feature(base, "jwt", WHERE)?;
     append_dependencies(&promoted, &deps, WHERE)
 }
 
@@ -5719,34 +5726,11 @@ fn jwt_cargo_toml(base: &str) -> DResult<String> {
 /// Idempotent: a no-op when `"secret"` is already in the default list (e.g. a
 /// db program, whose [`db_cargo_toml`] already added it).
 fn secret_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
-    // Already promoted (db path, or a prior call) — nothing to do.
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::secret_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let rel = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::secret_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    let close = search_from + rel;
-    if base
-        .get(search_from..close)
-        .is_some_and(|list| list.contains("\"secret\""))
-    {
-        return Ok(base.to_owned());
-    }
-    let mut out = String::with_capacity(base.len() + 12);
-    out.push_str(base.get(..close).unwrap_or(""));
-    out.push_str(r#", "secret""#);
-    out.push_str(base.get(close..).unwrap_or(""));
-    Ok(out)
+    promote_default_feature(
+        base,
+        "secret",
+        "ipe_backend_rust::project::secret_cargo_toml",
+    )
 }
 
 /// Promote the `dev-posture` feature into the vendored manifest's default list.
@@ -5758,39 +5742,15 @@ fn secret_cargo_toml(base: &str) -> DResult<String> {
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when the `default = [` anchor or its
-/// closing `]` is absent — a golden-drift invariant violation. It never emits a
+/// Returns [`Diagnostic::CompilerBug`] when the base does not declare the
+/// feature or its `default` list is absent or unclosed. It never emits a
 /// development manifest without the feature.
 fn dev_posture_cargo_toml(base: &str) -> DResult<String> {
-    const DEFAULT_PREFIX: &str = "default = [";
-    const FEATURE: &str = "\"dev-posture\"";
-    let pfx = base
-        .find(DEFAULT_PREFIX)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::dev_posture_cargo_toml",
-            detail: format!("Cargo.toml anchor {DEFAULT_PREFIX:?} not found — golden drifted"),
-        })?;
-    let search_from = pfx + DEFAULT_PREFIX.len();
-    let close = base
-        .get(search_from..)
-        .and_then(|s| s.find(']'))
-        .map(|rel| search_from + rel)
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "ipe_backend_rust::project::dev_posture_cargo_toml",
-            detail: "default feature list has no closing ']' — golden drifted".to_owned(),
-        })?;
-    if base
-        .get(search_from..close)
-        .is_some_and(|list| list.contains(FEATURE))
-    {
-        return Ok(base.to_owned());
-    }
-    let mut out = String::with_capacity(base.len() + FEATURE.len() + 2);
-    out.push_str(base.get(..close).unwrap_or(""));
-    out.push_str(", ");
-    out.push_str(FEATURE);
-    out.push_str(base.get(close..).unwrap_or(""));
-    Ok(out)
+    promote_default_feature(
+        base,
+        "dev-posture",
+        "ipe_backend_rust::project::dev_posture_cargo_toml",
+    )
 }
 
 /// Slice each compiler-generated FFI interface-forwarder module down to the
@@ -6035,15 +5995,40 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Append the bound FFI crates' pinned `[dependencies]` lines (driver-merged,
-/// exact versions, effective feature sets) to the `[dependencies]` table.
+/// The bound crates' `dep_lines` whose crate the emitted Rust still names.
 ///
-/// # Errors
-///
-/// [`Diagnostic::CompilerBug`] when the FFI emission inputs are absent while
-/// the program uses FFI, or when the manifest anchor drifted.
-fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
-    ffi_dependencies_cargo_toml(base, &ffi_emit(ctx)?.dep_lines)
+/// The wrapper shake removes every wrapper the program does not reach, so a
+/// crate only those wrappers named is no longer used, and cargo's
+/// `unused_dependencies` lint reports a declared crate nothing names. A line
+/// stays when its key has no recorded lib identifier, or when an emitted
+/// source outside the vendored runtime may name one of its identifiers (the
+/// over-approximating [`crate_refs::crate_references`] scan); the vendored
+/// runtime's own crates are declared by the base manifest. A source that
+/// does not lex keeps every line, so a crate in use is never dropped.
+fn named_ffi_dep_lines(ffi: &crate::FfiEmit, files: &BTreeMap<RelPath, String>) -> Vec<String> {
+    let mut named = std::collections::BTreeSet::new();
+    let emitted = files.iter().filter(|(path, _)| {
+        let path = path.as_str();
+        std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            && !path.starts_with("src/ipe_runtime/")
+    });
+    for (_, text) in emitted {
+        match crate_refs::crate_references(text) {
+            Ok(refs) => named.extend(refs),
+            Err(crate_refs::Unlexable) => return ffi.dep_lines.clone(),
+        }
+    }
+    ffi.dep_lines
+        .iter()
+        .filter(|line| {
+            dependency_key(line)
+                .and_then(|key| ffi.dep_idents.get(key))
+                .is_none_or(|idents| idents.iter().any(|ident| named.contains(ident)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The FFI emission inputs of a program that lowers a foreign-wrapper call.
@@ -6053,7 +6038,7 @@ fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
 /// Returns [`Diagnostic::CompilerBug`] when the driver supplied none.
 fn ffi_emit<'c>(ctx: &'c EmitCtx<'_>) -> DResult<&'c crate::FfiEmit> {
     ctx.ffi.as_ref().ok_or_else(|| Diagnostic::CompilerBug {
-        where_: "ipe_backend_rust::project::ffi_cargo_toml",
+        where_: "ipe_backend_rust::project::ffi_emit",
         detail: "program lowers foreign-wrapper calls but the driver supplied no FFI \
                  emission inputs (RustBackend::with_ffi)"
             .to_owned(),
@@ -6062,13 +6047,14 @@ fn ffi_emit<'c>(ctx: &'c EmitCtx<'_>) -> DResult<&'c crate::FfiEmit> {
 
 /// The vendored manifest's dependency tail: the crates of the declared
 /// [`MOD_APPENDS`] rows, then the bound FFI crates. The rows go first so a
-/// bound crate of the same name reuses the row's entry instead of declaring
-/// the key twice.
+/// bound crate of the same name merges into the row's entry instead of
+/// declaring the key twice.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent or a
-/// dependency key would be declared twice.
+/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent, a
+/// dependency key would be declared twice, or a bound crate and a row's
+/// crate admit no one entry.
 fn vendored_dependencies(
     base: &str,
     rows: &[&ModAppend],
@@ -6081,55 +6067,119 @@ fn vendored_dependencies(
     }
 }
 
-/// Append the bound FFI crates' `dep_lines` to `base`.
+/// Join the bound FFI crates' `dep_lines` to `base`, one entry per key.
+///
+/// A key no dependency table of `base` declares is appended to
+/// `[dependencies]`. A key `[dependencies]` already declares (a template
+/// crate, a module row's crate) is merged into that entry by
+/// [`DependencyReq::absorb`]: the bound crate's exact pin replaces the base
+/// requirement it satisfies and the feature sets union, so neither the
+/// runtime nor the wrapper loses the version or feature it was built
+/// against. A key only another dependency table declares (a
+/// `[target.'cfg(…)'.dependencies]` one) is checked against that entry the
+/// same way, then appended to `[dependencies]`, which cargo unifies with it.
+/// An optional `[dependencies]` entry stays optional, since `[features]` may
+/// name it as `dep:<key>`, and is switched on through `default`.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent.
+/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent, a line is
+/// outside the shapes [`DependencyReq`] reads, an optional entry sits
+/// outside `[dependencies]`, or a bound pin and a base entry admit no one
+/// crate (a version outside the base requirement, or a path against a
+/// registry crate): `ipe` refuses the manifest rather than emit one whose
+/// wrapper or runtime builds against a crate it was not written for.
 fn ffi_dependencies_cargo_toml(base: &str, dep_lines: &[String]) -> DResult<String> {
     const WHERE: &str = "ipe_backend_rust::project::ffi_cargo_toml";
-    // Keys the base manifest already declares under a `[...dependencies]`
-    // table: re-declaring one (uuid's transitive `futures-util`, say) is a
-    // hard `cargo` duplicate-key error, so those lines are skipped — the
-    // base pin governs and cargo's resolver unifies the shared graph. A key
-    // the base declares `optional` is off unless a feature turns it on, so a
-    // bound crate of that name is switched on through `default` (`dep:`
-    // enables the crate alone, never the runtime feature of the same name).
-    let mut base_keys: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
-    let mut in_deps = false;
-    for raw in base.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            in_deps = line.contains("dependencies");
-            continue;
-        }
-        if in_deps && let Some((name, value)) = line.split_once('=') {
-            let optional = value
-                .split([',', '{', '}'])
-                .any(|field| field.split_whitespace().collect::<String>() == "optional=true");
-            base_keys.insert(name.trim(), optional);
-        }
-    }
+    const HEADER: &str = "[dependencies]";
+    let bug = |detail: String| Diagnostic::CompilerBug {
+        where_: WHERE,
+        detail,
+    };
+    let mut manifest = base.to_owned();
     let mut dep_block = String::new();
     let mut turned_on: Vec<&str> = Vec::new();
     for line in dep_lines {
-        let key = line.split('=').next().unwrap_or(line).trim();
-        match base_keys.get(key) {
-            Some(true) => turned_on.push(key),
-            Some(false) => {}
-            None => {
-                dep_block.push_str(line);
-                dep_block.push('\n');
+        let (key, bound) = DependencyReq::parse_entry(line)
+            .map_err(|why| bug(format!("FFI dependency line `{line}`: {why}")))?;
+        let mut in_place = None;
+        for entry in dependency_entries(&manifest, key) {
+            let (_, declared) = DependencyReq::parse_entry(&entry.text)
+                .map_err(|why| bug(format!("manifest dependency line `{}`: {why}", entry.text)))?;
+            let merged = declared.absorb(&bound).map_err(|why| {
+                bug(format!(
+                    "the bound crate `{key}` cannot share the manifest's `{}` entry `{}`: {why}",
+                    entry.header, entry.text
+                ))
+            })?;
+            match (entry.header == HEADER, declared.is_optional()) {
+                (true, optional) => {
+                    if optional {
+                        turned_on.push(key);
+                    }
+                    in_place = Some((entry.start, entry.end, merged.render(key)));
+                }
+                (false, true) => {
+                    return Err(bug(format!(
+                        "`{key}` is optional in `{}`, which no `dep:` feature can switch on \
+                         alongside a `[dependencies]` entry",
+                        entry.header
+                    )));
+                }
+                (false, false) => {}
             }
+        }
+        if let Some((start, end, merged)) = in_place {
+            let drift = || bug(format!("`{key}` entry is not on a char boundary"));
+            let head = manifest.get(..start).ok_or_else(drift)?;
+            let tail = manifest.get(end..).ok_or_else(drift)?;
+            manifest = format!("{head}{merged}{tail}");
+        } else {
+            dep_block.push_str(line);
+            dep_block.push('\n');
         }
     }
     dep_block.push('\n');
-    let base = turned_on
-        .into_iter()
-        .try_fold(base.to_owned(), |toml, key| {
-            promote_default_feature(&toml, &format!("dep:{key}"), WHERE)
-        })?;
-    append_dependencies(&base, &dep_block, WHERE)
+    let manifest = turned_on.into_iter().try_fold(manifest, |toml, key| {
+        activate_optional_dependency(&toml, key, WHERE)
+    })?;
+    append_dependencies(&manifest, &dep_block, WHERE)
+}
+
+/// One entry line of a dependency table: the table's header, the line's
+/// byte span (without its newline), and its text.
+struct DependencyEntry {
+    header: String,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// Every entry declaring `key` in any table of `manifest` whose header names
+/// `dependencies` (`[dependencies]`, a target table, dev or build tables).
+fn dependency_entries(manifest: &str, key: &str) -> Vec<DependencyEntry> {
+    let mut entries = Vec::new();
+    let mut table: Option<&str> = None;
+    let mut offset = 0_usize;
+    for line in manifest.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim_end_matches(['\n', '\r']);
+        if text.trim_start().starts_with('[') {
+            let header = text.trim();
+            table = header.contains("dependencies").then_some(header);
+        } else if let Some(header) = table
+            && dependency_key(text) == Some(key)
+        {
+            entries.push(DependencyEntry {
+                header: header.to_owned(),
+                start,
+                end: start + text.len(),
+                text: text.to_owned(),
+            });
+        }
+    }
+    entries
 }
 
 /// Emit the `into_sql_param` impl for `SqlValue` and `into_field_param` impl
@@ -6242,18 +6292,24 @@ mod tests {
         wasm_runtime_bindings, web_cargo_toml, websocket_cargo_toml, wrapper_call_paths,
     };
     use super::{
-        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, vendored_dependencies,
+        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, named_ffi_dep_lines,
+        vendored_dependencies,
+    };
+    use super::{
+        activate_optional_dependency, csv_cargo_toml, locale_cargo_toml, secret_cargo_toml,
+        tui_cargo_toml, webview_cargo_toml,
     };
     use crate::DbDriver;
     use crate::crate_specs;
     use ipe_backend::RelPath;
+    use ipe_diagnostics::{DResult, Diagnostic};
     use std::collections::BTreeMap;
 
     /// The browser entries replace `fn main` and run on the microtask queue: a
     /// browser has no process to end, so none holds a process exit.
     #[test]
     fn wasm_entries_hold_no_process_exit() -> ipe_diagnostics::DResult<()> {
-        let hydrate = wasm_hydrate_entry("MainHydrationState");
+        let hydrate = wasm_hydrate_entry("MainHydrationState", "\"\"");
         let listed = super::listed_wasm_entry()?;
         for entry in [WASM_ENTRY, hydrate.as_str(), listed.as_str()] {
             assert!(
@@ -6261,6 +6317,79 @@ mod tests {
                 "a browser entry ends no process: {entry}"
             );
         }
+        Ok(())
+    }
+
+    /// A line app under the browser target is refused before emit: the
+    /// terminal module it links has no browser build.
+    #[test]
+    fn a_line_app_is_refused_under_the_browser_target() -> ipe_diagnostics::DResult<()> {
+        let mut interner = ipe_intern::Interner::new();
+        let main = interner.intern("Main")?;
+        let line_app = |uses_console: bool| ipe_ir::Module {
+            name: ipe_ir::ModPath(vec![main]),
+            types: vec![],
+            funcs: vec![],
+            entry: None,
+            records: vec![],
+            uses_tea: false,
+            uses_server: false,
+            uses_http: false,
+            uses_config: false,
+            uses_compression: false,
+            uses_csv: false,
+            uses_cache: false,
+            uses_encoding: false,
+            uses_regex: false,
+            uses_uuid: false,
+            uses_random: false,
+            uses_log: false,
+            uses_decimal: false,
+            uses_char_category: false,
+            uses_crypto_core: false,
+            uses_secret: false,
+            uses_json: false,
+            uses_crypto: false,
+            uses_jwt: false,
+            uses_url: false,
+            uses_ui: uses_console,
+            uses_web: false,
+            uses_tui: false,
+            uses_console,
+            uses_webview: false,
+            uses_css: false,
+            uses_auth: false,
+            uses_principal: false,
+            uses_websocket: false,
+            uses_email: false,
+            uses_locale: false,
+            uses_time: false,
+            uses_env_public: false,
+            uses_db_operator: false,
+            uses_debug: false,
+            uses_ffi: false,
+            uses_async_runtime: uses_console,
+        };
+        let judged = |uses_console: bool| -> DResult<DResult<()>> {
+            let program = ipe_ir::Program {
+                modules: vec![line_app(uses_console)],
+                imports_unsafe_submodule: false,
+                imported_web_capabilities: std::collections::BTreeSet::new(),
+                effect_demands: Vec::new(),
+            };
+            let settings = crate::EmitSettings {
+                target: ipe_ir::Target::WasmClient,
+                ..crate::EmitSettings::unconfigured()
+            };
+            let ctx = crate::EmitCtx::build(&interner, &program, settings)?;
+            Ok(super::assert_wasm_admissible(&ctx))
+        };
+        assert!(judged(false)?.is_ok(), "a pure program is admissible");
+        let refused = judged(true)?;
+        assert!(
+            matches!(&refused, Err(Diagnostic::CompilerBug { detail, .. }) if detail.contains("`console`")),
+            "a line app must be refused under the browser target: {refused:?}"
+        );
         Ok(())
     }
 
@@ -6275,6 +6404,7 @@ mod tests {
             imported_web_capabilities: std::collections::BTreeSet::from([
                 ipe_kernels::WebCapability::Camera,
             ]),
+            effect_demands: Vec::new(),
         };
         let settings = crate::EmitSettings {
             target: ipe_ir::Target::WasmClient,
@@ -6618,15 +6748,17 @@ mod tests {
     /// is gone is a `CompilerBug`, never a manifest silently missing the feature.
     #[test]
     fn dev_posture_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(dev_posture_cargo_toml("[package]\nname = \"x\"\n").is_err());
-        assert!(dev_posture_cargo_toml("default = [\"json\"\n").is_err());
+        assert!(dev_posture_cargo_toml("[features]\ndev-posture = []\n").is_err());
+        assert!(
+            dev_posture_cargo_toml("[features]\ndev-posture = []\ndefault = [\"json\"\n").is_err()
+        );
     }
 
     /// Fail-closed: an augmenter run against a manifest whose `default` list is
     /// gone is a `CompilerBug`, never a silent no-op.
     #[test]
     fn crypto_core_heavy_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(crypto_core_heavy_cargo_toml("[package]\nname = \"x\"\n").is_err());
+        assert!(crypto_core_heavy_cargo_toml("[features]\ncrypto = []\n").is_err());
     }
 
     // ── wasm kernel-wrapper prelude allowlist ───────────────────────────
@@ -6775,7 +6907,7 @@ mod tests {
     /// Fail-closed: a manifest without `default = [` is a `CompilerBug`.
     #[test]
     fn jwt_toml_anchor_miss_is_a_compiler_bug() {
-        assert!(jwt_cargo_toml("[package]\nname = \"x\"\n").is_err());
+        assert!(jwt_cargo_toml("[features]\njwt = []\n\n[dependencies]\n").is_err());
     }
 
     // ── seal tests: Db+Web closure ─────────────────────────────────────
@@ -6937,16 +7069,13 @@ mod tests {
     /// `RUNTIME_MOD_RS_WEB_APPEND` must re-export `WebReq` from the `web`
     /// module.
     ///
-    /// Root cause: `db.rs` has `#[cfg(feature = "web")] impl IpeRow for
-    /// super::WebReq` — `super::WebReq` means `ipe_runtime::WebReq`.  The
-    /// runtime source's `mod.rs` uses `pub use web::*;` which surfaces `WebReq`
-    /// (via `web/mod.rs`'s `pub use req::*;`).  The emitted project uses a
-    /// selective export list; without `WebReq` a Db+Web program fails with E0412.
+    /// The emitted project uses a selective export list where the runtime
+    /// source's `mod.rs` uses `pub use web::*;`.
     #[test]
     fn web_mod_rs_exports_web_req() {
         assert!(
             RUNTIME_MOD_RS_WEB_APPEND.contains("WebReq"),
-            "RUNTIME_MOD_RS_WEB_APPEND must re-export WebReq from the web module (E0412 fix): \
+            "RUNTIME_MOD_RS_WEB_APPEND must re-export WebReq from the web module: \
              {RUNTIME_MOD_RS_WEB_APPEND}"
         );
     }
@@ -7158,7 +7287,7 @@ mod tests {
     fn row_naming(name: &str) -> Vec<&'static ModAppend> {
         MOD_APPENDS
             .iter()
-            .filter(|row| row.deps.iter().any(|d| d.name == name))
+            .filter(|row| row.deps.iter().any(|d| d.spec.name == name))
             .take(1)
             .collect()
     }
@@ -7187,8 +7316,10 @@ mod tests {
         let lines = vec![r#"regex = "=1.11.1""#.to_owned()];
         let out = vendored_dependencies(CARGO_TOML, &rows, Some(&lines));
         assert!(
-            out.as_ref().is_ok_and(|m| declarations(m, "regex") == 1),
-            "regex declared exactly once: {out:?}"
+            out.as_ref()
+                .is_ok_and(|m| declarations(m, "regex") == 1
+                    && m.lines().any(|l| l == r#"regex = "=1.11.1""#)),
+            "regex declared exactly once, at the bound pin: {out:?}"
         );
     }
 
@@ -7196,24 +7327,26 @@ mod tests {
     /// `default`, never dropped while its feature stays off.
     #[test]
     fn a_bound_crate_the_base_declares_optional_is_turned_on() {
-        for key in [
-            "base64",
-            "futures-util",
-            "percent-encoding",
-            "serde_urlencoded",
+        for (key, pin) in [
+            ("base64", "0.22.1"),
+            ("futures-util", "0.3.31"),
+            ("percent-encoding", "2.3.1"),
+            ("serde_urlencoded", "0.7.1"),
         ] {
             assert!(
                 CARGO_TOML.lines().any(|l| l.starts_with(&format!("{key} = {{"))
                     && l.contains("optional = true")),
                 "the template declares `{key}` optional"
             );
-            let lines = vec![format!(r#"{key} = "=0.1.0""#)];
+            let lines = vec![format!(r#"{key} = "={pin}""#)];
             let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+            let merged = format!(r#"{key} = {{ version = "={pin}", optional = true }}"#);
             assert!(
                 out.as_ref()
                     .is_ok_and(|m| default_line(m).contains(&format!("\"dep:{key}\""))
-                        && declarations(m, key) == 1),
-                "`{key}` turned on once through default: {out:?}"
+                        && declarations(m, key) == 1
+                        && m.lines().any(|l| l == merged)),
+                "`{key}` turned on once through default, at the bound pin: {out:?}"
             );
         }
         let lines = vec![r#"serde_json = "=1.0.140""#.to_owned()];
@@ -7222,8 +7355,179 @@ mod tests {
             out.as_ref().is_ok_and(
                 |m| !default_line(m).contains("dep:") && declarations(m, "serde_json") == 1
             ),
-            "a non-optional base key is reused as is: {out:?}"
+            "a non-optional base key is merged, never switched through default: {out:?}"
         );
+    }
+
+    /// The `[dependencies]` line declaring `key`, if any.
+    fn declaration<'m>(manifest: &'m str, key: &str) -> Option<&'m str> {
+        let mut in_table = false;
+        manifest.lines().find(|line| {
+            if line.starts_with('[') {
+                in_table = line.trim() == "[dependencies]";
+                return false;
+            }
+            in_table && line.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        })
+    }
+
+    /// A bound crate sharing a key with a base entry keeps its exact pin and
+    /// its features, unioned with the base's, in the one entry: a wrapper
+    /// built against `serde_json`'s `arbitrary_precision` finds it, and the
+    /// runtime keeps `preserve_order`. Default features the bound crate was
+    /// inspected with turn back on.
+    #[test]
+    fn a_bound_crate_sharing_a_base_key_keeps_its_pin_and_features() {
+        let lines = vec![
+            r#"serde_json = { version = "=1.0.140", features = ["arbitrary_precision"] }"#
+                .to_owned(),
+            r#"chrono = { version = "=0.4.45", features = ["unstable-locales"] }"#.to_owned(),
+            r#"mimalloc = "=0.1.48""#.to_owned(),
+        ];
+        let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+        let manifest = out.as_deref().unwrap_or_default();
+        assert_eq!(
+            declaration(manifest, "serde_json"),
+            Some(
+                r#"serde_json = { version = "=1.0.140", features = ["arbitrary_precision", "preserve_order"] }"#
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            declaration(manifest, "chrono"),
+            Some(r#"chrono = { version = "=0.4.45", features = ["unstable-locales"] }"#),
+            "{out:?}"
+        );
+        assert_eq!(
+            declaration(manifest, "mimalloc"),
+            Some(r#"mimalloc = { version = "=0.1.48", optional = true }"#),
+            "{out:?}"
+        );
+        assert!(
+            default_line(manifest).contains("\"dep:mimalloc\""),
+            "{out:?}"
+        );
+    }
+
+    /// A bound pin no one entry can share with the base is refused at emit
+    /// time, never dropped for the base's crate: a version outside the base
+    /// requirement (here or in a target table), a second exact pin, or a
+    /// wrapper path where the base names a registry crate.
+    #[test]
+    fn a_bound_crate_the_base_entry_cannot_share_is_refused() {
+        for line in [
+            r#"serde_json = "=0.9.10""#,
+            r#"chrono = "=0.4.44""#,
+            r#"serde = { path = "/project/wrappers/serde" }"#,
+            r#"rustix = "=0.38.44""#,
+            r#"indexmap = "=2.0.0-rc.1""#,
+        ] {
+            let lines = vec![line.to_owned()];
+            assert!(
+                matches!(
+                    vendored_dependencies(CARGO_TOML, &[], Some(&lines)),
+                    Err(ipe_diagnostics::Diagnostic::CompilerBug { .. })
+                ),
+                "{line:?} must be refused"
+            );
+        }
+    }
+
+    /// A key only a target table declares enters `[dependencies]` at the bound
+    /// pin once the target entry admits it; the target entry is left as is.
+    #[test]
+    fn a_bound_crate_a_target_table_declares_joins_dependencies() {
+        let line = r#"rustix = { version = "=1.0.8", features = ["net"] }"#;
+        let lines = vec![line.to_owned()];
+        let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+        let manifest = out.as_deref().unwrap_or_default();
+        assert_eq!(declaration(manifest, "rustix"), Some(line), "{out:?}");
+        assert!(
+            manifest
+                .lines()
+                .any(|l| l.starts_with("rustix = { version = \"1\", features = [\"pty\"")),
+            "the target entry stays: {out:?}"
+        );
+    }
+
+    /// The bound crates' emission inputs: one line per `(key, idents)`, the
+    /// identifiers space-separated, a key with none carrying no `dep_idents`
+    /// entry.
+    fn bound(crates: &[(&str, &str)]) -> crate::FfiEmit {
+        crate::FfiEmit {
+            dep_lines: crates
+                .iter()
+                .map(|(key, _)| format!(r#"{key} = "=1.0.0""#))
+                .collect(),
+            dep_idents: crates
+                .iter()
+                .filter(|(_, idents)| !idents.is_empty())
+                .map(|(key, idents)| {
+                    let idents = idents.split_whitespace().map(str::to_owned).collect();
+                    ((*key).to_owned(), idents)
+                })
+                .collect(),
+            ..crate::FfiEmit::default()
+        }
+    }
+
+    fn sources(files: &[(&str, &str)]) -> BTreeMap<RelPath, String> {
+        files
+            .iter()
+            .map(|(path, text)| {
+                let path = RelPath::new(*path).expect("a fixture path is relative");
+                (path, (*text).to_owned())
+            })
+            .collect()
+    }
+
+    /// A bound crate no emitted source names, once the shake removed every
+    /// wrapper naming it, leaves the manifest: cargo would report it unused.
+    /// A crate named from the wrappers, from the app's foreign types, or under
+    /// a lib identifier other than its key stays, and so does a key whose
+    /// identifiers are unknown. The vendored runtime naming a crate does not
+    /// keep the bound line: the base manifest declares the runtime's crates.
+    #[test]
+    fn a_bound_crate_no_emitted_source_names_is_dropped() {
+        let ffi = bound(&[
+            ("semver", "semver"),
+            ("async-stripe", "stripe"),
+            ("foreign-ty", "foreign_ty"),
+            ("regex-syntax", "regex_syntax"),
+            ("aho-corasick", "aho_corasick"),
+            ("unrecorded", ""),
+        ]);
+        let files = sources(&[
+            (
+                "src/ffi.rs",
+                "pub mod sv { pub fn parse(s: &str) -> ::semver::Version { todo() } \
+                 pub fn charge() -> stripe::Charge { todo() } }\npub use sv::*;\n",
+            ),
+            ("src/main.rs", "fn f(x: ::foreign_ty::T) {}\nmod ffi;\n"),
+            (
+                "src/ipe_runtime/regex.rs",
+                "use aho_corasick::AhoCorasick;\n",
+            ),
+            ("src/ffi-wrappers.json", "regex_syntax::Hir"),
+        ]);
+        assert_eq!(
+            named_ffi_dep_lines(&ffi, &files),
+            vec![
+                r#"semver = "=1.0.0""#.to_owned(),
+                r#"async-stripe = "=1.0.0""#.to_owned(),
+                r#"foreign-ty = "=1.0.0""#.to_owned(),
+                r#"unrecorded = "=1.0.0""#.to_owned(),
+            ]
+        );
+    }
+
+    /// An emitted source that does not lex proves nothing about the crates it
+    /// names, so every bound line stays.
+    #[test]
+    fn an_unlexable_source_keeps_every_bound_crate() {
+        let ffi = bound(&[("semver", "semver"), ("regex-syntax", "regex_syntax")]);
+        let files = sources(&[("src/ffi.rs", "pub fn f() { \"unterminated }\n")]);
+        assert_eq!(named_ffi_dep_lines(&ffi, &files), ffi.dep_lines);
     }
 
     /// Appending a key the `[dependencies]` table already declares, or one key
@@ -7307,13 +7611,81 @@ mod tests {
         let twice = promote_default_feature(&once, "config", "test").expect("promote again");
         assert_eq!(once, twice);
         assert!(
-            promote_default_feature("[features]\njson = []\n", "config", "test").is_err(),
+            promote_default_feature("[features]\nconfig = []\n", "config", "test").is_err(),
             "a manifest with no default list must be refused"
         );
         assert!(
-            promote_default_feature("[features]\ndefault = [\"json\"\n", "config", "test").is_err(),
+            promote_default_feature(
+                "[features]\nconfig = []\ndefault = [\"json\"\n",
+                "config",
+                "test"
+            )
+            .is_err(),
             "an unclosed default list must be refused"
         );
+    }
+
+    /// Every augmenter refuses a base that does not declare the feature it
+    /// promotes, and names the drift.
+    #[test]
+    fn every_augmenter_refuses_an_undeclared_feature() {
+        type Augmenter = fn(&str) -> DResult<String>;
+        let cases: &[(&str, Augmenter)] = &[
+            ("server", server_cargo_toml),
+            ("web", web_cargo_toml),
+            ("tui", tui_cargo_toml),
+            ("web-core", webview_cargo_toml),
+            ("webview", webview_cargo_toml),
+            ("websocket_client", websocket_cargo_toml),
+            ("http_client", http_client_cargo_toml),
+            ("email", email_cargo_toml),
+            ("config", config_cargo_toml),
+            ("locale", locale_cargo_toml),
+            ("csv", csv_cargo_toml),
+            ("jwt", jwt_cargo_toml),
+            ("secret", secret_cargo_toml),
+            ("dev-posture", dev_posture_cargo_toml),
+            ("crypto", crypto_core_heavy_cargo_toml),
+        ];
+        let base = async_base();
+        for (feature, augment) in cases {
+            augment(&base).expect("the declaring base is accepted");
+            let head = format!("\n{feature} = [");
+            let renamed = format!("\nrenamed-{feature} = [");
+            let undeclaring = base.replacen(&head, &renamed, 1);
+            assert_ne!(undeclaring, base, "precondition: `{feature}` is declared");
+            let refused = augment(&undeclaring);
+            assert!(
+                matches!(&refused, Err(Diagnostic::CompilerBug { detail, .. })
+                    if detail.contains(&format!("does not declare `{feature}`"))),
+                "`{feature}` undeclared must be refused, got {refused:?}"
+            );
+        }
+    }
+
+    /// The augmenters that rewrite a whole `default` line refuse an undeclared
+    /// name too, and a `dep:` switch refuses an absent dependency.
+    #[test]
+    fn line_rewrites_and_dep_switches_refuse_the_undeclared() {
+        let without = |base: &str, feature: &str| {
+            base.replacen(
+                &format!("\n{feature} = ["),
+                &format!("\nrenamed-{feature} = ["),
+                1,
+            )
+        };
+        assert!(
+            async_runtime_cargo_toml(
+                &without(CARGO_TOML, "tokio"),
+                &crate_specs::tokio_base_features()
+            )
+            .is_err()
+        );
+        let base = async_base();
+        for feature in ["db", "secret"] {
+            assert!(db_cargo_toml(&without(&base, feature), crate::DbDriver::Sqlite).is_err());
+        }
+        assert!(activate_optional_dependency(CARGO_TOML, "no-such-crate", "test").is_err());
     }
 
     /// Promotion into an empty default list stays valid TOML.
@@ -7323,8 +7695,9 @@ mod tests {
             promote_default_feature("[features]\ndefault = []\nconfig = []\n", "config", "test")
                 .expect("promote into an empty list");
         assert_eq!(default_line(&out), r#"default = ["config"]"#);
-        let spaced = promote_default_feature("[features]\ndefault = [ ]\n", "config", "test")
-            .expect("promote into a blank list");
+        let spaced =
+            promote_default_feature("[features]\ndefault = [ ]\nconfig = []\n", "config", "test")
+                .expect("promote into a blank list");
         assert_eq!(default_line(&spaced), r#"default = [ "config"]"#);
     }
 
@@ -7406,6 +7779,17 @@ mod wasm_shell_tests {
             assert!(glue_at < boot_at, "the glue must load before boot: {index}");
             assert_eq!(index.matches("<script").count(), 2, "{index}");
         }
+        Ok(())
+    }
+
+    /// The shell's only `<style>` is the runtime's page sheet, ahead of every
+    /// author style, so `ipe` is the first declared cascade layer.
+    #[test]
+    fn shell_declares_the_ipe_layer_first() -> Result<(), String> {
+        let (index, _) = shell(&MountBase::root())?;
+        let sheet = format!("<style>{}</style>", ipe_runtime_rust::page_style::PAGE_CSS);
+        assert_eq!(index.matches("<style").count(), 1, "{index}");
+        assert_eq!(index.find("<style"), index.find(&sheet), "{index}");
         Ok(())
     }
 
@@ -7625,6 +8009,59 @@ mod wasm_shell_tests {
 }
 
 #[cfg(test)]
+mod browser_module_name_tests {
+    use super::{
+        BROWSER_BUNDLE_NAME, CARGO_WASM_DEP_TOML, SafeTomlString, WASM_CARGO_TOML,
+        apply_cargo_name, substitute_dep_manifest_anchors,
+    };
+    use std::path::Path;
+
+    /// The file stem cargo gives a manifest's `cdylib` module: its `[lib] name`,
+    /// else its package name with `-` read as `_`.
+    fn module_stem(manifest: &str) -> Option<String> {
+        let value: toml::Table = toml::from_str(manifest).ok()?;
+        let lib = value.get("lib")?;
+        if let Some(name) = lib.get("name") {
+            return name.as_str().map(str::to_owned);
+        }
+        value
+            .get("package")?
+            .get("name")?
+            .as_str()
+            .map(|name| name.replace('-', "_"))
+    }
+
+    /// Two same-named projects sharing a build directory link two differently
+    /// named browser modules, neither the fixed bundle name, under both wasm
+    /// manifests: no build can read another crate's module.
+    #[test]
+    fn each_browser_crate_links_its_own_module_file() {
+        let one = crate::crate_identity("todo", Path::new("/home/a/todo"));
+        let two = crate::crate_identity("todo", Path::new("/home/b/todo"));
+        let dep = substitute_dep_manifest_anchors(
+            CARGO_WASM_DEP_TOML,
+            &[],
+            &crate::RuntimeDepPlacement::Bundled,
+            "test",
+        );
+        assert!(dep.is_ok(), "{dep:?}");
+        let dep = dep.unwrap_or_default();
+        for template in [WASM_CARGO_TOML, dep.as_str()] {
+            let stem_of = |identity: &crate::CrateIdentity| {
+                module_stem(&apply_cargo_name(
+                    template,
+                    &SafeTomlString::escape(identity.as_str()),
+                ))
+            };
+            let (a, b) = (stem_of(&one), stem_of(&two));
+            assert!(a.is_some() && b.is_some(), "{a:?} {b:?}");
+            assert_ne!(a, b, "two crates must not share a module file");
+            assert_ne!(a.as_deref(), Some(BROWSER_BUNDLE_NAME), "{a:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod escape_toml_basic_tests {
     use super::{SafeTomlString, apply_cargo_name, escape_toml_basic};
 
@@ -7825,6 +8262,77 @@ mod escape_toml_basic_tests {
         let template = "name = \"ipe-app\"\n[dependencies]\n";
         let result = apply_cargo_name(template, &SafeTomlString::escape("my-app"));
         assert_eq!(result, "name = \"my-app\"\n[dependencies]\n");
+    }
+}
+
+#[cfg(test)]
+mod runtime_path_tests {
+    use super::{CARGO_DEP_TOML, CARGO_WASM_DEP_TOML, substitute_dep_manifest_anchors};
+    use crate::{RuntimeDepPlacement, TomlPath};
+
+    /// The `path` the runtime dependency of `manifest` names, parsed as TOML.
+    fn runtime_path(manifest: &str) -> Option<String> {
+        let parsed: toml::Value = toml::from_str(manifest).ok()?;
+        parsed
+            .get("dependencies")?
+            .get("ipe_runtime")?
+            .get("path")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// The `template` rendered with `json` selected at `placement`.
+    fn render(template: &str, placement: &RuntimeDepPlacement) -> Option<String> {
+        substitute_dep_manifest_anchors(template, &["json"], placement, "test").ok()
+    }
+
+    /// A bundled render names `ipe_runtime_dep`, byte for byte the text the
+    /// template carried before it had a path anchor.
+    #[test]
+    fn a_bundled_runtime_renders_the_relative_bundle_path() {
+        for template in [CARGO_DEP_TOML, CARGO_WASM_DEP_TOML] {
+            let rendered = render(template, &RuntimeDepPlacement::Bundled);
+            assert!(
+                rendered
+                    .as_deref()
+                    .is_some_and(|m| m.contains("path = \"ipe_runtime_dep\", default-features")),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    /// A shared path holding TOML's structural characters and both anchors'
+    /// spellings is spliced once, escaped, and parses back to its own text.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_runtime_path_is_escaped_and_never_resubstituted() {
+        let raw = "/home/a \"q\" \\b/__IPE_RUNTIME_FEATURES__/__IPE_RUNTIME_PATH__/x\ny";
+        let Some(path) = TomlPath::absolute(std::path::Path::new(raw)) else {
+            assert!(TomlPath::absolute(std::path::Path::new(raw)).is_some());
+            return;
+        };
+        let placement = RuntimeDepPlacement::Shared(path);
+        for template in [CARGO_DEP_TOML, CARGO_WASM_DEP_TOML] {
+            let rendered = render(template, &placement);
+            assert_eq!(
+                rendered.as_deref().and_then(runtime_path).as_deref(),
+                Some(raw),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    /// A template missing the path anchor, or carrying it twice, is a
+    /// compiler bug rather than a manifest naming the wrong runtime.
+    #[test]
+    fn a_template_without_exactly_one_path_anchor_is_refused() {
+        let base = "[dependencies]\nipe_runtime = { path = \"__IPE_RUNTIME_PATH__\", \
+                    features = [__IPE_RUNTIME_FEATURES__] }\n";
+        assert!(render(base, &RuntimeDepPlacement::Bundled).is_some());
+        let missing = base.replace("__IPE_RUNTIME_PATH__", "ipe_runtime_dep");
+        assert_eq!(render(&missing, &RuntimeDepPlacement::Bundled), None);
+        let twice = format!("{base}# __IPE_RUNTIME_PATH__\n");
+        assert_eq!(render(&twice, &RuntimeDepPlacement::Bundled), None);
     }
 }
 
@@ -8071,7 +8579,7 @@ mod shape_entry_switch_tests {
     fn the_wasm_entries_build_ipe_main_only_when_polled() -> ipe_diagnostics::DResult<()> {
         for entry in [
             super::WASM_ENTRY.to_owned(),
-            super::wasm_hydrate_entry("MainHydrationState"),
+            super::wasm_hydrate_entry("MainHydrationState", "\"\""),
             super::listed_wasm_entry()?,
         ] {
             assert_eq!(
@@ -8085,7 +8593,7 @@ mod shape_entry_switch_tests {
                 "the entry builds `ipe_main` before `run_start` judges startup: {entry}"
             );
         }
-        let hydrate = super::wasm_hydrate_entry("MainHydrationState");
+        let hydrate = super::wasm_hydrate_entry("MainHydrationState", "\"\"");
         let deferred = hydrate.find("Box::pin(async move {");
         let converted = hydrate.find("crate::main_from_hydration_state(hs)");
         assert!(
@@ -8093,6 +8601,20 @@ mod shape_entry_switch_tests {
             "the hydrate entry converts the island before `run_start` judges startup: {hydrate}"
         );
         Ok(())
+    }
+
+    /// The hydrate entry hands the adoption the mount base literal first, so
+    /// an adopted page's links carry the base the shell is served at.
+    #[test]
+    fn the_hydrate_entry_adopts_under_the_mount_base() {
+        let hydrate = super::wasm_hydrate_entry("MainHydrationState", "\"/app\"");
+        let adopt = hydrate.find("wasm_adopt_app::<String, _, _, _, _, _>(");
+        let base = hydrate.find("\"/app\",");
+        let model = hydrate.find("model,");
+        assert!(
+            matches!((adopt, base, model), (Some(a), Some(b), Some(m)) if a < b && b < m),
+            "the base literal must be the adoption's first argument: {hydrate}"
+        );
     }
 
     #[test]

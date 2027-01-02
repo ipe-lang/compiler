@@ -33,22 +33,22 @@ The example under
 decodes a TOML document into a typed `AppConfig`, and shows a malformed document
 being rejected.
 
-The target record and its decoder sit side by side. `map4` applies the
-`AppConfig` constructor to the four field decoders; `at` reaches into the nested
-`[server]` table:
+The target record comes first: a plain type alias, one field per value the app
+needs.
 
-```ipe
-import Ipe.Config as Config exposing (Decoder)
-
-
+```ipe ipe:excerpt examples/shapes/script/config-decode/src/Main.ipe
 type alias AppConfig =
     { host : String
     , port : Int
     , debug : Bool
     , tags : List String
     }
+```
 
+Its decoder sits beside it. `map4` applies the `AppConfig` constructor to the
+four field decoders; `at` reaches into the nested `[server]` table:
 
+```ipe ipe:excerpt examples/shapes/script/config-decode/src/Main.ipe
 configDecoder : Decoder AppConfig
 configDecoder =
     Config.map4 AppConfig
@@ -60,39 +60,44 @@ configDecoder =
 
 Running the decoder is a `decodeToml` that returns `Result Error AppConfig`. A
 document whose `port` is a string where an int is expected fails the whole
-decode — one typed error, not a silently-coerced value:
+decode: one typed error, not a silently coerced value.
 
-```ipe
-import Ipe.Config as Config exposing (Decoder)
-import Ipe.String as String
-
-
-type alias AppConfig =
-    { host : String
-    , port : Int
-    , debug : Bool
-    , tags : List String
-    }
-
-
-configDecoder : Decoder AppConfig
-configDecoder =
-    Config.map4 AppConfig
-        (Config.at [ "server", "host" ] Config.string)
-        (Config.at [ "server", "port" ] Config.int)
-        (Config.field "debug" Config.bool)
-        (Config.field "tags" (Config.list Config.string))
-
-
+```ipe ipe:excerpt examples/shapes/script/config-decode/src/Main.ipe
 report : String -> String -> String
 report label toml =
     case Config.decodeToml toml configDecoder of
-
         Ok cfg ->
-            label ++ ": OK " ++ cfg.host ++ ":" ++ String.fromInt cfg.port ++ " ..."
+            label
+                ++ ": OK "
+                ++ cfg.host
+                ++ ":"
+                ++ String.fromInt cfg.port
+                ++ " debug="
+                ++ boolText cfg.debug
+                ++ " tags="
+                ++ String.join "," cfg.tags
 
         Err _ ->
             label ++ ": rejected (typed decode error)"
+```
+
+To read the document from a file instead, `Config.loadFromFile` takes a
+validated `Path` and a decoder, picks TOML, YAML, or JSON from the extension
+(`.toml`, `.yaml`, `.yml`; anything else reads as JSON), and returns a
+`Task Error a`:
+
+```ipe
+import Ipe.Config as Config
+import Ipe.Error exposing (Error)
+import Ipe.Path as Path
+import Ipe.Task as Task exposing (Task)
+
+
+portFrom : String -> Task Error Int
+portFrom file =
+    Task.andThen
+        (\path -> Config.loadFromFile path (Config.field "port" Config.int))
+        (Task.fromResult (Path.fromString file))
 ```
 
 Running it (`ipe dev run`) over a valid and a broken document prints:
@@ -108,9 +113,7 @@ A `Config` decoder is a `Json.Decode` decoder, so the
 `Ipe.Json.Decode.Pipeline` steps work on it. Start the chain with
 `Config.succeed` and the record's constructor, then feed the constructor one
 field per step: `required` for a field the document must hold, `optional` with
-a default for one it may leave out. The golden
-[`tests/golden/config_pipeline_wide`](https://github.com/ipe-lang/compiler/blob/main/tests/golden/config_pipeline_wide/src/Main.ipe)
-decodes a ten-field `Server` this way:
+a default for one it may leave out. This decodes a ten-field `Server`:
 
 ```ipe
 import Ipe.Config as Config exposing (Decoder)
@@ -206,6 +209,11 @@ A refused document is an `Err` that names the class of the problem and its line
 and column, never the document's own text, so a secret in a malformed config
 does not leak into an error message or a log.
 
+TOML holds to the same finite-number rule: `inf` and `nan`, signed or not, are
+refused as a `Decode` error naming `non-finite number` with its line and column,
+never read as `null`. A JSON number outside the `Float` range is refused the
+same way.
+
 ## Configuration
 
 Two env vars cap the size of config files the runtime will parse.
@@ -213,7 +221,7 @@ Use `ipe doc <VAR>` for the full entry.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `IPE_CONFIG_MAX_BYTES` | 16777216 (16 MiB) | Maximum size of any config file loaded via `Config.load*`. |
+| `IPE_CONFIG_MAX_BYTES` | 16777216 (16 MiB) | Maximum size of a file read by `Config.loadFromFile`. |
 | `IPE_YAML_MAX_BYTES` | 4194304 (4 MiB) | Separate ceiling for YAML sources (`Config.decodeYaml`, and a `.yaml`/`.yml` file read by `Config.loadFromFile`). |
 
 See the [**Config** subsystem](https://github.com/ipe-lang/compiler/blob/main/docs/reference/env.md#config) in the

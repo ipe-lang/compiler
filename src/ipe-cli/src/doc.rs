@@ -41,13 +41,15 @@
 //!   renderings under `<out>/{json,markdown,html}/`. Works without a project.
 //!   Includes all stdlib modules (both compiled-source and kernel-backed) alongside
 //!   any project modules found at `PATH`.
-//! * `ipe doc list [--plain|--json]` — list all stdlib modules (and project modules),
+//! * `ipe doc list [--plain|--json]` — list all stdlib modules (and project and dependency modules),
 //!   one per line. Default: guttered human output; `--plain`: bare names; `--json`:
-//!   `{"modules":[…]}`. The former `--list` flag is a deprecated alias that still
-//!   works and prints a notice pointing at `list`.
+//!   one `ipe.cli.doc-list/1` envelope with payload `{"modules":[…]}`, plus
+//!   `"dependencyModules":[{"module":…,"package":…}]` when the project has any. The former
+//!   `--list` flag is a deprecated alias that still works and prints a notice
+//!   pointing at `list`.
 //! * `ipe doc <MODULE> [--plain|--json]` — dump one module's exposed types, values, and
 //!   functions with their type signatures (e.g. `ipe doc Ipe.List`). Default: human;
-//!   `--plain`: flush-left; `--json`: stable structured record.
+//!   `--plain`: flush-left; `--json`: one `ipe.cli.doc-module/1` envelope.
 //! * `ipe doc serve [PATH] [--port N]` — build the HTML site and preview it
 //!   read-only on `http://127.0.0.1:<port>` (loopback only; the port defaults to
 //!   an auto-selected free one).
@@ -122,17 +124,18 @@ use ipe_types::{Ty, VarNamer, ty_to_doc};
 
 use crate::CliError;
 use crate::api_surface::{
-    DiffError, ModuleApi, ModulePath, PublicApi, UnionApi, WalkedTree, extract_walked, read_tree,
+    DiffError, DocTree, ModuleApi, ModulePath, PublicApi, UnionApi, WalkedTree,
 };
 use crate::cli_args::OutputFormat;
 use crate::doc_bundle::{
     BundleError, BundleSource, DocBundle, DocEntry, DocKind, DocsOverlay, is_qualified,
 };
-use crate::doc_index::{DocIndex, Resolved as MemberHit, Row};
+use crate::doc_index::{DocIndex, Resolved as MemberHit, Row, module_suffixes};
 use crate::doc_pick::Pick;
 use crate::doc_search::{Closeness, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked};
-use crate::doc_signature::WrittenSignatures;
+use crate::doc_signature::{ShownSignature, WrittenSignatures};
 use crate::doc_term::{ServedName, SyntaxToken, TermShape, is_module_name};
+use crate::machine_output::MachineOutput;
 use crate::progress::{Indicator, Mode};
 use crate::project_root::{ProjectRoot, RootArg};
 use crate::text;
@@ -475,11 +478,10 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
 /// [`CliError::Usage`] naming the [`QueryRefusal`] of a lookup or module term.
 fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
     match TermShape::of(raw.trim(), generate_flags) {
-        TermShape::Operator
-        | TermShape::Qualified
-        | TermShape::LintRule
-        | TermShape::Member
-        | TermShape::Word => parsed_term(raw).map(Sub::Lookup),
+        TermShape::Operator | TermShape::Qualified | TermShape::Member | TermShape::Word => {
+            parsed_term(raw).map(Sub::Lookup)
+        }
+        TermShape::LintRule(rule) => lint_rule_term(rule).map(Sub::Lookup),
         TermShape::Token(token) => token_term(token).map(Sub::Lookup),
         TermShape::Module => DocQuery::parse(raw).map(Sub::Query).map_err(query_refused),
         TermShape::Path => Ok(Sub::Generate),
@@ -494,6 +496,16 @@ fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
 fn token_term(token: SyntaxToken) -> Result<LookupTerm, CliError> {
     let kind = DocKind::Construct.prefix();
     parsed_term(&format!("{kind}:{}", token.construct))
+}
+
+/// The lookup a finding's `lint/<rule>` label opens: the rule's page.
+///
+/// # Errors
+/// [`CliError::Usage`] naming the [`QueryRefusal`]; unreachable for a shipped
+/// rule, whose name is a plain key.
+fn lint_rule_term(rule: &str) -> Result<LookupTerm, CliError> {
+    let kind = DocKind::Lint.prefix();
+    parsed_term(&format!("{kind}:{rule}"))
 }
 
 /// A lookup term parsed into its [`LookupTerm`], the key part of a `kind:key`
@@ -539,25 +551,19 @@ fn parse_doc_flags(
             "--list" | "--check-examples" => {}
             "--out" | "--write-format" if !matches!(sub, Sub::Generate) => {
                 return Err(CliError::Usage(text::msg::doc_generate_only_flag(
-                    &sub_name(sub),
+                    &sub_name(sub, arg),
                     &arg,
                 )));
             }
             "--port" if !matches!(sub, Sub::Serve) => {
                 return Err(CliError::Usage(text::msg::doc_port_serve_only(&sub_name(
-                    sub,
+                    sub, arg,
                 ))));
             }
             "--plain" | "--json" if !matches!(sub, Sub::List | Sub::Query(_) | Sub::Lookup(_)) => {
-                // A bare `ipe doc` runs the default action the user never
-                // typed; the refusal names the command as typed.
-                let typed = if matches!(sub, Sub::Generate) {
-                    arg.clone()
-                } else {
-                    sub_name(sub).to_owned()
-                };
                 return Err(CliError::Usage(text::msg::doc_lookup_only_flag(
-                    &typed, &arg,
+                    &sub_name(sub, arg),
+                    &arg,
                 )));
             }
             "--out" => {
@@ -715,10 +721,13 @@ fn quote_fix_reparses(query: &str) -> bool {
     }
 }
 
-/// The subcommand's name for an error message.
-const fn sub_name(sub: &Sub) -> &'static str {
+/// The word a refusal of `flag` names the command by.
+///
+/// A bare `ipe doc` runs a default action the user never typed, so it is named
+/// by the flag that was typed.
+const fn sub_name<'a>(sub: &Sub, flag: &'a str) -> &'a str {
     match sub {
-        Sub::Generate => "generate",
+        Sub::Generate => flag,
         Sub::Serve => "serve",
         Sub::Check => "check",
         Sub::List => "list",
@@ -884,6 +893,7 @@ pub(crate) fn build_doc_bundle_over(
     // spellings as aliases that open it but are never listed.
     // The index is the one `build_index` lookups resolve against, so a listed
     // key and a resolved key come from the same producer.
+    let mut headings = std::collections::BTreeMap::new();
     let symbol_sources: Vec<BundleSource> = {
         let mut by_canonical: std::collections::BTreeMap<&str, (&str, Vec<String>)> =
             std::collections::BTreeMap::new();
@@ -904,7 +914,8 @@ pub(crate) fn build_doc_bundle_over(
         // under that key, so a miss ranks it too. A built-in type or
         // constructor joins with its rendered page; its key is canonical, so
         // it stops being an alias of another symbol.
-        let (members, _kernel) = build_doc_index()?;
+        let (members, kernel) = build_doc_index()?;
+        let mut declared = DeclaredMembers::default();
         let builtins = BuiltinDocs::load()?;
         let mut rows: Vec<BundleSource> = Vec::new();
         let mut owned: BTreeSet<String> = BTreeSet::new();
@@ -912,9 +923,10 @@ pub(crate) fn build_doc_bundle_over(
             let qualified = row.qualified();
             let filed = idx.resolve(&qualified);
             match row {
-                Row::Member { .. } => {
+                Row::Member { module, name } => {
                     if filed.is_none() {
-                        rows.push(BundleSource::with_body(qualified.clone(), qualified, ""));
+                        let body = declared.body(module, name, &kernel);
+                        rows.push(BundleSource::with_body(qualified.clone(), qualified, body));
                     }
                 }
                 Row::Builtin(_) | Row::Ctor { .. } => {
@@ -922,8 +934,10 @@ pub(crate) fn build_doc_bundle_over(
                         matches!(entry.kind, ipe_docs::EntryKind::Symbol)
                             && entry.source_key == qualified
                     });
+                    let page = builtins.page(row);
+                    let heading = crate::style::TerminalLine::sanitize(&page.heading);
+                    headings.insert(qualified.clone(), heading);
                     if !canonical {
-                        let page = builtins.page(row);
                         owned.insert(qualified.clone());
                         rows.push(BundleSource::with_body(
                             qualified.clone(),
@@ -984,7 +998,58 @@ pub(crate) fn build_doc_bundle_over(
         &diagnostic_sources,
         &cli_sources,
     )
+    .map(|bundle| bundle.with_symbol_headings(headings))
     .map_err(bundle_build_error)
+}
+
+/// The bundle bodies of the members the content index does not file, each
+/// compiled module's source read once.
+#[derive(Default)]
+struct DeclaredMembers {
+    modules: BTreeMap<&'static str, std::collections::HashMap<String, String>>,
+}
+
+impl DeclaredMembers {
+    /// A member's doc comment, or its declaration in code ticks when it has
+    /// none, so no listed symbol has an empty summary.
+    fn body(
+        &mut self,
+        module: &ipe_stdlib::StdlibModule,
+        name: &str,
+        kernel: &BTreeMap<String, ModuleDoc>,
+    ) -> String {
+        let declaration = match module.role {
+            ipe_stdlib::Role::Kernel { .. } => {
+                let Some(doc) = kernel.get(module.dotted) else {
+                    return String::new();
+                };
+                let shown = shown_member(doc, name);
+                if !shown.comment.trim().is_empty() {
+                    return shown.comment.to_owned();
+                }
+                if doc.values.iter().any(|v| v.name == name) {
+                    Some(format!("{name} : {}", shown.signature))
+                } else {
+                    (!shown.signature.is_empty()).then_some(shown.signature)
+                }
+            }
+            ipe_stdlib::Role::Compiled { source, .. }
+            | ipe_stdlib::Role::CompiledVeneer { source, .. }
+            | ipe_stdlib::Role::DocOnly { source } => self
+                .modules
+                .entry(module.dotted)
+                .or_insert_with(|| ipe_docs::stdlib_docs::declarations(source))
+                .get(name)
+                .cloned(),
+            ipe_stdlib::Role::Retired => None,
+        };
+        declaration.map_or_else(String::new, |text| {
+            format!(
+                "`{}`",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
+    }
 }
 
 /// The CLI error for a bundle that did not build.
@@ -1025,7 +1090,8 @@ pub(crate) enum TermMiss {
 /// The entry `term` opens in the embedded docs, or why it opens none.
 ///
 /// A `kind:key` term resolves within that kind alone; a bare term tries the
-/// content index, then a unique exact key of any bundle kind. A project
+/// content index, then a unique exact key of any bundle kind, then a page
+/// alias. A project
 /// module member is not part of the embedded docs: the bare lookup tries it
 /// between the two steps, from the working directory.
 pub(crate) fn resolve_term<'a>(
@@ -1041,6 +1107,7 @@ pub(crate) fn resolve_term<'a>(
         LookupTerm::Bare(query) => index.resolve(query.text()).map_or_else(
             || {
                 crate::doc_search::unique_exact(bundle.all_entries(), query)
+                    .or_else(|| bundle.page_alias(query.text()))
                     .map(Hit::Bundled)
                     .ok_or(TermMiss::Bare)
             },
@@ -1059,7 +1126,9 @@ fn render_hit(hit: Hit<'_>, format: OutputFormat) {
                 OutputFormat::Plain => {
                     emit_machine(Stream::Stdout, render_doc_entry_plain(entry).as_str());
                 }
-                OutputFormat::Json => emit_machine(Stream::Stdout, &render_doc_entry_json(entry)),
+                OutputFormat::Json => {
+                    emit_doc_record("ipe.cli.doc-entry/1", &render_doc_entry_json(entry));
+                }
                 OutputFormat::Human => show_doc_page(
                     &crate::style::TerminalLine::sanitize(&entry.source_key),
                     Some(entry_kind_label(&entry.kind)),
@@ -1088,6 +1157,9 @@ fn run_bundle_lookup(
     };
 
     match resolve_term(&bundle, &index, &lookup) {
+        Ok(Hit::Bundled(entry)) if matches!(entry.kind, DocKind::Symbol) => {
+            render_symbol_entry(entry, format)
+        }
         Ok(hit) => {
             render_hit(hit, format);
             Ok(())
@@ -1106,6 +1178,31 @@ fn run_bundle_lookup(
         Err(TermMiss::Qualified(e)) => Err(CliError::Usage(text::msg::command_refusal(&"doc", &e))),
         Err(TermMiss::Bare) => Err(doc_miss(term, &bundle, format)),
     }
+}
+
+/// Open a symbol entry as its member page, which leads with its signature; a
+/// symbol no member row documents (an operator) shows its bundle entry.
+///
+/// # Errors
+/// [`CliError`] when the member's module cannot be documented.
+fn render_symbol_entry(
+    entry: &crate::doc_bundle::DocEntry,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    let (members, mut kernel) = build_doc_index()?;
+    match members.resolve(&entry.key) {
+        Some(MemberHit::One(Row::Member { module, name })) => {
+            let doc = row_module_doc(module, &mut kernel)?;
+            if doc.exposes(name) {
+                render_member(&doc, name, format);
+            } else {
+                render_bundle_entry(entry, format);
+            }
+        }
+        Some(MemberHit::One(row)) => return render_row(row, &mut kernel, format),
+        Some(MemberHit::Ambiguous(_)) | None => render_bundle_entry(entry, format),
+    }
+    Ok(())
 }
 
 /// `ipe doc <bare>` -- exact lookup, then a ranked miss list across all kinds.
@@ -1135,7 +1232,7 @@ fn run_doc_lookup_with_fuzzy(
     // project module that exposes the member answers before a stdlib suffix
     // key names another module's member.
     if let Some((module, member)) = project_member(key, scope)? {
-        render_member(module, member, None, format);
+        render_member(module, member, format);
         return Ok(());
     }
     let (members, mut kernel) = build_doc_index()?;
@@ -1155,7 +1252,7 @@ fn run_doc_lookup_with_fuzzy(
     // A member of a module the index does not carry (a project module).
     match resolve_member(key, scope)? {
         MemberResolution::Found(module, member) => {
-            render_member(&module, &member, None, format);
+            render_member(&module, &member, format);
             return Ok(());
         }
         MemberResolution::Ambiguous(candidates) => {
@@ -1181,12 +1278,14 @@ fn run_doc_lookup_with_fuzzy(
 /// The error for a query that named no entry: [`CliError::DocNotFound`] with the entries of any
 /// kind that rank closest to it.
 ///
-/// A shipped lint rule's spelling ([`TermShape::LintRule`]) ranks like any
-/// other query; its headline, not a listed entry, names the pages that
-/// describe the rule ([`crate::doc_search::MissShape::LintRule`]).
+/// A query that is the exact key of several entries is ambiguity
+/// ([`shared_miss`]), never a name no entry has.
 ///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliError {
+    if let Some(owners) = crate::doc_search::shared_exact(bundle.all_entries(), query) {
+        return shared_miss(query.text(), owners, format);
+    }
     miss_error(
         query.text(),
         &crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), query),
@@ -1194,15 +1293,24 @@ fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliEr
     )
 }
 
-/// The [`CliError::DocNotFound`] for `shown`, listing `ranked`, each entry as its
-/// [`rerun_term`].
+/// The [`CliError::DocNotFound`] for `shown`, listing `ranked`.
 ///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn miss_error(shown: &str, ranked: &Ranked<'_>, format: OutputFormat) -> CliError {
+    report_miss(new_miss(shown, ranked), format)
+}
+
+/// The miss for `shown` listing `ranked`, each entry as its [`rerun_term`].
+fn new_miss(shown: &str, ranked: &Ranked<'_>) -> DocMiss {
     let modules = stdlib_module_names();
-    let err = CliError::DocNotFound {
-        miss: DocMiss::new(shown, ranked, |entry| rerun_term(entry, &modules)),
-    };
+    DocMiss::new(shown, ranked, |entry| rerun_term(entry, &modules))
+}
+
+/// The [`CliError::DocNotFound`] carrying `miss`.
+///
+/// Under a machine format it is written as the machine error envelope instead of the human frame.
+fn report_miss(miss: DocMiss, format: OutputFormat) -> CliError {
+    let err = CliError::DocNotFound { miss };
     match format {
         OutputFormat::Human => err,
         OutputFormat::Plain | OutputFormat::Json => {
@@ -1235,7 +1343,8 @@ fn rerun_term(entry: &DocEntry, stdlib_modules: &[String]) -> String {
         | DocKind::Idiom
         | DocKind::Topic
         | DocKind::Guide
-        | DocKind::Cli => false,
+        | DocKind::Cli
+        | DocKind::Lint => false,
     };
     if bare {
         entry.key.clone()
@@ -1350,17 +1459,27 @@ fn shared_key_error(
                 .ok()
         })
         .collect();
-    let closeness = if entries.is_empty() {
+    Ok(shared_miss(key, entries, format))
+}
+
+/// The miss for `shown` as a key its `owners` share: nothing is missing, and
+/// exactly the owners are listed, uncapped.
+fn shared_miss(shown: &str, owners: Vec<&DocEntry>, format: OutputFormat) -> CliError {
+    let closeness = if owners.is_empty() {
         Closeness::Nothing
     } else {
         Closeness::Match
     };
     let ranked = Ranked {
-        entries,
+        entries: owners,
         closeness,
         truncated: false,
     };
-    Ok(miss_error(key, &ranked, format))
+    let mut miss = new_miss(shown, &ranked);
+    if !miss.hits.is_empty() {
+        miss.shape = crate::doc_search::MissShape::Shared;
+    }
+    report_miss(miss, format)
 }
 
 /// Render the one row a key named: a module member through its module's doc,
@@ -1376,8 +1495,8 @@ fn render_row(
 ) -> Result<(), CliError> {
     match row {
         Row::Member { module, name } => {
-            let (doc, written) = row_module_doc(module, kernel)?;
-            render_member(&doc, name, written.as_ref(), format);
+            let doc = row_module_doc(module, kernel)?;
+            render_member(&doc, name, format);
         }
         Row::Builtin(_) | Row::Ctor { .. } => {
             let page = BuiltinDocs::load()?.page(row);
@@ -1393,46 +1512,30 @@ fn render_row(
     Ok(())
 }
 
-/// The documented `module`, and the written signatures of its source, when it
-/// has one.
+/// The documented `module`.
 ///
 /// Only the hit's own module is type-checked; a kernel module is taken from
 /// the `kernel` docs already built.
 ///
 /// # Errors
-/// [`CliError`] when the module cannot be documented or its source does not parse.
+/// [`CliError`] when the module cannot be documented.
 fn row_module_doc(
     module: &ipe_stdlib::StdlibModule,
     kernel: &mut BTreeMap<String, ModuleDoc>,
-) -> Result<(ModuleDoc, Option<WrittenSignatures>), CliError> {
+) -> Result<ModuleDoc, CliError> {
     let dotted = module.dotted;
     let segments: Vec<String> = dotted.split('.').map(str::to_owned).collect();
-    let (doc, source) = match module.role {
-        ipe_stdlib::Role::Kernel { veneer } => (
-            kernel
-                .remove(dotted)
-                .unwrap_or_else(|| empty_stdlib_module_doc(dotted)),
-            veneer,
-        ),
+    Ok(match module.role {
+        ipe_stdlib::Role::Kernel { .. } => kernel
+            .remove(dotted)
+            .unwrap_or_else(|| empty_stdlib_module_doc(dotted)),
         ipe_stdlib::Role::Compiled { source, .. }
-        | ipe_stdlib::Role::CompiledVeneer { source, .. } => (
-            build_compiled_std_module_doc(&segments, source)?,
-            Some(source),
-        ),
-        ipe_stdlib::Role::DocOnly { source } => (
-            build_source_only_module_doc(&segments, source),
-            Some(source),
-        ),
-        ipe_stdlib::Role::Retired => (empty_stdlib_module_doc(dotted), None),
-    };
-    let written = source
-        .map(WrittenSignatures::parse)
-        .transpose()
-        .map_err(|diag| DiffError::Typecheck {
-            module: segments,
-            diag: Box::new(diag),
-        })?;
-    Ok((doc, written))
+        | ipe_stdlib::Role::CompiledVeneer { source, .. } => {
+            build_compiled_std_module_doc(&segments, source)?
+        }
+        ipe_stdlib::Role::DocOnly { source } => build_source_only_module_doc(&segments, source)?,
+        ipe_stdlib::Role::Retired => empty_stdlib_module_doc(dotted),
+    })
 }
 
 /// Resolve `Module.member` to the module's doc and the member's name.
@@ -1452,9 +1555,7 @@ pub(crate) fn resolve_member(
     };
     Ok(match find_module_doc(module_name, scope)? {
         ModuleLookup::Found(module) => {
-            let exposed = module.values.iter().any(|v| v.name == member)
-                || module.unions.iter().any(|u| u.name == member);
-            if exposed {
+            if module.exposes(member) {
                 MemberResolution::Found(module, member.to_owned())
             } else {
                 MemberResolution::Miss
@@ -1494,17 +1595,11 @@ fn find_module_doc(module_name: &str, scope: &ProjectScope) -> Result<ModuleLook
 /// Render one member of `module` per `format`: the signature line first, then
 /// its doc comment.
 ///
-/// A value's signature is its checked type, or the annotation of `written`
-/// when that agrees with it ([`crate::doc_signature`]). Every format carries
-/// the same signature: human and plain lead with `Module.member : Type`, and
-/// `--json` is the one [`member_json`] shape.
-fn render_member(
-    module: &ModuleDoc,
-    member: &str,
-    written: Option<&WrittenSignatures>,
-    format: OutputFormat,
-) {
-    let shown = shown_member(module, member, written);
+/// Every format carries the value's one [`ValueDoc::signature`]: human and
+/// plain lead with `Module.member : Type`, and `--json` is the one
+/// [`member_json`] shape.
+fn render_member(module: &ModuleDoc, member: &str, format: OutputFormat) {
+    let shown = shown_member(module, member);
     render_shown(&shown, &module.name, member, format);
 }
 
@@ -1514,11 +1609,10 @@ fn render_shown(shown: &ShownMember<'_>, module: &str, member: &str, format: Out
     use crate::screen::{Stream, emit_machine};
     match format {
         OutputFormat::Plain => emit_machine(Stream::Stdout, member_plain(shown).as_str()),
-        OutputFormat::Json => {
-            let mut out = member_json(&shown.key, module, member, &shown.signature, shown.comment);
-            out.push('\n');
-            emit_machine(Stream::Stdout, &out);
-        }
+        OutputFormat::Json => emit_doc_record(
+            "ipe.cli.doc-member/1",
+            &member_json(&shown.key, module, member, &shown.signature, shown.comment),
+        ),
         OutputFormat::Human => show_doc_page(
             &crate::style::TerminalLine::sanitize(&shown.heading),
             None,
@@ -1554,30 +1648,21 @@ fn member_plain(shown: &ShownMember<'_>) -> crate::style::TerminalSafe {
 }
 
 /// What [`render_member`] shows for `member` of `module`.
-fn shown_member<'a>(
-    module: &'a ModuleDoc,
-    member: &str,
-    written: Option<&WrittenSignatures>,
-) -> ShownMember<'a> {
+fn shown_member<'a>(module: &'a ModuleDoc, member: &str) -> ShownMember<'a> {
     let key = format!("{}.{member}", module.name);
     let value = module.values.iter().find(|v| v.name == member);
     let union = module.unions.iter().find(|u| u.name == member);
     let (signature, heading, comment) = match (value, union) {
         (Some(v), _) => {
-            let signature = match (written, v.signature.resolved()) {
-                (Some(written), Some(checked)) => {
-                    written.shown_for(&v.name, checked).text().to_owned()
-                }
-                _ => v.signature.text(),
-            };
+            let signature = v.signature.text();
             let heading = format!("{key} : {signature}");
             (signature, heading, v.comment.as_str())
         }
-        (None, Some(u)) => {
-            let signature = format!("type {}{}", u.name, union_params(u.params));
-            let heading = format!("type {key}{}", union_params(u.params));
-            (signature, heading, u.comment.as_str())
-        }
+        (None, Some(u)) => (
+            u.declaration(),
+            u.qualified_declaration(&key),
+            u.comment.as_str(),
+        ),
         (None, None) => (String::new(), key.clone(), ""),
     };
     ShownMember {
@@ -1613,14 +1698,45 @@ fn doc_page(
 
 /// The one `--json` shape of a member entry, whichever route found it:
 /// `{kind, key, module, name, signature, contract, examples, see_also}`.
-fn member_json(key: &str, module: &str, name: &str, signature: &str, contract: &str) -> String {
+///
+/// `comment` splits into `contract`, its prose, and `examples`, one
+/// `{input, expected, error}` per claim of its code blocks: `expected` is null
+/// for code that claims no result, `error` is the code a refused example names.
+fn member_json(key: &str, module: &str, name: &str, signature: &str, comment: &str) -> String {
+    use crate::doc_fence::Kind;
+    let (contract, blocks) = crate::doc_fence::split_code(comment);
+    let nullable = |text: Option<&str>| text.map_or_else(|| "null".to_owned(), json_string);
+    let examples: Vec<String> = blocks
+        .iter()
+        .flat_map(|block| {
+            let error = match block.kind {
+                Kind::Error(code) => Some(code.as_str()),
+                Kind::Check
+                | Kind::Skip(_)
+                | Kind::Unlabelled
+                | Kind::Indented
+                | Kind::Excerpt(_) => None,
+            };
+            crate::doc_fence::claims(&block.body)
+                .into_iter()
+                .map(move |claim| {
+                    format!(
+                        "{{\"input\":{},\"expected\":{},\"error\":{}}}",
+                        json_string(&claim.input),
+                        nullable(claim.expected.as_deref()),
+                        nullable(error),
+                    )
+                })
+        })
+        .collect();
     format!(
-        "{{\"kind\":\"symbol\",\"key\":{},\"module\":{},\"name\":{},\"signature\":{},\"contract\":{},\"examples\":[],\"see_also\":[]}}",
+        "{{\"kind\":\"symbol\",\"key\":{},\"module\":{},\"name\":{},\"signature\":{},\"contract\":{},\"examples\":[{}],\"see_also\":[]}}",
         json_string(key),
         json_string(module),
         json_string(name),
         json_string(signature),
-        json_string(contract),
+        json_string(&contract),
+        examples.join(","),
     )
 }
 
@@ -1925,13 +2041,25 @@ fn run_type_search(
             }
         }
         OutputFormat::Json => {
-            crate::screen::emit_machine(
-                crate::screen::Stream::Stdout,
-                &format!("{}\n", render_type_matches_json(&hits)),
-            );
+            let matches = render_type_matches_json(&hits);
+            let payload = crate::cli_args::json::object(&[("matches", matches)]);
+            emit_doc_record("ipe.cli.doc-matches/1", &payload);
         }
     }
     Ok(())
+}
+
+/// Write one `ipe doc --json` record to stdout: `payload`, a JSON object, in the
+/// shared envelope under `schema`.
+fn emit_doc_record(schema: &str, payload: &str) {
+    let record = MachineOutput::ok(schema, "doc", on_one_line(payload));
+    crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
+}
+
+/// `json` on one line. Every JSON string escapes its line breaks, so a break and
+/// the indentation beside it are only layout.
+fn on_one_line(json: &str) -> String {
+    json.lines().map(str::trim).collect()
 }
 
 /// Render a [`crate::doc_bundle::DocEntry`] per the requested output format.
@@ -1952,7 +2080,7 @@ fn render_bundle_entry(entry: &crate::doc_bundle::DocEntry, format: OutputFormat
                 entry.title.as_str(),
                 entry.body.as_str(),
             );
-            emit_machine(Stream::Stdout, &out);
+            emit_doc_record("ipe.cli.doc-entry/1", &out);
         }
         OutputFormat::Human => show_doc_page(
             &crate::style::TerminalLine::sanitize(&entry.key),
@@ -2203,19 +2331,24 @@ pub struct PackageDisclosure {
 /// Which group a documented module belongs to.
 ///
 /// The doc listing presents `Local` modules first, under their own labelled
-/// section, so a reader sees their own API before the standard library.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// section, so a reader sees their own API before its dependencies and the
+/// standard library.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleKind {
     /// A module from the package being documented.
     Local,
+    /// A module of a locked dependency the project may import, with the owning
+    /// package's name.
+    Dependency(String),
     /// A bundled standard-library module.
     Stdlib,
 }
 
 /// The stable machine tag a `docs.json` consumer reads to group a module.
-const fn module_kind_tag(kind: ModuleKind) -> &'static str {
+const fn module_kind_tag(kind: &ModuleKind) -> &'static str {
     match kind {
         ModuleKind::Local => "local",
+        ModuleKind::Dependency(_) => "dependency",
         ModuleKind::Stdlib => "stdlib",
     }
 }
@@ -2226,7 +2359,7 @@ const fn module_kind_tag(kind: ModuleKind) -> &'static str {
 pub struct ModuleDoc {
     /// The dotted module name (`Ipe.String`).
     pub name: String,
-    /// Whether this is a project module or a bundled stdlib module.
+    /// Whether this is a project, dependency, or bundled stdlib module.
     pub kind: ModuleKind,
     /// The module's own header doc-comment, empty when it has none.
     pub comment: String,
@@ -2234,6 +2367,13 @@ pub struct ModuleDoc {
     pub unions: Vec<UnionDoc>,
     /// Exposed values, in name order.
     pub values: Vec<ValueDoc>,
+}
+
+impl ModuleDoc {
+    /// Whether the module documents a value or union type named `member`.
+    fn exposes(&self, member: &str) -> bool {
+        self.values.iter().any(|v| v.name == member) || self.unions.iter().any(|u| u.name == member)
+    }
 }
 
 /// One exposed value's documentation.
@@ -2252,13 +2392,23 @@ pub struct ValueDoc {
 /// A value either has a checked type, from which every rendering (text and
 /// cross-reference links alike) is derived, or only the annotation its source
 /// spells. The two never share one field, so a value with no checked type can
-/// never render a placeholder type in place of its annotation.
+/// never render a placeholder type in place of its annotation. A checked value
+/// whose module has a source shows the annotation admitted against the checked
+/// type ([`annotate_signatures`]) on every surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueSignature {
     /// The checker-inferred, α-canonicalised type, whose type-constructor nodes
     /// carry the canonicaliser's resolved module + name. Links are computed from
     /// this, never from text, so a link is a real resolved identity.
     Resolved(TyDoc),
+    /// A checked type read beside its source: `shown` is what renders,
+    /// `checked` is what the type search matches.
+    Annotated {
+        /// The checker-inferred type.
+        checked: TyDoc,
+        /// The annotation admitted against `checked`, or `checked` itself.
+        shown: ShownSignature,
+    },
     /// The annotation as written in source, whitespace-folded: an unschemed
     /// kernel alias or a documentation-only veneer member, neither of which has
     /// a checked type. It renders verbatim and carries no links.
@@ -2270,6 +2420,7 @@ impl ValueSignature {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Resolved(ty) => plain_signature(ty),
+            Self::Annotated { shown, .. } => shown.text(),
             Self::Written(annotation) => annotation.clone(),
         }
     }
@@ -2278,6 +2429,7 @@ impl ValueSignature {
     fn pieces(&self, index: &AnchorIndex) -> Vec<SigPiece> {
         match self {
             Self::Resolved(ty) => signature_pieces(ty, index),
+            Self::Annotated { shown, .. } => signature_pieces(shown.ty(), index),
             Self::Written(annotation) => vec![SigPiece::Text(annotation.clone())],
         }
     }
@@ -2285,23 +2437,63 @@ impl ValueSignature {
     /// The checked type, when there is one.
     pub(crate) const fn resolved(&self) -> Option<&TyDoc> {
         match self {
-            Self::Resolved(ty) => Some(ty),
+            Self::Resolved(ty) | Self::Annotated { checked: ty, .. } => Some(ty),
             Self::Written(_) => None,
         }
     }
 }
 
-/// One exposed union type's documentation.
+/// One exposed type's documentation: a union, an opaque type, a `type alias`,
+/// or a built-in type a kernel module exports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnionDoc {
-    /// The union type name.
+    /// The type name.
     pub name: String,
     /// Its type-parameter arity (`Maybe a` → 1).
     pub params: usize,
-    /// Constructor name → argument signatures, in declaration order.
-    pub ctors: Vec<CtorDoc>,
-    /// The union's doc-comment, empty when it has none.
+    /// What the type is.
+    pub shape: TypeShape,
+    /// The type's doc-comment, empty when it has none.
     pub comment: String,
+}
+
+/// What an exposed type is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeShape {
+    /// A `type` declaration: its exposed constructors in declaration order,
+    /// none for an opaque type.
+    Union(Vec<CtorDoc>),
+    /// A declaration shown whole: a `type alias`, or a built-in type a kernel
+    /// module exports.
+    Declared(String),
+}
+
+impl UnionDoc {
+    /// The constructors, empty for a type shown by its declaration.
+    #[must_use]
+    pub fn ctors(&self) -> &[CtorDoc] {
+        match &self.shape {
+            TypeShape::Union(ctors) => ctors,
+            TypeShape::Declared(_) => &[],
+        }
+    }
+
+    /// The declaration every surface shows for this type.
+    #[must_use]
+    pub fn declaration(&self) -> String {
+        match &self.shape {
+            TypeShape::Union(_) => format!("type {}{}", self.name, union_params(self.params)),
+            TypeShape::Declared(declaration) => declaration.clone(),
+        }
+    }
+
+    /// The declaration with the type named by `key`, its qualified name.
+    fn qualified_declaration(&self, key: &str) -> String {
+        match &self.shape {
+            TypeShape::Union(_) => format!("type {key}{}", union_params(self.params)),
+            TypeShape::Declared(declaration) => declaration.replacen(&self.name, key, 1),
+        }
+    }
 }
 
 /// One constructor's rendered shape.
@@ -2327,17 +2519,17 @@ struct Undocumented {
 /// Build the in-memory [`DocsJson`] for the package at `path`, including both
 /// project modules and all stdlib modules (compiled-source + kernel-backed).
 ///
-/// Project modules go through one `read_tree` walk + `extract_walked`.
+/// Project and dependency modules go through one [`DocTree`] read.
 /// Compiled-source stdlib modules go through the same type-checker path.
 /// Kernel-qualifier stdlib modules use [`ipe_types::KernelSchemeTable`]
 /// for signatures.
 ///
-/// Modules are listed in name order: stdlib first (alphabetically), then project.
-/// The API and the doc comments come from ONE walk, whose root is returned as
+/// Modules are listed in name order: project and dependency modules, then stdlib.
+/// The API and the doc comments come from ONE read, whose root is returned as
 /// the [`DocInputs::Tree`] the build read.
 fn build_docs(path: &Path) -> Result<(DocsJson, DocInputs), CliError> {
-    let walked = read_tree(path).map_err(CliError::from)?;
-    let project_modules = project_module_docs(&walked)?;
+    let tree = DocTree::read(path).map_err(CliError::from)?;
+    let project_modules = project_module_docs(&tree)?;
     let modules = project_then_stdlib(project_modules, build_stdlib_docs()?);
 
     let docs = DocsJson {
@@ -2345,27 +2537,153 @@ fn build_docs(path: &Path) -> Result<(DocsJson, DocInputs), CliError> {
         modules,
         disclosure: package_disclosure(path)?,
     };
-    Ok((docs, DocInputs::Tree(walked.root)))
+    Ok((docs, DocInputs::Tree(tree.documented.root)))
 }
 
-/// The documented modules of a walked project tree, type-checked once.
+/// The documented project and dependency modules of a read tree, type-checked once.
 ///
 /// # Errors
 /// The [`DiffError`] of a tree that does not type-check.
-fn project_module_docs(walked: &WalkedTree) -> Result<Vec<ModuleDoc>, CliError> {
-    let api: PublicApi = extract_walked(walked).map_err(CliError::from)?;
-    let sources = &walked.modules;
-    Ok(api
-        .modules
+fn project_module_docs(tree: &DocTree) -> Result<Vec<ModuleDoc>, CliError> {
+    let api: PublicApi = tree.extract().map_err(CliError::from)?;
+    let sources = &tree.documented.modules;
+    api.modules
         .iter()
-        .map(|(module_path, module_api)| {
-            let comments = sources
-                .get(module_path)
-                .map(|(_, src)| scan_doc_comments(src))
-                .unwrap_or_default();
-            module_doc(module_path, module_api, &comments, ModuleKind::Local)
+        .map(|(module_path, module_api)| -> Result<ModuleDoc, CliError> {
+            let source = sources.get(module_path).map(|(_, src)| src.as_str());
+            let comments = source.map(scan_doc_comments).unwrap_or_default();
+            let (kind, comments) = match tree.owners.get(module_path) {
+                Some(package) => (
+                    ModuleKind::Dependency(package.clone()),
+                    comments.without_hazards(),
+                ),
+                None => (ModuleKind::Local, comments),
+            };
+            let mut doc = module_doc(module_path, module_api, &comments, kind);
+            if let Some(source) = source {
+                annotate_signatures(&mut doc, source)
+                    .and_then(|()| {
+                        add_source_types(&mut doc, source, &comments, SourceTypes::Aliases)
+                    })
+                    .map_err(|diag| DiffError::Typecheck {
+                        module: module_path.clone(),
+                        diag: Box::new(diag),
+                    })?;
+            }
+            Ok(doc)
         })
-        .collect())
+        .collect()
+}
+
+/// Give each checked value of `module` the signature its annotation in
+/// `source` shows ([`crate::doc_signature`]).
+///
+/// The one place a written annotation reaches the documentation, so every
+/// surface reads the same signature for a member.
+///
+/// # Errors
+/// The parse diagnostic when `source` does not parse.
+fn annotate_signatures(
+    module: &mut ModuleDoc,
+    source: &str,
+) -> Result<(), ipe_diagnostics::Diagnostic> {
+    let written = WrittenSignatures::parse(source)?;
+    for value in &mut module.values {
+        let Some(checked) = value.signature.resolved().cloned() else {
+            continue;
+        };
+        let shown = written.shown_for(&value.name, &checked);
+        value.signature = ValueSignature::Annotated { checked, shown };
+    }
+    Ok(())
+}
+
+/// Which declarations [`add_source_types`] reads from a module's source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceTypes {
+    /// Type aliases only; the unions come from the type-checked API.
+    Aliases,
+    /// Aliases and unions, for a module that is never type-checked.
+    All,
+}
+
+/// Add to `module` the types `source` declares and exposes, each as written.
+///
+/// A union exposed without all its constructors shows its head alone.
+///
+/// # Errors
+/// The parse diagnostic when `source` does not parse, and
+/// [`ipe_diagnostics::Diagnostic::CompilerBug`] for an exposed type whose span
+/// does not slice `source`.
+fn add_source_types(
+    module: &mut ModuleDoc,
+    source: &str,
+    comments: &DocComments,
+    which: SourceTypes,
+) -> Result<(), ipe_diagnostics::Diagnostic> {
+    let mut interner = Interner::new();
+    let parsed = ipe_parse::parse_module(source, &mut interner)?;
+    let privacy = |name: ipe_intern::Symbol| match &parsed.exposing.value {
+        ipe_syntax::Exposing::All => Some(&ipe_syntax::Privacy::Public),
+        ipe_syntax::Exposing::List(items) => items.iter().find_map(|item| match &item.value {
+            ipe_syntax::Exposed::Type(symbol, privacy) if *symbol == name => Some(privacy),
+            _ => None,
+        }),
+    };
+    let bug = || ipe_diagnostics::Diagnostic::CompilerBug {
+        where_: "doc.source_type",
+        detail: "an exposed type does not slice its own source".to_owned(),
+    };
+    let declaration = |lo: u32| {
+        usize::try_from(lo)
+            .ok()
+            .and_then(|lo| ipe_docs::stdlib_docs::declaration_block(source, lo))
+    };
+    for alias in &parsed.aliases {
+        let symbol = alias.value.name.value;
+        if privacy(symbol).is_none() {
+            continue;
+        }
+        let (Some(name), Some(text)) = (interner.resolve(symbol), declaration(alias.span.lo))
+        else {
+            return Err(bug());
+        };
+        module.unions.push(UnionDoc {
+            name: name.to_owned(),
+            params: alias.value.vars.len(),
+            shape: TypeShape::Declared(text),
+            comment: comments.get(name).unwrap_or_default(),
+        });
+    }
+    if which == SourceTypes::All {
+        for union in &parsed.unions {
+            let symbol = union.value.name.value;
+            let Some(privacy) = privacy(symbol) else {
+                continue;
+            };
+            let Some(name) = interner.resolve(symbol) else {
+                return Err(bug());
+            };
+            let text = if matches!(privacy, ipe_syntax::Privacy::Public) {
+                declaration(union.value.type_kw.lo).ok_or_else(bug)?
+            } else {
+                union
+                    .value
+                    .vars
+                    .iter()
+                    .filter_map(|var| interner.resolve(var.value))
+                    .fold(format!("type {name}"), |head, var| format!("{head} {var}"))
+            };
+            module.unions.push(UnionDoc {
+                name: name.to_owned(),
+                params: union.value.vars.len(),
+                shape: TypeShape::Declared(text),
+                comment: comments.get(name).unwrap_or_default(),
+            });
+        }
+    }
+    module.unions.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(())
 }
 
 /// Project modules first, then the stdlib modules no project module shadows,
@@ -2417,8 +2735,10 @@ fn package_disclosure(path: &Path) -> Result<Option<PackageDisclosure>, CliError
 ///
 /// Used by `check` — stdlib modules are exempt from the coverage gate.
 fn build_project_docs(path: &Path) -> Result<DocsJson, CliError> {
-    let walked = read_tree(path).map_err(CliError::from)?;
-    let modules = project_module_docs(&walked)?;
+    let tree = DocTree::read(path).map_err(CliError::from)?;
+    let mut modules = project_module_docs(&tree)?;
+    // A dependency's coverage is its own package's gate.
+    modules.retain(|m| m.kind == ModuleKind::Local);
     // The coverage gate (`ipe doc --check`) reasons over documentation coverage
     // only; the package disclosure is a `generate`/`query` surface, not part of
     // the coverage contract.
@@ -2498,7 +2818,7 @@ fn build_stdlib_docs() -> Result<Vec<ModuleDoc>, CliError> {
         let segments: Vec<String> = dom.dotted.split('.').map(str::to_owned).collect();
         modules.insert(
             dom.dotted.to_owned(),
-            build_source_only_module_doc(&segments, dom.source),
+            build_source_only_module_doc(&segments, dom.source)?,
         );
     }
 
@@ -2609,7 +2929,7 @@ fn query_single_stdlib_module(module_name: &str) -> Result<StdlibModuleLookup, C
             let segments: Vec<String> = m.dotted.split('.').map(str::to_owned).collect();
             return Ok(StdlibModuleLookup::Found(build_source_only_module_doc(
                 &segments, m.source,
-            )));
+            )?));
         }
     }
 
@@ -2634,6 +2954,20 @@ fn empty_stdlib_module_doc(name: &str) -> ModuleDoc {
         unions: Vec::new(),
         values: Vec::new(),
     }
+}
+
+/// Add the members the compiler derives in `doc`'s module, keeping name order.
+fn add_derived_members(doc: &mut ModuleDoc) {
+    let derived = ipe_kernels::DERIVED_MEMBERS
+        .iter()
+        .filter(|member| member.module == doc.name)
+        .map(|member| ValueDoc {
+            name: member.name.to_owned(),
+            signature: ValueSignature::Written(member.signature.to_owned()),
+            comment: member.doc.to_owned(),
+        });
+    doc.values.extend(derived);
+    doc.values.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// Build a [`ModuleDoc`] for one compiled-source stdlib module.
@@ -2667,7 +3001,14 @@ fn build_compiled_std_module_doc(
         });
     };
     let mut doc = module_doc(&segments_vec, module_api, &comments, ModuleKind::Stdlib);
+    annotate_signatures(&mut doc, source)
+        .and_then(|()| add_source_types(&mut doc, source, &comments, SourceTypes::Aliases))
+        .map_err(|diag| DiffError::Typecheck {
+            module: segments_vec.clone(),
+            diag: Box::new(diag),
+        })?;
     if module_api.unbacked_kernel_aliases.is_empty() {
+        add_derived_members(&mut doc);
         return Ok(doc);
     }
     let annotations = value_annotations(source).map_err(|diag| DiffError::Typecheck {
@@ -2690,7 +3031,7 @@ fn build_compiled_std_module_doc(
             comment: comments.get(name).unwrap_or_default(),
         });
     }
-    doc.values.sort_by(|a, b| a.name.cmp(&b.name));
+    add_derived_members(&mut doc);
     Ok(doc)
 }
 
@@ -2726,19 +3067,23 @@ fn value_annotations(
     Ok(annotations)
 }
 
-/// Build a [`ModuleDoc`] for a documentation-only reserved qualifier
-/// (`Ipe.Ffi.Kernel` / `Ipe.Ffi.Rust`) straight from its embedded source.
+/// Build a [`ModuleDoc`] for a documentation-only module (the `Ipe.Ffi`
+/// qualifiers, the `Ipe.Package` manifest schema) from its embedded source.
 ///
-/// These qualifiers are recognised structurally by the compiler, never compiled
-/// as importable modules, so there is no type-checked API to read. The
-/// module-header doc and each exposed member's `name : Type` signature line +
-/// doc-comment are relayed verbatim from the source via
-/// [`ipe_docs::stdlib_docs::extract_module_doc`]; the resolved-type field is a
-/// placeholder ([`TyDoc::Unit`]) because no cross-reference identity exists for a
-/// compiler primitive. Always yields a [`ModuleDoc`] so the qualifier stays
-/// queryable and `--list`/query agree.
-fn build_source_only_module_doc(segments: &[String], source: &str) -> ModuleDoc {
+/// These modules are never compiled as importable modules, so there is no
+/// type-checked API to read. The module-header doc and each exposed value's
+/// signature line + doc-comment are relayed from the source via
+/// [`ipe_docs::stdlib_docs::extract_module_doc`], and each exposed type is shown
+/// as declared.
+///
+/// # Errors
+/// [`DiffError::Typecheck`] when a source that declares types does not parse.
+fn build_source_only_module_doc(segments: &[String], source: &str) -> Result<ModuleDoc, DiffError> {
     let extracted = ipe_docs::stdlib_docs::extract_module_doc(&segments.join("."), source);
+    let declares_types = extracted
+        .exports
+        .iter()
+        .any(|e| e.signature.is_none() && e.name.starts_with(char::is_uppercase));
     let values = extracted
         .exports
         .into_iter()
@@ -2751,13 +3096,26 @@ fn build_source_only_module_doc(segments: &[String], source: &str) -> ModuleDoc 
             })
         })
         .collect();
-    ModuleDoc {
+    let mut doc = ModuleDoc {
         name: segments.join("."),
         kind: ModuleKind::Stdlib,
         comment: extracted.module_doc.unwrap_or_default(),
         unions: Vec::new(),
         values,
+    };
+    if declares_types {
+        add_source_types(
+            &mut doc,
+            source,
+            &scan_doc_comments(source),
+            SourceTypes::All,
+        )
+        .map_err(|diag| DiffError::Typecheck {
+            module: segments.to_vec(),
+            diag: Box::new(diag),
+        })?;
     }
+    Ok(doc)
 }
 
 /// Whether a stdlib module path is retired from the doc site: its
@@ -3012,6 +3370,7 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
         ipe_canon::Env::initial(Vec::new(), &mut interner).map_err(|d| kernel_doc_error(&d))?;
     let table = ipe_types::kernel_type_table(&mut interner).map_err(|d| kernel_doc_error(&d))?;
     let prose = KernelProse::load();
+    let builtins = BuiltinDocs::load()?;
 
     let mut docs: BTreeMap<String, ModuleDoc> = BTreeMap::new();
     for (segments, canonical) in ipe_canon::STDLIB_MODULE_QUALIFIERS {
@@ -3062,18 +3421,88 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
             }
         }
         values.sort_by(|a, b| a.name.cmp(&b.name));
-        docs.insert(
-            dotted.clone(),
-            ModuleDoc {
-                name: dotted,
-                kind: ModuleKind::Stdlib,
-                comment: prose.module(canonical),
-                unions: Vec::new(),
-                values,
-            },
-        );
+        // The types the same import installs, in name order.
+        let mut unions = Vec::new();
+        for (name, export) in env.kernel_types.get(&module).into_iter().flatten() {
+            let written = prose.binding(canonical, name).cloned();
+            unions.push(kernel_type_doc(
+                name, export, written, &builtins, &interner,
+            )?);
+        }
+        let mut doc = ModuleDoc {
+            name: dotted.clone(),
+            kind: ModuleKind::Stdlib,
+            comment: prose.module(canonical),
+            unions,
+            values,
+        };
+        if let Some(veneer) = kernel_veneer(&dotted) {
+            annotate_signatures(&mut doc, veneer).map_err(|diag| DiffError::Typecheck {
+                module: dotted.split('.').map(str::to_owned).collect(),
+                diag: Box::new(diag),
+            })?;
+        }
+        docs.insert(dotted, doc);
     }
     Ok(docs)
+}
+
+/// The [`UnionDoc`] of one type a kernel module exports.
+///
+/// `written` is the comment the module's own source gives the type; a built-in
+/// without one takes its [`ipe_stdlib::BUILTIN_TYPE_DOCS`] prose.
+///
+/// # Errors
+/// [`CliError::Usage`] when an alias body fails to render.
+fn kernel_type_doc(
+    name: &str,
+    export: &ipe_canon::KernelTypeExport,
+    written: Option<String>,
+    builtins: &BuiltinDocs,
+    interner: &Interner,
+) -> Result<UnionDoc, CliError> {
+    Ok(match export {
+        ipe_canon::KernelTypeExport::Builtin(builtin) => {
+            let row = builtin.row();
+            UnionDoc {
+                name: name.to_owned(),
+                params: row.params().in_schemes(),
+                shape: TypeShape::Declared(builtins.type_page(row).signature),
+                comment: written.unwrap_or_else(|| {
+                    builtins
+                        .prose(&crate::doc_index::builtin_qualified(row))
+                        .to_owned()
+                }),
+            }
+        }
+        ipe_canon::KernelTypeExport::Alias(alias) => {
+            let body = crate::api_surface::type_signature(&alias.body, interner)
+                .map_err(|d| kernel_doc_error(&d))?;
+            UnionDoc {
+                name: name.to_owned(),
+                params: alias.param_slots.len(),
+                shape: TypeShape::Declared(format!(
+                    "type alias {name}{} = {body}",
+                    union_params(alias.param_slots.len())
+                )),
+                comment: written.unwrap_or_default(),
+            }
+        }
+    })
+}
+
+/// The source carrying a kernel qualifier's written annotations, if any.
+fn kernel_veneer(dotted: &str) -> Option<&'static str> {
+    ipe_stdlib::STDLIB
+        .iter()
+        .find(|m| m.dotted == dotted)
+        .and_then(|m| match m.role {
+            ipe_stdlib::Role::Kernel { veneer } => veneer,
+            ipe_stdlib::Role::Compiled { .. }
+            | ipe_stdlib::Role::CompiledVeneer { .. }
+            | ipe_stdlib::Role::DocOnly { .. }
+            | ipe_stdlib::Role::Retired => None,
+        })
 }
 
 /// List all stdlib + project modules, rendered per `format`.
@@ -3081,10 +3510,13 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
 /// `--list` output:
 /// * Human (default): guttered module names with a header.
 /// * `--plain`: one bare module name per line, no framing.
-/// * `--json`: `{"modules":["Ipe.List","Ipe.String",…]}`.
+/// * `--json`: one `ipe.cli.doc-list/1` envelope with payload
+///   `{"modules":["Ipe.List","Ipe.String",…]}`, plus `dependencyModules` naming
+///   each dependency module's owning package.
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
+#[allow(clippy::too_many_lines)] // one declarative arm per listing target and format
 fn list_modules(
     target: &ListTarget,
     scope: &ProjectScope,
@@ -3093,7 +3525,10 @@ fn list_modules(
     use crate::screen::{Screen, Stream, emit_machine};
     use crate::style::GUTTER;
 
-    let project_names = list_project_names(target, scope)?;
+    let ProjectNames {
+        names: project_names,
+        owners,
+    } = list_project_names(target, scope)?;
 
     // Collect stdlib names.
     let stdlib: Vec<String> = stdlib_module_names();
@@ -3105,8 +3540,17 @@ fn list_modules(
         .filter(|n| !project_set.contains(n.as_str()))
         .collect();
 
-    // Present the user's own modules first, then the standard library.
-    let ordered: Vec<&String> = project_names.iter().chain(stdlib_names.iter()).collect();
+    // Present the user's own modules first, then its dependencies', then the
+    // standard library.
+    let (own_names, dependency_names): (Vec<&String>, Vec<&String>) = project_names
+        .iter()
+        .partition(|name| !owners.contains_key(name.as_str()));
+    let ordered: Vec<&String> = own_names
+        .iter()
+        .chain(&dependency_names)
+        .copied()
+        .chain(stdlib_names.iter())
+        .collect();
 
     match format {
         OutputFormat::Plain => {
@@ -3119,23 +3563,22 @@ fn list_modules(
         }
         OutputFormat::Json => {
             let names: Vec<&str> = ordered.iter().map(|n| n.as_str()).collect();
-            let out = crate::cli_args::json::object(&[(
-                "modules",
-                crate::cli_args::json::string_array(&names),
-            )]);
-            emit_machine(Stream::Stdout, &format!("{out}\n"));
+            let mut fields = vec![("modules", crate::cli_args::json::string_array(&names))];
+            if !owners.is_empty() {
+                fields.push(("dependencyModules", dependency_modules_json(&owners)));
+            }
+            let out = crate::cli_args::json::object(&fields);
+            emit_doc_record("ipe.cli.doc-list/1", &out);
         }
         OutputFormat::Human => {
             // A project module name comes from a file name: each is shown as one inert line
             // before the tree splits it, so none plants an escape or a line of its own.
-            let project_names: Vec<String> = project_names
-                .iter()
-                .map(|name| {
-                    crate::style::TerminalLine::sanitize(name)
-                        .as_str()
-                        .to_owned()
-                })
-                .collect();
+            let inert = |name: &String| {
+                crate::style::TerminalLine::sanitize(name)
+                    .as_str()
+                    .to_owned()
+            };
+            let project_names: Vec<String> = own_names.iter().map(|name| inert(name)).collect();
             let mut body = String::new();
             let _ = writeln!(
                 body,
@@ -3148,6 +3591,30 @@ fn list_modules(
             } else {
                 let proj_refs: Vec<&str> = project_names.iter().map(String::as_str).collect();
                 let tree = build_namespace_tree(&proj_refs);
+                let mut tree_out = String::new();
+                render_plain_tree(&tree, 0, &mut tree_out);
+                for line in tree_out.lines() {
+                    let _ = writeln!(body, "{GUTTER}  {line}");
+                }
+                body.push('\n');
+            }
+            for (package, modules) in modules_by_package(&owners) {
+                let _ = writeln!(
+                    body,
+                    "{GUTTER}{} ({}):\n",
+                    text::site_dependency_modules(&crate::style::TerminalLine::sanitize(package)),
+                    modules.len()
+                );
+                let modules: Vec<String> = modules
+                    .iter()
+                    .map(|name| {
+                        crate::style::TerminalLine::sanitize(name)
+                            .as_str()
+                            .to_owned()
+                    })
+                    .collect();
+                let refs: Vec<&str> = modules.iter().map(String::as_str).collect();
+                let tree = build_namespace_tree(&refs);
                 let mut tree_out = String::new();
                 render_plain_tree(&tree, 0, &mut tree_out);
                 for line in tree_out.lines() {
@@ -3178,6 +3645,10 @@ fn list_modules(
                 let _ = writeln!(body, "{GUTTER}  {line}");
             }
 
+            let index = build_index()?;
+            let bundle = build_doc_bundle_over(&index, &DocsOverlay::Embedded)?;
+            let learn = learn_section(&bundle);
+
             if !port_layer_names.is_empty() {
                 body.push('\n');
                 let _ = writeln!(
@@ -3194,6 +3665,8 @@ fn list_modules(
                     let _ = writeln!(body, "{GUTTER}  {line}");
                 }
             }
+            body.push('\n');
+            body.push_str(&learn);
             // Module names come from project source: sanitise before framing.
             Screen::new(Stream::Stdout)
                 .guttered(crate::style::TerminalSafe::sanitize(&body).as_str())
@@ -3201,6 +3674,61 @@ fn list_modules(
         }
     }
     Ok(())
+}
+
+/// The page kinds written to be read, in the order a newcomer reads them, each
+/// with its label and site section.
+const fn curated_sections() -> [(DocKind, &'static str, NavSection); 4] {
+    use crate::text;
+    [
+        (DocKind::Guide, text::site_guides(), NavSection::Guide),
+        (DocKind::Topic, text::site_topics(), NavSection::Topic),
+        (DocKind::Idiom, text::site_idioms(), NavSection::Idiom),
+        (
+            DocKind::Construct,
+            text::site_constructs(),
+            NavSection::Construct,
+        ),
+    ]
+}
+
+/// The widest line of page names the human listing wraps to.
+const LEARN_LINE_CHARS: usize = 72;
+
+/// The curated pages of `bundle`, for the human `ipe doc list`: each kind's
+/// names, wrapped, under the term that opens one of them.
+fn learn_section(bundle: &DocBundle) -> String {
+    use crate::style::GUTTER;
+
+    let mut out = String::new();
+    for (kind, label, _) in curated_sections() {
+        let keys: Vec<&str> = bundle
+            .entries_for_kind(kind)
+            .map(|entry| entry.key.as_str())
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "{GUTTER}{label} ({}), open one with `ipe doc {}:<name>`:\n",
+            keys.len(),
+            kind.prefix()
+        );
+        let mut line = String::new();
+        for key in keys {
+            if !line.is_empty() && line.len() + 2 + key.len() > LEARN_LINE_CHARS {
+                let _ = writeln!(out, "{GUTTER}  {line}");
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(key);
+        }
+        let _ = writeln!(out, "{GUTTER}  {line}\n");
+    }
+    out
 }
 
 /// The `--plain` module listing: one name per line, each a terminal-inert single line, since a
@@ -3213,15 +3741,67 @@ fn module_list_plain(names: &[&String]) -> String {
     out
 }
 
-/// The sorted project module names `list` shows for `target`.
+/// The module names `list` shows ahead of the standard library.
+struct ProjectNames {
+    /// Every project and dependency module name, sorted.
+    names: Vec<String>,
+    /// The owning package of each dependency module name.
+    owners: BTreeMap<String, String>,
+}
+
+/// The project and dependency module names `list` shows for `target`.
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
-fn list_project_names(target: &ListTarget, scope: &ProjectScope) -> Result<Vec<String>, CliError> {
-    match target {
-        ListTarget::Cwd => scope.names(),
-        ListTarget::Named(path) => Ok(module_names(&read_tree(path)?)),
+fn list_project_names(target: &ListTarget, scope: &ProjectScope) -> Result<ProjectNames, CliError> {
+    Ok(match target {
+        ListTarget::Cwd => ProjectNames {
+            names: scope.names()?,
+            owners: scope.owners()?,
+        },
+        ListTarget::Named(path) => {
+            let tree = DocTree::read(path)?;
+            ProjectNames {
+                names: module_names(&tree.documented),
+                owners: dotted_owners(&tree),
+            }
+        }
+    })
+}
+
+/// The dependency owners of `tree`, keyed by dotted module name.
+fn dotted_owners(tree: &DocTree) -> BTreeMap<String, String> {
+    tree.owners
+        .iter()
+        .map(|(module, package)| (module.join("."), package.clone()))
+        .collect()
+}
+
+/// The dependency module names of `owners`, grouped by owning package.
+fn modules_by_package(owners: &BTreeMap<String, String>) -> BTreeMap<&str, Vec<&str>> {
+    let mut packages: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (module, package) in owners {
+        packages
+            .entry(package.as_str())
+            .or_default()
+            .push(module.as_str());
     }
+    packages
+}
+
+/// The `dependencyModules` array of the machine listing: each module with its
+/// owning package.
+fn dependency_modules_json(owners: &BTreeMap<String, String>) -> String {
+    let entries: Vec<String> = owners
+        .iter()
+        .map(|(module, package)| {
+            crate::cli_args::json::object(&[
+                ("module", crate::cli_args::json::string(module)),
+                ("package", crate::cli_args::json::string(package)),
+            ])
+        })
+        .collect();
+    crate::cli_args::json::array(&entries)
 }
 
 /// The dotted names of every module a walk discovered, sorted.
@@ -3256,10 +3836,10 @@ pub(crate) struct ProjectScope {
 enum Resolved {
     /// The directory holds no `package.ipe`: no project module exists, nothing was walked.
     NoPackage,
-    /// A package: its discovered `src/` tree and its documentation, typed lazily.
+    /// A package: its source snapshot's documented modules and their documentation, typed lazily.
     Package {
-        /// The package's `src/` modules as discovered.
-        walked: WalkedTree,
+        /// The package's `src/` and dependency modules as read.
+        tree: DocTree,
         /// The documented modules, set by the first type-check that succeeds.
         typed: OnceCell<Vec<ModuleDoc>>,
     },
@@ -3304,13 +3884,18 @@ impl ProjectScope {
         if in_reserved_namespace(name) {
             return Ok(None);
         }
-        let Resolved::Package { walked, typed } = self.resolved()? else {
+        let Resolved::Package { tree, typed } = self.resolved()? else {
             return Ok(None);
         };
-        if !walked.modules.keys().any(|path| path.join(".") == name) {
+        if !tree
+            .documented
+            .modules
+            .keys()
+            .any(|path| path.join(".") == name)
+        {
             return Ok(None);
         }
-        Ok(self.typed(walked, typed)?.iter().find(|m| m.name == name))
+        Ok(self.typed(tree, typed)?.iter().find(|m| m.name == name))
     }
 
     /// Every documented project module; none outside a package.
@@ -3320,7 +3905,7 @@ impl ProjectScope {
     pub(crate) fn all(&self) -> Result<&[ModuleDoc], CliError> {
         match self.resolved()? {
             Resolved::NoPackage => Ok(&[]),
-            Resolved::Package { walked, typed } => self.typed(walked, typed),
+            Resolved::Package { tree, typed } => self.typed(tree, typed),
         }
     }
 
@@ -3331,7 +3916,18 @@ impl ProjectScope {
     pub(crate) fn names(&self) -> Result<Vec<String>, CliError> {
         Ok(match self.resolved()? {
             Resolved::NoPackage => Vec::new(),
-            Resolved::Package { walked, .. } => module_names(walked),
+            Resolved::Package { tree, .. } => module_names(&tree.documented),
+        })
+    }
+
+    /// The owning package of each discovered dependency module name.
+    ///
+    /// # Errors
+    /// A package that cannot be resolved or read.
+    pub(crate) fn owners(&self) -> Result<BTreeMap<String, String>, CliError> {
+        Ok(match self.resolved()? {
+            Resolved::NoPackage => BTreeMap::new(),
+            Resolved::Package { tree, .. } => dotted_owners(tree),
         })
     }
 
@@ -3344,7 +3940,7 @@ impl ProjectScope {
         Ok(self.resolved.get_or_init(|| resolved))
     }
 
-    /// Resolve the directory by the project SSOT and walk a package's `src/`.
+    /// Resolve the directory by the project SSOT and read a package's sources.
     ///
     /// Only [`CliError::NoManifest`] means "not a package"; any other refusal
     /// is a package the user meant, reported.
@@ -3356,20 +3952,20 @@ impl ProjectScope {
         };
         #[cfg(test)]
         bump(&self.calls.discovers);
-        let walked =
+        let tree =
             crate::progress::while_pending(self.indicator, text::doc_lookup_pending(), || {
-                read_tree(root.path())
+                DocTree::of_project(&root)
             })?;
         Ok(Resolved::Package {
-            walked,
+            tree,
             typed: OnceCell::new(),
         })
     }
 
-    /// The package's documented modules, type-checking `walked` on first use.
+    /// The package's documented modules, type-checking `tree` on first use.
     fn typed<'a>(
         &self,
-        walked: &WalkedTree,
+        tree: &DocTree,
         typed: &'a OnceCell<Vec<ModuleDoc>>,
     ) -> Result<&'a [ModuleDoc], CliError> {
         if let Some(docs) = typed.get() {
@@ -3379,7 +3975,7 @@ impl ProjectScope {
         bump(&self.calls.type_checks);
         let docs =
             crate::progress::while_pending(self.indicator, text::doc_lookup_pending(), || {
-                project_module_docs(walked)
+                project_module_docs(tree)
             })?;
         Ok(typed.get_or_init(|| docs))
     }
@@ -3422,11 +4018,7 @@ fn module_page(
     }
     blocks.extend(comment(&module.comment));
     for union in &module.unions {
-        blocks.push(Block::Code(format!(
-            "type {}{}",
-            union.name,
-            union_params(union.params)
-        )));
+        blocks.push(Block::Code(union.declaration()));
         blocks.extend(comment(&union.comment));
     }
     for value in &module.values {
@@ -3485,8 +4077,35 @@ pub(crate) fn resolve_module_query(
         StdlibModuleLookup::Miss => match resolve_member(module_name, scope)? {
             MemberResolution::Found(owner, member) => ModuleQuery::Member(owner, member),
             MemberResolution::Ambiguous(candidates) => ModuleQuery::Ambiguous(candidates),
-            MemberResolution::Miss => ModuleQuery::Miss,
+            MemberResolution::Miss => resolve_module_alias(module_name)?,
         },
+    })
+}
+
+/// Resolve a partial module path past its short name (`Input` for
+/// `Ipe.Ui.Input`), by [`module_suffixes`].
+///
+/// Consulted only past every exact reading: a full or short module name, a
+/// member, and a type or constructor of the same spelling each keep the term.
+/// A path more than one module ends with opens none and lists them all.
+///
+/// # Errors
+/// [`CliError`] when the member index or the matched module cannot be built.
+fn resolve_module_alias(term: &str) -> Result<ModuleQuery, CliError> {
+    let aliased: Vec<String> = stdlib_module_names()
+        .into_iter()
+        .filter(|dotted| module_suffixes(dotted).any(|suffix| suffix == term))
+        .collect();
+    if aliased.is_empty() || build_doc_index()?.0.resolve(term).is_some() {
+        return Ok(ModuleQuery::Miss);
+    }
+    let [dotted] = aliased.as_slice() else {
+        return Ok(ModuleQuery::Ambiguous(aliased));
+    };
+    Ok(match query_single_stdlib_module(dotted)? {
+        StdlibModuleLookup::Found(module) => ModuleQuery::Module(module),
+        StdlibModuleLookup::Ambiguous(candidates) => ModuleQuery::Ambiguous(candidates),
+        StdlibModuleLookup::Miss => ModuleQuery::Miss,
     })
 }
 
@@ -3517,7 +4136,7 @@ fn query_module(
                     return render_row(row, &mut kernel, format);
                 }
             }
-            render_member(&owner, &member, None, format);
+            render_member(&owner, &member, format);
             Ok(())
         }
         ModuleQuery::Ambiguous(candidates) => {
@@ -3560,7 +4179,7 @@ fn module_plain(module: &ModuleDoc) -> String {
     use crate::style::TerminalLine;
     let mut out = String::new();
     for union in &module.unions {
-        let line = format!("type {}{}", union.name, union_params(union.params));
+        let line = union.declaration();
         let _ = writeln!(out, "{}", TerminalLine::sanitize(&line));
     }
     for value in &module.values {
@@ -3588,8 +4207,7 @@ fn render_query_module(module: &ModuleDoc, format: OutputFormat) {
         OutputFormat::Json => {
             let mut out = String::new();
             render_module_json(&mut out, module, &index);
-            out.push('\n');
-            crate::screen::emit_machine(crate::screen::Stream::Stdout, &out);
+            emit_doc_record("ipe.cli.doc-module/1", &out);
         }
         OutputFormat::Human => {
             render_module_human(module, &index);
@@ -3647,7 +4265,7 @@ fn union_doc(name: &str, union: &UnionApi, comments: &DocComments) -> UnionDoc {
     UnionDoc {
         name: name.to_owned(),
         params: union.params,
-        ctors,
+        shape: TypeShape::Union(ctors),
         comment: comments.get(name).unwrap_or_default(),
     }
 }
@@ -3667,6 +4285,24 @@ impl DocComments {
     /// The doc-comment for `name`, or an empty string when it has none.
     fn get(&self, name: &str) -> Option<String> {
         self.bindings.get(name).cloned()
+    }
+
+    /// These comments with every terminal hazard removed: the form untrusted
+    /// (dependency) prose takes before any renderer reads it.
+    fn without_hazards(self) -> Self {
+        let inert = |text: String| {
+            crate::style::TerminalSafe::sanitize(&text)
+                .as_str()
+                .to_owned()
+        };
+        Self {
+            module: inert(self.module),
+            bindings: self
+                .bindings
+                .into_iter()
+                .map(|(name, text)| (name, inert(text)))
+                .collect(),
+        }
     }
 }
 
@@ -3762,28 +4398,84 @@ fn module_stem(module: &str) -> String {
 /// script, the index pages, and page emission — so a link and the file it points
 /// at are computed identically and can never drift (issue #1874, item 9):
 ///
-/// - A **module** page lives at the root as `<Module-stem>.html`; a symbol links
-///   to its module page with a `#<symbol>` fragment.
+/// - A **module** page lives at the root as `<Module-stem>.html`.
+/// - A **symbol** no module page anchors lives at [`symbol_page_key`]; one a
+///   module page does anchor is linked through [`symbol_href`].
 /// - Every other kind lives at `<kind>/<key>.html`.
 fn entry_href(kind: crate::doc_bundle::DocKind, key: &str, base: &str) -> String {
     use crate::doc_bundle::DocKind;
     match kind {
         DocKind::Module => format!("{base}{}.html", module_stem(key)),
-        DocKind::Symbol => {
-            // `Module.symbol` → the module page anchored at the symbol.
-            match key.rsplit_once('.') {
-                Some((module, sym)) => format!("{base}{}.html#{sym}", module_stem(module)),
-                None => format!("{base}{}.html", module_stem(key)),
-            }
-        }
+        DocKind::Symbol => format!("{base}{}", symbol_page_key(key)),
         _ => format!("{base}{}/{key}.html", kind.prefix()),
     }
 }
 
+/// The root-relative href of every symbol a bundled module's page anchors, by
+/// its `Module.name` key.
+fn module_anchor_hrefs(docs: &DocsJson) -> BTreeMap<String, String> {
+    docs.modules
+        .iter()
+        .filter(|module| module.kind != ModuleKind::Local)
+        .flat_map(|module| {
+            let stem = module_stem(&module.name);
+            module
+                .unions
+                .iter()
+                .map(|u| &u.name)
+                .chain(module.values.iter().map(|v| &v.name))
+                .map(move |name| {
+                    (
+                        format!("{}.{name}", module.name),
+                        format!("{stem}.html#{name}"),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Where the site documents symbol `key`, relative to the site root: its anchor
+/// on a module page, else a page of its own (a built-in type, a constructor, an
+/// operator).
+fn symbol_href(key: &str, anchored: &BTreeMap<String, String>) -> String {
+    anchored
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| symbol_page_key(key))
+}
+
+/// The site-map key of a symbol's own page.
+///
+/// The slug is filename-safe and distinct for distinct keys, also on a file
+/// system that folds case: an uppercase letter is written as `-` and its
+/// lowercase form, and a key holding any other character than an identifier's
+/// (an operator) is written as `--` and its bytes in hex.
+fn symbol_page_key(key: &str) -> String {
+    let plain = !key.starts_with('.')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let mut slug = String::new();
+    if plain {
+        for c in key.chars() {
+            if c.is_ascii_uppercase() {
+                slug.push('-');
+            }
+            slug.push(c.to_ascii_lowercase());
+        }
+    } else {
+        slug.push_str("--");
+        for byte in key.bytes() {
+            let _ = write!(slug, "{byte:02x}");
+        }
+    }
+    format!("symbol/{slug}.html")
+}
+
 /// The site-map key (never base-relative) for a bundle entry's generated file —
-/// the flat path the serve loop and the on-disk writer store it under. Symbols
-/// have no page of their own (they live as anchors on their module page), so
-/// this returns `None` for them.
+/// the flat path the serve loop and the on-disk writer store it under. Modules
+/// render from the docs model and a symbol's page depends on the module pages
+/// ([`render_symbol_pages`]), so this returns `None` for both.
 fn entry_page_key(kind: crate::doc_bundle::DocKind, key: &str) -> Option<String> {
     use crate::doc_bundle::DocKind;
     match kind {
@@ -4061,55 +4753,215 @@ fn resolve_site_href(page_key: &str, href: &str) -> String {
     parts.join("/")
 }
 
-/// Rewrite any relative `<a href="…">…</a>` whose target is not a generated
-/// page into a plain `<span class="dead-link">…</span>`.
+/// The `id`s each generated page defines, keyed by the page's site path.
+type SiteAnchors<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn site_anchors(site: &BTreeMap<String, String>) -> SiteAnchors<'_> {
+    site.iter()
+        .map(|(key, html)| (key.as_str(), element_ids(html)))
+        .collect()
+}
+
+/// Every `id="…"` value in `html`. Page text is escaped, so a literal quote
+/// after `id=` only ever opens an attribute.
+fn element_ids(html: &str) -> BTreeSet<&str> {
+    html.split(" id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(id, _)| id))
+        .collect()
+}
+
+/// What the site does with one link.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkFate {
+    Keep,
+    /// Point at this href instead.
+    Rewrite(String),
+    /// The fragment names no element on its page. `page_href` is that page,
+    /// when the href named one.
+    MissingAnchor {
+        page_href: Option<String>,
+    },
+    /// The site generates no such page.
+    MissingPage,
+}
+
+fn link_fate(page_key: &str, href: &str, anchors: &SiteAnchors<'_>) -> LinkFate {
+    if href.is_empty()
+        || ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|scheme| href.starts_with(scheme))
+    {
+        return LinkFate::Keep;
+    }
+    let (path, fragment) = match href.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (href, None),
+    };
+    let has_anchor = |page: &str| {
+        fragment.is_none_or(|f| {
+            f.is_empty()
+                || anchors.get(page).is_some_and(|ids| {
+                    // The href may carry the name raw where the id is escaped.
+                    ids.contains(f) || ids.contains(html::escape(f).as_str())
+                })
+        })
+    };
+    if path.is_empty() {
+        return if has_anchor(page_key) {
+            LinkFate::Keep
+        } else {
+            LinkFate::MissingAnchor { page_href: None }
+        };
+    }
+    let target = resolve_site_href(page_key, path);
+    if target.is_empty() {
+        return LinkFate::Keep;
+    }
+    if anchors.contains_key(target.as_str()) {
+        return if has_anchor(&target) {
+            LinkFate::Keep
+        } else {
+            LinkFate::MissingAnchor {
+                page_href: Some(path.to_owned()),
+            }
+        };
+    }
+    let Some(page_href) = curated_page_href(page_key, path, anchors) else {
+        return LinkFate::MissingPage;
+    };
+    if !has_anchor(&resolve_site_href(page_key, &page_href)) {
+        return LinkFate::MissingAnchor {
+            page_href: Some(page_href),
+        };
+    }
+    LinkFate::Rewrite(match fragment {
+        Some(fragment) => format!("{page_href}#{fragment}"),
+        None => page_href,
+    })
+}
+
+/// The generated page a Markdown source link means: `x.md` is the page
+/// `x.html`, a `docs/<dir>/x.md` source is the page of that directory's kind,
+/// and a bare key is the curated entry of that name.
+fn curated_page_href(page_key: &str, path: &str, anchors: &SiteAnchors<'_>) -> Option<String> {
+    use crate::doc_bundle::{DocKind, OVERLAY_KINDS};
+    let up = if page_key.contains('/') { "../" } else { "" };
+    if let Some(stem) = path.strip_suffix(".md") {
+        let page_href = format!("{stem}.html");
+        let target = resolve_site_href(page_key, &page_href);
+        if anchors.contains_key(target.as_str()) {
+            return Some(page_href);
+        }
+        // A curated source lives in `docs/<dir>/` and is served under its
+        // kind's prefix.
+        let (dir, file) = target.split_once('/')?;
+        let (_, kind) = OVERLAY_KINDS.iter().find(|(name, _)| *name == dir)?;
+        let page = format!("{}/{file}", kind.prefix());
+        return anchors
+            .contains_key(page.as_str())
+            .then(|| format!("{up}{page}"));
+    }
+    if path.contains(['/', '.']) {
+        return None;
+    }
+    [
+        DocKind::Guide,
+        DocKind::Topic,
+        DocKind::Idiom,
+        DocKind::Construct,
+    ]
+    .into_iter()
+    .map(|kind| format!("{}/{path}.html", kind.prefix()))
+    .find(|page| anchors.contains_key(page.as_str()))
+    .map(|page| format!("{up}{page}"))
+}
+
+/// Make every `<a href="…">` and `<img src="…">` on a page one the site can
+/// honour.
 ///
 /// Curated Markdown bodies cross-reference source paths (`../adr/*.md`, example
-/// sources, bare construct slugs) that the self-contained site does not
-/// generate. Rendering those as live anchors would 404; degrading them to
-/// styled text keeps the prose readable and the site link-clean (fail-closed:
-/// a link the site cannot honour never ships as a dead link). Absolute
-/// (`http`/`https`/`mailto`) and pure-`#fragment` hrefs are left untouched.
-fn neutralize_dead_links(html: &str, page_key: &str, site: &BTreeMap<String, String>) -> String {
+/// sources, bare construct slugs). A link to a page's source is pointed at the
+/// page; a link to nothing the site generates becomes a
+/// `<span class="dead-link">`; a link to a missing anchor keeps its page and
+/// drops the fragment. An image the site does not ship becomes its alt text.
+fn neutralize_dead_links(html: &str, page_key: &str, anchors: &SiteAnchors<'_>) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(pos) = rest.find("<a href=\"") {
         let (before, from_anchor) = rest.split_at(pos);
         let attr_start = pos + "<a href=\"".len();
+        // A malformed anchor ends the scan; the remainder is emitted verbatim.
         let Some(quote_end) = rest.get(attr_start..).and_then(|r| r.find('"')) else {
-            // Malformed anchor open: emit the remainder verbatim and stop.
-            out.push_str(rest);
-            return out;
+            break;
         };
         let href = rest.get(attr_start..attr_start + quote_end).unwrap_or("");
         let Some(close_tag) = from_anchor.find('>') else {
-            out.push_str(rest);
-            return out;
+            break;
         };
         let Some(end_anchor) = from_anchor.find("</a>") else {
-            out.push_str(rest);
-            return out;
+            break;
         };
+        let element = from_anchor.get(..end_anchor + "</a>".len()).unwrap_or("");
         let inner = from_anchor
             .get(close_tag + 1..end_anchor)
             .unwrap_or_default();
         out.push_str(before);
 
-        let is_absolute = href.is_empty()
-            || href.starts_with('#')
-            || href.starts_with("http://")
-            || href.starts_with("https://")
-            || href.starts_with("mailto:");
-        let resolves = is_absolute || {
-            let target = resolve_site_href(page_key, href);
-            target.is_empty() || site.contains_key(&target)
+        let new_href = match link_fate(page_key, href, anchors) {
+            LinkFate::Keep => Some(href.to_owned()),
+            LinkFate::Rewrite(new_href) => Some(new_href),
+            LinkFate::MissingAnchor { page_href } => page_href,
+            LinkFate::MissingPage => None,
         };
-        if resolves {
-            out.push_str(from_anchor.get(..end_anchor + "</a>".len()).unwrap_or(""));
-        } else {
-            let _ = write!(out, "<span class=\"dead-link\">{inner}</span>");
+        match new_href {
+            Some(new_href) if new_href == href => out.push_str(element),
+            Some(new_href) => {
+                let after_href = element
+                    .get("<a href=\"".len() + quote_end..)
+                    .unwrap_or_default();
+                let _ = write!(out, "<a href=\"{new_href}{after_href}");
+            }
+            None => {
+                let _ = write!(out, "<span class=\"dead-link\">{inner}</span>");
+            }
         }
         rest = from_anchor.get(end_anchor + "</a>".len()..).unwrap_or("");
+    }
+    out.push_str(rest);
+    neutralize_dead_images(&out, page_key, anchors)
+}
+
+/// Replace each `<img>` whose source is a relative path the site does not ship
+/// with its alt text, so example markup never fetches a missing file.
+fn neutralize_dead_images(html: &str, page_key: &str, anchors: &SiteAnchors<'_>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some((before, from_img)) = rest.find("<img src=\"").map(|pos| rest.split_at(pos)) {
+        let Some((src, after_src)) = from_img
+            .get("<img src=\"".len()..)
+            .and_then(|r| r.split_once('"'))
+        else {
+            break;
+        };
+        let Some((attrs, after)) = after_src.split_once('>') else {
+            break;
+        };
+        out.push_str(before);
+        let shipped = ["data:", "http://", "https://"]
+            .iter()
+            .any(|scheme| src.starts_with(scheme))
+            || anchors.contains_key(resolve_site_href(page_key, src).as_str());
+        if shipped {
+            let _ = write!(out, "<img src=\"{src}\"{attrs}>");
+        } else {
+            let alt = attrs
+                .split_once("alt=\"")
+                .and_then(|(_, r)| r.split_once('"'))
+                .map_or("", |(alt, _)| alt);
+            let _ = write!(out, "<span class=\"dead-link\">{alt}</span>");
+        }
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -4117,18 +4969,14 @@ fn neutralize_dead_links(html: &str, page_key: &str, site: &BTreeMap<String, Str
 
 /// Rewrite dead relative links across every HTML page in a site map in place.
 fn neutralize_site_dead_links(site: &mut BTreeMap<String, String>) {
-    let keys: Vec<String> = site.keys().cloned().collect();
     let snapshot = site.clone();
-    for key in keys {
-        if !std::path::Path::new(&key)
+    let anchors = site_anchors(&snapshot);
+    for (key, html) in site.iter_mut() {
+        if std::path::Path::new(key)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
         {
-            continue;
-        }
-        if let Some(html) = site.get(&key) {
-            let fixed = neutralize_dead_links(html, &key, &snapshot);
-            site.insert(key, fixed);
+            *html = neutralize_dead_links(html, key, &anchors);
         }
     }
 }
@@ -4160,21 +5008,22 @@ fn render_site_split(
     }
 
     if write_format.wants_html() {
-        let search_script = build_site_search_script(docs, bundle, "");
+        let chrome = page_chrome(docs, "");
+        html_files.insert(SEARCH_INDEX_FILE.to_owned(), site_index_json(docs, bundle));
         html_files.insert(
             "index.html".to_owned(),
-            render_html_index(docs, bundle, &search_script),
+            render_html_index(docs, bundle, &chrome),
         );
         html_files.insert("style.css".to_owned(), STYLE_CSS.to_owned());
         for module in &docs.modules {
             html_files.insert(
                 format!("{}.html", module_stem(&module.name)),
-                render_html_module(module, &index, &search_script),
+                render_html_module(module, &index, &chrome),
             );
         }
         // Per-kind index pages: module/index.html, diagnostic/index.html,
         // cli/index.html, and one page per curated kind.
-        let ref_search = build_site_search_script(docs, bundle, "../");
+        let ref_search = page_chrome(docs, "../");
         html_files.insert(
             "module/index.html".to_owned(),
             render_reference_index(docs, &ref_search),
@@ -4193,6 +5042,9 @@ fn render_site_split(
         for (path, content) in render_entry_pages(bundle, &ref_search) {
             html_files.insert(path, content);
         }
+        for (path, content) in render_symbol_pages(docs, bundle, &ref_search) {
+            html_files.insert(path, content);
+        }
         neutralize_site_dead_links(&mut html_files);
     }
 
@@ -4205,18 +5057,19 @@ fn render_site_for_serve(
     bundle: &crate::doc_bundle::DocBundle,
 ) -> BTreeMap<String, String> {
     let index = AnchorIndex::build(docs);
-    let search_script = build_site_search_script(docs, bundle, "");
-    let ref_search = build_site_search_script(docs, bundle, "../");
+    let chrome = page_chrome(docs, "");
+    let ref_search = page_chrome(docs, "../");
     let mut files = BTreeMap::new();
+    files.insert(SEARCH_INDEX_FILE.to_owned(), site_index_json(docs, bundle));
     files.insert(
         "index.html".to_owned(),
-        render_html_index(docs, bundle, &search_script),
+        render_html_index(docs, bundle, &chrome),
     );
     files.insert("style.css".to_owned(), STYLE_CSS.to_owned());
     for module in &docs.modules {
         files.insert(
             format!("{}.html", module_stem(&module.name)),
-            render_html_module(module, &index, &search_script),
+            render_html_module(module, &index, &chrome),
         );
     }
     files.insert(
@@ -4239,59 +5092,111 @@ fn render_site_for_serve(
     for (path, content) in render_entry_pages(bundle, &ref_search) {
         files.insert(path, content);
     }
+    for (path, content) in render_symbol_pages(docs, bundle, &ref_search) {
+        files.insert(path, content);
+    }
     neutralize_site_dead_links(&mut files);
     files
 }
 
-/// Build the search script with the full entry index for the site.
-///
-/// `href_base` is the JS-level base prefix for building entry hrefs (`""` for
-/// root-level pages, `"../"` for pages one level deep like `module/index.html`).
-fn build_site_search_script(
-    docs: &DocsJson,
-    bundle: &crate::doc_bundle::DocBundle,
-    href_base: &str,
-) -> String {
+/// The chrome of a site page whose distance from the site root is `href_base`
+/// (`""` for root-level pages, `"../"` for pages one level deep).
+fn page_chrome(docs: &DocsJson, href_base: &'static str) -> PageChrome {
+    PageChrome {
+        search_script: build_search_script(href_base),
+        project: docs.modules.iter().any(|m| m.kind == ModuleKind::Local),
+    }
+}
+
+/// What every page of one site depth shares around its body.
+#[derive(Default)]
+struct PageChrome {
+    /// The search script element, the same text on every page.
+    search_script: String,
+    /// Whether the site documents project modules.
+    project: bool,
+}
+
+/// The site's one search index, as a file beside the root pages.
+const SEARCH_INDEX_FILE: &str = "search-index.json";
+
+/// The search index of the site: project modules and their entries first, then
+/// every bundle entry that has a generated page. Each `href` is relative to the
+/// site root.
+fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> String {
     use crate::doc_bundle::DocKind;
     use std::collections::HashSet;
-    // The stems that actually have a generated module page. A module/symbol
-    // search entry is only included when it resolves to one of these, so a
-    // result can never land on a page that was never generated (issue #1874,
-    // items 9 and 16 — the short-form symbol duplicates would otherwise point at
-    // a non-existent `Short.html`).
-    let module_stems: HashSet<String> = docs.modules.iter().map(|m| module_stem(&m.name)).collect();
-
-    // Precompute each entry's href through the one canonical scheme so a search
-    // result lands on a generated page — the JS never rebuilds a path.
     let mut entries: Vec<SearchEntry> = Vec::new();
-    for e in bundle.all_entries() {
-        let target_stem = match e.kind {
-            DocKind::Module => Some(module_stem(&e.key)),
-            DocKind::Symbol => e
-                .key
-                .rsplit_once('.')
-                .map(|(module, _)| module_stem(module)),
-            _ => None,
-        };
-        // Skip a module/symbol entry whose page was not generated (a short-form
-        // duplicate whose stem has no page); keep the fully-qualified form.
-        if let Some(stem) = &target_stem
-            && !module_stems.contains(stem)
-        {
-            continue;
+    for module in docs.modules.iter().filter(|m| m.kind != ModuleKind::Stdlib) {
+        entries.push(SearchEntry {
+            kind: DocKind::Module.prefix(),
+            key: module.name.clone(),
+            title: module.name.clone(),
+            href: entry_href(DocKind::Module, &module.name, ""),
+        });
+        let stem = module_stem(&module.name);
+        let names = module
+            .unions
+            .iter()
+            .map(|u| &u.name)
+            .chain(module.values.iter().map(|v| &v.name));
+        for name in names {
+            entries.push(SearchEntry {
+                kind: DocKind::Symbol.prefix(),
+                key: format!("{}.{name}", module.name),
+                title: name.clone(),
+                href: format!("{stem}.html#{name}"),
+            });
         }
+    }
+
+    // The stems of the bundled modules that have a generated page. A bundle
+    // module row is listed only when it resolves to one of these, so a result
+    // never lands on a missing page or on a project module's page. Every symbol
+    // row has a home: a module page's anchor or its own page.
+    let anchored = module_anchor_hrefs(docs);
+    let module_stems: HashSet<String> = docs
+        .modules
+        .iter()
+        .filter(|m| m.kind == ModuleKind::Stdlib)
+        .map(|m| module_stem(&m.name))
+        .collect();
+    for e in bundle.all_entries() {
+        let href = match e.kind {
+            DocKind::Module if !module_stems.contains(&module_stem(&e.key)) => continue,
+            DocKind::Symbol => symbol_href(&e.key, &anchored),
+            _ => entry_href(e.kind, &e.key, ""),
+        };
         entries.push(SearchEntry {
             kind: e.kind.prefix(),
             key: e.key.clone(),
             title: e.title.as_str().to_owned(),
-            href: entry_href(e.kind, &e.key, href_base),
+            href,
         });
     }
-    build_search_script(&entries)
+    search_index_json(&entries)
 }
 
-/// One searchable entry as embedded in a page's inline index: its kind label,
-/// key, title, and its already-resolved href (relative to that page).
+/// The JSON array of `entries`.
+fn search_index_json(entries: &[SearchEntry]) -> String {
+    use crate::cli_args::json;
+    let rows: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"kind\":{},\"key\":{},\"title\":{},\"href\":{}}}",
+                json::string(e.kind),
+                json::string(&e.key),
+                json::string(&e.title),
+                json::string(&e.href),
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// One searchable entry of the site index: its kind label, key, title, and its
+/// href relative to the site root.
 struct SearchEntry {
     kind: &'static str,
     key: String,
@@ -4314,6 +5219,7 @@ struct SearchEntry {
 fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), CliError> {
     crate::style::print_command_header();
     let (docs, inputs) = build_docs_or_stdlib(path)?;
+    check_module_pages(&docs)?;
     let bundle = build_doc_bundle(&DocsOverlay::for_project(path)?)?;
 
     let (json_files, markdown_files, html_files) = render_site_split(&docs, &bundle, write_format);
@@ -4358,7 +5264,46 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
             out.display()
         )),
     );
+    show_reading_hint();
     Ok(())
+}
+
+/// Where a reader starts once the site is written: the lookups that read the
+/// documentation from the terminal.
+const READING_HINT: &[&str] = &[
+    "Read the documentation from the terminal:",
+    "  ipe doc guide:getting-started   the first guide",
+    "  ipe doc <word>                  a name, or the closest pages to a word",
+    "  ipe doc Ipe.List                one module's page",
+    "  ipe doc list                    every guide and module",
+];
+
+/// Print [`READING_HINT`] on stdout.
+fn show_reading_hint() {
+    let mut screen = crate::screen::Screen::new(crate::screen::Stream::Stdout);
+    for line in READING_HINT {
+        screen.line(crate::screen::Tone::Aux, line);
+    }
+    screen.emit();
+}
+
+/// Refuse a module whose name is not a module path, before any page of it is
+/// named: a page's file name and href come from that name.
+///
+/// # Errors
+/// [`CliError::OutputRefused`] naming the module.
+fn check_module_pages(docs: &DocsJson) -> Result<(), CliError> {
+    docs.modules
+        .iter()
+        .find(|m| !is_module_name(&m.name))
+        .map_or_else(
+            || Ok(()),
+            |module| {
+                Err(CliError::OutputRefused(
+                    crate::output_dir::OutputRefusal::UnsafeComponent(PathBuf::from(&module.name)),
+                ))
+            },
+        )
 }
 
 /// Claim `out` as the site directory for the package at `path`.
@@ -4378,8 +5323,7 @@ fn claim_site(
     use crate::output_dir::{OutputRoot, ProjectPaths};
     let project = match crate::project::manifest_in_dir(path) {
         Some(manifest) => ProjectPaths::from_manifest(&crate::project::parse_manifest(&manifest)?),
-        None if path.is_dir() => ProjectPaths::of_file(path),
-        None => ProjectPaths::discover(path)?,
+        None => ProjectPaths::of_file(path),
     };
     let project = match inputs {
         DocInputs::Tree(tree) => project.with_sources(tree),
@@ -4626,12 +5570,9 @@ fn doc_examples(module_name: &str, src: &str) -> Vec<DocExample> {
     use crate::doc_fence::{Block, Kind, Page, scan};
 
     let compile = |expect: ExampleExpect, body: String| {
-        let expected_results = body
-            .lines()
-            .filter_map(|line| line.split_once("-->"))
-            .map(|(_, result)| result.trim())
-            .filter(|result| !result.is_empty())
-            .map(str::to_owned)
+        let expected_results = crate::doc_fence::claims(&body)
+            .into_iter()
+            .filter_map(|claim| claim.expected)
             .collect();
         Some(ExampleVerdict::Compile {
             expect,
@@ -5574,14 +6515,18 @@ fn render_disclosure_json(out: &mut String, disclosure: &PackageDisclosure) {
 }
 
 /// Render one module object into the JSON buffer at a fixed two-space indent.
+#[allow(clippy::too_many_lines)] // one flat writer, one block per JSON member
 fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex) {
     out.push_str("    {\n");
     let _ = writeln!(out, "      \"name\": {},", json_string(&module.name));
     let _ = writeln!(
         out,
         "      \"kind\": {},",
-        json_string(module_kind_tag(module.kind))
+        json_string(module_kind_tag(&module.kind))
     );
+    if let ModuleKind::Dependency(package) = &module.kind {
+        let _ = writeln!(out, "      \"package\": {},", json_string(package));
+    }
     let _ = writeln!(out, "      \"comment\": {},", json_string(&module.comment));
 
     out.push_str("      \"unions\": [");
@@ -5590,13 +6535,20 @@ fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex)
         out.push_str("        {\n");
         let _ = writeln!(out, "          \"name\": {},", json_string(&union.name));
         let _ = writeln!(out, "          \"params\": {},", union.params);
+        if let TypeShape::Declared(declaration) = &union.shape {
+            let _ = writeln!(
+                out,
+                "          \"declaration\": {},",
+                json_string(declaration)
+            );
+        }
         let _ = writeln!(
             out,
             "          \"comment\": {},",
             json_string(&union.comment)
         );
         out.push_str("          \"constructors\": [");
-        for (j, ctor) in union.ctors.iter().enumerate() {
+        for (j, ctor) in union.ctors().iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
             out.push_str("            {\n");
             let _ = writeln!(out, "              \"name\": {},", json_string(&ctor.name));
@@ -5609,7 +6561,7 @@ fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex)
             let _ = writeln!(out, "              \"args\": [{args}]");
             out.push_str("            }");
         }
-        out.push_str(if union.ctors.is_empty() {
+        out.push_str(if union.ctors().is_empty() {
             "]\n"
         } else {
             "\n          ]\n"
@@ -5708,23 +6660,42 @@ fn markdown_signature(pieces: &[SigPiece]) -> String {
     out
 }
 
+/// A doc comment as the Markdown page of a module of `kind` carries it.
+///
+/// A dependency's comment is untrusted: it is shown as fenced text, so no
+/// Markdown viewer reads HTML or a link out of it.
+fn markdown_comment(kind: &ModuleKind, comment: &str) -> String {
+    match kind {
+        ModuleKind::Local | ModuleKind::Stdlib => comment.to_owned(),
+        ModuleKind::Dependency(_) => {
+            // The fence outlasts every backtick run, so no line of the comment closes it.
+            let longest = comment.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.saturating_add(1).max(3));
+            format!("{fence}text\n{comment}\n{fence}")
+        }
+    }
+}
+
 /// Render one module's documentation as Markdown — a pure view over its
 /// [`ModuleDoc`], with in-package type references linked via `index`.
 fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# {}\n", module.name);
     if !module.comment.is_empty() {
-        let _ = writeln!(out, "{}\n", module.comment);
+        let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &module.comment));
     }
 
     if !module.unions.is_empty() {
         out.push_str("## Types\n\n");
         for union in &module.unions {
             let _ = writeln!(out, "### `{}{}`\n", union.name, union_params(union.params));
-            if !union.comment.is_empty() {
-                let _ = writeln!(out, "{}\n", union.comment);
+            if let TypeShape::Declared(declaration) = &union.shape {
+                let _ = writeln!(out, "`{declaration}`\n");
             }
-            for ctor in &union.ctors {
+            if !union.comment.is_empty() {
+                let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &union.comment));
+            }
+            for ctor in union.ctors() {
                 if ctor.args.is_empty() {
                     let _ = writeln!(out, "- `{}`", ctor.name);
                 } else {
@@ -5747,7 +6718,7 @@ fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
             let _ = writeln!(out, "### `{}`\n", value.name);
             let _ = writeln!(out, "`{} :` {}\n", value.name, sig);
             if !value.comment.is_empty() {
-                let _ = writeln!(out, "{}\n", value.comment);
+                let _ = writeln!(out, "{}\n", markdown_comment(&module.kind, &value.comment));
             }
         }
     }
@@ -5835,6 +6806,17 @@ fn render_markdown_tree(nodes: &[NamespaceNode], depth: usize, out: &mut String)
     }
 }
 
+/// Each dependency package the docs hold, in name order.
+fn dependency_packages(docs: &DocsJson) -> BTreeSet<&str> {
+    docs.modules
+        .iter()
+        .filter_map(|m| match &m.kind {
+            ModuleKind::Dependency(package) => Some(package.as_str()),
+            ModuleKind::Local | ModuleKind::Stdlib => None,
+        })
+        .collect()
+}
+
 /// Render the Markdown index page for the whole doc set.
 ///
 /// Presents project modules under their section first, then the stdlib, each
@@ -5860,6 +6842,19 @@ fn render_markdown_index(docs: &DocsJson) -> String {
     if !project_names.is_empty() {
         let _ = writeln!(out, "## {}\n", crate::text::site_project_modules());
         let tree = build_namespace_tree(&project_names);
+        render_markdown_tree(&tree, 0, &mut out);
+        out.push('\n');
+    }
+
+    for package in dependency_packages(docs) {
+        let names: Vec<&str> = docs
+            .modules
+            .iter()
+            .filter(|m| matches!(&m.kind, ModuleKind::Dependency(owner) if owner == package))
+            .map(|m| m.name.as_str())
+            .collect();
+        let _ = writeln!(out, "## {}\n", text::site_dependency_modules(&package));
+        let tree = build_namespace_tree(&names);
         render_markdown_tree(&tree, 0, &mut out);
         out.push('\n');
     }
@@ -6166,12 +7161,11 @@ const FILTER_SCRIPT_BODY: &str = "\n\
 
 /// The inline search script embedded in every HTML page.
 ///
-/// Reads the page's index from the inert JSON block placed right before it,
-/// found through the prototype getters so no named element in the page can
-/// stand in for either node, and does client-side substring filtering against
-/// key and title. Selecting a result navigates to that entry's page. Without
-/// JS, or without a well-formed index block, the header links still work and
-/// the search box is simply non-functional.
+/// Fetches the site's one index ([`SEARCH_INDEX_FILE`]) from the same origin
+/// and does client-side substring filtering against key and title. Selecting a
+/// result navigates to that entry's page, always by a relative URL. When the
+/// index cannot be fetched (a written site opened from `file://`) the box says
+/// search needs the preview server; the header links work without it.
 const SEARCH_SCRIPT_BODY: &str = "\n\
 (function () {
   function getter(proto, name) {
@@ -6179,15 +7173,15 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
     return d && d.get ? d.get : function () { return null; };
   }
   var cur = getter(Document.prototype, 'currentScript').call(document);
-  var block = cur && getter(Element.prototype, 'previousElementSibling').call(cur);
-  if (!block || getter(Element.prototype, 'tagName').call(block) !== 'SCRIPT'
-      || block.getAttribute('type') !== 'application/json') return;
-  var INDEX;
-  try { INDEX = JSON.parse(getter(Node.prototype, 'textContent').call(block)); } catch (e) { return; }
-  if (!Array.isArray(INDEX)) return;
+  if (!cur) return;
+  var attr = Element.prototype.getAttribute;
+  var base = attr.call(cur, 'data-base') === '../' ? '../' : './';
+  var offline = attr.call(cur, 'data-offline') || '';
   var box = document.getElementById('nav-search');
   var list = document.getElementById('search-results');
   if (!box || !list) return;
+  var INDEX = null;
+  var failed = false;
   var active = -1;
   function esc(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -6200,7 +7194,7 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
       var li = document.createElement('li');
       li.setAttribute('role', 'option');
       var a = document.createElement('a');
-      a.href = e.href;
+      a.href = base + e.href;
       a.setAttribute('tabindex', '-1');
       a.innerHTML = '<span class=\"sr-title\">' + esc(e.title) + '</span>'
         + '<span class=\"sr-kind\">' + esc(e.kind) + '</span>';
@@ -6211,19 +7205,22 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
     list.style.display = any ? 'block' : 'none';
     setExpanded(any);
   }
+  // An exact name beats a prefix, and curated pages lead their tier.
   function rank(q) {
     var ql = q.toLowerCase();
     var scored = INDEX.map(function (e) {
       var k = e.key.toLowerCase(), t = e.title.toLowerCase();
       var s = 0;
       if (k === ql || t === ql) s = 1000;
+      else if (k.slice(k.lastIndexOf('.') + 1) === ql) s = 900;
       else if (k.indexOf(ql) === 0) s = 800;
       else if (t.indexOf(ql) === 0) s = 600;
       else if (k.indexOf(ql) !== -1) s = 400;
       else if (t.indexOf(ql) !== -1) s = 200;
+      if (s > 0 && (e.kind === 'guide' || e.kind === 'topic')) s += 50;
       return { e: e, s: s };
     }).filter(function (x) { return x.s > 0; });
-    scored.sort(function (a, b) { return b.s - a.s; });
+    scored.sort(function (a, b) { return b.s - a.s || a.e.key.length - b.e.key.length; });
     return scored.map(function (x) { return x.e; });
   }
   function highlight(items) {
@@ -6232,11 +7229,33 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
       items[i].className = i === active ? 'active' : '';
     }
   }
-  box.addEventListener('input', function () {
+  function notice() {
+    list.innerHTML = '';
+    active = -1;
+    var li = document.createElement('li');
+    li.textContent = offline;
+    list.appendChild(li);
+    list.style.display = 'block';
+    setExpanded(true);
+  }
+  function update() {
     var q = box.value.trim();
     if (q.length < 1) { list.style.display = 'none'; setExpanded(false); return; }
-    show(rank(q));
-  });
+    if (failed) notice();
+    else if (INDEX) show(rank(q));
+  }
+  box.addEventListener('input', update);
+  fetch(base + 'search-index.json', { credentials: 'same-origin' })
+    .then(function (r) {
+      if (!r.ok) throw new Error('index');
+      return r.json();
+    })
+    .then(function (data) {
+      if (!Array.isArray(data)) throw new Error('index');
+      INDEX = data;
+      update();
+    })
+    .catch(function () { failed = true; update(); });
   box.addEventListener('keydown', function (ev) {
     var items = list.querySelectorAll('li');
     if (!items.length) return;
@@ -6274,7 +7293,7 @@ enum NavSection {
 /// `base` is the relative path prefix needed to reach the site root from the
 /// current page (empty string `""` for root-level pages, `"../"` for pages
 /// one directory deep). The active section is highlighted.
-fn render_header(active: NavSection, base: &str, search_script: &str) -> String {
+fn render_header(active: NavSection, base: &str, chrome: &PageChrome) -> String {
     use crate::text;
 
     let link = |section: NavSection, href: &str, label: &str| -> String {
@@ -6310,30 +7329,19 @@ fn render_header(active: NavSection, base: &str, search_script: &str) -> String 
         html::escape(text::site_menu_label()),
     );
     h.push_str("<div class=\"nav-links\" id=\"nav-links\">\n");
-    h.push_str(&link(
-        NavSection::Guide,
-        "guide/index.html",
-        text::site_guides(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Topic,
-        "topic/index.html",
-        text::site_topics(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Idiom,
-        "idiom/index.html",
-        text::site_idioms(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Construct,
-        "construct/index.html",
-        text::site_constructs(),
-    ));
-    h.push('\n');
+    for (section, href, label) in [
+        (NavSection::Guide, "guide/index.html", text::site_guides()),
+        (NavSection::Topic, "topic/index.html", text::site_topics()),
+        (NavSection::Idiom, "idiom/index.html", text::site_idioms()),
+        (
+            NavSection::Construct,
+            "construct/index.html",
+            text::site_constructs(),
+        ),
+    ] {
+        h.push_str(&link(section, href, label));
+        h.push('\n');
+    }
     h.push_str("<span class=\"sep\" aria-hidden=\"true\">\u{2502}</span>\n");
     h.push_str(&link(
         NavSection::Reference,
@@ -6341,6 +7349,14 @@ fn render_header(active: NavSection, base: &str, search_script: &str) -> String 
         text::site_reference(),
     ));
     h.push('\n');
+    if chrome.project {
+        // Never marked active: the reference page it opens is already marked.
+        let _ = writeln!(
+            h,
+            "<a href=\"{base}module/index.html#project\">{}</a>",
+            html::escape(text::site_project())
+        );
+    }
     h.push_str(&link(
         NavSection::Diagnostic,
         "diagnostic/index.html",
@@ -6373,7 +7389,7 @@ fn render_header(active: NavSection, base: &str, search_script: &str) -> String 
     );
     h.push_str("</div>\n");
     h.push_str("</nav>\n");
-    h.push_str(search_script);
+    h.push_str(&chrome.search_script);
     h.push_str(&inline_script(NAV_UX_SCRIPT_BODY));
     h
 }
@@ -6437,9 +7453,6 @@ const NAV_UX_SCRIPT_BODY: &str = "\n\
 /// Every script a preview page can carry, as the exact text the policy hashes.
 const PREVIEW_SCRIPTS: [&str; 3] = [FILTER_SCRIPT_BODY, SEARCH_SCRIPT_BODY, NAV_UX_SCRIPT_BODY];
 
-/// The `id` of the inert JSON block holding a page's search index.
-const DOC_INDEX_ID: &str = "ipe-doc-index";
-
 /// The `frame-ancestors` directive: header-only, so the `<meta>` copy drops it.
 const FRAME_ANCESTORS_DIRECTIVE: &str = "; frame-ancestors 'none'";
 
@@ -6467,7 +7480,8 @@ fn script_hashes() -> &'static [String; 3] {
 /// The security headers every preview response leaves under.
 ///
 /// The one policy covers the whole site: a page's scripts are the hashed
-/// constants and its data is inert JSON, so no page needs a policy of its own.
+/// constants and the search index is a same-origin file, so no page needs a
+/// policy of its own.
 struct PreviewHeaders {
     csp: String,
 }
@@ -6495,7 +7509,8 @@ fn preview_headers() -> &'static PreviewHeaders {
     static HEADERS: OnceLock<PreviewHeaders> = OnceLock::new();
     HEADERS.get_or_init(|| PreviewHeaders {
         csp: format!(
-            "default-src 'none'; script-src {}; style-src 'self'; img-src 'self' data:; \
+            "default-src 'none'; script-src {}; connect-src 'self'; style-src 'self'; \
+             img-src 'self' data:; \
              font-src 'self'; base-uri 'none'; form-action 'none'{FRAME_ANCESTORS_DIRECTIVE}",
             script_hashes().join(" ")
         ),
@@ -6539,6 +7554,7 @@ fn render_comment_html(comment: &str) -> String {
         heading_offset: 2,
         code_renderer: Some(&highlight),
         para_class: Some("comment"),
+        heading_ids: None,
     };
     walker::blocks_to_html(&parse_blocks(&normalised), &opts)
 }
@@ -6585,7 +7601,8 @@ fn html_page(title: &str, css_href: &str, header: &str, body: &str) -> String {
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n\
-         <title>{}</title>\n<link rel=\"stylesheet\" href=\"{css_href}\">\n</head>\n\
+         <title>{}</title>\n<link rel=\"icon\" href=\"data:,\">\n\
+         <link rel=\"stylesheet\" href=\"{css_href}\">\n</head>\n\
          <body>\n{header}<main id=\"content\" class=\"page-body\">\n{body}</main>\n\
          <button id=\"scroll-top\" class=\"scroll-top\" type=\"button\" \
          aria-label=\"{}\">\u{2191}</button>\n</body>\n</html>\n",
@@ -6595,41 +7612,13 @@ fn html_page(title: &str, css_href: &str, header: &str, body: &str) -> String {
     )
 }
 
-/// Build the page's search index block and the constant script that reads it.
-///
-/// The index is inert data (`type="application/json"`), never script text, so
-/// the policy's script hashes stay the same for every page. Each entry carries
-/// its already-resolved `href` (relative to the page the script is embedded
-/// in), so the JS navigates straight to a generated file and never rebuilds a
-/// path from parts.
-fn build_search_script(entries: &[SearchEntry]) -> String {
-    use crate::cli_args::json;
-    let mut json_buf = String::from("[");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            json_buf.push(',');
-        }
-        let _ = std::fmt::Write::write_fmt(
-            &mut json_buf,
-            format_args!(
-                "{{\"kind\":{},\"key\":{},\"title\":{},\"href\":{}}}",
-                json::string(e.kind),
-                json::string(&e.key),
-                json::string(&e.title),
-                json::string(&e.href),
-            ),
-        );
-    }
-    json_buf.push(']');
-
-    // The JSON is embedded inside a `<script>` element, so a value holding
-    // `</script>` (or any markup) must not close it, even though doc keys and
-    // titles are repo-controlled.
-    let json_buf = ipe_diagnostics::json::script_embed(&json_buf);
-
+/// The constant search script, told its page's way to the site root and the
+/// notice it shows when the index cannot be fetched. Both travel as
+/// attributes, so the script text the policy hashes is the same on every page.
+fn build_search_script(href_base: &'static str) -> String {
     format!(
-        "<script type=\"application/json\" id=\"{DOC_INDEX_ID}\">{json_buf}</script>\n{}",
-        inline_script(SEARCH_SCRIPT_BODY)
+        "<script data-base=\"{href_base}\" data-offline=\"{}\">{SEARCH_SCRIPT_BODY}</script>\n",
+        html::escape(crate::text::site_search_offline()),
     )
 }
 
@@ -6738,8 +7727,8 @@ fn strip_markdown_links(text: &str) -> String {
 ///
 /// Lists all module entries; each links to its module page. Modules are
 /// presented in the same hierarchical namespace tree used on the old landing.
-fn render_reference_index(docs: &DocsJson, search_script: &str) -> String {
-    let header = render_header(NavSection::Reference, "../", search_script);
+fn render_reference_index(docs: &DocsJson, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Reference, "../", chrome);
     let title = crate::text::site_reference();
     let mut body = format!(
         "<h1>{}</h1>\n\
@@ -6754,13 +7743,21 @@ fn render_reference_index(docs: &DocsJson, search_script: &str) -> String {
     render_html_module_section_relative(
         &mut body,
         docs,
-        ModuleKind::Local,
+        &ModuleKind::Local,
         crate::text::site_project_modules(),
     );
+    for package in dependency_packages(docs) {
+        render_html_module_section_relative(
+            &mut body,
+            docs,
+            &ModuleKind::Dependency(package.to_owned()),
+            &text::site_dependency_modules(&package).to_string(),
+        );
+    }
     render_html_module_section_relative(
         &mut body,
         docs,
-        ModuleKind::Stdlib,
+        &ModuleKind::Stdlib,
         crate::text::site_standard_library(),
     );
 
@@ -6775,13 +7772,13 @@ fn render_reference_index(docs: &DocsJson, search_script: &str) -> String {
 fn render_html_module_section_relative(
     body: &mut String,
     docs: &DocsJson,
-    kind: ModuleKind,
+    kind: &ModuleKind,
     label: &str,
 ) {
     let names: Vec<&str> = docs
         .modules
         .iter()
-        .filter(|m| m.kind == kind)
+        .filter(|m| m.kind == *kind)
         .map(|m| m.name.as_str())
         .collect();
     if names.is_empty() {
@@ -6789,7 +7786,12 @@ fn render_html_module_section_relative(
     }
     let _ = writeln!(
         body,
-        "<section class=\"group\"><h2>{}</h2>",
+        "<section class=\"group\"{}><h2>{}</h2>",
+        if *kind == ModuleKind::Local {
+            " id=\"project\""
+        } else {
+            ""
+        },
         html::escape(label)
     );
     let tree = build_namespace_tree(&names);
@@ -6838,8 +7840,8 @@ fn render_html_tree_relative(nodes: &[NamespaceNode], out: &mut String) {
 ///
 /// Lists all `Diagnostic` entries (`IPE-Xnnnn — title`), each linking to its
 /// page.
-fn render_diagnostic_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) -> String {
-    let header = render_header(NavSection::Diagnostic, "../", search_script);
+fn render_diagnostic_index(bundle: &crate::doc_bundle::DocBundle, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Diagnostic, "../", chrome);
     let title = crate::text::site_diagnostics();
     let mut body = format!("<h1>{}</h1>\n", html::escape(title));
     body.push_str(&render_code_families());
@@ -6891,8 +7893,8 @@ fn render_code_families() -> String {
 /// Render the CLI index page.
 ///
 /// Lists all `Cli` entries (subcommand — summary), each linking to its page.
-fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) -> String {
-    let header = render_header(NavSection::Cli, "../", search_script);
+fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Cli, "../", chrome);
     let title = crate::text::site_cli();
     let mut body = format!("<h1>{}</h1>\n", html::escape(title));
     // A two-column aligned table: command in one column, summary in the next, so
@@ -6934,33 +7936,11 @@ fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) 
 /// `{kind}/index.html` → HTML content.
 fn render_curated_kind_indexes(
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let curated = [
-        (
-            crate::doc_bundle::DocKind::Guide,
-            crate::text::site_guides(),
-            NavSection::Guide,
-        ),
-        (
-            crate::doc_bundle::DocKind::Topic,
-            crate::text::site_topics(),
-            NavSection::Topic,
-        ),
-        (
-            crate::doc_bundle::DocKind::Idiom,
-            crate::text::site_idioms(),
-            NavSection::Idiom,
-        ),
-        (
-            crate::doc_bundle::DocKind::Construct,
-            crate::text::site_constructs(),
-            NavSection::Construct,
-        ),
-    ];
-    for (kind, label, nav) in curated {
-        let header = render_header(nav, "../", search_script);
+    for (kind, label, nav) in curated_sections() {
+        let header = render_header(nav, "../", chrome);
         let mut body = format!("<h1>{}</h1>\n", html::escape(label));
         let mut entries: Vec<&crate::doc_bundle::DocEntry> =
             bundle.entries_for_kind(kind).collect();
@@ -6999,11 +7979,23 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
         DocKind::Topic => NavSection::Topic,
         DocKind::Idiom => NavSection::Idiom,
         DocKind::Construct => NavSection::Construct,
-        DocKind::Diagnostic => NavSection::Diagnostic,
+        DocKind::Diagnostic | DocKind::Lint => NavSection::Diagnostic,
         DocKind::Cli => NavSection::Cli,
         DocKind::Module | DocKind::Symbol => NavSection::Reference,
     }
 }
+
+/// The element ids every page's header and shell take, which no heading may reuse.
+const SHELL_IDS: [&str; 8] = [
+    "content",
+    "filter",
+    "nav-links",
+    "nav-search",
+    "nav-toggle",
+    "scroll-top",
+    "search-results",
+    "theme-toggle",
+];
 
 /// Render a full page for a single non-module bundle entry (a diagnostic, a CLI
 /// command, or a curated guide/topic/idiom/construct).
@@ -7015,9 +8007,9 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
 fn render_entry_page(
     kind: crate::doc_bundle::DocKind,
     entry: &crate::doc_bundle::DocEntry,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> String {
-    let header = render_header(nav_section_for(kind), "../", search_script);
+    let header = render_header(nav_section_for(kind), "../", chrome);
     let mut body = String::new();
     let _ = writeln!(body, "<h1>{}</h1>", html::escape(entry.title.as_str()));
     if entry.key != entry.title.as_str() {
@@ -7027,6 +8019,12 @@ fn render_entry_page(
             html::escape(&entry.key)
         );
     }
+    push_entry_body(&mut body, entry);
+    html_page(entry.title.as_str(), "../style.css", &header, &body)
+}
+
+/// Append an entry's Markdown body as HTML, or the no-documentation line.
+fn push_entry_body(body: &mut String, entry: &crate::doc_bundle::DocEntry) {
     if entry.body.as_str().is_empty() {
         let _ = writeln!(
             body,
@@ -7039,9 +8037,42 @@ fn render_entry_page(
         // (`ipe_docs::markdown` port + escape-by-default walker) so headings, code
         // fences, tables, and links all work consistently. Fenced code is routed
         // through the shared token-classifier highlighter (no second lexer).
-        body.push_str(&ipe_docs::render::markdown_to_html(entry.body.as_str()));
+        body.push_str(&ipe_docs::render::markdown_to_html(
+            entry.body.as_str(),
+            &SHELL_IDS,
+        ));
     }
-    html_page(entry.title.as_str(), "../style.css", &header, &body)
+}
+
+/// Emit the own page of every symbol no module page anchors (a built-in type, a
+/// constructor, an operator): its declaration line, when it has one, then the
+/// same body `ipe doc` shows for it.
+fn render_symbol_pages(
+    docs: &DocsJson,
+    bundle: &crate::doc_bundle::DocBundle,
+    chrome: &PageChrome,
+) -> BTreeMap<String, String> {
+    use crate::doc_bundle::DocKind;
+    let anchored = module_anchor_hrefs(docs);
+    bundle
+        .entries_for_kind(DocKind::Symbol)
+        .filter(|entry| !anchored.contains_key(&entry.key))
+        .map(|entry| {
+            let header = render_header(nav_section_for(DocKind::Symbol), "../", chrome);
+            let mut body = String::new();
+            let _ = writeln!(body, "<h1>{}</h1>", html::escape(entry.title.as_str()));
+            if let Some(heading) = bundle.symbol_heading(&entry.key) {
+                let _ = writeln!(
+                    body,
+                    "<pre class=\"sig\">{}</pre>",
+                    html::escape(heading.as_str())
+                );
+            }
+            push_entry_body(&mut body, entry);
+            let page = html_page(entry.title.as_str(), "../style.css", &header, &body);
+            (symbol_page_key(&entry.key), page)
+        })
+        .collect()
 }
 
 /// Emit a `<kind>/<key>.html` page for every non-module bundle entry, keyed by
@@ -7050,7 +8081,7 @@ fn render_entry_page(
 /// resolve (issue #1874, item 9).
 fn render_entry_pages(
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> BTreeMap<String, String> {
     use crate::doc_bundle::DocKind;
     let mut out = BTreeMap::new();
@@ -7061,11 +8092,12 @@ fn render_entry_pages(
         DocKind::Topic,
         DocKind::Idiom,
         DocKind::Construct,
+        DocKind::Lint,
     ];
     for kind in kinds {
         for entry in bundle.entries_for_kind(kind) {
             if let Some(path) = entry_page_key(kind, &entry.key) {
-                out.insert(path, render_entry_page(kind, entry, search_script));
+                out.insert(path, render_entry_page(kind, entry, chrome));
             }
         }
     }
@@ -7081,9 +8113,9 @@ fn render_entry_pages(
 fn render_html_index(
     _docs: &DocsJson,
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> String {
-    let header = render_header(NavSection::Home, "", search_script);
+    let header = render_header(NavSection::Home, "", chrome);
     let title = crate::text::site_documentation();
     let heading = format!("<h1>{}</h1>\n", html::escape(title));
     let mut body = heading.clone();
@@ -7148,8 +8180,8 @@ fn render_html_index(
 
 /// Render one module's page — its doc-comment, its exposed types and values,
 /// each entry carrying a stable `id` anchor and its cross-linked signature.
-fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, search_script: &str) -> String {
-    let header = render_header(NavSection::Reference, "", search_script);
+fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Reference, "", chrome);
     let mut body = String::from("<nav class=\"crumb\"><a href=\"module/index.html\">&larr; ");
     body.push_str(&html::escape(crate::text::site_reference()));
     body.push_str("</a></nav>\n");
@@ -7168,10 +8200,17 @@ fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, search_script: &s
                 html::escape(&union.name),
                 html::escape(&union_params(union.params))
             );
+            if let TypeShape::Declared(declaration) = &union.shape {
+                let _ = writeln!(
+                    body,
+                    "<pre class=\"sig\">{}</pre>",
+                    html::escape(declaration)
+                );
+            }
             if !union.comment.is_empty() {
                 body.push_str(&render_comment_html(&union.comment));
             }
-            for ctor in &union.ctors {
+            for ctor in union.ctors() {
                 body.push_str("<pre class=\"sig\">");
                 body.push_str(&html::escape(&ctor.name));
                 for arg in &ctor.arg_types {
@@ -7237,7 +8276,7 @@ fn serve(path: &Path, port: Option<u16>) -> Result<(), CliError> {
     let port = port.unwrap_or(0);
     let listener = crate::loopback_http::bind_loopback(port).map_err(|e| {
         let addr = std::net::SocketAddrV4::new(crate::loopback_http::LOOPBACK, port).to_string();
-        crate::io_err(Path::new(&addr), e)
+        crate::CliError::io(crate::PathRole::NamedInput, Path::new(&addr), e)
     })?;
     // A headless caller (CI, a test, a remote shell) opts out of the browser pop
     // with `IPE_DOC_NO_OPEN`; the URL is printed either way, so the preview
@@ -7326,6 +8365,29 @@ mod tests {
         IO_BUDGET as DOC_SERVE_IO_BUDGET, REFUSED_HOST_BODY as DOC_SERVE_REFUSED_HOST_BODY,
         REQUEST_HEAD_CAP as DOC_SERVE_REQUEST_HEAD_CAP, Status,
     };
+
+    /// The human listing names every curated page under its kind's term.
+    #[test]
+    fn the_learn_block_names_every_curated_page() {
+        let index = build_index().expect("the content index builds");
+        let bundle =
+            build_doc_bundle_over(&index, &DocsOverlay::Embedded).expect("the doc bundle builds");
+        let section = learn_section(&bundle);
+        let listed: BTreeSet<&str> = section.split_whitespace().collect();
+        for (kind, _, _) in curated_sections() {
+            let term = format!("ipe doc {}:<name>", kind.prefix());
+            assert!(section.contains(&term), "no `{term}` header:\n{section}");
+            for entry in bundle.entries_for_kind(kind) {
+                assert!(
+                    listed.contains(entry.key.as_str()),
+                    "{}:{} is not listed",
+                    kind.prefix(),
+                    entry.key
+                );
+            }
+        }
+        assert!(listed.contains("getting-started"), "{section}");
+    }
 
     /// The doc site over `pages` under the preview's headers.
     fn doc_site(pages: &BTreeMap<String, String>) -> DocSite<'_> {
@@ -7601,6 +8663,49 @@ mod tests {
         );
     }
 
+    /// Every listed symbol has a body to summarise: a documented one its
+    /// prose, an undocumented member its declaration.
+    #[test]
+    fn every_symbol_entry_has_a_summary() {
+        let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
+        let empty: Vec<&str> = bundle
+            .entries_for_kind(crate::doc_bundle::DocKind::Symbol)
+            .filter(|entry| entry.body.as_str().trim().is_empty())
+            .map(|entry| entry.key.as_str())
+            .collect();
+        assert_eq!(empty, Vec::<&str>::new());
+    }
+
+    /// A member the compiler derives at its call site has a row, a content
+    /// entry and a place on its module's page, each carrying its prose.
+    #[test]
+    fn every_derived_member_is_documented() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let index = build_index().expect("the content index builds");
+        for derived in ipe_kernels::DERIVED_MEMBERS {
+            let qualified = format!("{}.{}", derived.module, derived.name);
+            assert!(
+                matches!(
+                    members.resolve(&qualified),
+                    Some(MemberHit::One(row)) if row.qualified() == qualified
+                ),
+                "{qualified} has no row"
+            );
+            assert_eq!(
+                index.resolve(&qualified).map(|entry| entry.text.as_str()),
+                Some(derived.doc)
+            );
+            let module = ipe_stdlib::STDLIB
+                .iter()
+                .find(|m| m.dotted == derived.module)
+                .expect("a derived member's module is registered");
+            let page = row_module_doc(module, &mut kernel).expect("the module documents");
+            let shown = shown_member(&page, derived.name);
+            assert_eq!(shown.signature, derived.signature);
+            assert_eq!(shown.comment, derived.doc);
+        }
+    }
+
     /// The stdlib entries known to show no prose, one qualified key per line;
     /// the ledger only shrinks.
     const DOC_PROSE_PENDING: &str = include_str!("doc_prose_pending.txt");
@@ -7613,21 +8718,18 @@ mod tests {
         kernel: &mut BTreeMap<String, ModuleDoc>,
         builtins: &BuiltinDocs,
     ) -> Result<BTreeSet<String>, CliError> {
-        let mut modules: BTreeMap<&str, (ModuleDoc, Option<WrittenSignatures>)> = BTreeMap::new();
+        let mut modules: BTreeMap<&str, ModuleDoc> = BTreeMap::new();
         let mut missing = BTreeSet::new();
         for row in rows {
             let empty = match row {
                 Row::Member { module, name } => {
-                    let (doc, written) = match modules.entry(module.dotted) {
+                    let doc = match modules.entry(module.dotted) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             entry.insert(row_module_doc(module, kernel)?)
                         }
                     };
-                    shown_member(doc, name, written.as_ref())
-                        .comment
-                        .trim()
-                        .is_empty()
+                    shown_member(doc, name).comment.trim().is_empty()
                 }
                 Row::Builtin(builtin) => builtins
                     .prose(&crate::doc_index::builtin_qualified(builtin))
@@ -7763,6 +8865,102 @@ mod tests {
             unanswered.is_empty(),
             "member keys only the content index answers: {unanswered:?}"
         );
+    }
+
+    /// A kernel module's page lists the types it exports, each as declared and
+    /// with its prose.
+    #[test]
+    fn kernel_module_docs_list_their_exported_types() {
+        let docs = build_kernel_module_docs().expect("the kernel docs build");
+        for (module, name, declaration) in [
+            ("Ipe.Crypto", "Aad", "type Aad"),
+            ("Ipe.Crypto", "Ciphertext", "type Ciphertext"),
+            ("Ipe.Crypto", "Digest", "type Digest"),
+            ("Ipe.Crypto", "Key", "type Key"),
+            ("Ipe.Crypto", "Mac", "type Mac"),
+            ("Ipe.Crypto", "PublicKey", "type PublicKey"),
+            ("Ipe.Crypto", "Signature", "type Signature"),
+            ("Ipe.Json.Decode", "Decoder", "type Decoder a"),
+            ("Ipe.Json.Encode", "Value", "type Value"),
+        ] {
+            let doc = docs.get(module).expect(module);
+            let shown = shown_member(doc, name);
+            assert_eq!(shown.signature, declaration, "{module}.{name}");
+            assert!(!shown.comment.trim().is_empty(), "{module}.{name}");
+        }
+        let http = docs.get("Ipe.Http").expect("Ipe.Http");
+        let response = shown_member(http, "HttpResponse").signature;
+        assert!(
+            response.starts_with("type alias HttpResponse = {"),
+            "{response}"
+        );
+    }
+
+    /// Every type a kernel module's written veneer declares and exposes is on
+    /// that module's page.
+    #[test]
+    fn every_veneer_type_is_on_its_kernel_page() {
+        let docs = build_kernel_module_docs().expect("the kernel docs build");
+        let mut checked = 0_usize;
+        let mut absent: Vec<String> = Vec::new();
+        for row in ipe_stdlib::STDLIB {
+            let ipe_stdlib::Role::Kernel {
+                veneer: Some(source),
+            } = row.role
+            else {
+                continue;
+            };
+            let mut declared = empty_stdlib_module_doc(row.dotted);
+            add_source_types(
+                &mut declared,
+                source,
+                &scan_doc_comments(source),
+                SourceTypes::All,
+            )
+            .expect("a veneer parses");
+            for union in &declared.unions {
+                checked += 1;
+                let shown = docs
+                    .get(row.dotted)
+                    .is_some_and(|doc| doc.unions.iter().any(|u| u.name == union.name));
+                if !shown {
+                    absent.push(format!("{}.{}", row.dotted, union.name));
+                }
+            }
+        }
+        assert!(checked > 3, "the walk is non-vacuous: {checked} types");
+        assert!(absent.is_empty(), "types missing from a page: {absent:?}");
+    }
+
+    /// A type alias and a documentation-only module's union open with their
+    /// declaration, never an empty signature.
+    #[test]
+    fn a_type_entry_shows_its_declaration() {
+        let task = ipe_stdlib::COMPILED_STD_MODULES
+            .iter()
+            .find(|m| m.dotted == "Ipe.Task")
+            .expect("Ipe.Task is compiled");
+        let segments: Vec<String> = task.dotted.split('.').map(str::to_owned).collect();
+        let doc = build_compiled_std_module_doc(&segments, task.source).expect("Ipe.Task");
+        let retry = shown_member(&doc, "RetryPolicy");
+        assert!(
+            retry
+                .signature
+                .starts_with("type alias RetryPolicy e = { maxAttempts : Int"),
+            "{}",
+            retry.signature
+        );
+        assert!(!retry.comment.trim().is_empty());
+
+        let package = ipe_stdlib::DOC_ONLY_MODULES
+            .iter()
+            .find(|m| m.dotted == "Ipe.Package")
+            .expect("Ipe.Package is documentation-only");
+        let segments: Vec<String> = package.dotted.split('.').map(str::to_owned).collect();
+        let doc = build_source_only_module_doc(&segments, package.source).expect("Ipe.Package");
+        let target = shown_member(&doc, "Target");
+        assert_eq!(target.signature, "type Target = HostTarget | Cross String");
+        assert!(!target.comment.trim().is_empty());
     }
 
     #[test]
@@ -8275,7 +9473,15 @@ mod tests {
             .unwrap_or_else(|| panic!("{page} must have a kernel-doc page"));
         assert!(!doc.comment.is_empty(), "{page} has no module comment");
         let expected: BTreeSet<&str> = [
-            "string", "int", "float", "bool", "null", "list", "object", "encode",
+            "string",
+            "int",
+            "float",
+            "bool",
+            "null",
+            "list",
+            "object",
+            "encode",
+            "canonical",
         ]
         .into_iter()
         .collect();
@@ -8700,35 +9906,51 @@ mod tests {
         ));
     }
 
-    /// A shipped lint rule's spelling misses with exactly the ranking's own
-    /// entries and closeness: the pointer to the rule's pages is its headline,
-    /// never an entry the ranking did not list nor a closeness it did not
-    /// reach.
+    /// A key two entries of different kinds share is ambiguity listing both,
+    /// never a name no entry has.
     #[test]
-    fn a_lint_rule_miss_lists_only_what_the_ranking_found() {
+    fn a_key_shared_across_kinds_is_ambiguous_not_missing() {
+        use crate::doc_bundle::{DocBundle, DocKind};
+        let mut bundle = DocBundle::empty();
+        for kind in [DocKind::Guide, DocKind::Topic] {
+            bundle
+                .insert(kind, "twin".to_owned(), "Twin".to_owned(), "")
+                .expect("distinct kinds");
+        }
+        let query = DocQuery::parse("twin").expect("a valid query");
+        let err = doc_miss(&query, &bundle, OutputFormat::Human);
+        assert!(
+            matches!(err, CliError::DocNotFound { .. }),
+            "the typed doc miss: {err:?}"
+        );
+        let CliError::DocNotFound { miss } = err else {
+            return;
+        };
+        assert_eq!(miss.shape, crate::doc_search::MissShape::Shared);
+        assert_eq!(miss.hits.len(), 2);
+    }
+
+    /// Every shipped rule's two spellings open its own page, in every build of
+    /// the bundle: a finding's `lint/<rule>` label never misses.
+    #[test]
+    fn every_lint_rule_label_opens_its_page() {
+        let index = build_index().expect("the doc index builds");
         let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
-        let modules = stdlib_module_names();
-        for raw in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
-            let query = DocQuery::parse(raw).expect("a valid query");
-            let ranked =
-                crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), &query);
-            let err = doc_miss(&query, &bundle, OutputFormat::Human);
-            assert!(
-                matches!(err, CliError::DocNotFound { .. }),
-                "{raw}: a lint-rule miss is the typed doc miss: {err:?}"
-            );
-            let CliError::DocNotFound { miss } = err else {
-                return;
-            };
-            assert_eq!(miss.shape, crate::doc_search::MissShape::LintRule, "{raw}");
-            assert_eq!(miss.closeness, ranked.closeness, "{raw}");
-            assert_eq!(miss.hits.len(), ranked.entries.len(), "{raw}");
-            for (hit, entry) in miss.hits.iter().zip(&ranked.entries) {
-                assert_eq!(hit.term.as_str(), rerun_term(entry, &modules), "{raw}");
+        for rule in ipe_lint::RULES {
+            for raw in [format!("lint/{}", rule.name), format!("lint:{}", rule.name)] {
+                let routed = route_term(&raw, false);
+                assert!(
+                    matches!(
+                        &routed,
+                        Ok(Sub::Lookup(lookup)) if matches!(
+                            resolve_term(&bundle, &index, lookup),
+                            Ok(Hit::Bundled(entry))
+                                if entry.kind == DocKind::Lint && entry.key == rule.name
+                        )
+                    ),
+                    "{raw} opens the rule's page"
+                );
             }
-            let headline = crate::text::doc_miss_headline(&miss).to_string();
-            assert!(headline.contains("`ipe lint --help`"), "{headline}");
-            assert!(headline.contains("`ipe doc guide:lint`"), "{headline}");
         }
     }
 
@@ -8770,36 +9992,31 @@ mod tests {
         );
     }
 
-    /// A search entry holding `</script>`, `<!--`, `&` or U+2028 reaches the
-    /// embedded index escaped, and the index still decodes to the entry.
+    /// A title holding markup is data in the index file, and the script
+    /// escapes it before it reaches the result list.
     #[test]
-    fn search_script_index_holds_no_script_breaking_character() {
-        let title = "a</script><!--&\u{2028}\u{2029}b";
-        let script = build_search_script(&[SearchEntry {
+    fn a_search_title_holding_markup_stays_data() {
+        let title = "<img src=x onerror=alert(1)></script>\"\\";
+        let json = search_index_json(&[SearchEntry {
             kind: "symbol",
             key: "Main.x".to_owned(),
             title: title.to_owned(),
             href: "Main.html#x".to_owned(),
         }]);
-        let index = doc_index_json(&script).expect("the index block");
-        for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
-            assert!(
-                !index.contains(raw),
-                "{raw:?} reached the index raw: {index}"
-            );
-        }
-        let parsed: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         let decoded = parsed
             .get(0)
             .and_then(|entry| entry.get("title"))
             .and_then(serde_json::Value::as_str);
         assert_eq!(decoded, Some(title));
+        assert!(SEARCH_SCRIPT_BODY.contains("esc(e.title)"));
+        assert!(SEARCH_SCRIPT_BODY.contains("li.textContent = offline"));
     }
 
     /// The Diagnostics page explains every code letter, from the family table.
     #[test]
     fn diagnostics_page_explains_every_code_family() {
-        let page = render_diagnostic_index(&DocBundle::empty(), "");
+        let page = render_diagnostic_index(&DocBundle::empty(), &PageChrome::default());
         for row in ipe_diagnostics::FAMILIES {
             assert!(
                 page.contains(&format!("<dt><code>{}</code></dt>", row.letter)),
@@ -9476,11 +10693,11 @@ mod tests {
             unions: vec![UnionDoc {
                 name: "Color".to_owned(),
                 params: 0,
-                ctors: vec![CtorDoc {
+                shape: TypeShape::Union(vec![CtorDoc {
                     name: "Red".to_owned(),
                     args: vec![],
                     arg_types: vec![],
-                }],
+                }]),
                 comment: "A color.".to_owned(),
             }],
             values: vec![ValueDoc {
@@ -9572,9 +10789,9 @@ mod tests {
         let docs = one_module_docs(color_module());
         let index = AnchorIndex::build(&docs);
         let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "");
+        let chrome = page_chrome(&docs, "");
 
-        let idx = render_html_index(&docs, &bundle, &search_script);
+        let idx = render_html_index(&docs, &bundle, &chrome);
         assert!(idx.contains("<!DOCTYPE html>"));
         assert!(idx.contains("href=\"style.css\""), "links the bundled CSS");
         // The header is present on the landing page with all nav links.
@@ -9587,7 +10804,7 @@ mod tests {
             "the nav search box is present: {idx}"
         );
 
-        let page = render_html_module(&module, &index, &search_script);
+        let page = render_html_module(&module, &index, &chrome);
         assert!(
             page.contains("id=\"Color\""),
             "the type has a stable anchor"
@@ -9639,9 +10856,8 @@ mod tests {
             modules: vec![local_module("App"), stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
 
         // Both section labels render.
         assert!(
@@ -9678,7 +10894,7 @@ mod tests {
                 "",
             )
             .expect("insert");
-        let search = build_site_search_script(&docs, &bundle, "../");
+        let search = page_chrome(&docs, "../");
 
         let reference = render_reference_index(&docs, &search);
         assert!(
@@ -10327,7 +11543,11 @@ serve app
             body: crate::style::TerminalSafe::sanitize(&markdown),
             order: None,
         };
-        let html = render_entry_page(crate::doc_bundle::DocKind::Cli, &entry, "");
+        let html = render_entry_page(
+            crate::doc_bundle::DocKind::Cli,
+            &entry,
+            &PageChrome::default(),
+        );
 
         // Every option flag and its description from the SSOT appears on the page.
         let mut seen = false;
@@ -10427,27 +11647,18 @@ serve app
         assert!(r.ends_with("\r\n\r\nhi"));
     }
 
-    /// The JSON text of a page's index block, when the page carries one.
-    fn doc_index_json(page: &str) -> Option<&str> {
-        let open = format!("<script type=\"application/json\" id=\"{DOC_INDEX_ID}\">");
-        let (_, rest) = page.split_once(open.as_str())?;
-        rest.split_once("</script>").map(|(json, _)| json)
-    }
-
-    /// The text of every script element on `page` that is not inert JSON.
+    /// The text of every script element on `page`.
     fn inline_script_texts(page: &str) -> Vec<&str> {
         let mut out = Vec::new();
         let mut rest = page;
         while let Some((_, after_open)) = rest.split_once("<script") {
-            let Some((attrs, after_tag)) = after_open.split_once('>') else {
+            let Some((_, after_tag)) = after_open.split_once('>') else {
                 break;
             };
             let Some((text, after_close)) = after_tag.split_once("</script>") else {
                 break;
             };
-            if !attrs.contains("type=\"application/json\"") {
-                out.push(text);
-            }
+            out.push(text);
             rest = after_close;
         }
         out
@@ -10562,45 +11773,95 @@ serve app
         );
     }
 
+    /// The search index is one file: no page carries index data inline, and
+    /// every page's search script is the same constant text.
     #[test]
-    fn the_page_index_is_inert_json() {
-        let entries = [
-            SearchEntry {
-                kind: "symbol",
-                key: "Main.x".to_owned(),
-                title: "a</script><!--&\u{2028}b".to_owned(),
-                href: "Main.html#x".to_owned(),
-            },
-            SearchEntry {
-                kind: "module",
-                key: "Ipe.List".to_owned(),
-                title: "<List> & friends".to_owned(),
-                href: "Ipe.List.html".to_owned(),
-            },
-        ];
-        let script = build_search_script(&entries);
-        assert!(
-            script.starts_with("<script type=\"application/json\" id=\"ipe-doc-index\">"),
-            "the index is an inert block: {script}"
-        );
-        let json = doc_index_json(&script).expect("the index block");
-        for raw in ['<', '>', '&'] {
-            assert!(!json.contains(raw), "{raw:?} reached the block raw: {json}");
+    fn no_page_inlines_the_index() {
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle builds");
+        let site = render_site_for_serve(&docs, &bundle);
+        assert!(site.contains_key(SEARCH_INDEX_FILE), "the one index file");
+        for (name, page) in &site {
+            if name == SEARCH_INDEX_FILE {
+                continue;
+            }
+            assert!(!page.contains("ipe-doc-index"), "{name} inlines an index");
+            assert!(
+                !page.contains("type=\"application/json\""),
+                "{name} carries inline data"
+            );
         }
-        let parsed: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
-        let titles: Vec<&str> = parsed
+        assert!(
+            SEARCH_SCRIPT_BODY.contains(&format!("'{SEARCH_INDEX_FILE}'")),
+            "the script fetches the file the site writes"
+        );
+        let search = build_search_script("../");
+        assert_eq!(inline_script_texts(&search), [SEARCH_SCRIPT_BODY]);
+        assert!(policy_covers(&search), "the policy names the search script");
+        assert!(search.contains("data-base=\"../\""), "{search}");
+    }
+
+    /// Project modules and their entries are searchable, each landing on its
+    /// own page anchor, and the header links to them.
+    #[test]
+    fn the_index_and_header_carry_project_symbols() {
+        let docs = one_module_docs(color_module());
+        let bundle = crate::doc_bundle::DocBundle::empty();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&site_index_json(&docs, &bundle)).expect("valid JSON");
+        let rows: Vec<(&str, &str)> = parsed
             .as_array()
             .expect("an array")
             .iter()
-            .filter_map(|entry| entry.get("title").and_then(serde_json::Value::as_str))
+            .filter_map(|row| Some((row.get("key")?.as_str()?, row.get("href")?.as_str()?)))
             .collect();
-        assert_eq!(titles, ["a</script><!--&\u{2028}b", "<List> & friends"]);
-        assert_eq!(
-            inline_script_texts(&script),
-            [SEARCH_SCRIPT_BODY],
-            "the one executable script is the constant"
+        for row in [
+            ("M", "M.html"),
+            ("M.Color", "M.html#Color"),
+            ("M.paint", "M.html#paint"),
+        ] {
+            assert!(rows.contains(&row), "{row:?} in {rows:?}");
+        }
+
+        let chrome = page_chrome(&docs, "");
+        let landing = render_html_index(&docs, &bundle, &chrome);
+        assert!(
+            landing.contains("href=\"module/index.html#project\""),
+            "{landing}"
         );
-        assert!(policy_covers(&script), "the policy names the search script");
+        let reference = render_reference_index(&docs, &chrome);
+        assert!(reference.contains("id=\"project\""), "{reference}");
+    }
+
+    /// A module name that is not a module path names no page: it is refused
+    /// before the site directory is touched.
+    #[test]
+    fn a_module_name_holding_a_separator_is_refused() {
+        for name in ["../escape", "A/B", "A\\B", "A..B", ""] {
+            let mut module = color_module();
+            module.name = name.to_owned();
+            assert!(
+                matches!(
+                    check_module_pages(&one_module_docs(module)),
+                    Err(CliError::OutputRefused(
+                        crate::output_dir::OutputRefusal::UnsafeComponent(_)
+                    ))
+                ),
+                "{name:?}"
+            );
+        }
+        assert!(check_module_pages(&one_module_docs(color_module())).is_ok());
+    }
+
+    /// The policy admits a fetch from the preview's own origin and no other.
+    #[test]
+    fn the_policy_connects_to_self_only() {
+        let csp = &preview_headers().csp;
+        let connect: Vec<&str> = csp
+            .split("; ")
+            .filter(|directive| directive.starts_with("connect-src"))
+            .collect();
+        assert_eq!(connect, ["connect-src 'self'"], "{csp}");
     }
 
     #[test]
@@ -10736,7 +11997,11 @@ serve app
 
     /// The inputs a successful project documentation build reports for `path`.
     fn tree(path: &Path) -> DocInputs {
-        DocInputs::Tree(read_tree(path).expect("read module tree").root)
+        DocInputs::Tree(
+            crate::api_surface::read_tree(path)
+                .expect("read module tree")
+                .root,
+        )
     }
 
     /// A site inside the module tree a documentation build read is refused.
@@ -10851,6 +12116,30 @@ serve app
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The output claim of an input with no manifest of its own reads no
+    /// `package.ipe` above it: an unparsable one in the parent changes nothing.
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn claim_site_never_reads_a_parent_manifest() {
+        use std::fs;
+        let tmp = ipe_test_temp::temp_root().join(format!("ipe-doc-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let inner = tmp.join("inner");
+        fs::create_dir_all(&inner).expect("inner dir");
+        fs::write(
+            tmp.join(crate::package_manifest::PACKAGE_IPE),
+            "not a manifest (",
+        )
+        .expect("unparsable parent manifest");
+
+        let site = claim_site(&inner, &DocInputs::StdlibOnly, &tmp.join("site"));
+        assert!(
+            site.is_ok(),
+            "the parent manifest must be ignored: {site:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     // ── Stdlib docs without a project ─────────────────────────────────────
 
     #[test]
@@ -10953,6 +12242,7 @@ serve app
                 CliError::SourceRefused {
                     path,
                     reason: crate::io_bounded::SourceRefusal::AccessDenied,
+                    ..
                 } if path == &src
             ),
             "an unreadable src/ must surface as the typed access-denied refusal naming it, got {err:?}"
@@ -11055,9 +12345,8 @@ serve app
             ],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
         // Ipe.Db.Codec must appear inside a nested <ul> inside Ipe's <li>
         // The simplest proxy: Ipe.Db.Codec's <a> appears after Ipe.Db's <a>,
         // and there must be a nested <ul> between them.
@@ -11080,9 +12369,8 @@ serve app
             modules: vec![stdlib_module("Ipe.List"), stdlib_module("Ipe.String")],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
         // "Ipe" should appear as a span.ns-header, not a link.
         assert!(
             idx.contains("class=\"ns-header\">Ipe<"),
@@ -11140,8 +12428,8 @@ serve app
     fn header_appears_on_landing_module_and_guide_pages() {
         let docs = one_module_docs(local_module("App"));
         let bundle = nav_test_bundle();
-        let search = build_site_search_script(&docs, &bundle, "");
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let search = page_chrome(&docs, "");
+        let ref_search = page_chrome(&docs, "../");
 
         // Landing page.
         let landing = render_html_index(&docs, &bundle, &search);
@@ -11205,7 +12493,7 @@ serve app
             .unwrap();
             b
         };
-        let search = build_site_search_script(&docs, &bundle, "");
+        let search = page_chrome(&docs, "");
         let landing = render_html_index(&docs, &bundle, &search);
 
         // "Guides" section heading must precede "Topics" section heading.
@@ -11267,8 +12555,7 @@ serve app
             modules: vec![stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let bundle = nav_test_bundle();
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let ref_page = render_reference_index(&docs, &ref_search);
 
         // The reference page lists the known module with a link.
@@ -11290,7 +12577,7 @@ serve app
             modules: Vec::new(),
             disclosure: None,
         };
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let page = render_diagnostic_index(&bundle, &ref_search);
 
         assert!(
@@ -11311,7 +12598,7 @@ serve app
             modules: Vec::new(),
             disclosure: None,
         };
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let page = render_cli_index(&bundle, &ref_search);
 
         assert!(
@@ -11325,7 +12612,7 @@ serve app
     }
 
     #[test]
-    fn search_index_is_embedded_valid_json_with_multiple_kinds() {
+    fn search_index_is_valid_json_with_multiple_kinds() {
         let bundle = nav_test_bundle();
         // `nav_test_bundle` carries an `Ipe.List` module; the docs must list it so
         // its search entry survives the has-a-page filter.
@@ -11334,32 +12621,17 @@ serve app
             modules: vec![stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let script = build_site_search_script(&docs, &bundle, "");
-
-        // The script contains a JSON array literal starting with '['.
-        let json_start = script.find('[').expect("JSON array start in script");
-        let json_end = script.rfind(']').expect("JSON array end in script");
-        let json_str = &script[json_start..=json_end];
-
-        // Must be parseable as a JSON array (minimal validation without serde).
-        assert!(json_str.starts_with('['), "JSON array starts with [");
-        assert!(json_str.ends_with(']'), "JSON array ends with ]");
-
-        // Contains entries for multiple kinds (module + diagnostic + cli).
-        assert!(
-            json_str.contains("\"module\"") && json_str.contains("\"diagnostic\""),
-            "search index contains multiple kinds: {json_str}"
-        );
-
-        // The inert index block and the constant script element are present.
-        assert!(
-            script.contains("<script type=\"application/json\""),
-            "search index is an inert block"
-        );
-        assert!(
-            script.contains("<script>"),
-            "search script contains <script> tag"
-        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&site_index_json(&docs, &bundle)).expect("valid JSON");
+        let kinds: BTreeSet<&str> = parsed
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|row| row.get("kind").and_then(serde_json::Value::as_str))
+            .collect();
+        for kind in ["module", "diagnostic", "cli"] {
+            assert!(kinds.contains(kind), "{kind} in {kinds:?}");
+        }
     }
 
     /// Extract every relative `href="…"` from an HTML page, dropping absolute
@@ -11379,6 +12651,8 @@ serve app
                 || raw.starts_with("http://")
                 || raw.starts_with("https://")
                 || raw.starts_with("mailto:")
+                // The empty inline favicon names no file.
+                || raw == "data:,"
             {
                 continue;
             }
@@ -11437,12 +12711,228 @@ serve app
                 missing.push(format!("{page_key} -> {href} (resolved {resolved})"));
             }
         }
+        // The search index's hrefs are relative to the site root.
+        let index = site.get(SEARCH_INDEX_FILE).expect("the search index");
+        let rows: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let hrefs: Vec<&str> = rows
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|row| row.get("href").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(!hrefs.is_empty(), "the index lists entries");
+        for href in hrefs {
+            let file = href.split('#').next().unwrap_or(href);
+            if !site.contains_key(file) {
+                missing.push(format!("{SEARCH_INDEX_FILE} -> {href}"));
+            }
+        }
         assert!(
             missing.is_empty(),
             "every generated href must resolve to a generated file; {} dead link(s):\n{}",
             missing.len(),
             missing.join("\n"),
         );
+    }
+
+    /// Every `#fragment` a curated page links to names a heading on its target.
+    #[test]
+    fn every_curated_anchor_names_a_heading() {
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let pages = render_entry_pages(&bundle, &page_chrome(&docs, "../"));
+        let anchors = site_anchors(&pages);
+        let mut missing = Vec::new();
+        for (page_key, html) in &pages {
+            let hrefs = html
+                .split("<a href=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('"').map(|(href, _)| href));
+            for href in hrefs {
+                if matches!(
+                    link_fate(page_key, href, &anchors),
+                    LinkFate::MissingAnchor { .. }
+                ) {
+                    missing.push(format!("{page_key} -> {href}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "dangling anchors:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// Every link on a curated page reaches a generated page or an absolute URL.
+    #[test]
+    fn no_curated_page_has_a_dead_link() {
+        use crate::doc_bundle::OVERLAY_KINDS;
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let site = render_site_for_serve(&docs, &bundle);
+
+        let mut dead = Vec::new();
+        for (dir, kind) in OVERLAY_KINDS {
+            assert!(
+                bundle.entries_for_kind(kind).next().is_some(),
+                "docs/{dir} has pages"
+            );
+            for entry in bundle.entries_for_kind(kind) {
+                let key = entry_page_key(kind, &entry.key).expect("a curated page");
+                let html = site.get(&key).expect("the page is generated");
+                for rest in html.split("<span class=\"dead-link\">").skip(1) {
+                    let text = rest.split("</span>").next().unwrap_or(rest);
+                    dead.push(format!("{key}: {text}"));
+                }
+            }
+        }
+        assert!(dead.is_empty(), "dead links:\n{}", dead.join("\n"));
+    }
+
+    #[test]
+    fn a_link_the_site_cannot_honour_is_rewritten_or_dropped() {
+        let site: BTreeMap<String, String> = [
+            ("guide/a.html", "<h2 id=\"top\">Top</h2>"),
+            ("guide/b.html", "<h2 id=\"here\">Here</h2>"),
+            ("topic/effects.html", ""),
+            ("idiom/do.html", ""),
+        ]
+        .into_iter()
+        .map(|(key, html)| (key.to_owned(), html.to_owned()))
+        .collect();
+        let anchors = site_anchors(&site);
+        let fate = |href: &str| link_fate("guide/a.html", href, &anchors);
+        assert_eq!(fate("#top"), LinkFate::Keep);
+        assert_eq!(fate("b.html#here"), LinkFate::Keep);
+        assert_eq!(
+            fate("b.md#here"),
+            LinkFate::Rewrite("b.html#here".to_owned())
+        );
+        assert_eq!(
+            fate("effects"),
+            LinkFate::Rewrite("../topic/effects.html".to_owned())
+        );
+        // A link written against the source tree reaches the served page.
+        assert_eq!(
+            fate("../idioms/do.md"),
+            LinkFate::Rewrite("../idiom/do.html".to_owned())
+        );
+        assert_eq!(
+            fate("../topics/effects.md"),
+            LinkFate::Rewrite("../topic/effects.html".to_owned())
+        );
+        assert_eq!(fate("../idioms/nothing.md"), LinkFate::MissingPage);
+        assert_eq!(fate("../examples/do.md"), LinkFate::MissingPage);
+        assert_eq!(fate("#gone"), LinkFate::MissingAnchor { page_href: None });
+        assert_eq!(
+            fate("b.md#gone"),
+            LinkFate::MissingAnchor {
+                page_href: Some("b.html".to_owned())
+            }
+        );
+        assert_eq!(fate("../reference/x.md"), LinkFate::MissingPage);
+        assert_eq!(fate("nothing"), LinkFate::MissingPage);
+
+        let page = "<a href=\"b.md\">B</a> <a href=\"#gone\">G</a> \
+                    <img src=\"url\" alt=\"alt\">";
+        assert_eq!(
+            neutralize_dead_links(page, "guide/a.html", &anchors),
+            "<a href=\"b.html\">B</a> <span class=\"dead-link\">G</span> \
+             <span class=\"dead-link\">alt</span>"
+        );
+    }
+
+    /// Built-in types, constructors, and operators are listed in the search
+    /// index and land on a page or an anchor carrying their documentation; no
+    /// symbol entry of the bundle is left out.
+    #[test]
+    fn every_symbol_entry_is_searchable_and_lands_on_its_documentation() {
+        use crate::doc_bundle::DocKind;
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let site = render_site_for_serve(&docs, &bundle);
+        let index = site.get(SEARCH_INDEX_FILE).expect("the search index");
+        let rows: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let listed: BTreeMap<&str, &str> = rows
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter(|row| {
+                row.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(DocKind::Symbol.prefix())
+            })
+            .filter_map(|row| Some((row.get("key")?.as_str()?, row.get("href")?.as_str()?)))
+            .collect();
+
+        let anchors = site_anchors(&site);
+        for entry in bundle.entries_for_kind(DocKind::Symbol) {
+            let href = listed
+                .get(entry.key.as_str())
+                .copied()
+                .unwrap_or("unlisted");
+            let (file, fragment) = href
+                .split_once('#')
+                .map_or((href, None), |(file, fragment)| (file, Some(fragment)));
+            assert!(site.contains_key(file), "{}: {href}", entry.key);
+            if let Some(fragment) = fragment {
+                let escaped = html::escape(fragment);
+                assert!(
+                    anchors
+                        .get(file)
+                        .is_some_and(|ids| ids.contains(escaped.as_str())),
+                    "{}: {href}",
+                    entry.key
+                );
+            }
+        }
+
+        for (key, shown) in [("Int", "type Int"), ("Maybe.Just", "Maybe.Just : ")] {
+            let page = listed.get(key).and_then(|href| site.get(*href));
+            assert!(
+                page.is_some_and(|page| page.contains(&html::escape(shown))),
+                "{key}: {page:?}"
+            );
+        }
+        for op in ["//", "|.", "<|"] {
+            assert_eq!(
+                listed.get(op).copied(),
+                Some(symbol_page_key(op).as_str()),
+                "{op}"
+            );
+        }
+    }
+
+    /// A symbol's page name is one plain file name, and two keys never share
+    /// one, also when a file system folds case.
+    #[test]
+    fn symbol_page_names_are_plain_and_distinct() {
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let mut keys: Vec<String> = bundle
+            .entries_for_kind(crate::doc_bundle::DocKind::Symbol)
+            .map(|entry| entry.key.clone())
+            .collect();
+        for hostile in ["..", "../x", "a/b", "a\\b", "A", "a", "-a", "--2f"] {
+            keys.push(hostile.to_owned());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut names = BTreeSet::new();
+        for key in &keys {
+            let page = symbol_page_key(key);
+            assert!(
+                page.strip_prefix("symbol/").is_some_and(|file| {
+                    !file.starts_with('.')
+                        && file.chars().all(|c| {
+                            c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || matches!(c, '-' | '_' | '.')
+                        })
+                }),
+                "{key}: {page}"
+            );
+            assert!(names.insert(page.clone()), "{key} shares {page}");
+        }
     }
 
     /// Every diagnostic and CLI entry has a generated per-entry page at exactly
@@ -11455,7 +12945,7 @@ serve app
         let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
         let site = render_site_for_serve(&docs, &bundle);
 
-        for kind in [DocKind::Diagnostic, DocKind::Cli] {
+        for kind in [DocKind::Diagnostic, DocKind::Cli, DocKind::Lint] {
             let mut count = 0usize;
             for entry in bundle.entries_for_kind(kind) {
                 let key = entry_page_key(kind, &entry.key).expect("kind has per-entry pages");
@@ -12112,7 +13602,7 @@ total =
             let first_line = md.lines().next().unwrap_or("").trim();
             if !first_line.is_empty() {
                 assert!(
-                    html.contains(first_line),
+                    html.contains(&html::escape(first_line)),
                     "command `{name}`: summary from help SSOT must appear in HTML page; \
                      expected `{first_line}` in {page_key}"
                 );
@@ -12422,6 +13912,114 @@ total =
             "`agents` opens the guide, got {only:?}"
         );
     }
+
+    /// Every page alias opens its page, bare and as `kind:alias`.
+    #[test]
+    fn every_page_alias_opens_its_page() {
+        let index = build_index().expect("the content index builds");
+        let bundle =
+            build_doc_bundle_over(&index, &DocsOverlay::Embedded).expect("the doc bundle builds");
+        for (kind, alias, key) in crate::doc_bundle::PAGE_ALIASES {
+            for written in [alias.to_owned(), alias.to_uppercase()] {
+                let query = DocQuery::parse(&written).expect("a valid query");
+                let hit = resolve_term(&bundle, &index, &LookupTerm::Bare(query));
+                assert!(
+                    matches!(&hit, Ok(Hit::Bundled(entry)) if entry.kind == kind && entry.key == key),
+                    "`{written}` does not open {key}"
+                );
+            }
+            let qualified = bundle.resolve_qualified(&format!("{}:{alias}", kind.prefix()));
+            assert_eq!(qualified.map(|entry| entry.key.as_str()).ok(), Some(key));
+        }
+    }
+
+    /// A project under a fresh directory depending on the `depPath` library
+    /// `s-lib`, whose exposed module `SLib` is `slib`.
+    fn project_over_library(tag: &str, slib: &str) -> std::path::PathBuf {
+        let base = ipe_test_temp::temp_root()
+            .join(format!("ipe-doc-dependency-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |file: &str, text: &str| {
+            let path = base.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the parent");
+            std::fs::write(path, text).expect("write the fixture");
+        };
+        write(
+            "project/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"app\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+        );
+        write(
+            "project/src/Main.ipe",
+            "module Main exposing (answer)\n\nimport SLib\n\n\nanswer : Int\nanswer =\n    SLib.value\n",
+        );
+        write(
+            "s-lib/package.ipe",
+            "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+        );
+        write("s-lib/src/SLib.ipe", slib);
+        base
+    }
+
+    /// A dependency's doc text is untrusted: no renderer receives its hidden
+    /// characters, and neither page format reads markup or a link out of it.
+    #[test]
+    fn a_dependency_doc_comment_is_inert_in_every_rendering() {
+        let base = project_over_library(
+            "inert",
+            "module SLib exposing (value)\n\n\n-- | <script>alert(1)</script> ``` [go](javascript:alert(2)) a\u{200B}b\u{E0041}c\nvalue : Int\nvalue =\n    1\n",
+        );
+        let tree = DocTree::read(&base.join("project")).expect("read the project");
+        let modules = project_module_docs(&tree).expect("document the project");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let docs = DocsJson {
+            version: DOCS_JSON_VERSION,
+            modules,
+            disclosure: None,
+        };
+        let module = docs
+            .modules
+            .iter()
+            .find(|m| m.name == "SLib")
+            .expect("the dependency module is documented");
+        assert_eq!(module.kind, ModuleKind::Dependency("s-lib".to_owned()));
+        let comment = &module.values.first().expect("one value").comment;
+        assert!(comment.contains("abc"), "{comment:?}");
+
+        let index = AnchorIndex::build(&docs);
+        let html = render_html_module(module, &index, &page_chrome(&docs, ""));
+        assert!(!html.contains("<script>alert(1)"), "{html}");
+        assert!(html.contains(&ipe_docs::html::escape("<script>")), "{html}");
+        assert!(!html.contains("href=\"javascript:"), "{html}");
+
+        let markdown = render_markdown(module, &index);
+        assert!(
+            markdown.contains("````text\n<script>"),
+            "the comment stands inside a fence it cannot close:\n{markdown}"
+        );
+
+        let mut json = String::new();
+        render_module_json(&mut json, module, &index);
+        assert!(json.contains("\"package\": \"s-lib\""), "{json}");
+
+        for rendered in [html, markdown, json] {
+            assert!(!rendered.contains(['\u{200B}', '\u{E0041}']), "{rendered}");
+        }
+    }
+
+    /// The coverage gate reasons over the project's own modules only.
+    #[test]
+    fn a_dependency_module_is_outside_the_coverage_gate() {
+        let base = project_over_library(
+            "coverage",
+            "module SLib exposing (value)\n\n\nvalue : Int\nvalue =\n    1\n",
+        );
+        let docs = build_project_docs(&base.join("project"));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = docs.expect("document the project");
+        assert!(docs.modules.iter().all(|m| m.name != "SLib"));
+        assert!(docs.modules.iter().any(|m| m.name == "Main"));
+    }
 }
 
 #[cfg(test)]
@@ -12504,7 +14102,7 @@ mod terminal_tests {
                 comment: format!("Doc {HOSTILE}"),
             }],
         };
-        let shown = shown_member(&module, "f", None);
+        let shown = shown_member(&module, "f");
         let plain = member_plain(&shown);
         assert!(!has_hazard(plain.as_str()), "{:?}", plain.as_str());
         assert!(plain.as_str().starts_with("Evil.f : Int\nDoc pre"));
@@ -12523,7 +14121,7 @@ mod terminal_tests {
             unions: vec![UnionDoc {
                 name: format!("T{HOSTILE}\nfake"),
                 params: 1,
-                ctors: Vec::new(),
+                shape: TypeShape::Union(Vec::new()),
                 comment: format!("Type doc.\n\n```fence-info-word\nexample {HOSTILE}\n```\n"),
             }],
             values: vec![ValueDoc {
@@ -12572,7 +14170,7 @@ mod terminal_tests {
             .first()
             .map(|v| v.name.clone())
             .unwrap_or_default();
-        let shown = shown_member(&module, &member, None);
+        let shown = shown_member(&module, &member);
         let plain = member_plain(&shown);
         assert!(!has_hazard(plain.as_str()), "{:?}", plain.as_str());
         let heading = plain.as_str().lines().next().unwrap_or_default();

@@ -21,25 +21,35 @@ pub mod terminal;
 // reachable through this re-export.
 pub use code::*;
 pub use diagnostic::{
-    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, BindingSite,
-    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, ClassRefusal, CmdSubShapeMismatch,
-    CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
-    CustomElementShape, DResult, DecodeFamily, Diagnostic, DutyOrigin, EditTarget, EmitSite,
-    Expected, ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
+    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, AssertedCallRefusal,
+    AssertedCallee, AssertedPathDefect, BindingSite, COMPARABLE_TYPES, CalleeDemand, Candidates,
+    CaseDefect, ClassRefusal, CmdSubShapeMismatch, CodecAutoRejection, ConsentError, Construct,
+    CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, DecodeFamily, Diagnostic,
+    DutyOrigin, EditTarget, ElementRefusal, EmitSite, Expected, ExpectedSet, ExposedFault,
+    ExposingDefect, Feature, FfiError, FormFieldsFault, GenericAppEntryReach, HazardRefusal,
     HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs,
     InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
-    ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
+    PackageSide, ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
     RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
-    StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion,
-    TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin,
-    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,
+    TypeSizeOrigin, UNSAFE_ACK_REMEDY, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape,
+    WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
-    DOC_HINT_CMD, display_width, expand_tabs, plain_message, render, render_json, render_ty,
+    DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
+    render_json, render_ty,
 };
 pub use span::{Located, Span};
+
+/// The facts an FFI inspection document records faithfully.
+///
+/// The inspector stamps it on every document; the compiler trusts a document's
+/// facts for an asserted call only at exactly this value. Bump it whenever a
+/// fact the compiler relies on changes meaning.
+pub const FFI_INSPECTION_SCHEMA: u32 = 1;
 
 #[cfg(test)]
 mod tests {
@@ -221,11 +231,6 @@ mod tests {
                     body: "`Rust.Csum` crossed by Dep.Widget".into(),
                 },
             },
-            IPE_S0004 => Diagnostic::Consent {
-                msg: ConsentError::ControlModelUncovered {
-                    body: "`Main` runs the `direct` control model".into(),
-                },
-            },
             // Compiler bug / internal — where_ strings must match code.rs mapping
             IPE_I0001 => Diagnostic::CompilerBug {
                 where_: "unknown",
@@ -243,28 +248,12 @@ mod tests {
                 where_: "ir.match.unknown_variant",
                 detail: "test".into(),
             },
-            IPE_I0101 => Diagnostic::CompilerBug {
-                where_: "ir.match.duplicate_arm",
-                detail: "test".into(),
-            },
             IPE_I0102 => Diagnostic::CompilerBug {
                 where_: "ir.match.non_exhaustive",
                 detail: "test".into(),
             },
-            IPE_I0103 => Diagnostic::CompilerBug {
-                where_: "ir.match.arm_enum_mismatch",
-                detail: "test".into(),
-            },
-            IPE_I0200 => Diagnostic::CompilerBug {
-                where_: "backend.no_rust_name",
-                detail: "test".into(),
-            },
             IPE_I0201 => Diagnostic::CompilerBug {
                 where_: "backend.dangling_symbol",
-                detail: "test".into(),
-            },
-            IPE_I0202 => Diagnostic::CompilerBug {
-                where_: "backend.type_name_collision",
                 detail: "test".into(),
             },
             IPE_I0203 => Diagnostic::CompilerBug {
@@ -391,13 +380,11 @@ mod tests {
         assert_eq!(d.help(), Vec::new());
         let untyped = Diagnostic::Lower {
             span: Span::new(4, 9),
-            msg: LowerError::Unsupported(Feature::UntypedFunctions),
+            msg: LowerError::Unsupported(Feature::Polymorphism),
         };
         assert_eq!(
             untyped.help(),
-            vec![HelpLine::Hint(Hint::FeatureRemedy(
-                Feature::UntypedFunctions
-            ))]
+            vec![HelpLine::Hint(Hint::FeatureRemedy(Feature::Polymorphism))]
         );
     }
 
@@ -461,6 +448,7 @@ mod tests {
         Diagnostic::Name {
             span,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: typo.into(),
                 suggestions: Candidates::at(EditTarget::whole(span, typo), ranked(typo, names)),
             },
@@ -473,6 +461,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::DUMMY,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "mab".into(),
                 suggestions: Candidates::hints(ranked("mab", &["map", "mad"])),
             },
@@ -585,6 +574,7 @@ mod tests {
                     EditTarget::suffix(token, "mpa"),
                     ranked("mpa", &["map", "foldl"]),
                 ),
+                elsewhere: None,
             },
         };
         assert_eq!(
@@ -746,9 +736,7 @@ mod tests {
     fn code_reexport_covers_all_codes() {
         // Codes an enumerated re-export list had skipped — nameable here only
         // through the crate-root glob.
-        let previously_unreachable = [
-            IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069, IPE_L0153,
-        ];
+        let previously_unreachable = [IPE_P0065, IPE_P0068, IPE_P0069, IPE_L0153];
         for code in previously_unreachable {
             assert!(
                 ALL_CODES.contains(&code),
@@ -889,7 +877,7 @@ mod tests {
     fn every_code_renders_through_the_pipeline() {
         let representatives: &[Code] = &[
             IPE_F4400, IPE_F4401, IPE_F4402, IPE_F4410, IPE_F4411, IPE_F4412, IPE_F4413, IPE_F4414,
-            IPE_F4415, IPE_F4416, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_I0001,
+            IPE_F4415, IPE_F4416, IPE_S0001, IPE_S0002, IPE_S0003, IPE_I0001,
         ];
 
         for &code in representatives {

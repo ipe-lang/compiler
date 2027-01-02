@@ -12,7 +12,7 @@
 //! Modern wry/tao use objc2 (macOS) + current windows-rs (Windows) and so build
 //! on macOS-15/Xcode-16 + Windows-2025 toolchains — unlike the legacy wry 0.24 /
 //! tao 0.16 stack this replaced. The event loop is created + run on the
-//! process's TRUE main thread on every OS: the generated Ipe.WebView entry
+//! process's TRUE main thread on every OS: the generated `web desktop` entry
 //! drives this future via `block_on_current_thread` (a current-thread tokio
 //! runtime, no `std::thread::spawn` — see task.rs), so `event_loop.run(...)`
 //! never runs off the main thread. macOS REQUIRES this (tao/winit + Cocoa's
@@ -758,7 +758,7 @@ mod imp {
     {
         Box::pin(async move {
             IpeResult::Err(
-                "Webview.app: this Ipe build has no native webview backend. Rebuild \
+                "web desktop: this Ipe build has no native webview backend. Rebuild \
                  with `--features webview` on a machine with the webview dev \
                  libraries (Linux: webkit2gtk + libsoup; macOS: WKWebView; Windows: \
                  the Edge WebView2 runtime)."
@@ -795,7 +795,7 @@ mod imp {
             WARNED.call_once(|| {
                 crate::system::emit_runtime_log(
                     "webview",
-                    "warn: a non-`Cmd.none` command was returned but Ipe.WebView v0.1's \
+                    "warn: a non-`Cmd.none` command was returned but the `web desktop` window's \
                      synchronous event loop does not run Cmd.perform/Sub.every yet — the \
                      effect was dropped.",
                 );
@@ -837,7 +837,7 @@ mod imp {
         (render_html(&tree), index)
     }
 
-    /// Real `Webview.app` — opens a native window and runs the TEA loop on the
+    /// Real desktop entry — opens a native window and runs the TEA loop on the
     /// event-loop thread. DOM events arrive over IPC, resolve to Msgs via the
     /// reused `HandlerIndex`, drive `update`, and re-render via `evaluate_script`.
     ///
@@ -875,7 +875,7 @@ mod imp {
                 Ipc(String),
             }
 
-            // The entry drives a Ipe.WebView app via `block_on_current_thread`
+            // The entry drives a `web desktop` app via `block_on_current_thread`
             // (see task.rs), so this future is polled on the process's TRUE main
             // thread on EVERY OS. tao/winit's event loop + Cocoa's
             // `NSApplication` require the main thread on macOS (hard Cocoa
@@ -886,7 +886,7 @@ mod imp {
             // thread, which no longer happens).
             let system = match super::shell::WindowSystem::<UserEvent>::open() {
                 Ok(system) => system,
-                Err(e) => return IpeResult::Err(format!("Webview.app: {e}").into()),
+                Err(e) => return IpeResult::Err(format!("web desktop: {e}").into()),
             };
             let event_loop = system.into_event_loop();
             let (w, h) = window.size;
@@ -902,7 +902,7 @@ mod imp {
                 .build(&event_loop)
             {
                 Ok(win) => win,
-                Err(e) => return IpeResult::Err(format!("Webview.app: window: {e}").into()),
+                Err(e) => return IpeResult::Err(format!("web desktop: window: {e}").into()),
             };
 
             // A native window has no incoming HTTP request; the app opens at its
@@ -927,7 +927,7 @@ mod imp {
             let opener = match super::nav_policy::ExternalOpener::start() {
                 Ok(opener) => opener,
                 Err(e) => {
-                    return IpeResult::Err(format!("Webview.app: link opener: {e}").into());
+                    return IpeResult::Err(format!("web desktop: link opener: {e}").into());
                 }
             };
             let builder = super::nav_policy::attach_policy(
@@ -938,7 +938,7 @@ mod imp {
             let built = super::shell::attach_webview(builder, &win);
             let webview = match built {
                 Ok(wv) => wv,
-                Err(e) => return IpeResult::Err(format!("Webview.app: webview: {e}").into()),
+                Err(e) => return IpeResult::Err(format!("web desktop: webview: {e}").into()),
             };
 
             event_loop.run(move |event, _target, control_flow| {

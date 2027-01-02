@@ -22,7 +22,7 @@ use crate::emit::{
     wrapper_ipe_signature,
 };
 use crate::pkginfo::{FnInfo, PkgInfo};
-use crate::transparency::TransparentType;
+use crate::transparency::{TransparencyError, TransparentType};
 
 /// One binding included in the interface module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,8 +571,8 @@ fn contains_tuple(sig: &str) -> bool {
 #[must_use]
 #[allow(clippy::too_many_lines)] // one linear per-binding gate cascade
 pub fn crate_interface(pkg: &PkgInfo) -> CrateInterface {
-    let module_name = crate::naming::rust_module_name(pkg.pkg_path());
-    let kernel_name = crate::naming::rust_kernel_name(pkg.pkg_path());
+    let module_name = crate::naming::rust_module_name(pkg.name_pkg());
+    let kernel_name = crate::naming::rust_kernel_name(pkg.name_pkg());
     let survivors = crate::bindings::surviving_ref_names(pkg);
     let (path_map, poisoned) = foreign_path_map(pkg);
 
@@ -1017,19 +1017,13 @@ impl DefineAdmission<'_> {
     fn representation(
         &self,
         nominal: &str,
-        classify: impl FnOnce() -> Result<TransparentType, String>,
-    ) -> Result<TransparentType, String> {
+        classify: impl FnOnce() -> Result<TransparentType, TransparencyError>,
+    ) -> Result<TransparentType, TransparencyError> {
         if self.define_refs.contains(nominal) {
-            return Err(
-                "another define surface holds it as an opaque handle — a seam the \
-                 conversion glue does not cover"
-                    .to_owned(),
-            );
+            return Err(TransparencyError::HeldByDefineSurface);
         }
         if self.path_map.contains_key(nominal) || self.poisoned.contains(nominal) {
-            return Err(
-                "an inspected foreign type of the crate claims the same nominal".to_owned(),
-            );
+            return Err(TransparencyError::ClaimedByImport);
         }
         classify()
     }
@@ -1041,7 +1035,7 @@ impl DefineAdmission<'_> {
     fn surface_define(
         &mut self,
         nominal: &str,
-        classify: impl FnOnce() -> Result<TransparentType, String>,
+        classify: impl FnOnce() -> Result<TransparentType, TransparencyError>,
     ) -> Option<TransparentResult> {
         match self.representation(nominal, classify) {
             Ok(t) => {
@@ -1590,6 +1584,20 @@ mod tests {
                 iface.skipped
             );
         }
+    }
+
+    /// The module and kernel names come from the validated package name,
+    /// never from the path the inspector was given.
+    #[test]
+    fn module_and_kernel_names_come_from_the_package_name() {
+        let doc = serde_json::json!({
+            "pkg": "9 lives/match", "name": "semver", "version": "1.0.26",
+            "functions": [], "errors": []
+        });
+        let pkg = PkgInfo::decode_json(&doc.to_string()).expect("decodes");
+        let iface = crate_interface(&pkg);
+        assert_eq!(iface.module_name, "Rust.Semver");
+        assert_eq!(iface.kernel_name, "Rust_Semver");
     }
 
     fn pkg() -> PkgInfo {

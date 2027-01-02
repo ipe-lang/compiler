@@ -23,7 +23,7 @@
 //! | `boxed_ctor_test` | `Node Leaf _ _` | fail-closed at `ipe` time |
 //! | `boxed_tuple_ctor_test` | `ChainNode (ChainEnd, 0)` | fail-closed at `ipe` time |
 //! | `or_uneven_boxed_binder` | `Just (Node l _ _, _) \| Just (_, l)` | builds + prints `3` |
-//! | `boxed_string_test` | `Pair (Plain "go") _ _` | fail-closed IPE-L0116 |
+//! | `boxed_string_test` | `Pair (Plain "go") _ _` | fail-closed at `ipe` time |
 //! | `or_shared_alias` | `Square (n as w) \| Circle (n as w)` | builds + prints `10` |
 //! | `or_diverging_alias` | `Square (n as w) \| Rect n w` | builds + prints `6` |
 //!
@@ -560,11 +560,7 @@ fn or_uneven_boxed_binder_round_trips() {
 
 #[test]
 fn boxed_string_test_fails_closed() {
-    assert_rejected(
-        "boxed_string_test",
-        BOXED_STRING_TEST,
-        &[ipe_diagnostics::IPE_L0116],
-    );
+    assert_rejected("boxed_string_test", BOXED_STRING_TEST, THROUGH_THE_BOX);
 }
 
 #[test]

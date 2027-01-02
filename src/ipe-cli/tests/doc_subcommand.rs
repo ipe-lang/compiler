@@ -97,6 +97,26 @@ fn fence_info_never_printed() {
     );
 }
 
+/// Generating the site says how to read the documentation from the terminal,
+/// and every exact lookup it names opens.
+#[test]
+fn generate_says_where_to_start_reading() -> io::Result<()> {
+    let pkg = documented_package("generate_hint")?;
+    let out = pkg.join("out");
+    let (ok, stdout, stderr) = run(&["doc", as_str(&pkg), "--out", as_str(&out)]);
+    assert!(ok, "generate must succeed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("ipe doc <word>"), "{stdout}");
+    for term in ["guide:getting-started", "Ipe.List", "list"] {
+        assert!(
+            stdout.contains(&format!("ipe doc {term}")),
+            "the output names `ipe doc {term}`:\n{stdout}"
+        );
+        let (ok, _page, stderr) = run_in(&pkg, &["doc", term, "--plain"]);
+        assert!(ok, "`ipe doc {term}` opens:\n{stderr}");
+    }
+    Ok(())
+}
+
 #[test]
 fn generate_writes_docs_json_and_markdown() -> io::Result<()> {
     let pkg = documented_package("generate")?;
@@ -181,6 +201,12 @@ fn generate_writes_a_self_contained_html_site_with_anchors_and_xrefs() -> io::Re
     assert!(
         !page.contains(">Float</a>"),
         "a built-in type is plain text, never a dangling link:\n{page}"
+    );
+    // The site's one search index lists the project's own entries.
+    let search = fs::read_to_string(html_dir.join("search-index.json"))?;
+    assert!(
+        search.contains("\"href\":\"Shapes.html#area\""),
+        "the project value is searchable:\n{search}"
     );
     Ok(())
 }
@@ -691,9 +717,30 @@ fn documented_member_shows_signature_first() -> io::Result<()> {
     assert!(ok, "{stderr}");
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| io::Error::other(format!("{e}: {stdout}")))?;
-    let field = |name: &str| value.get(name).and_then(serde_json::Value::as_str);
+    let field = |name: &str| {
+        value
+            .get("payload")
+            .and_then(|payload| payload.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
     assert_eq!(field("signature"), Some("String -> Maybe Int"), "{stdout}");
     assert_eq!(field("key"), Some("Ipe.String.toInt"), "{stdout}");
+    // The `-->` claims are data, not Markdown inside the contract.
+    let contract = field("contract").unwrap_or_default();
+    assert!(!contract.is_empty(), "{stdout}");
+    assert!(!contract.contains("-->"), "{stdout}");
+    assert!(!contract.contains("```"), "{stdout}");
+    let first = value
+        .get("payload")
+        .and_then(|payload| payload.get("examples"))
+        .and_then(|e| e.get(0));
+    let example = |name: &str| {
+        first
+            .and_then(|e| e.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    assert_eq!(example("input"), Some("toInt \"42\""), "{stdout}");
+    assert_eq!(example("expected"), Some("Just 42"), "{stdout}");
     Ok(())
 }
 
@@ -710,6 +757,16 @@ fn undocumented_member_resolves_bare_and_qualified() -> io::Result<()> {
             "`{key}`:\n{stdout}"
         );
     }
+    Ok(())
+}
+
+/// `println` opens `Ipe.Io.println`: the one module that exposes it.
+#[test]
+fn bare_println_opens_the_io_member() -> io::Result<()> {
+    let dir = fresh_dir("bare_println")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "println", "--plain"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Ipe.Io.println : "), "{stdout}");
     Ok(())
 }
 
@@ -751,6 +808,114 @@ fn shared_suffix_is_ambiguous_not_first() -> io::Result<()> {
     let (ok, stdout, stderr) = run_in(&dir, &["doc", "Url.Parser.int", "--plain"]);
     assert!(ok, "a longer suffix names one member:\n{stderr}");
     assert!(stdout.starts_with("Ipe.Url.Parser.int : "), "{stdout}");
+    Ok(())
+}
+
+/// A module opens by a trailing run of its path, past the short name.
+#[test]
+fn a_nested_module_opens_by_its_last_segment() -> io::Result<()> {
+    let dir = fresh_dir("module_alias")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Input", "--plain"]);
+    assert!(ok, "`Input` names one module:\n{stderr}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("labelHidden : ")),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// A last segment two modules share opens neither and lists both, and a type of
+/// the same spelling keeps the term from any module.
+#[test]
+fn a_shared_module_suffix_lists_and_a_type_keeps_its_name() -> io::Result<()> {
+    let dir = fresh_dir("module_alias_shared")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Events", "--plain"]);
+    assert!(!ok, "`Events` names two modules:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    for owner in ["Ipe.Html.Events", "Ipe.Ui.Events"] {
+        assert!(stderr.contains(owner), "the miss names {owner}:\n{stderr}");
+    }
+    // `Cmd` is a built-in type and also the last segment of four modules.
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Cmd", "--plain"]);
+    assert!(ok, "the built-in `Cmd` opens:\n{stderr}");
+    assert!(!stdout.is_empty());
+    Ok(())
+}
+
+/// A member four runtime modules share lists every full key and exits non-zero.
+#[test]
+fn a_member_of_every_cmd_module_lists_all_owners() -> io::Result<()> {
+    let dir = fresh_dir("shared_cmd_batch")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Cmd.batch", "--plain"]);
+    assert!(!ok, "`Cmd.batch` names four members:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    for runtime in ["Cli", "Tui", "Web", "Worker"] {
+        let owner = format!("Ipe.Tea.{runtime}.Cmd.batch\t");
+        assert!(
+            stderr.lines().any(|line| line.starts_with(&owner)),
+            "the miss names {owner}:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A member asked for under the wrong module is offered from the module that
+/// has it.
+#[test]
+fn a_wrong_qualifier_offers_the_member_elsewhere() -> io::Result<()> {
+    let dir = fresh_dir("wrong_qualifier")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Env.args"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ipe doc Ipe.System.args"), "{stderr}");
+    Ok(())
+}
+
+/// A key two members share is reported as ambiguity, never as a name no entry
+/// has: the headline counts the owners and `--json` says `doc-ambiguous`.
+#[test]
+fn a_shared_key_is_ambiguous_not_missing() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_kind")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "Parser.int"]);
+    assert!(!ok);
+    assert!(stderr.contains("`Parser.int` names 2 entries"), "{stderr}");
+    assert!(stderr.contains("Open one:"), "{stderr}");
+    assert!(!stderr.contains("no documentation entry"), "{stderr}");
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Parser.int", "--json"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let kind = parsed
+        .get("payload")
+        .and_then(|payload| payload.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(kind, Some("doc-ambiguous"), "{stderr}");
+    Ok(())
+}
+
+/// Every owner of a shared key is listed: the ten-entry cap is for a miss's
+/// closest matches, so `truncated` stays false.
+#[test]
+fn a_shared_key_lists_every_owner_uncapped() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_uncapped")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "map", "--json"]);
+    assert!(!ok);
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let payload = parsed.get("payload");
+    let count = payload
+        .and_then(|p| p.get("results"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(count > ipe::doc_search::RESULT_LIMIT, "{count}: {stderr}");
+    assert_eq!(
+        payload.and_then(|p| p.get("truncated")),
+        Some(&serde_json::Value::Bool(false)),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -962,8 +1127,13 @@ fn json_member_shape_single() -> io::Result<()> {
         assert!(ok, "`{key}`:\n{stderr}");
         let value: serde_json::Value = serde_json::from_str(stdout.trim())
             .map_err(|e| io::Error::other(format!("{e}: {stdout}")))?;
-        let Some(object) = value.as_object() else {
-            return Err(io::Error::other(format!("not an object: {stdout}")));
+        assert_eq!(
+            value.get("schema").and_then(serde_json::Value::as_str),
+            Some("ipe.cli.doc-member/1"),
+            "`{key}`:\n{stdout}"
+        );
+        let Some(object) = value.get("payload").and_then(serde_json::Value::as_object) else {
+            return Err(io::Error::other(format!("no payload object: {stdout}")));
         };
         let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
         fields.sort_unstable();
@@ -1808,5 +1978,377 @@ fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
         ok,
         "both docs stay attached past the directive:\n{stdout}\n{stderr}"
     );
+    Ok(())
+}
+
+/// A `symbol:` page leads with the member page's signature line, and its
+/// `--json` carries the same `signature` field.
+#[test]
+fn a_symbol_page_leads_with_its_signature() -> io::Result<()> {
+    let dir = fresh_dir("symbol_signature")?;
+    for key in ["Ipe.List.map", "Ipe.String.toInt"] {
+        let term = format!("symbol:{key}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let heading = member.lines().next().unwrap_or_default();
+        assert!(heading.starts_with(&format!("{key} : ")), "{member}");
+        let (ok, symbol, stderr) = run_in(&dir, &["doc", &term, "--plain"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        assert_eq!(symbol.lines().next(), Some(heading), "{symbol}");
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &term, "--json"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        let signature = value
+            .get("payload")
+            .and_then(|payload| payload.get("signature"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(heading, format!("{key} : {signature}"), "{json}");
+    }
+    Ok(())
+}
+
+/// A member's written annotation is the one signature its own page, its
+/// module's page and `--json` show, documented or not.
+#[test]
+fn a_written_signature_is_the_one_every_page_shows() -> io::Result<()> {
+    let dir = package_dir("written_signature")?;
+    fs::write(
+        dir.join("src").join("Gadget.ipe"),
+        "module Gadget exposing (kept, dropped)\n\n\
+         -- | Keep the first.\n\
+         kept : first -> second -> first\n\
+         kept x _ =\n    x\n\n\
+         dropped : left -> right -> right\n\
+         dropped _ y =\n    y\n",
+    )?;
+    let (ok, page, stderr) = run_in(&dir, &["doc", "Gadget", "--plain"]);
+    assert!(ok, "{stderr}");
+    for (name, signature) in [
+        ("kept", "first -> second -> first"),
+        ("dropped", "left -> right -> right"),
+    ] {
+        let line = format!("{name} : {signature}");
+        assert!(page.lines().any(|l| l == line), "{line:?} in:\n{page}");
+
+        let key = format!("Gadget.{name}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", &key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        assert_eq!(
+            member.lines().next(),
+            Some(format!("{key} : {signature}").as_str()),
+            "{member}"
+        );
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &key, "--json"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        assert_eq!(
+            value
+                .get("payload")
+                .and_then(|payload| payload.get("signature"))
+                .and_then(serde_json::Value::as_str),
+            Some(signature),
+            "{json}"
+        );
+    }
+    Ok(())
+}
+
+/// A serve-only flag after a bare `ipe doc` is refused by the flag as typed,
+/// never by the default action's internal name.
+#[test]
+fn bare_port_error_names_typed_flag() -> io::Result<()> {
+    let dir = fresh_dir("bare_port")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "--port", "8000"]);
+    assert!(!ok, "`ipe doc --port` must exit non-zero");
+    assert!(stdout.is_empty(), "{stdout}");
+    let refusal = stderr
+        .lines()
+        .find(|line| line.contains("ipe doc --port:"))
+        .unwrap_or_default();
+    assert!(!refusal.is_empty(), "{stderr}");
+    assert!(!refusal.contains("generate"), "{stderr}");
+    Ok(())
+}
+
+/// Every type name a project template writes in a declaration opens a page
+/// under `ipe doc`, spelled as the template spells it: its type page, or, for
+/// a name that is also a standard library module (`Error`), that module's page.
+#[test]
+fn every_template_type_name_opens_a_page() -> io::Result<()> {
+    let dir = fresh_dir("template_types")?;
+    let names = template_type_names()?;
+    assert!(
+        names.contains("WebReq") && names.contains("Element"),
+        "the web template's types are collected: {names:?}"
+    );
+    for name in &names {
+        let (ok, stdout, stderr) = run_in(&dir, &["doc", name, "--plain"]);
+        assert!(ok, "`ipe doc {name}` opens:\n{stderr}");
+        let type_page = stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("type "));
+        let (module_ok, module_page, _) = run_in(&dir, &["doc", &format!("Ipe.{name}"), "--plain"]);
+        assert!(
+            type_page || (module_ok && stdout == module_page),
+            "`ipe doc {name}` opens a type page or the `Ipe.{name}` module:\n{stdout}"
+        );
+    }
+    Ok(())
+}
+
+/// The type names every `templates/*.ipe` and `*.ipe.in` writes, less those the
+/// template declares itself.
+fn template_type_names() -> io::Result<std::collections::BTreeSet<String>> {
+    let templates = e2e_support::manifest_dir!().join("templates");
+    let mut names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(templates)? {
+        let path = entry?.path();
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if ![".ipe", ".ipe.in"]
+            .iter()
+            .any(|suffix| file.ends_with(suffix))
+        {
+            continue;
+        }
+        #[allow(clippy::literal_string_with_formatting_args)] // template placeholders
+        let source = fs::read_to_string(&path)?
+            .replace("{module}", "Lib")
+            .replace("{name}", "demo")
+            .replace("{bundle_id}", "com.example.demo")
+            .replace("{ships}", "");
+        let mut interner = ipe_intern::Interner::new();
+        let module = ipe_parse::parse_module(&source, &mut interner)
+            .map_err(|diagnostic| io::Error::other(format!("{file}: {diagnostic:?}")))?;
+
+        let mut written = std::collections::BTreeSet::new();
+        for value in &module.values {
+            if let Some(annotation) = &value.value.type_annotation {
+                annotation_type_names(&annotation.value, &interner, &mut written);
+            }
+        }
+        for alias in &module.aliases {
+            annotation_type_names(&alias.value.body.value, &interner, &mut written);
+        }
+        for union in &module.unions {
+            for ctor in &union.value.ctors {
+                for arg in &ctor.value.args {
+                    annotation_type_names(arg, &interner, &mut written);
+                }
+            }
+        }
+
+        let declared: std::collections::BTreeSet<&str> = module
+            .unions
+            .iter()
+            .map(|union| union.value.name.value)
+            .chain(module.aliases.iter().map(|alias| alias.value.name.value))
+            .filter_map(|symbol| interner.resolve(symbol))
+            .collect();
+        names.extend(
+            written
+                .into_iter()
+                .filter(|name| !declared.contains(name.as_str())),
+        );
+    }
+    Ok(names)
+}
+
+/// Every type constructor name in `annotation`, qualifier included.
+fn annotation_type_names(
+    annotation: &ipe_syntax::TypeAnnotation,
+    interner: &ipe_intern::Interner,
+    into: &mut std::collections::BTreeSet<String>,
+) {
+    use ipe_syntax::TypeAnnotation;
+    match annotation {
+        TypeAnnotation::TLambda(from, to) => {
+            annotation_type_names(from, interner, into);
+            annotation_type_names(to, interner, into);
+        }
+        TypeAnnotation::TType(qualifier, segments, args) => {
+            let name = std::iter::once(qualifier)
+                .chain(segments)
+                .filter_map(|symbol| interner.resolve(*symbol))
+                .filter(|segment| !segment.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            into.insert(name);
+            for arg in args {
+                annotation_type_names(arg, interner, into);
+            }
+        }
+        TypeAnnotation::TTuple(elements) => {
+            for element in elements {
+                annotation_type_names(element, interner, into);
+            }
+        }
+        TypeAnnotation::TRecord(fields) | TypeAnnotation::TRecordOpen(_, fields) => {
+            for (_, field) in fields {
+                annotation_type_names(field, interner, into);
+            }
+        }
+        TypeAnnotation::TVar(_) | TypeAnnotation::TUnit => {}
+    }
+}
+
+/// Write `text` at `base/file`, creating its directory.
+fn write_under(base: &Path, file: &str, text: &str) -> io::Result<()> {
+    let path = base.join(file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+/// A project importing `SLib`, its manifest declaring `dependency`; returns its directory.
+fn importing_project(base: &Path, dependency: &str) -> io::Result<PathBuf> {
+    write_under(
+        base,
+        "project/package.ipe",
+        &format!(
+            "module Package exposing (package)\n\n\npackage =\n    {{ name = \"app\", dependencies = [ {dependency} ] }}\n"
+        ),
+    )?;
+    write_under(
+        base,
+        "project/src/Main.ipe",
+        "module Main exposing (answer)\n\nimport SLib\n\n\nanswer : Int\nanswer =\n    SLib.value\n",
+    )?;
+    Ok(base.join("project"))
+}
+
+/// The `depPath` library `s-lib` under `base`: `SLib` exposed, `SLib.Inner` internal.
+fn path_library(base: &Path, value_comment: &str) -> io::Result<()> {
+    write_under(
+        base,
+        "s-lib/package.ipe",
+        "module Package exposing (package)\n\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"SLib\" ] }\n",
+    )?;
+    write_under(
+        base,
+        "s-lib/src/SLib.ipe",
+        &format!(
+            "module SLib exposing (value)\n\nimport SLib.Inner\n\n\n-- | {value_comment}\nvalue : Int\nvalue =\n    SLib.Inner.one\n"
+        ),
+    )?;
+    write_under(
+        base,
+        "s-lib/src/SLib/Inner.ipe",
+        "module SLib.Inner exposing (one)\n\n\none : Int\none =\n    1\n",
+    )
+}
+
+/// `ipe doc` in a project with a dependency lists the module the project may
+/// import under its package and answers for it; the library's internal module
+/// is neither listed nor answered.
+#[test]
+fn a_dependency_module_is_listed_and_queryable() -> io::Result<()> {
+    let base = fresh_dir("dependency_query")?;
+    path_library(&base, "The library's number.")?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+
+    let (ok, human, stderr) = run_in(&dir, &["doc", "list"]);
+    assert!(ok, "{human}\n{stderr}");
+    assert!(
+        human.contains("Dependency modules from s-lib") && human.contains("SLib"),
+        "{human}"
+    );
+    assert!(!human.contains("Inner"), "{human}");
+
+    let (ok, json, stderr) = run_in(&dir, &["doc", "list", "--json"]);
+    assert!(ok, "{json}\n{stderr}");
+    assert!(
+        json.contains("\"dependencyModules\":[{\"module\":\"SLib\",\"package\":\"s-lib\"}]"),
+        "{json}"
+    );
+
+    let (ok, module, stderr) = run_in(&dir, &["doc", "SLib", "--plain"]);
+    assert!(ok, "{module}\n{stderr}");
+    assert!(module.contains("value : Int"), "{module}");
+
+    let (ok, member, stderr) = run_in(&dir, &["doc", "SLib.value"]);
+    assert!(ok, "{member}\n{stderr}");
+    assert!(member.contains("The library's number."), "{member}");
+
+    let (ok, internal, _) = run_in(&dir, &["doc", "SLib.Inner"]);
+    assert!(!ok, "an internal module is not documented:\n{internal}");
+    Ok(())
+}
+
+/// A package with a dependency generates its site, and the disclosure covers
+/// the capabilities the dependency's modules use.
+#[test]
+fn generate_discloses_a_dependency_capability() -> io::Result<()> {
+    let base = fresh_dir("dependency_disclosure")?;
+    path_library(&base, "The library's number.")?;
+    write_under(
+        &base,
+        "s-lib/src/SLib/Inner.ipe",
+        "module SLib.Inner exposing (host, one)\n\nimport Ipe.File as File\nimport Ipe.Path as Path\nimport Ipe.Task as Task\n\n\none : Int\none =\n    1\n\n\nhost =\n    case Path.fromString \"/etc/hostname\" of\n        Ok p ->\n            File.readFile p\n\n        Err e ->\n            Task.fail e\n",
+    )?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+    let out = base.join("out");
+
+    let (ok, stdout, stderr) = run(&["doc", as_str(&dir), "--out", as_str(&out)]);
+    assert!(ok, "generate must succeed:\n{stdout}\n{stderr}");
+    let json = fs::read_to_string(out.join("json").join("docs.json"))?;
+    assert!(
+        json.contains("\"capabilities\": [\"filesystem\"]"),
+        "{json}"
+    );
+    Ok(())
+}
+
+/// A terminal control in a dependency's doc comment is refused with the source,
+/// and reaches neither stream.
+#[test]
+fn a_terminal_control_in_a_dependency_comment_never_reaches_the_terminal() -> io::Result<()> {
+    let base = fresh_dir("dependency_escape")?;
+    path_library(&base, "clear\u{1b}[2Jscreen")?;
+    let dir = importing_project(&base, "depPath \"s-lib\" \"../s-lib\"")?;
+
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "SLib.value"]);
+    assert!(!ok, "{stdout}\n{stderr}");
+    assert!(
+        !stdout.contains('\u{1b}') && !stderr.contains('\u{1b}'),
+        "{stdout:?}\n{stderr:?}"
+    );
+    Ok(())
+}
+
+/// `ipe doc` fetches nothing: a locked package absent from the cache is refused
+/// naming the command that fetches it.
+#[test]
+fn doc_refuses_an_absent_locked_package_and_fetches_nothing() -> io::Result<()> {
+    let base = fresh_dir("dependency_absent")?;
+    let dir = importing_project(&base, "dep \"s-lib\" \"^1.0\"")?;
+    write_under(
+        &dir,
+        "ipe.lock",
+        &format!(
+            "# ipe.lock\n\n[[package]]\nname = \"s-lib\"\nversion = \"1.0.0\"\nsource = \"https://example.com/s-lib.git\"\nrev = \"0123456789abcdef0123456789abcdef01234567\"\nsha256 = \"{}\"\nkind = \"index\"\n",
+            "0".repeat(64)
+        ),
+    )?;
+
+    for args in [&["doc", "list"][..], &["doc", "SLib"][..]] {
+        let (ok, stdout, stderr) = run_in(&dir, args);
+        assert!(!ok, "{args:?}: {stdout}");
+        assert!(
+            stderr.contains("`s-lib` 1.0.0 is locked but not in `.ipe/packages`")
+                && stderr.contains("`ipe dev build`"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!dir.join(".ipe").exists(), "doc must never fetch");
     Ok(())
 }

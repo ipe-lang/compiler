@@ -260,16 +260,36 @@ impl PathRefusal {
     }
 }
 
+/// Writes an OS text `"`-quoted the way a `String` field of a refusal is:
+/// each UTF-8 run as `str`'s `Debug` escapes it, each byte that is not UTF-8
+/// as `\xNN` in uppercase hex. Spelled here, never through `OsStr`'s `Debug`,
+/// whose escapes are the toolchain's to change, so the message is the same on
+/// every toolchain.
+fn write_os_text(f: &mut std::fmt::Formatter<'_>, text: &std::ffi::OsStr) -> std::fmt::Result {
+    f.write_str("\"")?;
+    for chunk in text.as_encoded_bytes().utf8_chunks() {
+        let quoted = format!("{:?}", chunk.valid());
+        let body = quoted
+            .strip_prefix('"')
+            .and_then(|q| q.strip_suffix('"'))
+            .unwrap_or(&quoted);
+        f.write_str(body)?;
+        for b in chunk.invalid() {
+            write!(f, "\\x{b:02X}")?;
+        }
+    }
+    f.write_str("\"")
+}
+
 impl std::fmt::Display for PathRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Seal { path, why } => write!(f, "{}", why.describe(path)),
-            Self::NotUtf8 { origin, text } => write!(
-                f,
-                "{}: the {} {text:?} is not valid UTF-8",
-                origin.op(),
-                origin.what()
-            ),
+            Self::NotUtf8 { origin, text } => {
+                write!(f, "{}: the {} ", origin.op(), origin.what())?;
+                write_os_text(f, text)?;
+                f.write_str(" is not valid UTF-8")
+            }
             Self::Child { op, child, why } => {
                 write!(f, "{}: child path {child:?} {}", op.name(), why.reason())
             }
@@ -1457,6 +1477,16 @@ mod tests {
                 "Ipe.Path.absolute: the working directory \"\\xFF\" is not valid UTF-8".to_string()
             )
         );
+        let mixed = OsString::from_vec(b"/a\"\n\xfe\xffb".to_vec());
+        let r = absolute_from(&mixed, "a", Regime::Unix).map_err(|e| e.to_string());
+        assert_eq!(
+            r,
+            Err(
+                "Ipe.Path.absolute: the working directory \"/a\\\"\\n\\xFE\\xFFb\" is not \
+                 valid UTF-8"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -1790,8 +1820,8 @@ mod tests {
             Some(
                 "Ipe.Path: a relative path cannot start above the directory it is resolved \
                  against: \"../x\" (cleaned: \"../x\"); to name a file outside that \
-                 directory, resolve an absolute directory with `Path.absolute` and join a \
-                 relative child beneath it with `Path.under`"
+                 directory, resolve it with `Path.absolute`, step to its parent with \
+                 `Path.dir`, and join a relative child beneath the parent with `Path.under`"
             )
         );
     }
@@ -1812,12 +1842,28 @@ mod tests {
             "names the anchor: {text}"
         );
         assert!(
-            text.contains("`Path.absolute`") && text.contains("`Path.under`"),
+            ["`Path.absolute`", "`Path.dir`", "`Path.under`"]
+                .iter()
+                .all(|step| text.contains(step)),
             "names the fix: {text}"
         );
         assert!(
             !text.contains("root"),
             "a bare `Path` has no root to name: {text}"
+        );
+    }
+
+    /// The steps the refusal names reach a file beside the starting directory:
+    /// `under` alone stays beneath it, so the parent comes from `dir`.
+    #[test]
+    fn the_named_recipe_reaches_a_sibling_directory() {
+        let sibling = "cases/base/cpf.json";
+        let start = sealed(&host_abs("repo/pkg"));
+        assert!(start.is_some(), "an absolute path seals");
+        let Some(start) = start else { return };
+        assert_eq!(
+            join(&path_dir(start), sibling),
+            Some(host_abs("repo/cases/base/cpf.json"))
         );
     }
 

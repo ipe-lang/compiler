@@ -47,7 +47,7 @@ impl Clone for RecAddMul {
 
 impl IpeStringify for RecAddMul {
     fn ipe_show(&self) -> String {
-        format!("{{{} {}}}", "<function>", "<function>")
+        format!("{{ add = {}, mul = {} }}", "<function>", "<function>")
     }
 }
 
@@ -306,7 +306,7 @@ pub fn main_ops() -> RecAddMul {
 
 pub fn main_run(table: RecAddMul, x: i64) -> i64 {
     let _ipe_recursion_guard = crate::recursion_guard();
-    ipe_runtime::math::ipe_int_add((table.clone()).add.clone()(x), (table).mul.clone()(x))
+    ipe_runtime::math::ipe_int_add((&table).add.clone()(x), (table).mul.clone()(x))
 }
 
 pub fn ipe_main() -> IpeTask<()> {
@@ -324,9 +324,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

@@ -273,10 +273,27 @@ fn init_unknown_flag_returns_usage_error() {
     );
 }
 
-/// Every application shape's fresh scaffold lints clean — no unused import, no
-/// other finding at the gate severity. Driven from `InitShape::ALL` so a newly
-/// added shape's template is swept into this proof by the same
-/// exhaustiveness guard that binds it into the scaffold-build SEAL.
+/// `ipe lint --json <target>` reports no finding of any severity: a warning
+/// exits 0, so only the empty findings list proves a clean first run.
+#[allow(clippy::expect_used)] // test helper: a binary that cannot run IS the failure
+fn assert_no_lint_findings(label: &str, target: &str) {
+    let output = std::process::Command::new(e2e_support::cargo_bin!("ipe").into_path_buf())
+        .args(["lint", "--json", target])
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run ipe lint");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("\"findings\":[]"),
+        "[{label}] a fresh scaffold must have no lint finding, got: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Every application shape's fresh scaffold has no lint finding. Driven from
+/// `InitShape::ALL` so a newly added shape's template is swept into this proof
+/// by the same exhaustiveness guard that binds it into the scaffold-build SEAL.
 #[test]
 fn init_scaffold_is_lint_clean_for_every_shape() {
     for shape in ipe::init::InitShape::ALL {
@@ -296,18 +313,13 @@ fn init_scaffold_is_lint_clean_for_every_shape() {
             shape.label()
         );
 
-        let linted = ipe::run_cli(&["lint".to_owned(), target_str]);
-        assert!(
-            linted.is_ok(),
-            "[{}] a fresh scaffold must lint clean, got: {linted:?}",
-            shape.label()
-        );
+        assert_no_lint_findings(shape.label(), &target_str);
 
         let _ = fs::remove_dir_all(&dir);
     }
 }
 
-/// The `--lib` scaffold also lints clean.
+/// The `--lib` scaffold also has no lint finding.
 #[test]
 fn init_lib_scaffold_is_lint_clean() {
     let dir = fresh_dir("lint_lib");
@@ -317,10 +329,38 @@ fn init_lib_scaffold_is_lint_clean() {
     let init = ipe::run_cli(&["init".to_owned(), target_str.clone(), "--lib".to_owned()]);
     assert!(init.is_ok(), "init --lib must succeed: {init:?}");
 
-    let linted = ipe::run_cli(&["lint".to_owned(), target_str]);
+    assert_no_lint_findings("lib", &target_str);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The test program the packages guide gives for a fresh `--lib` scaffold
+/// type-checks against that scaffold.
+#[test]
+#[allow(clippy::expect_used)] // a missing block or a failed write fails the test
+fn the_packages_guide_test_example_type_checks() {
+    let guide = include_str!("../../../docs/guide/getting-started-packages.md");
+    let example = guide
+        .split("```ipe")
+        .skip(1)
+        .filter_map(|fenced| fenced.split_once('\n'))
+        .filter_map(|(_, body)| body.split_once("```"))
+        .map(|(block, _)| block)
+        .find(|block| block.contains("import Mypackage"))
+        .expect("the guide holds a test program importing the library");
+
+    let dir = fresh_dir("guide_lib_test");
+    let target = dir.join("mypackage");
+    let target_str = target.to_string_lossy().into_owned();
+    let init = ipe::run_cli(&["init".to_owned(), target_str.clone(), "--lib".to_owned()]);
+    assert!(init.is_ok(), "init --lib must succeed: {init:?}");
+    fs::create_dir_all(target.join("tests")).expect("make tests/");
+    fs::write(target.join("tests").join("Main.ipe"), example).expect("write tests/Main.ipe");
+
+    let checked = ipe::run_cli(&["type-check".to_owned(), target_str]);
     assert!(
-        linted.is_ok(),
-        "a fresh library scaffold must lint clean, got: {linted:?}"
+        checked.is_ok(),
+        "the guide's test program must type-check, got: {checked:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);

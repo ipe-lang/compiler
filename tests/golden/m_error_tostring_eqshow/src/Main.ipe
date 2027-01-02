@@ -1,0 +1,29 @@
+module Main exposing (main, eqShow)
+
+import Ipe.Io as Io
+import Ipe.String as String
+import Ipe.Test as Test exposing (TestResult(..))
+
+wrap : a -> Result () a
+wrap value =
+    Ok value
+
+
+render : a -> String
+render value =
+    case Test.err (wrap value) of
+        Failed reason ->
+            String.replace "expected Err but got Ok " "" reason
+
+        Passed ->
+            ""
+
+eqShow : a -> a -> String
+eqShow x y =
+    if x == y then
+        render x
+    else
+        render y
+
+main =
+    Io.println (eqShow 42 42)

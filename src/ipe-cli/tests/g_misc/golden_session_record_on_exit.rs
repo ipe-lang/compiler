@@ -53,12 +53,13 @@ fn in_flight_line(msg: &str) -> String {
     format!("{msg} => {}", ipe_runtime_rust::TRACE_IN_FLIGHT)
 }
 
-/// Whether `lines` is the settled `hello` step then `msg` in flight.
+/// Whether `lines` is the settled `hello` step (its `String` shown as a quoted
+/// literal inside the message) then `msg` in flight.
 fn hello_then_in_flight(lines: Option<&Vec<String>>, msg: &str) -> bool {
     lines.is_some_and(|lines| {
         matches!(
             lines.as_slice(),
-            [hello, last] if hello.starts_with("Echo hello => ")
+            [hello, last] if hello.starts_with(r#"Echo "hello" => "#)
                 && !hello.contains(ipe_runtime_rust::TRACE_IN_FLIGHT)
                 && *last == in_flight_line(msg)
         )

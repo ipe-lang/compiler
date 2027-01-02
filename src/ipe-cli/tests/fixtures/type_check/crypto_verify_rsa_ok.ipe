@@ -1,0 +1,27 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- The typed verification path: a parsed `PublicKey`, the signed `Bytes` and a
+-- `Signature`. This program must type-check.
+main : Task ()
+main =
+    case Crypto.publicKeyFromPem "-----BEGIN PUBLIC KEY-----" of
+        Ok key ->
+            let
+                message =
+                    Bytes.fromString "message"
+
+                signature =
+                    Crypto.signatureFromBytes (Bytes.fromString "signature")
+            in
+            if Crypto.verifyRsaSha256 key message signature then
+                Io.println "valid"
+
+            else
+                Io.println "invalid"
+
+        Err _ ->
+            Io.println "key refused at the boundary"

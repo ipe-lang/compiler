@@ -18,6 +18,8 @@ use ipe_canon::{
 use ipe_diagnostics::{DResult, Diagnostic, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 
+mod let_rebinding;
+
 /// One dependency module: its source and the origin it is canonicalised under.
 type Stub<'s> = (&'s str, ModuleOrigin);
 

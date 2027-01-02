@@ -11,14 +11,12 @@
 
 /// Every `OutTarget::Path(` site: the file under `src/` and the argument text.
 const SITES: &[(&str, &str)] = &[
-    ("audit.rs", "&emitted_dir"),
     ("driver/build_pipeline.rs", "&out"),
-    ("driver/build_pipeline.rs", "out_dir"),
-    ("driver/build_pipeline.rs", "out_dir"),
     ("driver/build_pipeline.rs", "out_dir"),
     ("driver/commands_pkg.rs", "&out"),
     ("driver/tests/mod.rs", "&out.join(\"cold\")"),
     ("driver/tests/mod.rs", "&out.join(member)"),
+    ("project_root/fixture.rs", "out_dir"),
     ("project_root/fixture.rs", "out_dir"),
 ];
 

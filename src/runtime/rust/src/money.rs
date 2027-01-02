@@ -6,10 +6,11 @@
 //! convert the Currency into its ISO 4217 code (a String) before calling
 //! these kernels — so every function below takes the code as a plain String.
 
+use super::decimal::{exact_scaled, fixed_places};
 use super::{Decimal, IpeMaybe, IpeResult};
+use crate::core::{CeilingKernel, DecimalOp, RuntimeTrip, trip};
 use rust_decimal::Decimal as RD;
 use rust_decimal::RoundingStrategy;
-use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -163,12 +164,10 @@ pub fn money_format(code: String, amount: Decimal) -> String {
     };
     let neg = amount.0.is_sign_negative();
     let abs = if neg { -amount.0 } else { amount.0 };
-    // Pre-ROUND to the target minor units before formatting. `format!("{:.*}")`
-    // over a raw Decimal TRUNCATES when precision < scale (rust_decimal
-    // `to_str_internal`), so "12.345" at 2dp would render "12.34". Use
-    // HALF-AWAY-FROM-ZERO so "2.545" → "2.55".
+    // Round HALF-AWAY-FROM-ZERO to the minor units first, so "2.545" → "2.55",
+    // then pad to exactly that many places.
     let rounded = abs.round_dp_with_strategy(minor, RoundingStrategy::MidpointAwayFromZero);
-    let fixed = format!("{:.*}", minor as usize, rounded);
+    let fixed = fixed_places(rounded, minor);
     if neg {
         format!("-{symbol}{fixed}")
     } else {
@@ -184,12 +183,12 @@ pub fn money_format_with_code(code: String, amount: Decimal) -> String {
         Some(c) => c.minor_units,
         None => 2,
     };
-    // Pre-ROUND (half-away-from-zero) before formatting so the raw Decimal is
-    // not truncated when its scale exceeds the currency's minor units.
+    // Round half-away-from-zero to the minor units, then pad to exactly that
+    // many places.
     let rounded = amount
         .0
         .round_dp_with_strategy(minor, RoundingStrategy::MidpointAwayFromZero);
-    format!("{:.*} {}", minor as usize, rounded, upper)
+    format!("{} {upper}", fixed_places(rounded, minor))
 }
 
 // ── FX rate registry ───────────────────────────────────────────────
@@ -200,7 +199,8 @@ fn rates() -> &'static Mutex<HashMap<(String, String), RD>> {
 }
 
 /// `setRate : Code -> Code -> Decimal -> Result Error ()`.
-/// Negative or zero rate → error. Inverse auto-registered.
+/// Negative or zero rate → error. The inverse, rounded to 16 decimal places, is
+/// auto-registered; an inverse that rounds to zero is never registered.
 #[must_use]
 pub fn money_set_rate<E: From<String>>(
     from: String,
@@ -228,23 +228,25 @@ pub fn money_set_rate<E: From<String>>(
         return IpeResult::Err("Money.setRate: rate registry is full".to_string().into());
     }
     map.insert((from.clone(), to.clone()), rate.0);
-    // Auto-inverse so consumers don't need both directions.
-    // Use checked_div: the zero-guard above makes this impossible in normal
-    // operation, but a subnormal or denormal Decimal could still produce None —
-    // skip the auto-inverse rather than panic.
-    if let Some(inv) = RD::from(1).checked_div(rate.0) {
-        // Honour MAX_RATES for the auto-inverse too: when the map is at capacity
-        // and the reverse pair does not already exist, skip the inverse insert so
-        // the registry can never exceed MAX_RATES (was +1 per near-full pair).
-        if map.len() < MAX_RATES || map.contains_key(&(to.clone(), from.clone())) {
-            // Cap the auto-inverse to 16 decimal places. Without the cap a
-            // non-terminating inverse (e.g. 1/3) would carry rust_decimal's
-            // full mantissa precision, producing more digits than a caller
-            // would expect for a rate derived from its reciprocal.
-            map.insert(
-                (to, from),
-                inv.round_dp_with_strategy(16, RoundingStrategy::MidpointAwayFromZero),
-            );
+    // Auto-inverse so consumers don't need both directions, capped at 16 decimal
+    // places: a non-terminating inverse (1/3) would otherwise carry the full
+    // mantissa. An inverse that rounds to zero is no rate at all.
+    let inverse = RD::ONE
+        .checked_div(rate.0)
+        .map(|inv| inv.round_dp_with_strategy(16, RoundingStrategy::MidpointAwayFromZero))
+        .filter(|inv| !inv.is_zero());
+    let reverse = (to, from);
+    match inverse {
+        // Honour MAX_RATES for the auto-inverse too: at capacity, a reverse pair
+        // that does not already exist is not added.
+        Some(inv) => {
+            if map.len() < MAX_RATES || map.contains_key(&reverse) {
+                map.insert(reverse, inv);
+            }
+        }
+        // No inverse of this rate can be stated, so none of an earlier one stays.
+        None => {
+            map.remove(&reverse);
         }
     }
     IpeResult::Ok(())
@@ -298,93 +300,63 @@ pub fn money_clear_rates<E: From<String>>(_: ()) -> IpeResult<E, ()> {
 // ── Allocate (fair split with residue distributed early) ───────────
 
 /// `allocate : Int -> Int -> Decimal -> List Decimal`.
-/// Work in minor units (integer) to avoid rounding drift, then shift back.
-/// First `remainder` slots receive (base + 1), the rest receive `base`.
-///
-/// Uses `checked_mul`/`checked_div`/`checked_add`/`checked_sub` on every
-/// `rust_decimal` operation that is reachable from caller-controlled `Decimal`
-/// inputs — the bare operators panic on overflow, which is the same bug class
-/// as an `unwrap`. On overflow (astronomically large amounts or exotic `places`
-/// values) the function returns an empty Vec rather than panicking; normal
-/// monetary amounts (< 10^15 major units) are unaffected.
+/// Splits `amount` into `parts` shares that sum to it exactly. The shares differ
+/// by at most one minor unit (the first |remainder| take it, with the total's
+/// sign); digits of `amount` below the minor unit go whole to the first share.
+/// `parts <= 0` gives no shares. A count past
+/// [`CeilingKernel::MoneyAllocate`]'s ceiling trips `OutputCeiling`, and a share
+/// a `Decimal` cannot hold trips `DecimalDomain`.
 #[must_use]
 pub fn money_allocate(places: i64, parts: i64, amount: Decimal) -> Vec<Decimal> {
     if parts <= 0 {
         return Vec::new();
     }
-    let places = places.max(0) as u32;
-    // Shift to minor units (× 10^places). `10_i64.checked_pow` guards i64
-    // overflow for extreme `places` values (≥ 19). On None we saturate to
-    // i64::MAX — the scale still fits in Decimal, and the trunc() below will
-    // produce a very large number whose allocate output is still correct (the
-    // `checked_*` chain below catches any subsequent overflow).
-    let factor = 10_i64.checked_pow(places).unwrap_or(i64::MAX);
-    let scale = RD::from(factor);
-    // checked_mul: amount × scale. Overflow → empty (no panic).
-    let total_minor = match amount.0.checked_mul(scale) {
-        Some(v) => v.trunc(),
-        None => return Vec::new(),
+    let kernel = CeilingKernel::MoneyAllocate;
+    let count = match usize::try_from(parts) {
+        Ok(count) if count <= kernel.ceiling() => count,
+        Ok(_) | Err(_) => trip(RuntimeTrip::OutputCeiling { kernel }),
     };
-    let parts_dec = RD::from(parts);
-    // checked_div: total_minor / parts. parts > 0 guard above makes zero
-    // impossible in normal flow, but Decimal can still return None for edge
-    // cases (e.g. NaN-like states from saturated inputs).
-    let base = match total_minor.checked_div(parts_dec) {
-        Some(v) => v.trunc(),
-        None => return Vec::new(),
+    split_exact(places, count, amount.0).unwrap_or_else(|| {
+        trip(RuntimeTrip::DecimalDomain {
+            op: DecimalOp::Allocate,
+        })
+    })
+}
+
+/// The `count` shares of `amount` at `places` minor-unit digits, or `None` when
+/// a `Decimal` cannot hold one of them exactly. `count` is at least one.
+fn split_exact(places: i64, count: usize, amount: RD) -> Option<Vec<Decimal>> {
+    let places = u32::try_from(places).ok().filter(|p| *p <= RD::MAX_SCALE)?;
+    let mantissa = amount.mantissa();
+    let scale = amount.scale();
+    // The whole minor units, the residue below one of them at `scale`, and how
+    // many steps of `scale` make one minor unit.
+    let (total, sub_minor, unit) = if scale <= places {
+        let up = 10_i128.checked_pow(places - scale)?;
+        (mantissa.checked_mul(up)?, 0, 1)
+    } else {
+        let unit = 10_i128.checked_pow(scale - places)?;
+        (mantissa / unit, mantissa % unit, unit)
     };
-    // checked_mul + checked_sub: base × parts and total_minor − that.
-    let Some(base_times_parts) = base.checked_mul(parts_dec) else {
-        return Vec::new();
-    };
-    let Some(remainder) = total_minor.checked_sub(base_times_parts) else {
-        return Vec::new();
-    };
-    // `remainder` is integer-VALUED (both operands were `.trunc()`'d) but its
-    // Decimal scale may be > 0, so `to_string()` can render "3.00" — which
-    // `parse::<i64>()` then REJECTS, silently dropping the remainder pennies and
-    // mis-distributing the allocation. Convert via the numeric `to_i64()` (scale-
-    // independent) instead of a string round-trip. (Audit finding: correctness.)
-    // Distribute the residue TOWARD ZERO by sign. A `.max(0)` would drop the
-    // residue entirely for a NEGATIVE total → the shares would no longer sum to
-    // the input. For a negative remainder, |rem_int| early slots get
-    // `base - 1` (more negative); for positive, `base + 1` — either way the shares
-    // sum back to the exact input.
-    let rem_int = remainder.trunc().to_i64().unwrap_or(0);
-    // saturating_abs (not `unsigned_abs() as i64`): for the theoretical
-    // rem_int == i64::MIN edge, `unsigned_abs() as i64` wraps back to i64::MIN
-    // (negative), making the `i < extra_slots` loop never fire and silently
-    // dropping the entire residue. saturating_abs yields i64::MAX (harmlessly
-    // large given the parts ≤ 100k bound below).
-    let extra_slots = rem_int.saturating_abs();
-    let step: i64 = if rem_int < 0 { -1 } else { 1 };
-    let inv_scale = RD::from(factor);
-    // Bound the share count: `parts` is caller-controlled; a huge value both
-    // allocates a large Vec (≈16 bytes/Decimal) and runs the checked-Decimal loop
-    // once per slot — a per-call amplification vector. A "fair split" of money
-    // realistically tops out in the thousands; 100k is already extravagant, so cap
-    // there to cut the worst-case allocation + loop work 10× vs the prior 1e6 bound.
-    if parts > 100_000 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(parts as usize);
-    for i in 0..parts {
-        // base ± 1 (toward zero by sign) for the first |remainder| slots.
-        let share = if i < extra_slots {
-            match base.checked_add(RD::from(step)) {
-                Some(v) => v,
-                None => return Vec::new(),
-            }
+    let parts = i128::try_from(count).ok()?;
+    let base = total.checked_div(parts)?;
+    let remainder = total.checked_rem(parts)?;
+    let extra = usize::try_from(remainder.unsigned_abs()).ok()?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let share = if i < extra {
+            base.checked_add(remainder.signum())?
         } else {
             base
         };
-        // checked_div: shift back to major units (÷ 10^places).
-        match share.checked_div(inv_scale) {
-            Some(v) => out.push(Decimal(v)),
-            None => return Vec::new(),
-        }
+        let value = if i == 0 && sub_minor != 0 {
+            exact_scaled(share.checked_mul(unit)?.checked_add(sub_minor)?, scale)?
+        } else {
+            exact_scaled(share, places)?
+        };
+        out.push(Decimal(value.normalize()));
     }
-    out
+    Some(out)
 }
 
 // Silence unused-warning on IpeMaybe import (kept for symmetry with sibling kernels).
@@ -594,5 +566,79 @@ mod tests {
         assert!(!is_known(unknown));
         assert!(!money_is_known_currency(unknown.to_string()));
         assert!(lookup_currency(unknown).is_none());
+    }
+
+    // refusals: no share, rendering or rate substitutes another value
+
+    /// The share count `money_allocate` returns, or the `RuntimeTrip` it
+    /// unwinds with.
+    fn allocated(places: i64, parts: i64, amount: Decimal) -> Result<usize, Option<RuntimeTrip>> {
+        std::panic::catch_unwind(move || money_allocate(places, parts, amount).len())
+            .map_err(|payload| crate::core::runtime_trip(payload.as_ref()))
+    }
+
+    #[test]
+    fn allocate_past_the_ceiling_trips() {
+        let kernel = CeilingKernel::MoneyAllocate;
+        let at = i64::try_from(kernel.ceiling()).unwrap_or(i64::MAX);
+        assert_eq!(allocated(2, at, d("1")), Ok(kernel.ceiling()));
+        for parts in [at + 1, i64::MAX] {
+            assert_eq!(
+                allocated(2, parts, d("1")),
+                Err(Some(RuntimeTrip::OutputCeiling { kernel }))
+            );
+        }
+    }
+
+    #[test]
+    fn allocate_of_an_unholdable_share_trips() {
+        let refused = Err(Some(RuntimeTrip::DecimalDomain {
+            op: DecimalOp::Allocate,
+        }));
+        // The minor-unit total of the largest value at 18 places passes 128 bits.
+        assert_eq!(allocated(18, 1, Decimal(RD::MAX)), refused);
+        assert_eq!(allocated(29, 2, d("1")), refused);
+        assert_eq!(allocated(-1, 2, d("1")), refused);
+    }
+
+    #[test]
+    fn allocate_keeps_sub_minor_digits_and_the_exact_sum() {
+        let shares = money_allocate(2, 3, d("100.005"));
+        assert_eq!(shares, vec![d("33.345"), d("33.33"), d("33.33")]);
+        let negative = money_allocate(2, 2, d("-0.015"));
+        assert_eq!(negative, vec![d("-0.015"), d("0")]);
+        let widest = money_allocate(2, 1, Decimal(RD::MAX));
+        assert_eq!(widest, vec![Decimal(RD::MAX)]);
+    }
+
+    // `ETH` has 18 minor units, so a large amount passes `rust_decimal`'s 32-byte
+    // formatting buffer, which panics rather than truncating.
+    #[test]
+    fn a_wide_amount_formats_at_the_currency_precision() {
+        let amount = d("12345678901234567890");
+        let zeros = "0".repeat(18);
+        assert_eq!(
+            money_format_with_code("ETH".to_string(), amount),
+            format!("12345678901234567890.{zeros} ETH")
+        );
+        assert!(
+            money_format("ETH".to_string(), amount)
+                .ends_with(&format!("12345678901234567890.{zeros}"))
+        );
+    }
+
+    #[test]
+    fn a_zero_rounding_inverse_is_never_registered() {
+        let _guard = rate_test_lock();
+        let code = |c: &str| c.to_string();
+        let set = |rate: &str| -> bool {
+            let r: IpeResult<String, ()> = money_set_rate(code("QQA"), code("QQB"), d(rate));
+            matches!(r, IpeResult::Ok(()))
+        };
+        assert!(set("2"));
+        assert!(money_has_rate(code("QQB"), code("QQA")));
+        assert!(set("100000000000000000000"));
+        assert!(money_has_rate(code("QQA"), code("QQB")));
+        assert!(!money_has_rate(code("QQB"), code("QQA")));
     }
 }

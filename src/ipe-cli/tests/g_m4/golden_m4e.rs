@@ -11,6 +11,8 @@
 //! * `Bytes.toBase32` / `Bytes.fromBase32` on the RFC 4648 §10 vectors, either
 //!   case and canonical padding, refusing every non-canonical spelling
 //!   (`bytes_base32`)
+//! * `Bytes.toBase64Url` / `Bytes.fromBase64Url`: unpadded `-_` encoding,
+//!   refusing every other spelling (`bytes_base64url`)
 //! * `Bytes.toString` (UTF-8 decode — `Just` for ASCII, `Nothing` for binary)
 //!   + `Bytes.append` → `"Hi! <invalid> 486921486921"` (`bytes_roundtrip`)
 //! * `Bytes.slice` — half-open interval, clamp on out-of-bounds, empty on
@@ -22,7 +24,7 @@
 //!   bytes through a temp file; a cap one byte short is refused
 //!   (`file_bytes_roundtrip`)
 //!
-//! All eight goldens carry `oracle_divergence = true` because Ipê-Rust maps
+//! All these goldens carry `oracle_divergence = true` because Ipê-Rust maps
 //! `Bytes` to `Vec<u8>` for proper lossless arbitrary-binary handling under
 //! Rust's UTF-8-constrained `String` (a sanctioned divergence). See
 //! `docs/architecture/divergence-policy.md`.
@@ -105,6 +107,16 @@ fn bytes_base64_roundtrip() {
 #[test]
 fn bytes_base32_roundtrip() {
     assert_runs_and_matches_oracle("bytes_base32");
+}
+
+// ── Bytes.toBase64Url + Bytes.fromBase64Url ──────────────────────────────────
+
+/// Base64url (RFC 4648 §5) encodes unpadded with `-_`; padding, the `+/`
+/// alphabet, whitespace, a one-symbol final group and non-zero trailing bits
+/// are refused.
+#[test]
+fn bytes_base64url_roundtrip() {
+    assert_runs_and_matches_oracle("bytes_base64url");
 }
 
 // ── Bytes.toString — UTF-8 decode ────────────────────────────────────────────

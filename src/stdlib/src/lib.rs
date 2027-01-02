@@ -321,7 +321,7 @@ const UUID: &str = include_str!("../Ipe/Uuid.ipe");
 /// `MODULES`); NOT in `STDLIB_MODULE_QUALIFIERS`, so the disjointness
 /// invariant holds.
 const TIME: &str = include_str!("../Ipe/Time.ipe");
-/// `Ipe.Decimal` — arbitrary-precision decimal arithmetic, compiled-source Layer-3.
+/// `Ipe.Decimal` — exact decimal arithmetic, compiled-source Layer-3.
 ///
 /// Every member is a point-free `Kernel.kernel "Decimal_*"` alias resolved by
 /// `ipe_canon::resolve::detect_kernel_alias` to a registered `Decimal*`
@@ -674,6 +674,9 @@ const STD_LIVE_HEAD_UNSAFE: &str = include_str!("../Ipe/Web/Head/Unsafe.ipe");
 /// Not in `STDLIB_MODULE_QUALIFIERS` so disjointness invariant holds.
 /// Unblocks `37-composite-live-shop` (N0004: Ipe.Ui.Responsive).
 const STD_UI_RESPONSIVE: &str = include_str!("../Ipe/Ui/Responsive.ipe");
+
+/// `Ipe.Ui.Form` — one typed form definition that checks a submit and draws it.
+const STD_UI_FORM: &str = include_str!("../Ipe/Ui/Form.ipe");
 
 /// `Ipe.Ui.Chart` — pure-Ipê charting helpers (line, area, bar, sparkline, heatmap).
 ///
@@ -1376,16 +1379,13 @@ const STD_COMPRESSION: &str = include_str!("../Ipe/Compression.ipe");
 ///
 /// Defines `type Decoder a` — the SHARED opaque decoder carrier
 /// (`IrType::Decoder`, runtime `ipe_runtime::json::Decoder<E, T>`), the same one
-/// `Ipe.Json.Decode` names as a bare reserved builtin. RESOLVES (ipe-0
-/// AND cargo-0): (a) `Ipe.Config`'s `Decoder` re-declaration is exempted
-/// from IPE-N0026 via `ipe_canon`'s `STDLIB_DEFINABLE_CARRIER_TYPES` (trusted
-/// `EmbeddedStdlib` origin only — user shadowing stays rejected); the ABOVE-guard
-/// `Decoder` lowerer arm + `is_opaque_boxed_wrapper` make the re-declaration
-/// lower to the shared carrier with no competing enum. (b) The 16 `Config_*`
-/// kernels are registered across every anti-drift site; the 11 combinator/
-/// primitive kernels emit the shared JSON `decode_*` runtime fns, the 5 format/
-/// nullable/load kernels emit `ipe_runtime::config_decode::*` (vendored
-/// unconditionally, same posture as Csv/Cache/Compression).
+/// `Ipe.Json.Decode` names as a bare reserved builtin. `Ipe.Config`'s
+/// re-declaration of `Decoder` is exempted from IPE-N0026 via `ipe_canon`'s
+/// `STDLIB_DEFINABLE_CARRIER_TYPES` (trusted `EmbeddedStdlib` origin only, so
+/// user shadowing stays rejected) and lowers to the shared carrier with no
+/// competing enum. Every format-independent combinator aliases a `JsonDec_*`
+/// kernel; only the format front-ends and `loadFromFile` are `Config_*` kernels
+/// (`ipe_runtime::config_decode::*`).
 /// Not in `STDLIB_MODULE_QUALIFIERS`.
 const STD_CONFIG: &str = include_str!("../Ipe/Config.ipe");
 
@@ -2067,6 +2067,13 @@ pub const STDLIB: &[StdlibModule] = &[
         dotted: "Ipe.Ui.Responsive",
         role: Role::Compiled {
             source: STD_UI_RESPONSIVE,
+            tier: StdTier::Public,
+        },
+    },
+    StdlibModule {
+        dotted: "Ipe.Ui.Form",
+        role: Role::Compiled {
+            source: STD_UI_FORM,
             tier: StdTier::Public,
         },
     },
@@ -3077,7 +3084,8 @@ pub struct KernelDocSource {
 /// `Cmd` and `Sub` annotate the member set every `Ipe.Tea.<Shape>.Cmd` and
 /// `Ipe.Tea.<Shape>.Sub` module re-exports; `TeaTuiSub` and `TeaCliSub` annotate
 /// the input subscriptions only one shape exposes; `JsonEnc` annotates
-/// `Ipe.Json.Encode`, a pure-kernel module with no stdlib veneer at all.
+/// `Ipe.Json.Encode` and `Auth` annotates `Ipe.Auth`, pure-kernel modules with no
+/// stdlib veneer at all.
 pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
     KernelDocSource {
         qualifier: "Cmd",
@@ -3096,8 +3104,56 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/CliSub.ipe"),
     },
     KernelDocSource {
+        qualifier: "JsonDec",
+        source: include_str!("../kernel-docs/JsonDecode.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "JsonDecP",
+        source: include_str!("../kernel-docs/JsonDecodePipeline.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Server",
+        source: include_str!("../kernel-docs/Server.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Db",
+        source: include_str!("../kernel-docs/Db.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Db.Decode",
+        source: include_str!("../kernel-docs/DbDecode.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Sql",
+        source: include_str!("../kernel-docs/DbSql.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Web",
+        source: include_str!("../kernel-docs/Web.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Middleware",
+        source: include_str!("../kernel-docs/Middleware.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "RateLimit",
+        source: include_str!("../kernel-docs/RateLimit.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Stream",
+        source: include_str!("../kernel-docs/Stream.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Ws",
+        source: include_str!("../kernel-docs/Ws.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Auth",
+        source: include_str!("../kernel-docs/Auth.ipe"),
     },
 ];
 
@@ -3645,6 +3701,47 @@ mod tests {
             .collect()
     }
 
+    /// Every repository path under `examples/` that `source` names.
+    fn example_paths(source: &str) -> Vec<&str> {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+        source
+            .split(|c: char| !part(c))
+            .filter(|token| token.starts_with("examples/"))
+            .map(|token| token.trim_end_matches(['.', '/']))
+            .collect()
+    }
+
+    /// Every example a stdlib module points its reader at is in the repository.
+    #[test]
+    fn every_example_path_named_in_the_stdlib_exists() {
+        let stdlib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repository = stdlib.join("..").join("..");
+        let files = ipe_files(&stdlib.join("Ipe"));
+        let named: Vec<(&str, &str)> = files
+            .iter()
+            .flat_map(|(file, source)| {
+                example_paths(source)
+                    .into_iter()
+                    .map(move |path| (file.as_str(), path))
+            })
+            .collect();
+        assert!(!named.is_empty(), "no stdlib module names an example");
+        let missing: Vec<&(&str, &str)> = named
+            .iter()
+            .filter(|(_, path)| !repository.join(path).exists())
+            .collect();
+        assert_eq!(missing, Vec::<&(&str, &str)>::new());
+    }
+
+    /// Path extraction keeps the path and drops the prose around it.
+    #[test]
+    fn example_paths_are_read_out_of_prose() {
+        assert_eq!(
+            example_paths("-- See `examples/a/b-c`, then examples/d.\n-- doc-examples/e"),
+            ["examples/a/b-c", "examples/d"]
+        );
+    }
+
     /// Every `Ipe/**/*.ipe` file is the source of exactly one [`STDLIB`] row: a
     /// file no row registers is a module `ipe doc` and the compiler never see.
     #[test]
@@ -3781,18 +3878,15 @@ mod tests {
     }
 
     /// Anti-drift (parse-level floor): every EXPORTED VALUE of a compiled-source
-    /// stdlib module has a source home — either a local top-level binding (a pure
-    /// body OR an `Kernel.kernel "…"` alias) OR a name pulled in by an `import …
-    /// exposing (name)` re-export. An exported value that is neither is the
-    /// source-vs-kernel drift class: a member declared in `exposing (...)` with no
-    /// body, which fails name-resolution at every call site. Catching it here makes
-    /// a declared-but-homeless export a build-time (CI) failure, pre-cargo.
+    /// stdlib module has a local top-level binding (a pure body OR an
+    /// `Kernel.kernel "…"` alias). A module exports only what it declares, so a
+    /// member listed in `exposing (...)` with no body is refused (IPE-N0062);
+    /// catching it here makes it a build-time (CI) failure, pre-cargo.
     ///
-    /// An uppercase item names a type: a local union or alias, an import's
-    /// re-export, or a reserved builtin (e.g. `Ipe.Path`'s `Path`, a
-    /// kernel-provided opaque with no source declaration). An uppercase item that
-    /// is none of these — a constructor or an uppercase value spelled bare —
-    /// exports nothing, so it is refused here. The deeper
+    /// An uppercase item names a type: a local union or alias, or a reserved
+    /// builtin (e.g. `Ipe.Path`'s `Path`, a kernel-provided opaque with no source
+    /// declaration). An uppercase item that is neither — an imported type, a
+    /// constructor or an uppercase value spelled bare — is refused here. The deeper
     /// "every export — types included — resolves through the real pipeline" guard
     /// is `compiled_source_modules_resolve_all_exports` in the `ipe` crate, which
     /// canonicalises each module against the kernel env. `exposing (..)` (export
@@ -3818,29 +3912,16 @@ mod tests {
                 Exposing::List(items) => items,
             };
 
-            // A name re-exported from an `import … exposing (name)` (or from an
-            // export-all import, which surfaces every name of the imported module)
-            // is a resolvable home even without a local declaration.
-            let imported = |name| {
-                parsed.imports.iter().any(|imp| match &imp.exposing.value {
-                    Exposing::All => true,
-                    Exposing::List(items) => items.iter().any(|e| match &e.value {
-                        Exposed::Value(n) | Exposed::Type(n, _) => *n == name,
-                    }),
-                })
-            };
-
             for item in exposed {
                 match &item.value {
                     Exposed::Value(name) => {
                         let local = parsed.values.iter().any(|v| v.value.name.value == *name);
                         let rendered = interner.resolve(*name).unwrap_or("<?>");
                         assert!(
-                            local || imported(*name),
-                            "{}: exports value `{rendered}` but the module neither \
-                             defines a top-level binding for it nor re-exports it \
-                             from an import — a declared-but-homeless export \
-                             (source-vs-kernel drift)",
+                            local,
+                            "{}: exports value `{rendered}` but the module defines \
+                             no top-level binding for it — a declared-but-homeless \
+                             export (source-vs-kernel drift)",
                             m.dotted,
                         );
                     }
@@ -3849,12 +3930,10 @@ mod tests {
                         let local = parsed.unions.iter().any(|u| u.value.name.value == *name)
                             || parsed.aliases.iter().any(|a| a.value.name.value == *name);
                         assert!(
-                            local
-                                || imported(*name)
-                                || ipe_canon::is_reserved_builtin_type_name(rendered),
+                            local || ipe_canon::is_reserved_builtin_type_name(rendered),
                             "{}: exposes `{rendered}` but declares no type or alias \
-                             of that name, re-exports none, and it is no reserved \
-                             builtin — the item exports nothing",
+                             of that name and it is no reserved builtin — the item \
+                             exports nothing",
                             m.dotted,
                         );
                     }

@@ -13,7 +13,7 @@ use e2e_support::{Tier, require_runtime};
 #[allow(clippy::expect_used)] // unwritable test scratch is an environment failure, not a case under test
 fn scratch(tag: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("resolve-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir).expect("create test scratch dir");
     dir
 }
@@ -274,7 +274,7 @@ fn outside_scratch(tag: &str) -> PathBuf {
         "ipe-e2e-support-resolve-{tag}-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir).expect("create test scratch dir");
     dir
 }
@@ -305,4 +305,28 @@ fn a_malformed_tier_value_is_refused() {
             "{raw:?}"
         );
     }
+}
+
+#[test]
+#[should_panic(expected = "the jail primitive: absent on this host")]
+fn an_absent_host_capability_fails_the_test() {
+    e2e_support::require_present::<()>("the jail primitive", None);
+}
+
+#[test]
+#[should_panic(expected = "the jail must establish: \"bwrap exited 1\"")]
+fn an_unusable_host_capability_fails_the_test() {
+    e2e_support::require_host::<(), _>("the jail must establish", Err("bwrap exited 1"));
+}
+
+#[test]
+fn a_present_host_capability_is_returned() {
+    assert_eq!(
+        e2e_support::require_present("the jail primitive", Some(7)),
+        7
+    );
+    assert_eq!(
+        e2e_support::require_host::<_, String>("the jail must establish", Ok(7)),
+        7
+    );
 }

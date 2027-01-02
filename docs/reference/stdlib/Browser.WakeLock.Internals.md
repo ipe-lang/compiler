@@ -23,7 +23,7 @@ The ONE closed OUTBOUND port type.
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the browser can push is enumerated, so the fold in the
-high-level layer is EXHAUSTIVE.
+high-level layer is exhaustive.
 
   * `Acquired` — the wake lock is now held.
   * `Unavailable` — the Wake Lock API is absent in this context.

@@ -26,13 +26,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ipe_diagnostics::nesting::TYPE_DEPTH_LIMIT;
-use ipe_diagnostics::{Diagnostic, IPE_T0022, ParseError};
+use ipe_diagnostics::{Diagnostic, IPE_L0200, IPE_L0201, IPE_P0003, IPE_T0022, ParseError};
 use nesting_shapes::{AtCeiling, Shape, access_chain, ceiling, interpolation, shapes};
 
 use crate::CliError;
-use crate::driver::{
-    BuildOptions, SettingsSource, compile_prepared, create_source_root, emit_settings,
-};
+use crate::driver::{BuildOptions, compile_prepared, create_source_root, served_dev_settings};
+use crate::project_root::ProjectRoot;
 
 /// The deepest `n` whose `shape(n)` the parser admits, searched up to twice its ceiling.
 fn parser_ceiling(shape: Shape) -> Option<usize> {
@@ -63,11 +62,8 @@ fn compile_here(src: String) -> Result<(), CliError> {
         intent: ipe_backend_rust::BuildIntent::Development,
         ..BuildOptions::default()
     };
-    let settings = emit_settings(
-        &SettingsSource::Loose,
-        &options,
-        crate::runtime_embed::BundleRole::Out,
-    );
+    let written = ProjectRoot::scratch("module Main exposing (main)\n\nmain = 1\n")?;
+    let settings = served_dev_settings(written.root(), &options);
     let config = ipe_db::BuildConfig::new(&db, settings);
     compile_prepared(
         &db,
@@ -162,6 +158,45 @@ fn at_ceiling_shapes_fit_declared_stack() {
         let refused = compile_on_compile_door(past.src);
         assert_refused_in(&refused, past.tail, past.start, name);
     }
+}
+
+/// Every command runs on the compile door: a refused compile thread refuses
+/// even a command that compiles nothing.
+#[test]
+fn every_command_runs_on_the_compile_thread() {
+    crate::threads::refusal::refuse(crate::threads::ThreadRole::Compile);
+    let refused = crate::run_cli(&["version".to_owned()]);
+    assert!(
+        matches!(
+            refused,
+            Err(CliError::ThreadRefused {
+                role: crate::threads::ThreadRole::Compile,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// `ipe fmt` lays out every at-ceiling shape from a caller whose own stack the
+/// parse alone would overflow.
+#[test]
+fn fmt_runs_on_its_own_stack() {
+    let scratch =
+        ipe_test_temp::temp_root().join(format!("ipe_fmt_ceiling_{}", std::process::id()));
+    let made = std::fs::create_dir_all(&scratch);
+    assert!(made.is_ok(), "scratch dir: {made:?}");
+    for (name, shape, deepest, _) in shapes() {
+        let written = std::fs::write(scratch.join(format!("{name}.ipe")), shape(deepest).src);
+        assert!(written.is_ok(), "{name}: {written:?}");
+    }
+    let args = ["fmt".to_owned(), scratch.to_string_lossy().into_owned()];
+    let formatted = std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || crate::run_cli(&args))
+        .map(std::thread::JoinHandle::join);
+    assert!(matches!(formatted, Ok(Ok(Ok(())))), "{formatted:?}");
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// Build the project whose `Main` module is `src` into `out`.
@@ -270,5 +305,67 @@ fn interpolation_past_the_source_ceiling_compiles() {
     assert!(
         admitted.is_ok(),
         "{INTERPOLATION_CHUNKS} interpolations must compile through emit: {admitted:?}"
+    );
+}
+
+/// A `Main` whose one value is `Form.fields` nested `n` deep.
+fn nested_form_fields(n: usize) -> String {
+    let mut form = "Form.field (Form.text \"x\")".to_owned();
+    for _ in 0..n {
+        form = format!("Form.fields {{ a = {form} }}");
+    }
+    format!(
+        "module Main exposing (main)\n\nimport Ipe.Io\nimport Ipe.Ui.Form as Form\n\n\ndeep =\n    {form}\n\n\nmain =\n    Io.println \"ok\"\n"
+    )
+}
+
+/// A caller stack far smaller than the compile stack.
+const SMALL_CALLER_STACK: usize = 128 << 10;
+
+/// [`compile_on_compile_door`] called from a thread of [`SMALL_CALLER_STACK`].
+#[allow(clippy::expect_used)] // a thread the OS refuses is the test failure
+fn compile_from_small_caller(src: String) -> Result<(), CliError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(SMALL_CALLER_STACK)
+            .spawn_scoped(scope, move || compile_on_compile_door(src))
+            .expect("spawn the small caller")
+            .join()
+            .expect("the small caller returns")
+    })
+}
+
+/// `Form.fields` nested to the source ceiling builds or is refused with a typed
+/// limit, and one level deeper is refused by the parser.
+#[test]
+fn nested_form_fields_at_the_source_ceiling_build_or_hit_a_typed_limit() {
+    let parses = |n: &usize| {
+        ipe_parse::parse_module(&nested_form_fields(*n), &mut ipe_intern::Interner::new()).is_ok()
+    };
+    let deepest = (0..=2 * ceiling()).take_while(parses).last();
+    assert!(
+        deepest.is_some_and(|n| n > 8 && n < 2 * ceiling()),
+        "the parser must admit some depth and refuse a deeper one: {deepest:?}"
+    );
+    let Some(deepest) = deepest else {
+        return;
+    };
+    let shallow = compile_from_small_caller(nested_form_fields(8));
+    assert!(
+        shallow.is_ok(),
+        "8 nested `fields` must compile: {shallow:?}"
+    );
+    let admitted = compile_from_small_caller(nested_form_fields(deepest));
+    let typed_limit = refusal_code(&admitted)
+        .is_some_and(|code| [IPE_T0022, IPE_L0200, IPE_L0201].contains(&code));
+    assert!(
+        admitted.is_ok() || typed_limit,
+        "{deepest} nested `fields` must build or hit a typed limit: {admitted:?}"
+    );
+    let past = compile_from_small_caller(nested_form_fields(deepest + 1));
+    assert_eq!(
+        refusal_code(&past),
+        Some(IPE_P0003),
+        "one level past the parser's ceiling: {past:?}"
     );
 }

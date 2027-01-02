@@ -115,18 +115,6 @@ const HEALTH: &str = "src/ipe-cli/src/health.rs";
 
 /// Each admitted site: what is spelled, the file, the function, and how often.
 const ADMITTED: &[(&str, &str, &str, usize)] = &[
-    (
-        "RuntimeSource::resolve",
-        PIPELINE,
-        "build_with_options_into",
-        1,
-    ),
-    (
-        "RuntimeSource::resolve",
-        PIPELINE,
-        "build_loose_file_into",
-        1,
-    ),
     ("RuntimeSource::resolve", PIPELINE, "build_test_into", 1),
     ("RuntimeSource::resolve", PIPELINE, "build_project_into", 1),
     ("RuntimeSource::resolve", COMMANDS, "run_watch", 1),
@@ -146,6 +134,12 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
         "shell_runtime",
         1,
     ),
+    (
+        "RuntimeSource::resolve",
+        "src/ipe-cli/src/project_root/fixture.rs",
+        "build_held_fixture",
+        1,
+    ),
     ("RuntimeSource::resolve", HEALTH, "check_runtime", 1),
     ("RuntimeEmit::from_env", PIPELINE, "from_env", 1),
     ("RuntimeEmit::from_env", COMMANDS, "run_watch", 1),
@@ -161,6 +155,8 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     (HARNESS_LOCATOR, HARNESS, "require_runtime", 1),
     (ADMISSION, PIPELINE, CORE, 1),
     (ADMISSION_BOUND, PIPELINE, CORE, 1),
+    // The placement a watch or build links admits its runtime as the core does.
+    (ADMISSION, PIPELINE, "linked_runtime_dep_under", 1),
     (CORE_BINDING, PIPELINE, CORE, 2),
 ];
 
@@ -705,11 +701,10 @@ fn baseline(rel: &str) -> &'static str {
         PIPELINE => {
             "use crate::runtime_embed::{RuntimeEmit, RuntimeSource};\n\
              fn from_env() { RuntimeEmit::from_env(); }\n\
-             fn build_with_options_into() { RuntimeSource::resolve(o, e, r); }\n\
-             fn build_loose_file_into() { RuntimeSource::resolve(o, e, r); }\n\
              fn build_test_into() { RuntimeSource::resolve(o, None, r); }\n\
              fn build_project_into() { RuntimeSource::resolve(o, e, r); }\n\
-             fn compile_source_set_here(runtime: &RuntimeSource, options: &BuildOptions) { let runtime = options.runtime_origin.admitted_runtime(runtime); }\n"
+             fn compile_source_set_here(runtime: &RuntimeSource, options: &BuildOptions) { let runtime = options.runtime_origin.admitted_runtime(runtime); }\n\
+             fn linked_runtime_dep_under(runtime: &RuntimeSource, options: &BuildOptions) { let linked = options.runtime_origin.admitted_runtime(runtime); }\n"
         }
         HEALTH => "fn check_runtime() { runtime_check(RuntimeSource::resolve(o, None, r)); }\n",
         HARNESS => {

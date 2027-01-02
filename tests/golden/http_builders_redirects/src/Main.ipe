@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes exposing (Bytes)
 import Ipe.Http as Http
 import Ipe.Io as Io
 import Ipe.String
@@ -19,7 +20,7 @@ import Ipe.Url as Url
 --   follow 3
 
 
-printReq : { body : String, headers : List ( String, String ), method : Http.HttpMethod, redirects : Http.RedirectPolicy, timeout : Int, url : String } -> String
+printReq : { body : Bytes, headers : List ( String, String ), method : Http.HttpMethod, redirects : Http.RedirectPolicy, timeout : Int, url : String } -> String
 printReq req =
     String.join "\n"
         [ req.url

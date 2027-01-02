@@ -198,6 +198,9 @@ pub(crate) fn clear_dev_sub_for_test() {
 /// never consulted, so this decodes and builds exactly the baked datum —
 /// byte-identical to a direct compiled `Sub.every`/`Time.every` (dev == prod).
 ///
+/// The compiler emits this arm only for a `Msg` with a serde encoding; any
+/// other `Msg` keeps the cold `sub_every`.
+///
 /// Total and fail-closed at every seam: a baked datum that fails to decode (only
 /// reachable on a codegen defect) returns [`IpeSub::None`], exactly as
 /// [`build_sub`] refuses. The untrusted dev channel can register nothing but an

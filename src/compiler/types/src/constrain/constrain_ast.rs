@@ -1,13 +1,14 @@
 use ipe_diagnostics::{Candidates, NameError};
+use ipe_kernels::HtmlEventShape;
 use std::sync::Arc;
 
 use crate::ty::{Duty, DutyOrigin};
 
 use super::{
     BTreeMap, Builder, CallbackResultCheck, CtorKey, DResult, Diagnostic, Feature, FlatType,
-    LowerError, ModuleHome, PendingInstantiation, RouteWitnessCheck, RoutedWebCheck, STAGE,
-    SchemeApp, SchemeKey, Span, StdlibKernel, Symbol, Ty, TyBounds, TypeError, VarId,
-    WildcardAnyUse, WildcardEntry, canon, canon_type_to_doc, from_canon,
+    FormHandlerCheck, LowerError, ModuleHome, PendingInstantiation, RouteWitnessCheck,
+    RoutedWebCheck, STAGE, SchemeApp, SchemeKey, Span, StdlibKernel, Symbol, Ty, TyBounds,
+    TypeError, VarId, WildcardAnyUse, WildcardEntry, canon, canon_type_to_doc, from_canon,
 };
 
 /// The role a pinned kernel-obligation slot plays in its kernel's scheme.
@@ -46,6 +47,10 @@ pub enum ObligationKind {
     Ordered,
     /// A scheme var the kernel's runtime function bounds by `PartialEq`.
     Equatable,
+    /// The handler var of a raw-shaped Html event (form-handler check).
+    FormHandler,
+    /// The message var of the attribute a raw-shaped Html event builds.
+    FormMsg,
 }
 
 impl ObligationKind {
@@ -71,7 +76,9 @@ impl ObligationKind {
             | Self::WebMsg
             | Self::WebCfgTail
             | Self::WebPage
-            | Self::WebBuilder => None,
+            | Self::WebBuilder
+            | Self::FormHandler
+            | Self::FormMsg => None,
         }
     }
 }
@@ -135,6 +142,10 @@ pub const OBLIGATION_SLOTS: &[(StdlibKernel, u32, ObligationKind)] = {
         // `Web.route` — page var 0, builder var 1.
         (K::WebRoute, 0, O::WebPage),
         (K::WebRoute, 1, O::WebBuilder),
+        // `Html.Events.onSubmit : b -> Html.Attribute msg` — msg var 0,
+        // handler var 1.
+        (K::HtmlOnSubmit, 0, O::FormMsg),
+        (K::HtmlOnSubmit, 1, O::FormHandler),
         // `List.sortBy : (a -> b) -> List a -> List a` — the key `b` (raw var
         // 1) is the runtime `list_sort_by`'s `B: PartialOrd`.
         (K::ListSortBy, 1, O::Ordered),
@@ -185,7 +196,7 @@ const _: () = assert!(
 /// update this count — a silently dropped entry (obligation removed → hazard
 /// reopened) fails the build.
 #[cfg(test)]
-pub const EXPECTED_OBLIGATION_SLOT_COUNT: usize = 37;
+pub const EXPECTED_OBLIGATION_SLOT_COUNT: usize = 39;
 
 impl Builder<'_> {
     /// Constrain one def's body with `current_home` set to the def's module
@@ -662,7 +673,42 @@ impl Builder<'_> {
         span: Span,
     ) -> DResult<()> {
         self.tie_hof_results(k, vars, span)?;
-        self.tie_bound_obligations(k, vars, span)
+        self.tie_bound_obligations(k, vars, span)?;
+        self.record_form_handler(k, vars, span)
+    }
+
+    /// Record a [`FormHandlerCheck`] for a raw-shaped Html event kernel.
+    ///
+    /// Its scheme leaves the handler free of the message type, since a handler
+    /// is either a `T -> msg` decoder or a fixed `msg` value, so the tie is
+    /// deferred until the handler's type settles. A raw-shaped kernel with no
+    /// [`OBLIGATION_SLOTS`] rows fails closed.
+    fn record_form_handler(
+        &mut self,
+        k: StdlibKernel,
+        vars: &BTreeMap<u32, VarId>,
+        span: Span,
+    ) -> DResult<()> {
+        if !matches!(k.html_event_shape(), Some(HtmlEventShape::Raw)) {
+            return Ok(());
+        }
+        let slot_var = |kind| {
+            Self::obligation_slot(k, kind)
+                .and_then(|slot| vars.get(&slot).copied())
+                .ok_or(Diagnostic::Lower {
+                    span,
+                    msg: LowerError::Unsupported(Feature::Kernels),
+                })
+        };
+        let handler_var = slot_var(ObligationKind::FormHandler)?;
+        let msg_var = slot_var(ObligationKind::FormMsg)?;
+        self.form_handler_checks.push(FormHandlerCheck {
+            handler_var,
+            msg_var,
+            span,
+            home: self.home()?,
+        });
+        Ok(())
     }
 
     /// The type of a kernel reference (`Math.min`, `Set.insert`, …).

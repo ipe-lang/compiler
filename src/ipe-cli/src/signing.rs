@@ -454,17 +454,20 @@ pub fn load_trust_policy(project_root: &std::path::Path) -> Result<TrustPolicy, 
     let mut require_signature = false;
 
     let mut absorb = |dir: &std::path::Path, name: &str| -> Result<(), CliError> {
-        let text =
-            match crate::io_bounded::read_named_in(dir, &[name], crate::io_bounded::SMALL_FILE_CAP)
+        let text = match crate::io_bounded::read_named_in(
+            crate::PathRole::Project,
+            dir,
+            &[name],
+            crate::io_bounded::SMALL_FILE_CAP,
+        ) {
+            Ok(t) => t,
+            Err(CliError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                Ok(t) => t,
-                Err(CliError::Io { ref source, .. })
-                    if source.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let policy = parse_trust_policy_toml(&text)?;
         require_signature = require_signature || policy.require_signature();
         for id in policy.trusted_identities() {

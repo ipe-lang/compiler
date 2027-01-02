@@ -128,11 +128,9 @@ mod tests {
                 "{who} must build a golden through build_golden_dir"
             );
         }
-        for direct in ["ipe::build(", "ipe::build_project("] {
-            assert!(
-                !REGEN.contains(direct),
-                "regen-goldens must not call {direct} on a golden directly"
-            );
-        }
+        assert!(
+            !REGEN.contains("ipe::build_project("),
+            "regen-goldens must not call ipe::build_project( on a golden directly"
+        );
     }
 }

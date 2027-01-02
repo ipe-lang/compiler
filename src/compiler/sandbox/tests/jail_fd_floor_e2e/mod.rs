@@ -115,6 +115,7 @@ fn assert_floor(path: &str, listing: &str, planted: &Planted) {
 
 /// The unjailed control: a raw child of this process sees the planted
 /// descriptors, so their absence in a jail is the floor's.
+#[allow(clippy::disallowed_methods)] // the control is a raw child that must see the planted descriptors
 fn assert_control_sees(planted: &Planted) {
     let out = Command::new(LS)
         .args(["-l", "/proc/self/fd"])
@@ -153,17 +154,25 @@ fn ls_payload() -> [OsString; 3] {
     [LS, "-l", "/proc/self/fd"].map(OsString::from)
 }
 
-/// The bubblewrap capabilities, when the jail runs here and has its wall clock.
-fn bwrap_caps() -> Option<ipe_sandbox::Capabilities> {
-    super::e2e_tools()?;
+/// The bubblewrap capabilities of a host proven able to jail, wall clock
+/// included.
+///
+/// # Panics
+///
+/// When the jail cannot run here or `timeout` is absent.
+fn bwrap_caps() -> ipe_sandbox::Capabilities {
+    super::jail_tools();
     let caps = ipe_sandbox::probe();
-    caps.timeout.as_ref()?;
-    Some(caps)
+    e2e_support::require_present("timeout", caps.timeout.as_ref());
+    caps
 }
 
 #[test]
 fn the_inspection_jail_payload_inherits_only_stdio() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     let planted = Planted::new("ffi");
     assert_control_sees(&planted);
     let scoped = scratch("ffi-tmp");
@@ -180,7 +189,10 @@ fn the_inspection_jail_payload_inherits_only_stdio() {
 
 #[test]
 fn the_subprocess_denying_jail_payload_inherits_only_stdio() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     let planted = Planted::new("fork");
     assert_control_sees(&planted);
     let scoped = scratch("fork-tmp");
@@ -201,9 +213,10 @@ fn the_subprocess_denying_jail_payload_inherits_only_stdio() {
 
 #[test]
 fn the_build_jail_payload_inherits_only_stdio() {
-    let Some(tools) = super::e2e_tools() else {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
-    };
+    }
+    let tools = super::jail_tools();
     let planted = Planted::new("build");
     assert_control_sees(&planted);
     let scoped = scratch("build-tmp");
@@ -238,10 +251,12 @@ fn the_build_jail_payload_inherits_only_stdio() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test binary re-runs itself
 fn the_exec_run_jail_payload_inherits_only_stdio() {
-    let Some(_tools) = super::e2e_tools() else {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
-    };
+    }
+    super::jail_tools();
     let planted = Planted::new("exec");
     assert_control_sees(&planted);
     let exe = std::env::current_exe().expect("this test binary");
@@ -267,34 +282,40 @@ fn the_exec_run_jail_payload_inherits_only_stdio() {
 }
 
 /// The exec path's payload host: plants its own inheritable descriptors, then
-/// replaces itself with the run jail around `ls -l /proc/self/fd`. Inert
-/// unless [`the_exec_run_jail_payload_inherits_only_stdio`] launched it.
+/// runs the run jail around `ls -l /proc/self/fd` to its end, which ends this
+/// process. Inert unless [`the_exec_run_jail_payload_inherits_only_stdio`]
+/// launched it.
 #[test]
 #[ignore = "re-executed by the_exec_run_jail_payload_inherits_only_stdio"]
-#[allow(clippy::panic)] // reaching the end is the failure: the exec returned
+#[allow(clippy::panic)] // reaching the end is the failure: the run returned
 fn exec_jail_child() {
     if ipe_env::var_os(EXEC_CHILD).is_none() {
         return;
     }
-    let tools = super::e2e_tools().expect("the parent proved the jail runs here");
+    let tools = super::jail_tools();
     let planted = Planted::new("exec-child");
-    let scoped = scratch("exec-child-tmp");
+    let scoped = ipe_sandbox::scratch::ScratchDir::new("ipe-fd-floor-exec").expect("scratch dir");
+    let tree = scratch("exec-child-tree");
     let refusal = exec_in_run_jail(
         &tools,
         &SandboxProfile::maximally_isolated(),
-        &scoped,
-        &scoped,
+        scoped,
+        &tree,
         Path::new(LS),
         &["-l", "/proc/self/fd"].map(OsString::from),
     );
     drop(planted);
     let Err(defect) = refusal;
-    panic!("the run jail did not replace this process: {defect:?}");
+    panic!("the run jail did not run to its end: {defect:?}");
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // a raw sibling is what the floor is tested against
 fn a_sibling_child_never_inherits_a_jail_seccomp_descriptor() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     // The control descriptor: inheritable here, so every sibling listing that
     // names it proves the sibling sees what a raw spawn hands on.
     let control = rustix::fs::memfd_create(c"ipe-sibling-control", rustix::fs::MemfdFlags::empty())

@@ -1,0 +1,82 @@
+module Main exposing (main)
+
+import Ipe.Bitwise as Bitwise
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+
+-- HOTP (RFC 4226) and TOTP (RFC 6238, SHA-1, 30-second step) written in Ipê
+-- over `Crypto.hmacSha1` and `Crypto.macToBytes`. Line 1: the RFC 4226
+-- appendix D values for counters 0 to 9. Line 2: the RFC 6238 appendix B
+-- SHA-1 values.
+
+
+counterBytes : Int -> Maybe Bytes
+counterBytes counter =
+    Bytes.fromList
+        (List.map
+            (\shift -> Bitwise.and 255 (Bitwise.shiftRightZfBy shift counter))
+            [ 56, 48, 40, 32, 24, 16, 8, 0 ]
+        )
+
+
+byteAt : Int -> Bytes -> Int
+byteAt index bytes =
+    Maybe.withDefault 0 (Bytes.get index bytes)
+
+
+truncated : Bytes -> Int
+truncated tag =
+    let
+        offset =
+            Bitwise.and 15 (byteAt 19 tag)
+
+        first =
+            Bitwise.and 127 (byteAt offset tag)
+    in
+    Bitwise.or
+        (Bitwise.shiftLeftBy 24 first)
+        (Bitwise.or
+            (Bitwise.shiftLeftBy 16 (byteAt (offset + 1) tag))
+            (Bitwise.or
+                (Bitwise.shiftLeftBy 8 (byteAt (offset + 2) tag))
+                (byteAt (offset + 3) tag)
+            )
+        )
+
+
+hotp : Crypto.Key -> Int -> Int -> Int -> String
+hotp key digits modulus counter =
+    case counterBytes counter of
+        Just message ->
+            String.padLeft digits
+                '0'
+                (String.fromInt
+                    (modBy modulus
+                        (truncated (Crypto.macToBytes (Crypto.hmacSha1 key message)))
+                    )
+                )
+
+        Nothing ->
+            "refused"
+
+
+main =
+    case Crypto.keyFromBytes (Bytes.fromString "12345678901234567890") of
+        Just key ->
+            Io.println
+                (String.join "\n"
+                    [ String.join " " (List.map (hotp key 6 1000000) (List.range 0 9))
+                    , String.join " "
+                        (List.map
+                            (\time -> hotp key 8 100000000 (time // 30))
+                            [ 59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000 ]
+                        )
+                    ]
+                )
+
+        Nothing ->
+            Io.println "error: key construction failed"

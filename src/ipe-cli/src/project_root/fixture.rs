@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{ProjectRoot, ScratchRoot, SourceTree};
+use super::{ProjectRoot, RootArg, ScratchRoot, SourceTree};
 use crate::delivery::HostIntent;
 use crate::package_manifest::PACKAGE_IPE;
+use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use crate::{BuildOptions, CliError};
 
 /// A project tree written to a private directory and resolved, removed on drop.
@@ -141,6 +142,30 @@ pub fn build_fixture_for(
     })
 }
 
+/// Build the project at `dir` into `out_dir` through the one held read the CLI
+/// builds from, which is the read that compiles its `depPath` libraries.
+///
+/// # Errors
+/// Every refusal of [`ProjectRoot::resolve`], of the held read, and of
+/// [`crate::driver::build_root_into`].
+pub fn build_held_fixture(dir: &Path, out_dir: &Path, runtime_dir: &Path) -> Result<(), CliError> {
+    let held = crate::driver::HeldBuild::read(ProjectRoot::resolve(RootArg::at(dir))?)?;
+    let options = BuildOptions::from_env()?;
+    let runtime = RuntimeSource::resolve(
+        options.runtime_origin,
+        Some(runtime_dir),
+        RuntimeRemedy::EnvOnly,
+    )?;
+    crate::driver::build_root_into(
+        &held,
+        crate::driver::OutTarget::Path(out_dir),
+        &runtime,
+        &options,
+        HostIntent::Served,
+    )
+    .map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,12 +203,12 @@ mod tests {
 
     #[test]
     fn a_binary_path_is_joined_from_the_emitted_manifest() {
-        let (_scratch, built) = emitted(Some("[package]\nname = \"demo_1a2b3c4d\"\n"));
+        let (_scratch, built) = emitted(Some("[package]\nname = \"demo-1a2b3c4d\"\n"));
         let profile = Path::new("target/debug");
-        assert_eq!(built.crate_name().expect("name"), "demo_1a2b3c4d");
+        assert_eq!(built.crate_name().expect("name"), "demo-1a2b3c4d");
         assert_eq!(
             built.binary_in(profile).expect("binary"),
-            profile.join(format!("demo_1a2b3c4d{}", std::env::consts::EXE_SUFFIX))
+            profile.join(format!("demo-1a2b3c4d{}", std::env::consts::EXE_SUFFIX))
         );
     }
 

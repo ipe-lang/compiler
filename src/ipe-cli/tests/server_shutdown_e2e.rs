@@ -549,15 +549,15 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Assert that `db` exists and has no `-wal` or `-shm` sidecar.
-fn assert_no_sidecars(test_name: &str, db: &Path) {
+fn assert_no_sidecars(test_name: &str, db: &Path, seen: &[(Pipe, String)]) {
     assert!(db.exists(), "{test_name}: the database file exists");
     assert!(
         !sidecar(db, "-wal").exists(),
-        "{test_name}: the shutdown checkpoints the WAL and leaves no -wal"
+        "{test_name}: the shutdown checkpoints the WAL and leaves no -wal; seen {seen:?}"
     );
     assert!(
         !sidecar(db, "-shm").exists(),
-        "{test_name}: the shutdown leaves no -shm"
+        "{test_name}: the shutdown leaves no -shm; seen {seen:?}"
     );
 }
 
@@ -832,7 +832,7 @@ fn sigterm_closes_the_pools_and_leaves_an_intact_database() -> Result<(), BoxErr
         served.seen
     );
     assert_eq!(served.containing(Pipe::Err, FORCING_LINE), 0);
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     drop(served);
 
     let port = pick_ephemeral_port()?;
@@ -852,7 +852,7 @@ fn sigterm_closes_the_pools_and_leaves_an_intact_database() -> Result<(), BoxErr
         Some(0),
         "{test_name}: reopened run: {status}"
     );
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &reopened.seen);
     Ok(())
 }
 
@@ -1007,7 +1007,7 @@ fn a_request_in_flight_completes_before_the_exit() -> Result<(), BoxError> {
         served.seen
     );
     assert_eq!(served.ending_with(Pipe::Out, SHUTDOWN_LINE), 1);
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     Ok(())
 }
 
@@ -1047,7 +1047,7 @@ fn a_stuck_request_never_holds_the_exit_past_its_bound() -> Result<(), BoxError>
         "{test_name}: exit took {elapsed:?}, bound {bound:?}"
     );
     assert_eq!(served.ending_with(Pipe::Out, SHUTDOWN_LINE), 1);
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     Ok(())
 }
 
@@ -1335,7 +1335,7 @@ fn a_sqlite_session_store_closes_on_sigterm() -> Result<(), BoxError> {
         "{test_name}: the SQLite session store opened; seen {:?}",
         served.seen
     );
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     Ok(())
 }
 
@@ -1365,6 +1365,7 @@ fn startup_facts_once() -> Result<(), BoxError> {
 
     // The default store (memory), then a durable one (sqlite): the store line
     // names exactly the store chosen, once, and no line names its path.
+    let mut seen = Vec::new();
     for (store, chosen) in [
         (None, "session store: memory"),
         (Some("sqlite"), "session store: sqlite"),
@@ -1403,8 +1404,9 @@ fn startup_facts_once() -> Result<(), BoxError> {
                 served.seen
             );
         }
+        seen.append(&mut served.seen);
     }
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &seen);
     Ok(())
 }
 
@@ -1470,7 +1472,7 @@ fn a_web_cmd_past_the_grace_is_cancelled_before_the_pools_close() -> Result<(), 
         served.seen
     );
     assert_eq!(served.containing(Pipe::Err, FORCING_LINE), 0);
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     Ok(())
 }
 
@@ -1545,6 +1547,6 @@ fn a_ticking_session_stops_its_turns_before_the_store_closes() -> Result<(), Box
         served.seen
     );
     assert_eq!(served.containing(Pipe::Err, FORCING_LINE), 0);
-    assert_no_sidecars(test_name, &db);
+    assert_no_sidecars(test_name, &db, &served.seen);
     Ok(())
 }

@@ -543,8 +543,27 @@ def _load_toml(path: str) -> dict[str, object] | str:
 
 
 TEST_CLAIMS = ("ci", "test-claims.yml")
+# Check 9's release-only trivial-pass job: its `if:` carries the
+# `RELEASE_ONLY_RUN` disjunct, its first step echoes the pass, and every other
+# step carries exactly `RELEASE_ONLY_SKIP`. `release_only` is computed only on
+# a pull request, so off one (the merge queue included) such a step runs.
+RELEASE_ONLY_RUN = "needs.changes.outputs.release_only == 'true'"
+RELEASE_ONLY_SKIP = "needs.changes.outputs.release_only != 'true'"
 # The one step `if:` a claim step may carry: the release-only trivial pass.
-_CLAIM_STEP_GUARDS = frozenset({"needs.changes.outputs.release_only != 'true'"})
+_CLAIM_STEP_GUARDS = frozenset({RELEASE_ONLY_SKIP})
+
+
+def release_only_skipped(job: object, step: object) -> bool:
+    """Whether `step` is skipped only on a release-only PR run: its one
+    masking key is `if:`, exactly `RELEASE_ONLY_SKIP`, and `job`'s `if:`
+    carries `RELEASE_ONLY_RUN` as a top-level `||` disjunct."""
+    if not isinstance(job, dict) or not isinstance(step, dict):
+        return False
+    if "continue-on-error" in step or step.get("if") != RELEASE_ONLY_SKIP:
+        return False
+    cond = job.get("if")
+    disjuncts = _top_level_disjuncts(cond) if isinstance(cond, str) else None
+    return disjuncts is not None and RELEASE_ONLY_RUN in disjuncts
 
 
 def _read_action(path: str) -> object:
@@ -569,19 +588,21 @@ def _default_wd(container: dict) -> str | None:
 
 
 def _steps_cargo(
-    steps: object, repo: str, wd: str | None, depth: int = 0, unconditional: bool = False
+    steps: object, repo: str, wd: str | None, depth: int = 0, unconditional: bool = False, job: object = None
 ) -> list[cargo_invocation.Found]:
     """Every cargo invocation `steps` run, each with its directory: every
     `run:` (here-document bodies included) from its `working-directory` (else
     `wd`), and the steps of each local composite action a step `uses`. With
     `unconditional`, a step (at any action depth) that has an `if:` or a
     masking `continue-on-error` is left out: it can be skipped or fail while
-    its job succeeds."""
+    its job succeeds. A step of `job` itself (not of an action) skipped only
+    on a release-only PR run (`release_only_skipped`) stays in: off such a run
+    it runs whenever the job does."""
     out: list[cargo_invocation.Found] = []
     for st in steps if isinstance(steps, list) else []:
         if not isinstance(st, dict):
             continue
-        if unconditional and not _unconditional_step(st):
+        if unconditional and not (_unconditional_step(st) or (depth == 0 and release_only_skipped(job, st))):
             continue
         uses = st.get("uses")
         if isinstance(uses, str) and uses.startswith("./"):
@@ -619,7 +640,7 @@ def _job_cargo(job: dict, repo: str, doc: object, unconditional: bool = False) -
     wd = _default_wd(job)
     if wd is None and isinstance(doc, dict):
         wd = _default_wd(doc)
-    return _steps_cargo(job.get("steps"), repo, wd, unconditional=unconditional)
+    return _steps_cargo(job.get("steps"), repo, wd, unconditional=unconditional, job=job)
 
 
 def _workspace_layout(repo: str, tracked: list[str] | None) -> cargo_invocation.Layout | str:
@@ -740,6 +761,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_verify_manifest.py": _SELF_TEST,
     "test_strict_yaml.py": _SELF_TEST,
     "test_change_class.py": _SELF_TEST,
+    "test_release_only.py": _SELF_TEST,
     "repo_slug_drift.py": {(): _V},
     "test_repo_slug_drift.py": _SELF_TEST,
     "test_android_resolution.py": _SELF_TEST,

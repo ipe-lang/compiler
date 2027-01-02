@@ -49,7 +49,7 @@ use crate::package_name::PackageName;
 use crate::project::ProjectManifest;
 use crate::published_version::{PublishedVersion, require_successor};
 use crate::publisher::{
-    AuthenticatedPublisher, BlessedPublisher, BlessingRefusal, SelfDeclaredPublisher,
+    AuthenticatedPublisher, BlessedPublisher, BlessingRefusal, LoginRefusal, SelfDeclaredPublisher,
 };
 use crate::text;
 
@@ -72,6 +72,12 @@ pub enum Refusal {
     DuplicateVersion { name: String, version: String },
     /// The source URL could not be determined (no `--source` and no git remote).
     NoSource,
+    /// The package directory is below its repository's root, so the pinned
+    /// commit's tree is not the package.
+    NotRepositoryRoot { source_root: PathBuf },
+    /// HEAD moved while publish ran, so the audited commit is not the one that
+    /// would be pinned.
+    HeadMoved,
     /// No usable commit-signing key is configured, so the publish commit could
     /// only be pushed unsigned. The curated index enforces `required_signatures`
     /// and would refuse to merge an unsigned commit, so publish fails closed
@@ -102,6 +108,10 @@ impl std::fmt::Display for Refusal {
                 f.write_str(&crate::text::publish_duplicate_version(name, version))
             }
             Self::NoSource => f.write_str(crate::text::publish_no_source()),
+            Self::NotRepositoryRoot { source_root } => f.write_str(
+                &crate::text::publish_not_repository_root(&source_root.display()),
+            ),
+            Self::HeadMoved => f.write_str(crate::text::publish_head_moved()),
             Self::UnsignedCommit => f.write_str(crate::text::publish_unsigned_commit()),
             Self::UnresolvableIdentity => f.write_str(crate::text::publish_unresolvable_identity()),
             Self::ForkEntryNotPlain { path } => {
@@ -124,14 +134,14 @@ struct Args {
     /// `--dry-run`: compute and print, touch no network.
     dry_run: bool,
     /// `--index <repo>`: the index GitHub repo (`owner/name`) the PR targets.
-    index_repo: String,
+    index_repo: GithubRepo,
     /// `--source <url>`: the source URL to pin, overriding the git remote.
     source: Option<String>,
     /// `--rev <sha>`: the revision to pin, overriding the git HEAD.
     rev: Option<String>,
     /// `--fork <owner>`: the GitHub owner of the author's index fork to push to
     /// (defaults to the source repo's owner).
-    fork: Option<String>,
+    fork: Option<RepoOwner>,
     /// `--fresh`: write a single-version entry (the new version only) instead of
     /// appending to the existing entry. Permitted ONLY for the blessed publisher
     /// on a reserved-namespace package (the disposable smoke probe); it would
@@ -141,7 +151,7 @@ struct Args {
 
 /// The real curated index repository. A `--index` override retargets the PR (a
 /// fork, a fixture) without changing any computed bytes.
-const DEFAULT_INDEX_REPO: &str = "arthurmaciel/ipe-registry";
+const DEFAULT_INDEX_REPO: &str = "ipe-lang/registry";
 
 /// `ipe package publish [--dry-run] [--index <repo>] [--source <url>] [--rev <sha>]`
 /// — run the gate, compute the index entry, and open (or, under `--dry-run`,
@@ -155,17 +165,35 @@ const DEFAULT_INDEX_REPO: &str = "arthurmaciel/ipe-registry";
 pub fn run_publish(rest: &[String]) -> Result<(), CliError> {
     let args = parse_args(rest)?;
 
-    // 1. Capture the package once, then compute the entry's version, source and
-    //    revision + the publisher this publish claims (the source URL's owner —
-    //    self-declared, written into the submitted entry). The audit below judges
-    //    this one snapshot, and the entry records the audit's own digest and
-    //    capability set, so what is published is what was audited.
-    let snapshot = crate::audit::capture_manifest_root(&locate_manifest(&args.path)?)?;
+    // 1. Check HEAD out apart from the working tree and capture that checkout
+    //    once, then compute the entry's version, source and revision + the
+    //    publisher this publish claims (the source repository's owner —
+    //    self-declared, written into the submitted entry). The registry hashes
+    //    the pinned commit, so nothing else on the author's disk is judged. The
+    //    audit below judges this one snapshot, and the entry records the audit's
+    //    own digest and capability set, so what is published is what was audited.
+    let manifest_path = locate_manifest(&args.path)?;
+    let source_root = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (head, export) = export_head(source_root)?;
+    let snapshot = crate::audit::capture_manifest_root(
+        &export.path().join(crate::package_manifest::PACKAGE_IPE),
+    )?;
     let manifest = snapshot.manifest().clone();
-    let draft = compute_entry_draft(&manifest, args.source.as_deref(), args.rev.as_deref())?;
+    let draft = compute_entry_draft(
+        &manifest,
+        source_root,
+        args.source.as_deref(),
+        args.rev.as_deref(),
+    )?;
+    if draft.rev != head {
+        return Err(refuse(Refusal::HeadMoved));
+    }
 
-    let claimed = SelfDeclaredPublisher::parse(&infer_publisher(draft.source.as_str()))
-        .map_err(|refusal| CliError::Usage(text::msg::publish_source_owner_not_login(&refusal)))?;
+    let source_repo = source_repository(&draft.source)?;
+    let claimed = source_repo.owner.0.clone();
 
     // 2. Prove the publishing identity. A real publish resolves the signing key
     //    and then the authenticated account (`GET /user`) before the gate, so the
@@ -191,7 +219,9 @@ pub fn run_publish(rest: &[String]) -> Result<(), CliError> {
     //    one consistent index view.
     let audited = crate::audit::run_audit_over(
         snapshot,
-        &crate::audit::AuditOptions::for_publisher(claimed.clone()),
+        &crate::audit::AuditOptions::for_publisher(claimed.clone()).reading_dependencies_from(
+            crate::audit::DependencySource::Project(source_root.to_path_buf()),
+        ),
         blessing.as_ref(),
     )?;
     let entry_version = entry_version_from(draft, &audited);
@@ -231,28 +261,24 @@ pub fn run_publish(rest: &[String]) -> Result<(), CliError> {
 
     // The fork owner defaults to the source repo's owner — the account that
     // publishes its own package would fork the index under the same name.
-    let fork_owner = args
-        .fork
-        .unwrap_or_else(|| infer_publisher(entry_version.source.as_str()));
-    if fork_owner == "unknown" {
-        return Err(CliError::Usage(text::msg::publish_fork_owner_unknown()));
-    }
+    let fork_owner = args.fork.unwrap_or(source_repo.owner);
 
-    open_pr(&entry_toml, &plan, &fork_owner, &credentials)
+    open_pr(&entry_toml, &plan, fork_owner.0.as_str(), &credentials)
 }
 
 /// Parse `publish`'s tail into typed [`Args`].
 ///
 /// # Errors
-/// [`CliError::Usage`] on an unknown flag, a missing flag value, or a second
-/// positional.
+/// [`CliError::Usage`] on an unknown flag, a missing flag value, a second
+/// positional, an `--index` that is not `<owner>/<name>`, or a `--fork` that is
+/// not a GitHub account.
 fn parse_args(rest: &[String]) -> Result<Args, CliError> {
     let mut path: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut index_repo: Option<String> = None;
     let mut source: Option<String> = None;
     let mut rev: Option<String> = None;
-    let mut fork: Option<String> = None;
+    let mut fork: Option<RepoOwner> = None;
     let mut fresh = false;
 
     let mut it = rest.iter();
@@ -262,7 +288,13 @@ fn parse_args(rest: &[String]) -> Result<Args, CliError> {
             "--index" => index_repo = Some(take_value(&mut it, "--index")?),
             "--source" => source = Some(take_value(&mut it, "--source")?),
             "--rev" => rev = Some(take_value(&mut it, "--rev")?),
-            "--fork" => fork = Some(take_value(&mut it, "--fork")?),
+            "--fork" => {
+                let raw = take_value(&mut it, "--fork")?;
+                let owner = RepoOwner::parse(&raw).map_err(|refusal| {
+                    CliError::Usage(text::msg::publish_fork_not_login(&raw, &refusal))
+                })?;
+                fork = Some(owner);
+            }
             "--fresh" => fresh = true,
             flag if flag.starts_with('-') => {
                 return Err(CliError::Usage(text::msg::unknown_flag(
@@ -279,10 +311,14 @@ fn parse_args(rest: &[String]) -> Result<Args, CliError> {
         }
     }
 
+    let index_slug = index_repo.as_deref().unwrap_or(DEFAULT_INDEX_REPO);
+    let index_repo = GithubRepo::from_slug(index_slug)
+        .map_err(|_| CliError::Usage(text::msg::publish_index_not_repo(&index_slug)))?;
+
     Ok(Args {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         dry_run,
-        index_repo: index_repo.unwrap_or_else(|| DEFAULT_INDEX_REPO.to_owned()),
+        index_repo,
         source,
         rev,
         fork,
@@ -350,6 +386,7 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
         rev: draft.rev,
         sha256: audited.digest().clone(),
         capabilities: audited.capabilities().clone(),
+        deps: audited.deps().clone(),
         // Publish computes the entry; the keyless signature is minted by the
         // registry's CI workflow (Fulcio/Rekor) over the statement this module
         // emits, then attached to the entry there. The locally-authored entry is
@@ -364,8 +401,8 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
 /// rev from `--rev` or the committed HEAD.
 ///
 /// Refuses a dirty tree on either path, an unpushed HEAD on the default path,
-/// and a `--rev` that is not the checked-out HEAD: the audited snapshot is the
-/// working tree, so the pinned revision must be the commit that tree is.
+/// and a `--rev` that is not the checked-out HEAD: the audited snapshot is an
+/// export of HEAD, so the pinned revision must be that commit.
 ///
 /// # Errors
 /// [`CliError::Publish`] on a publish precondition; [`CliError::Usage`] when
@@ -373,12 +410,12 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
 /// build metadata; resolution / IO errors otherwise.
 fn compute_entry_draft(
     manifest: &ProjectManifest,
+    source_root: &Path,
     source_override: Option<&str>,
     rev_override: Option<&str>,
 ) -> Result<EntryDraft, CliError> {
     let version = manifest_published_version(manifest)?;
 
-    let source_root = &manifest.root;
     let raw_source = match source_override {
         Some(s) => s.to_owned(),
         None => git_remote_url(source_root)?.ok_or_else(|| refuse(Refusal::NoSource))?,
@@ -433,7 +470,7 @@ fn refuse_rev_other_than_clean_head(source_root: &Path, rev_sha: &str) -> Result
     }
     Err(CliError::Usage(text::msg::publish_rev_refused(
         &crate::style::TerminalSafe::sanitize(&format!(
-            "`--rev` names {rev_sha}, but the working tree is {head}; check out that revision so the audited tree is the pinned one"
+            "`--rev` names {rev_sha}, but HEAD is {head}; check out that revision so the audited commit is the pinned one"
         )),
     )))
 }
@@ -512,6 +549,15 @@ pub fn render_entry_version(version: &EntryVersion) -> String {
                     .collect();
                 let _ = writeln!(out, "{key_text} = [{}]", caps.join(", "));
             }
+            VersionKey::Deps => {
+                let deps: Vec<String> = version
+                    .deps
+                    .items()
+                    .iter()
+                    .map(|item| format!("\"{item}\""))
+                    .collect();
+                let _ = writeln!(out, "{key_text} = [{}]", deps.join(", "));
+            }
             // A signed version carries its Sigstore bundle verbatim: single-line
             // JSON inside one outer pair of quotes.
             VersionKey::Signature => {
@@ -566,28 +612,27 @@ fn manifest_published_version(manifest: &ProjectManifest) -> Result<PublishedVer
 /// Merge `new_version` into the package's existing index entry (or create a first
 /// entry), returning the rendered entry-file TOML.
 ///
-/// Reads the current `packages/<name>.toml` from `index_root` if present, appends
-/// the new version, and re-renders. Refuses a version already published — a
+/// Reads the package's published entry through
+/// [`crate::registry::published_entry`] — the checkout at `index_root` when one
+/// exists, else the registry's read API — appends the new version, and
+/// re-renders. Refuses a version already published — a
 /// published version is immutable — and a version that does not exceed every
 /// published one, mirroring the admission gate's monotonicity rule.
 ///
 /// # Errors
 /// [`CliError::Publish`] on a duplicate version; [`CliError::VersionRefused`]
 /// when the new version is not above the greatest published one; the reader's
-/// errors when an existing entry file is present but malformed.
+/// errors when an existing entry is malformed or no source answers for it.
 fn merge_into_entry(
     index_root: &Path,
     name: &PackageName,
     publisher: &SelfDeclaredPublisher,
     new_version: &EntryVersion,
 ) -> Result<String, CliError> {
-    // An absent entry file ⇒ a first publish. A present-but-malformed entry is a
-    // read error we surface rather than silently overwrite.
-    let existing: Option<IndexEntry> = if index::entry_file_exists(index_root, name.as_str())? {
-        Some(index::read_entry(index_root, name.as_str())?)
-    } else {
-        None
-    };
+    // A package the registry lists no entry for ⇒ a first publish. A
+    // present-but-malformed entry, or an entry no source could answer for, is
+    // an error we surface rather than silently overwrite.
+    let existing: Option<IndexEntry> = crate::registry::published_entry(name, index_root)?;
 
     let mut versions: Vec<EntryVersion> = existing.map(|e| e.versions).unwrap_or_default();
     if versions.iter().any(|v| v.version == new_version.version) {
@@ -651,7 +696,7 @@ fn fresh_needs_blessing(name: &PackageName, reason: &dyn std::fmt::Display) -> C
 /// The intended pull request — everything publish would push, so `--dry-run` can
 /// print it and the network path can act on it.
 struct PrPlan {
-    index_repo: String,
+    index_repo: GithubRepo,
     entry_file: String,
     branch: String,
     title: String,
@@ -1240,7 +1285,7 @@ fn open_pr(
     // (`resolve_publish_credentials`); the commit is authored under that account.
     let identity = CommitIdentity::of(&credentials.identity);
 
-    let index_name = index_repo_name(&plan.index_repo);
+    let index_name = plan.index_repo.name.as_str();
     let fork_url = format!("https://github.com/{fork_owner}/{index_name}.git");
 
     let scratch = ScratchDir::new("ipe-publish").map_err(|e| scratch_io(&e))?;
@@ -1283,7 +1328,7 @@ fn open_pr(
     publish_token().map_or_else(
         || {
             let url = compare_url(
-                &plan.index_repo,
+                &plan.index_repo.to_string(),
                 "main",
                 fork_owner,
                 &plan.branch,
@@ -1340,9 +1385,10 @@ fn write_fork_entry(clone: &Path, rel: &str, contents: &str) -> Result<(), CliEr
     let Some((leaf, levels)) = names.split_last() else {
         return Err(not_plain(clone.join(rel)));
     };
-    let mut dir = HeldDir::open(clone)
+    let mut dir = HeldDir::open(clone, crate::PathRole::Cache)
         .map_err(plain)?
         .ok_or_else(|| CliError::Io {
+            role: crate::PathRole::Cache,
             path: clone.to_path_buf(),
             source: std::io::ErrorKind::NotFound.into(),
         })?;
@@ -1467,7 +1513,7 @@ fn submit_pr_via_api(plan: &PrPlan, fork_owner: &str, token: &crate::login::Publ
     let api = format!("https://api.github.com/repos/{}/pulls", plan.index_repo);
     let body = pr_request_body(plan, fork_owner);
     let fallback_url = compare_url(
-        &plan.index_repo,
+        &plan.index_repo.to_string(),
         "main",
         fork_owner,
         &plan.branch,
@@ -1511,12 +1557,6 @@ fn github_api_post(
         }
         Err(err) => PrResult::Failed(curl_run_error_message("POST pulls", err)),
     }
-}
-
-/// The `<name>` of an `<owner>/<name>` repo (the whole string when it has no
-/// slash).
-fn index_repo_name(index_repo: &str) -> &str {
-    index_repo.rsplit('/').next().unwrap_or(index_repo)
 }
 
 /// Why one publish `git` step failed.
@@ -1669,7 +1709,7 @@ fn clone_failed(fork_url: &str, git: &str) -> CliError {
 /// URL is included so the author can retry the push and finish by hand.
 fn push_failed(fork_url: &str, plan: &PrPlan, fork_owner: &str, git: &str) -> CliError {
     let url = compare_url(
-        &plan.index_repo,
+        &plan.index_repo.to_string(),
         "main",
         fork_owner,
         &plan.branch,
@@ -1683,26 +1723,165 @@ fn push_failed(fork_url: &str, plan: &PrPlan, fork_owner: &str, git: &str) -> Cl
     ))
 }
 
-/// Derive a plausible `publisher` from a GitHub source URL (the `owner` segment
-/// of `github.com/<owner>/<repo>`), falling back to `unknown` when the URL is not
-/// a recognised GitHub URL. Informational only — the index CI binds the
-/// authoritative publisher to the authenticated PR account.
-fn infer_publisher(source: &str) -> String {
-    github_owner(source).unwrap_or_else(|| "unknown".to_owned())
+/// The longest repository name GitHub accepts.
+const MAX_REPO_NAME_LEN: usize = 100;
+
+/// A GitHub account that owns a repository: a login without the App suffix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RepoOwner(SelfDeclaredPublisher);
+
+impl RepoOwner {
+    /// Parse an account login.
+    ///
+    /// # Errors
+    /// The [`LoginRefusal`] naming why `raw` is not an owning account's login.
+    fn parse(raw: &str) -> Result<Self, LoginRefusal> {
+        // Only the App suffix of a login ends in `]`.
+        if raw.ends_with(']') {
+            return Err(LoginRefusal::ForbiddenByte);
+        }
+        SelfDeclaredPublisher::parse(raw).map(Self)
+    }
 }
 
-/// The `<owner>` of a `github.com/<owner>/<repo>` URL, for either the `https://`
-/// or `git@` form. `None` when the URL is not a GitHub URL.
-fn github_owner(source: &str) -> Option<String> {
-    let after_host = source
-        .split_once("github.com/")
-        .or_else(|| source.split_once("github.com:"))
-        .map(|(_, rest)| rest)?;
-    let owner = after_host.split('/').next()?;
-    if owner.is_empty() {
-        None
+/// A `github.com` repository, parsed once where its text enters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GithubRepo {
+    owner: RepoOwner,
+    name: String,
+}
+
+/// Why a value does not name a `github.com` repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepoRefusal {
+    /// The URL's host is not `github.com`.
+    NotGithub,
+    /// The URL carries a user name or token (`ssh://git@` excepted).
+    Userinfo,
+    /// The path is not exactly an owner and a repository name.
+    NotOwnerName,
+    /// The owner is not a GitHub account login.
+    Owner(LoginRefusal),
+}
+
+impl GithubRepo {
+    /// The repository an allow-listed source URL names.
+    ///
+    /// # Errors
+    /// The [`RepoRefusal`] naming why `source` names none.
+    fn parse(source: &SourceUrl) -> Result<Self, RepoRefusal> {
+        let url = source.as_str();
+        let (rest, ssh) = match url.strip_prefix("ssh://") {
+            Some(rest) => (rest, true),
+            None => (
+                url.strip_prefix("https://").ok_or(RepoRefusal::NotGithub)?,
+                false,
+            ),
+        };
+        let (authority, path) = rest.split_once('/').ok_or(RepoRefusal::NotGithub)?;
+        let host = match authority.split_once('@') {
+            Some(("git", host)) if ssh => host,
+            Some(_) => return Err(RepoRefusal::Userinfo),
+            None => authority,
+        };
+        if !host.eq_ignore_ascii_case("github.com") {
+            return Err(RepoRefusal::NotGithub);
+        }
+        let path = path.strip_suffix('/').unwrap_or(path);
+        Self::from_slug(path.strip_suffix(".git").unwrap_or(path))
+    }
+
+    /// The repository an `<owner>/<name>` slug names.
+    ///
+    /// # Errors
+    /// [`RepoRefusal::NotOwnerName`] or [`RepoRefusal::Owner`].
+    fn from_slug(slug: &str) -> Result<Self, RepoRefusal> {
+        let (owner, name) = slug.split_once('/').ok_or(RepoRefusal::NotOwnerName)?;
+        let owner = RepoOwner::parse(owner).map_err(RepoRefusal::Owner)?;
+        let well_formed = !name.is_empty()
+            && name.len() <= MAX_REPO_NAME_LEN
+            && !matches!(name, "." | "..")
+            && !name.to_ascii_lowercase().ends_with(".git")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !well_formed {
+            return Err(RepoRefusal::NotOwnerName);
+        }
+        Ok(Self {
+            owner,
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for GithubRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.owner.0, self.name)
+    }
+}
+
+/// The GitHub repository a publish's source URL names.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] when the source is not a plain `github.com`
+/// repository URL.
+fn source_repository(source: &SourceUrl) -> Result<GithubRepo, CliError> {
+    GithubRepo::parse(source).map_err(|refusal| {
+        CliError::ProjectRefused(match refusal {
+            RepoRefusal::NotGithub | RepoRefusal::NotOwnerName => {
+                text::msg::publish_source_not_github(&source.as_str())
+            }
+            // The URL is not echoed: its user part may be a secret.
+            RepoRefusal::Userinfo => text::msg::publish_source_userinfo(),
+            RepoRefusal::Owner(login) => text::msg::publish_source_owner_not_login(&login),
+        })
+    })
+}
+
+// ===========================================================================
+// the pinned commit, exported
+// ===========================================================================
+
+/// HEAD of the package's repository and an export of it, the only tree publish
+/// judges.
+///
+/// The working tree never reaches the export: an ignored build output, an
+/// untracked file or a setting of the author's cannot change what is audited
+/// and hashed.
+///
+/// # Errors
+/// [`Refusal::NotRepositoryRoot`] when `source_root` is below its repository's
+/// root; [`CliError::Resolve`] when it is no git repository or HEAD cannot be
+/// checked out; what [`crate::commit_export::export_commit`] refuses.
+fn export_head(source_root: &Path) -> Result<(PinnedRev, ScratchDir), CliError> {
+    refuse_below_repository_root(source_root)?;
+    let head =
+        PinnedRev::parse_sha(&git_head_rev(source_root)?).ok_or_else(|| not_a_repo(source_root))?;
+    let objects = run_git_capture(source_root, &["rev-parse", "--git-path", "objects"])?
+        .ok_or_else(|| not_a_repo(source_root))?;
+    let objects = source_root.join(objects.trim_end_matches(['\r', '\n']));
+    let export = crate::commit_export::export_commit(&objects, &head)?;
+    Ok((head, export))
+}
+
+/// Refuse a package below its repository's root.
+///
+/// The registry hashes a checkout of the whole pinned commit, so the package
+/// must be that commit's root.
+///
+/// # Errors
+/// [`CliError::Publish`] for a package below the root; [`CliError::Resolve`]
+/// when `root` is no git repository.
+fn refuse_below_repository_root(root: &Path) -> Result<(), CliError> {
+    let prefix =
+        run_git_capture(root, &["rev-parse", "--show-prefix"])?.ok_or_else(|| not_a_repo(root))?;
+    if prefix.trim().is_empty() {
+        Ok(())
     } else {
-        Some(owner.to_owned())
+        Err(refuse(Refusal::NotRepositoryRoot {
+            source_root: root.to_path_buf(),
+        }))
     }
 }
 
@@ -1755,7 +1934,11 @@ fn run_git_capture(root: &Path, args: &[&str]) -> Result<Option<String>, CliErro
             RunError::Spawn(e) | RunError::Wait(e) => {
                 CliError::Resolve(crate::text::msg::publish_git_unavailable(&e))
             }
-            RunError::Measure(path, source) => CliError::Io { path, source },
+            RunError::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             RunError::Exceeded(refusal) => CliError::LocalLimitExceeded(refusal),
             RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
             RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
@@ -1782,6 +1965,9 @@ mod tests {
             },
             Refusal::UnpushedHead {
                 rev: hostile.to_owned(),
+            },
+            Refusal::NotRepositoryRoot {
+                source_root: PathBuf::from(hostile),
             },
         ];
         for refusal in refusals {
@@ -1824,6 +2010,7 @@ mod tests {
             )
             .expect("valid digest"),
             capabilities: caps_set,
+            deps: crate::index::IndexDeps::none(),
             signature: None,
         }
     }
@@ -2134,7 +2321,6 @@ mod tests {
             rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
-            control_models_accept: BTreeSet::new(),
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),
@@ -2196,7 +2382,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A claimed publisher, as `infer_publisher` would produce it.
+    /// The repository an `owner/name` fixture slug names.
+    fn repo(slug: &str) -> GithubRepo {
+        GithubRepo::from_slug(slug).expect("owner/name")
+    }
+
+    /// A claimed publisher, as a source repository's owner yields it.
     fn claim(publisher: &str) -> SelfDeclaredPublisher {
         SelfDeclaredPublisher::parse(publisher).expect("login-shaped publisher")
     }
@@ -2340,14 +2531,14 @@ mod tests {
             std::slice::from_ref(&version),
         );
         let plan = PrPlan {
-            index_repo: DEFAULT_INDEX_REPO.to_owned(),
+            index_repo: repo(DEFAULT_INDEX_REPO),
             entry_file: "packages/http-extras.toml".to_owned(),
             branch: "publish/http-extras-1.2.0".to_owned(),
             title: "Publish http-extras 1.2.0".to_owned(),
         };
         assert!(toml.contains("[[version]]"));
         assert!(toml.contains("version = \"1.2.0\""));
-        assert_eq!(plan.index_repo, DEFAULT_INDEX_REPO);
+        assert_eq!(plan.index_repo.to_string(), DEFAULT_INDEX_REPO);
         assert_eq!(plan.entry_file, "packages/http-extras.toml");
         // A resolved identity is shown as `name <noreply-email>` in the plan:
         // build the rendered body the printer produces and assert the identity
@@ -2392,7 +2583,7 @@ mod tests {
     #[test]
     fn pr_request_body_targets_fork_head_against_main() {
         let plan = PrPlan {
-            index_repo: "arthurmaciel/ipe-registry".to_owned(),
+            index_repo: repo("arthurmaciel/ipe-registry"),
             entry_file: "packages/foo.toml".to_owned(),
             branch: "publish/foo-1.2.3".to_owned(),
             title: "Publish foo 1.2.3".to_owned(),
@@ -2419,23 +2610,218 @@ mod tests {
         assert_eq!(percent_encode("x/y&z=w"), "x%2Fy%26z%3Dw");
     }
 
+    /// The default PR target and the default read API are one registry: the
+    /// Pages site `https://<owner>.github.io/<repo>` that `ipe-lang/registry`
+    /// publishes. A drift between them sends publishes to one repository while
+    /// `ipe add` reads another, so a published package reads as "not in the
+    /// index".
     #[test]
-    fn index_repo_name_takes_the_last_segment() {
-        assert_eq!(index_repo_name("arthurmaciel/ipe-registry"), "ipe-registry");
-        assert_eq!(index_repo_name("ipe-registry"), "ipe-registry");
+    fn the_default_index_repo_is_the_registry_the_default_read_api_mirrors() {
+        assert_eq!(DEFAULT_INDEX_REPO, "ipe-lang/registry");
+        let (owner, repo) = DEFAULT_INDEX_REPO
+            .split_once('/')
+            .unwrap_or((DEFAULT_INDEX_REPO, ""));
+        assert_eq!(
+            ipe_env::registry::REGISTRY_URL.doc().default,
+            format!("https://{owner}.github.io/{repo}")
+        );
+    }
+
+    /// The repository `raw` names, through the source allow-list.
+    fn source_repo_of(raw: &str) -> Result<GithubRepo, CliError> {
+        source_repository(&SourceUrl::parse(&pn("lib"), raw).expect("an allow-listed URL"))
     }
 
     #[test]
-    fn github_owner_is_extracted_for_both_url_forms() {
+    fn a_github_source_url_names_its_owner_and_repository() {
+        for url in [
+            "https://github.com/arthurmaciel/http-extras",
+            "https://github.com/arthurmaciel/http-extras.git",
+            "https://GitHub.com/arthurmaciel/http-extras/",
+            "ssh://git@github.com/arthurmaciel/http-extras.git",
+        ] {
+            let repo = source_repo_of(url).expect("a GitHub repository");
+            assert_eq!(repo.to_string(), "arthurmaciel/http-extras", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_lookalike_owner_url_is_refused() {
+        for url in [
+            "https://github.com.example.invalid/octocat/lib",
+            "https://example.invalid/github.com/octocat/lib",
+            "https://notgithub.com/octocat/lib",
+            "https://github.com:8443/octocat/lib",
+            "https://github.com/octocat",
+            "https://github.com/octocat/lib/tree",
+            "https://github.com/octo_cat/lib",
+            "https://github.com/octocat/..",
+        ] {
+            let refused = source_repo_of(url);
+            assert!(
+                matches!(refused, Err(CliError::ProjectRefused(_))),
+                "{url}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_url_carrying_a_user_or_token_is_refused_unechoed() {
+        for url in [
+            "https://s3cr3t@github.com/octocat/lib",
+            "ssh://s3cr3t@github.com/octocat/lib",
+        ] {
+            let refused = source_repo_of(url);
+            assert!(
+                matches!(&refused, Err(CliError::ProjectRefused(message))
+                    if *message == text::msg::publish_source_userinfo()),
+                "{url}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_fork_is_refused_before_any_request() {
+        for raw in [
+            "",
+            "octo/cat",
+            "../octocat",
+            "https://github.com/octocat",
+            "octocat@example.invalid:",
+            "dependabot[bot]",
+        ] {
+            let refused = parse_args(&["--fork".to_owned(), raw.to_owned()]);
+            assert!(
+                matches!(refused, Err(CliError::Usage(_))),
+                "{raw:?}: {refused:?}"
+            );
+        }
+        let args = parse_args(&["--fork".to_owned(), "octocat".to_owned()]).expect("a login");
         assert_eq!(
-            github_owner("https://github.com/arthurmaciel/http-extras").as_deref(),
-            Some("arthurmaciel")
+            args.fork,
+            Some(RepoOwner::parse("octocat").expect("a login"))
         );
-        assert_eq!(
-            github_owner("git@github.com:arthurmaciel/http-extras.git").as_deref(),
-            Some("arthurmaciel")
+    }
+
+    #[test]
+    fn an_index_that_is_not_owner_and_name_is_refused() {
+        for raw in [
+            "ipe-registry",
+            "a/b/c",
+            "a/..",
+            "a/b.git",
+            "a b/c",
+            "https://github.com/a/b",
+        ] {
+            let refused = parse_args(&["--index".to_owned(), raw.to_owned()]);
+            assert!(
+                matches!(refused, Err(CliError::Usage(_))),
+                "{raw:?}: {refused:?}"
+            );
+        }
+        let args = parse_args(&[]).expect("the default index parses");
+        assert_eq!(args.index_repo.to_string(), DEFAULT_INDEX_REPO);
+    }
+
+    /// Run a fixture `git` in `repo`, requiring success.
+    fn git_in(repo: &Path, args: &[&str]) {
+        let status = crate::remote_ingest::fixture_git(repo)
+            .args(args)
+            .output()
+            .expect("git")
+            .status;
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Write `package.ipe` and a module into `dir` and commit them with a
+    /// `.gitignore` naming `notes.txt` and a file in a hidden directory.
+    fn commit_package(dir: &Path) {
+        std::fs::write(
+            dir.join("package.ipe"),
+            "module Package exposing (package)\n\nimport Ipe.Package exposing (..)\n\n\n\
+             package : Package\npackage =\n    { name = \"lib\"\n    , version = \"1.0.0\"\n    }\n",
+        )
+        .expect("package.ipe");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::write(
+            dir.join("src").join("Lib.ipe"),
+            "module Lib exposing (..)\n",
+        )
+        .expect("module");
+        std::fs::create_dir_all(dir.join(".ci")).expect(".ci");
+        std::fs::write(dir.join(".ci").join("run"), "true\n").expect(".ci/run");
+        std::fs::write(dir.join(".gitignore"), "notes.txt\n").expect(".gitignore");
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "--quiet", "-m", "package"]);
+    }
+
+    /// What git ignores is on the author's disk only: the export publish judges
+    /// holds the committed files and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_file_never_reaches_the_published_tree() {
+        let repo = make_git_repo("pub-ignored", "module Lib\n");
+        commit_package(&repo);
+        std::fs::write(repo.join("notes.txt"), "private\n").expect("notes");
+        assert!(!git_tree_is_dirty(&repo).expect("status"), "git ignores it");
+
+        let (head, export) = export_head(&repo).expect("export");
+        assert_eq!(head.as_str(), head_sha(&repo));
+        assert!(!export.path().join("notes.txt").exists());
+        assert!(export.path().join("package.ipe").is_file());
+        assert!(export.path().join(".ci").join("run").is_file());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The author's repository settings never change the exported bytes, which
+    /// are the ones a consumer's checkout holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_authors_line_ending_setting_never_reaches_the_published_tree() {
+        let repo = make_git_repo("pub-autocrlf", "module Lib\n");
+        commit_package(&repo);
+        git_in(&repo, &["config", "core.autocrlf", "true"]);
+
+        let (_, export) = export_head(&repo).expect("export");
+        let module =
+            std::fs::read(export.path().join("src").join("Lib.ipe")).expect("exported module");
+        assert_eq!(module, b"module Lib exposing (..)\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_package_below_the_repository_root_is_refused() {
+        let repo = make_git_repo("pub-subdir", "module Lib\n");
+        let package = repo.join("nested");
+        std::fs::create_dir_all(&package).expect("nested");
+        commit_package(&package);
+        let refused = export_head(&package).map(|(head, _)| head);
+        assert!(
+            matches!(
+                refused,
+                Err(CliError::Publish(Refusal::NotRepositoryRoot { .. }))
+            ),
+            "{refused:?}"
         );
-        assert_eq!(github_owner("https://example.invalid/x"), None);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A linked worktree publishes its commit: its `.git` file never reaches
+    /// the export.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_publishes_its_commit() {
+        let repo = make_git_repo("pub-linked", "module Lib\n");
+        commit_package(&repo);
+        git_in(
+            &repo,
+            &["worktree", "add", "--quiet", "--detach", ".linked"],
+        );
+
+        let (_, export) = export_head(&repo.join(".linked")).expect("export");
+        assert!(export.path().join(".git").is_dir());
+        assert!(export.path().join("package.ipe").is_file());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -2872,7 +3258,6 @@ mod tests {
             rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
-            control_models_accept: BTreeSet::new(),
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),
@@ -2901,16 +3286,16 @@ mod tests {
         let manifest = publishable_manifest(&repo);
         let source = Some("https://github.com/arthurmaciel/lib");
 
-        let err = compute_entry_draft(&manifest, source, Some(older.as_str()))
+        let err = compute_entry_draft(&manifest, &repo, source, Some(older.as_str()))
             .expect_err("an older commit than HEAD is refused");
         assert!(matches!(err, CliError::Usage(_)), "{err:?}");
 
-        let draft = compute_entry_draft(&manifest, source, Some("HEAD"))
+        let draft = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
             .expect("the clean checked-out HEAD is publishable");
         assert_eq!(draft.rev.as_str(), head);
 
         std::fs::write(repo.join("lib.ipe"), "module Lib exposing (x)\n").expect("write");
-        let err = compute_entry_draft(&manifest, source, Some("HEAD"))
+        let err = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
             .expect_err("a dirty tree is refused");
         assert!(
             matches!(err, CliError::Publish(Refusal::DirtyTree { .. })),
@@ -2934,16 +3319,20 @@ mod tests {
             let not_network = SourceUrl::parse(&pn("lib"), raw)
                 .expect_err("a local source is not an index source");
             let expected = text::msg::publish_source_refused(&not_network);
-            let err = compute_entry_draft(&manifest, source, Some("HEAD"))
+            let err = compute_entry_draft(&manifest, &repo, source, Some("HEAD"))
                 .expect_err("a local source is refused");
             assert!(
                 matches!(&err, CliError::Usage(got) if *got == expected),
                 "{source:?}: {err:?}"
             );
         }
-        let draft =
-            compute_entry_draft(&manifest, Some("https://example.invalid/lib"), Some("HEAD"))
-                .expect("a network source drafts");
+        let draft = compute_entry_draft(
+            &manifest,
+            &repo,
+            Some("https://example.invalid/lib"),
+            Some("HEAD"),
+        )
+        .expect("a network source drafts");
         assert_eq!(draft.source.as_str(), "https://example.invalid/lib");
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -2980,9 +3369,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A version's `deps` survive the entry writer and reader unchanged.
+    #[test]
+    fn render_entry_version_round_trips_deps() {
+        let root = temp_dir("render-deps");
+        let packages = root.join("packages");
+        std::fs::create_dir_all(&packages).expect("packages dir");
+        let mut version = sample_version("2.0.0", caps(&[]));
+        version.deps = crate::index::IndexDeps::for_test(&[
+            ("json-core", ">=1.2, <2"),
+            ("list-extra", "^0.2"),
+        ])
+        .expect("fixture deps parse");
+        let toml = render_entry(
+            &pn("mylib"),
+            &claim("arthurmaciel"),
+            std::slice::from_ref(&version),
+        );
+        std::fs::write(packages.join("mylib.toml"), &toml).expect("write entry");
+        let parsed = index::read_entry(&root, "mylib").expect("entry parses");
+        assert_eq!(
+            parsed.versions.first().map(|v| &v.deps),
+            Some(&version.deps),
+            "{toml}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn sample_plan() -> PrPlan {
         PrPlan {
-            index_repo: "arthurmaciel/ipe-registry".to_owned(),
+            index_repo: repo("arthurmaciel/ipe-registry"),
             entry_file: "packages/http-extras.toml".to_owned(),
             branch: "publish/http-extras-1.2.0".to_owned(),
             title: "Publish http-extras 1.2.0".to_owned(),

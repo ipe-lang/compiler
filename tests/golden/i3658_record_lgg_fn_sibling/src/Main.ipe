@@ -2,6 +2,7 @@ module Main exposing (main)
 
 import Ipe.Io as Io
 import Ipe.String as String
+import Ipe.Test as Test exposing (TestResult(..))
 
 
 -- `{ f : Int -> Int, x : a }` and `{ f : b, x : Int }` unify, so every `{f, x}`
@@ -24,10 +25,26 @@ readX rec =
     rec.x
 
 
+-- The text of any value, through the rendering an assertion failure writes.
+render : a -> String
+render value =
+    case Test.err (wrap value) of
+        Failed reason ->
+            String.replace "expected Err but got Ok " "" reason
+
+        Passed ->
+            ""
+
+
+wrap : a -> Result () a
+wrap value =
+    Ok value
+
+
 main : Task Error ()
 main =
     Io.println
-        (errorToString { f = 1, x = 2 }
+        (render { f = 1, x = 2 }
             ++ " "
             ++ String.fromInt (applyF { f = \n -> n + 1, x = "s" })
             ++ " "

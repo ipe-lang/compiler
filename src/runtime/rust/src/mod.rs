@@ -240,6 +240,9 @@ pub mod task;
 // the browser clock `wasm-client` already links, so each kernel module reaches it in any feature set; `pub` so a
 // feature set that calls none of its helpers still compiles it warning-free.
 pub mod narrow;
+// `instant` is the bounded instant and the day bounds: plain `i64` arithmetic,
+// so it carries no `chrono` and needs no feature.
+pub mod instant;
 // `time` is behind the `time-core` feature (base `chrono`). The whole module —
 // the reactor-free clock reads (`Time.now`/`unixMillis`), the `Time.sleep`
 // timer, and the UTC calendar rules and formatters — lives behind `time-core`;
@@ -429,7 +432,7 @@ pub mod jwt;
 #[cfg(feature = "jwt")]
 pub use jwt::*;
 
-// `Ipe.Decimal` arbitrary-precision decimal + `Ipe.Money`. Behind the `decimal`
+// `Ipe.Decimal` exact decimal + `Ipe.Money`. Behind the `decimal`
 // feature (the `rust_decimal` crate, with its `arrayvec` subtree): `money.rs`
 // builds on `decimal.rs`'s `Decimal` newtype, so the two modules gate together.
 // A program that reaches no `Decimal.*`/`Money.*` kernel and no `Db` surface
@@ -697,6 +700,11 @@ pub mod telemetry;
 // security headers are assembled from.
 pub mod csp;
 
+// The runtime's own stylesheets, all in the cascade layer `ipe`. Dependency-free:
+// `ui` writes one, every host page shell the other, and the compiler writes the
+// client bundle's `index.html` from the same constant.
+pub mod page_style;
+
 // The frame origins a program trusts and what a trusted frame may be
 // delegated: the delegation table, the `allow` parser, the registered policy.
 pub mod frames;
@@ -740,7 +748,7 @@ pub mod widget_assets;
 #[cfg(feature = "widget-assets")]
 pub mod js_port_glue;
 
-// The server-free HTML page scaffold (`page_shell` + `BASE_CSS`) — pure
+// The server-free HTML page scaffold (`page_shell` + `STATUS_CSS`) — pure
 // `format!`, shared by every render host. Declared under the render-core floor
 // so the lean `web` shell and the full `web` module both re-export the ONE
 // definition.
@@ -836,7 +844,8 @@ pub use io::*;
 pub mod debug;
 pub use debug::*;
 
-// auth.rs's module-level deps are `bcrypt` (crypto) + `jsonwebtoken` (jwt) +
+// auth.rs's module-level deps are `argon2` + `bcrypt` + `icu_normalizer`
+// (passwords), `jsonwebtoken` (jwt) +
 // `serde_json` (json), all carried by `jwt` (which implies crypto + json). Its
 // DB flows (register/login/setRole, which reach `sqlx`/`Db`) are individually
 // `#[cfg(feature = "db")]` INSIDE the file, so the module compiles under `jwt`
@@ -850,12 +859,12 @@ pub mod auth;
 pub use auth::*;
 
 // The authenticated `Principal`. Its subject is minted only by the server auth
-// middleware and consumed by the DB secured (`…As`) operations, so it is shared
-// by whichever of those surfaces a build enables. `principal_mint_with_claims`
-// stays crate-internal; the `principal_*` read accessors are the exposed kernels.
-#[cfg(any(feature = "server", feature = "db", feature = "jwt"))]
+// middleware and consumed by the DB secured (`…As`) operations. The module is
+// std + `redact` only, so it is declared on every feature set: a program that
+// merely names `Principal` (its type row is ungated) resolves it.
+// `principal_mint_with_claims` stays crate-internal; the `principal_*` read
+// accessors are the exposed kernels.
 pub mod principal;
-#[cfg(any(feature = "server", feature = "db", feature = "jwt"))]
 pub use principal::{
     Principal, principal_claim, principal_has_role, principal_member_of, principal_subject,
 };

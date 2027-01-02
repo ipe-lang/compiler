@@ -41,7 +41,7 @@ impl IpeStringify for MainRChain {
     fn ipe_show(&self) -> String {
         match self {
             MainRChain::REnd => "REnd".to_string(),
-            MainRChain::RNode(p0) => format!("RNode {}", IpeStringify::ipe_show(p0)),
+            MainRChain::RNode(p0) => format!("RNode {}", IpeStringify::ipe_argument(p0)),
         }
     }
 }
@@ -64,9 +64,9 @@ pub struct RecRestVal {
 impl IpeStringify for RecRestVal {
     fn ipe_show(&self) -> String {
         format!(
-            "{{{} {}}}",
-            IpeStringify::ipe_show(&self.rest),
-            IpeStringify::ipe_show(&self.val)
+            "{{ rest = {}, val = {} }}",
+            IpeStringify::ipe_field(&self.rest),
+            IpeStringify::ipe_field(&self.val)
         )
     }
 }
@@ -310,7 +310,7 @@ pub fn main_sum_r(c: MainRChain) -> i64 {
         MainRChain::REnd => 0i64,
         MainRChain::RNode(rec) => {
             let rec = *rec;
-            ipe_runtime::math::ipe_int_add((rec.clone()).val, crate::main_sum_r((rec).rest.clone()))
+            ipe_runtime::math::ipe_int_add((&rec).val, crate::main_sum_r((rec).rest.clone()))
         }
     }
 }
@@ -338,9 +338,8 @@ pub fn list_map_consume<T0, T1>(f: impl Fn(T0) -> T1, list: Vec<T0>) -> Vec<T1> 
 // ===========================================
 
 fn main() {
-    // Synchronous-panic gate (parity: rt.LogPanicAndExit) —
-    // classify an escaping panic (div-by-zero / index-OOB /
-    // overflow) into a Ipe error + exit 1, not a raw Rust backtrace.
+    // Report an escaping panic (a division by zero, an out-of-bounds index, an
+    // overflow) as an Ipê error and exit 1, never as a raw Rust backtrace.
     ipe_runtime::core::install_panic_classifier();
     // Both outcomes end through the runtime's one exit funnel, which runs the
     // exit hook and flushes buffered telemetry before the process ends.

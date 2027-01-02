@@ -74,7 +74,7 @@ pub const TRUSTED_PROXY: FlagKey = FlagKey::new(
 /// Whether CSV output quotes cells a spreadsheet would read as a formula.
 pub const CSV_SANITIZE_FORMULAS: FlagKey = FlagKey::new(
     "IPE_CSV_SANITIZE_FORMULAS",
-    EnvFlag::Off,
+    EnvFlag::On,
     Doc {
         class: Class::SecurityTunable,
         feature: Feature::Csv,
@@ -82,9 +82,10 @@ pub const CSV_SANITIZE_FORMULAS: FlagKey = FlagKey::new(
         subsystem: Subsystem::Csv,
         purpose: "Prefix a CSV output cell starting with `=`, `+`, `-`, `@`, a tab or a \
                   carriage return with a single quote, so a spreadsheet does not run it \
-                  as a formula. Off by default, because the prefix changes the data \
-                  (`-5` becomes `'-5`) and breaks the parse/encode round trip; turn it \
-                  on when serving CSV to spreadsheet users. `1`, `true`, `on`, `0`, \
+                  as a formula. On by default, so attacker-supplied cell text never \
+                  reaches a spreadsheet as a formula; the prefix changes the data \
+                  (`-5` becomes `'-5`), so turn it off when the output must round-trip \
+                  through `Csv.parse` and never reaches a spreadsheet. `1`, `true`, `on`, `0`, \
                   `false` or `off`, ASCII case-insensitive; any other value, an empty \
                   one included, refuses startup. Read once at process start.",
     },
@@ -351,7 +352,7 @@ mod tests {
         assert_eq!(posture.trusted_proxy, ProxyTrust::Untrusted);
         assert_eq!(posture.csrf, EnvFlag::On);
         assert_eq!(posture.csrf_origin_check, EnvFlag::On);
-        assert_eq!(posture.csv_formula_guard, EnvFlag::Off);
+        assert_eq!(posture.csv_formula_guard, EnvFlag::On);
         assert_eq!(posture.deny_private, None);
         assert_eq!(posture.console_auth, ConsoleAuthSetting::Unset);
         assert_eq!(posture.admin_token, SecretSetting::Unset);

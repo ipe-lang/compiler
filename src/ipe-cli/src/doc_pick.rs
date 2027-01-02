@@ -115,9 +115,10 @@ fn drain_line<R: BufRead>(reader: &mut R) -> bool {
 /// The header over a miss list; for a miss that matched nothing, the next
 /// step in place of a list.
 const fn header(miss: &DocMiss) -> &'static str {
-    match miss.closeness {
-        Closeness::Match => text::cli_doc_suggestions_header(),
-        Closeness::Nothing => text::cli_doc_nearest_header(),
+    match (miss.shape, miss.closeness) {
+        (crate::doc_search::MissShape::Shared, _) => text::cli_doc_shared_header(),
+        (_, Closeness::Match) => text::cli_doc_suggestions_header(),
+        (_, Closeness::Nothing) => text::cli_doc_nearest_header(),
     }
 }
 

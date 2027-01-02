@@ -22,7 +22,7 @@ pub mod warnings;
 
 pub use bin::{
     ProvenBin, ProvenRuntime, ResolveError, RuntimeLookupError, Tier, e2e_tier, require_host,
-    require_manifest_dir, require_runtime, require_runtime_crate,
+    require_manifest_dir, require_present, require_runtime, require_runtime_crate,
 };
 pub use target::{SharedBuild, child_shared_target_from_env};
 
@@ -118,7 +118,7 @@ fn sanitize(name: &str) -> String {
 /// unique to this golden, letting every golden's binary coexist in the one
 /// shared cargo target. Returns the unique package name.
 ///
-/// The emitted package name is `ipe-app` for a single-file build but the slug
+/// The emitted package name is `ipe-app` for a compile with no project but the slug
 /// from `package.ipe` for a project build, so the rewrite targets the first
 /// `name = "..."` line inside the `[package]` section (whatever its value)
 /// rather than a fixed anchor string.

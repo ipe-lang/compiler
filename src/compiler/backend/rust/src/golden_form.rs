@@ -37,7 +37,7 @@ pub fn golden_cargo_toml(manifest: &str) -> String {
     normalize_crate_identity_hash(&path_normalized)
 }
 
-/// Replace the first `[package]` `name` value's `_<hex>` suffix, exactly
+/// Replace the first `[package]` `name` value's `-<hex>` suffix, exactly
 /// [`CRATE_IDENTITY_HEX_LEN`] lowercase-hex characters, with
 /// [`CRATE_IDENTITY_HASH_PLACEHOLDER`]. An unsuffixed name and a `name` under
 /// any other table pass through unchanged.
@@ -64,13 +64,13 @@ fn normalize_crate_identity_hash(manifest: &str) -> String {
             .trim()
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .and_then(|inner| inner.rsplit_once('_'))
+            .and_then(|inner| inner.rsplit_once('-'))
             .filter(|(_, hash)| {
                 hash.len() == CRATE_IDENTITY_HEX_LEN
                     && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             });
         match hashed {
-            Some((base, _)) => format!("{lhs}= \"{base}_{CRATE_IDENTITY_HASH_PLACEHOLDER}\""),
+            Some((base, _)) => format!("{lhs}= \"{base}-{CRATE_IDENTITY_HASH_PLACEHOLDER}\""),
             None => line.to_owned(),
         }
     })
@@ -109,10 +109,10 @@ mod tests {
     #[test]
     fn the_crate_identity_hash_becomes_the_placeholder() {
         let out =
-            golden_cargo_toml("[package]\nname = \"mm-diamond_1a2b3c4d\"\nedition = \"2024\"\n");
+            golden_cargo_toml("[package]\nname = \"mm-diamond-1a2b3c4d\"\nedition = \"2024\"\n");
         assert!(
             out.contains(&format!(
-                "name = \"mm-diamond_{CRATE_IDENTITY_HASH_PLACEHOLDER}\""
+                "name = \"mm-diamond-{CRATE_IDENTITY_HASH_PLACEHOLDER}\""
             )),
             "{out}"
         );
@@ -122,8 +122,8 @@ mod tests {
     #[test]
     fn distinct_hashes_share_one_golden_form() {
         assert_eq!(
-            golden_cargo_toml("[package]\nname = \"app_00112233\"\n"),
-            golden_cargo_toml("[package]\nname = \"app_deadbeef\"\n")
+            golden_cargo_toml("[package]\nname = \"app-00112233\"\n"),
+            golden_cargo_toml("[package]\nname = \"app-deadbeef\"\n")
         );
     }
 
@@ -135,7 +135,7 @@ mod tests {
         let manifest = format!("[package]\nname = \"{}\"\n", identity.as_str());
         assert_eq!(
             golden_cargo_toml(&manifest),
-            format!("[package]\nname = \"app_{CRATE_IDENTITY_HASH_PLACEHOLDER}\"\n")
+            format!("[package]\nname = \"app-{CRATE_IDENTITY_HASH_PLACEHOLDER}\"\n")
         );
     }
 
@@ -143,18 +143,18 @@ mod tests {
     fn unhashed_and_non_package_names_pass_through() {
         let single = "[package]\nname = \"ipe-app\"\nedition = \"2024\"\n";
         assert_eq!(golden_cargo_toml(single), single);
-        let dep = "[package]\nname = \"app_00112233\"\n\n[[bin]]\nname = \"other_00112233\"\n";
+        let dep = "[package]\nname = \"app-00112233\"\n\n[[bin]]\nname = \"other-00112233\"\n";
         let out = golden_cargo_toml(dep);
-        assert!(out.contains(&format!("name = \"app_{CRATE_IDENTITY_HASH_PLACEHOLDER}\"")));
-        assert!(out.contains("name = \"other_00112233\""), "{out}");
+        assert!(out.contains(&format!("name = \"app-{CRATE_IDENTITY_HASH_PLACEHOLDER}\"")));
+        assert!(out.contains("name = \"other-00112233\""), "{out}");
     }
 
     #[test]
     fn a_wrong_width_or_uppercase_suffix_is_not_a_hash() {
         for manifest in [
-            "[package]\nname = \"my_app\"\n",
-            "[package]\nname = \"app_0011223\"\n",
-            "[package]\nname = \"app_DEADBEEF\"\n",
+            "[package]\nname = \"my-app\"\n",
+            "[package]\nname = \"app-0011223\"\n",
+            "[package]\nname = \"app-DEADBEEF\"\n",
         ] {
             assert_eq!(golden_cargo_toml(manifest), manifest);
         }

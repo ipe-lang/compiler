@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 
-use ipe_diagnostics::{ArgCount, DResult, Diagnostic, Owed, Span, TypeClass, TypeError};
+use ipe_diagnostics::{ArgCount, DResult, Diagnostic, Owed, Span, TyDoc, TypeClass, TypeError};
 use ipe_intern::Interner;
 
 use crate::constrain::zonk_reported;
@@ -212,16 +212,25 @@ pub fn unify_constraint(
     match unify(uf, budget, interner, &c.home, c.span, c.lhs, c.rhs) {
         Ok(()) => Ok(()),
         Err(diag) => {
-            let diag = if matches!(
-                diag,
+            let diag = match diag {
+                Diagnostic::Type {
+                    span,
+                    msg: TypeError::TypeMismatch { ref found, .. },
+                } if matches!(c.origin, ConstraintOrigin::DetachedMinus)
+                    && matches!(**found, TyDoc::Fun(..)) =>
+                {
+                    Diagnostic::Type {
+                        span,
+                        msg: TypeError::NegativeArgument {
+                            found: found.clone(),
+                        },
+                    }
+                }
                 Diagnostic::Type {
                     msg: TypeError::TypeMismatch { .. },
                     ..
-                }
-            ) {
-                call_arity(uf, budget, interner, c).unwrap_or(diag)
-            } else {
-                diag
+                } => call_arity(uf, budget, interner, c).unwrap_or(diag),
+                other => other,
             };
             Err(InferError::sited(diag, &c.home))
         }
@@ -239,7 +248,7 @@ fn call_arity(
     c: &Constraint,
 ) -> Option<Diagnostic> {
     let (site, takes) = match c.origin {
-        ConstraintOrigin::Plain => return None,
+        ConstraintOrigin::Plain | ConstraintOrigin::DetachedMinus => return None,
         ConstraintOrigin::CallShape(site) => {
             let callee = match zonk_reported(uf, budget, c.lhs, c.span) {
                 Ok(t) => t,

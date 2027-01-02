@@ -3,14 +3,15 @@
 //! Grammar of a comment body (the text after its `--`):
 //!
 //! ```text
-//! directive = SP* "ipe-lint:" SP+ "allow" SP+ list SP*
+//! directive = SP* "ipe-lint:" SP+ "allow" SP+ list (SP+ "--" SP+ reason)? SP*
 //! list      = "all" | name ("," SP* name)*
+//! reason    = any non-blank text
 //! ```
 //!
 //! A body that does not start with `ipe-lint:` is ordinary prose and no
 //! directive. Every other body is either a [`LintDirective`] or one typed
-//! [`DirectiveError`]: a refused directive suppresses nothing, and prose after
-//! the list is never read as a rule name.
+//! [`DirectiveError`]: a refused directive suppresses nothing. Only ` -- `
+//! introduces a reason, and no reason word is ever read as a rule name.
 
 use crate::registry;
 
@@ -18,6 +19,8 @@ use crate::registry;
 const VERB: &str = "allow";
 /// The list that suppresses every rule.
 const ALL: &str = "all";
+/// The only spelling that introduces a reason after the list.
+const REASON_MARK: &str = "--";
 
 /// A shipped rule's name, proven by the registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +87,10 @@ pub enum DirectiveError {
     EmptyRuleList,
     /// A listed name is not a shipped rule.
     UnknownRule(String),
-    /// Text follows the rule list.
+    /// Text other than a ` -- ` reason follows the rule list.
     TrailingText(String),
+    /// ` -- ` follows the rule list with no reason after it.
+    EmptyReason,
 }
 
 impl DirectiveError {
@@ -102,8 +107,12 @@ impl DirectiveError {
                 format!("`{name}` is not a lint rule; this suppression is ignored")
             }
             Self::TrailingText(_) => "text after the rule list makes this suppression ignored; \
-                                      put the reason on its own comment line above"
+                                      introduce a reason with ` -- `"
                 .to_owned(),
+            Self::EmptyReason => {
+                "`--` after the rule list gives no reason, so this suppression is ignored"
+                    .to_owned()
+            }
         }
     }
 
@@ -111,8 +120,8 @@ impl DirectiveError {
     #[must_use]
     pub const fn help(&self) -> &'static str {
         match self {
-            Self::NotAllow | Self::EmptyRuleList | Self::TrailingText(_) => {
-                "write `-- ipe-lint: allow <rule>` (or `allow <rule>, <rule>`, or `allow all`) alone on its comment line"
+            Self::NotAllow | Self::EmptyRuleList | Self::TrailingText(_) | Self::EmptyReason => {
+                "write `-- ipe-lint: allow <rule>` (or `allow <rule>, <rule>`, or `allow all`), optionally followed by ` -- <reason>`"
             }
             Self::UnknownRule(_) => "check for a typo; run `ipe lint --help` for the rule list",
         }
@@ -147,7 +156,7 @@ fn split_word(s: &str, stop: impl Fn(char) -> bool) -> (&str, &str) {
     s.find(stop).map_or((s, ""), |at| s.split_at(at))
 }
 
-/// Parse `SP+ "allow" SP+ list` (trailing space already removed).
+/// Parse `SP+ "allow" SP+ list (SP+ "--" SP+ reason)?` (trailing space already removed).
 fn parse_allow(rest: &str) -> Result<LintDirective, DirectiveError> {
     let Some(verb_and_list) = rest
         .strip_prefix(is_space)
@@ -166,7 +175,7 @@ fn parse_allow(rest: &str) -> Result<LintDirective, DirectiveError> {
     parse_list(list).map(|scope| LintDirective { scope })
 }
 
-/// Parse `"all" | name ("," SP* name)*` covering all of `list` (non-empty).
+/// Parse `"all" | name ("," SP* name)*` and any reason, covering all of `list` (non-empty).
 fn parse_list(list: &str) -> Result<Scope, DirectiveError> {
     let is_name_end = |c: char| c == ',' || is_space(c);
     let (first_word, mut rest) = split_word(list, is_name_end);
@@ -189,13 +198,29 @@ fn parse_list(list: &str) -> Result<Scope, DirectiveError> {
     })
 }
 
-/// Accept the text after the list only when it is blank.
+/// Accept the text after the list only when it is blank or a ` -- ` reason.
+///
+/// The reason is checked for presence and otherwise ignored: it documents the
+/// suppression for a reader and changes nothing it covers.
 fn end_of_list(rest: &str) -> Result<(), DirectiveError> {
     let text = rest.trim_start_matches(is_space);
     if text.is_empty() {
+        return Ok(());
+    }
+    let refused = || DirectiveError::TrailingText(text.to_owned());
+    // The list's last word ends at a space or a comma, so a mark not set off
+    // by a space (`,--`) is trailing text.
+    if !rest.starts_with(is_space) {
+        return Err(refused());
+    }
+    let after_mark = text.strip_prefix(REASON_MARK).ok_or_else(refused)?;
+    if after_mark.is_empty() {
+        return Err(DirectiveError::EmptyReason);
+    }
+    if after_mark.starts_with(is_space) {
         Ok(())
     } else {
-        Err(DirectiveError::TrailingText(text.to_owned()))
+        Err(refused())
     }
 }
 
@@ -243,7 +268,37 @@ mod tests {
         assert_eq!(parsed(" ipe-lint: allow all"), Some(Ok(vec![ALL])));
     }
 
-    /// A reason after the list refuses the whole directive, so no reason word is a rule.
+    /// A ` -- ` reason is accepted and no word of it widens the scope.
+    #[test]
+    fn a_marked_reason_keeps_the_listed_rules_only() {
+        assert_eq!(
+            parsed(" ipe-lint: allow prim-param -- unlike adjacent-bools"),
+            Some(Ok(vec!["prim-param"]))
+        );
+        assert_eq!(
+            parsed(" ipe-lint: allow prim-param, adjacent-bools\t--\tall of it\r"),
+            Some(Ok(vec!["prim-param", "adjacent-bools"]))
+        );
+        assert_eq!(parsed(" ipe-lint: allow all -- why"), Some(Ok(vec![ALL])));
+    }
+
+    /// ` -- ` with no reason after it refuses the whole directive.
+    #[test]
+    fn a_reason_mark_without_a_reason_is_refused() {
+        for body in [
+            " ipe-lint: allow prim-param --",
+            " ipe-lint: allow prim-param --   \r",
+            " ipe-lint: allow all --",
+        ] {
+            assert_eq!(
+                parsed(body),
+                Some(Err(DirectiveError::EmptyReason)),
+                "{body:?}"
+            );
+        }
+    }
+
+    /// Any other text after the list refuses the whole directive.
     #[test]
     fn trailing_text_refuses_the_directive() {
         assert_eq!(
@@ -266,10 +321,19 @@ mod tests {
             parsed(" ipe-lint: allow prim-param,"),
             Some(Err(DirectiveError::TrailingText(",".to_owned())))
         );
-        assert_eq!(
-            parsed(" ipe-lint: allow prim-param -- why"),
-            Some(Err(DirectiveError::TrailingText("-- why".to_owned())))
-        );
+        for (body, text) in [
+            (" ipe-lint: allow prim-param why", "why"),
+            (" ipe-lint: allow prim-param --why", "--why"),
+            (" ipe-lint: allow prim-param - why", "- why"),
+            (" ipe-lint: allow prim-param – why", "– why"),
+            (" ipe-lint: allow prim-param --- why", "--- why"),
+        ] {
+            assert_eq!(
+                parsed(body),
+                Some(Err(DirectiveError::TrailingText(text.to_owned()))),
+                "{body:?}"
+            );
+        }
     }
 
     /// One unknown name refuses the whole list.

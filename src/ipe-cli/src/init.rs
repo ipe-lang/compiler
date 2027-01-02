@@ -645,6 +645,7 @@ fn guard_rerun_conflict(
 /// [`CliError::FileTooLarge`] past the cap; [`CliError::Io`] for another read failure.
 fn existing_project_shape(target_dir: &Path) -> Result<Option<InitShape>, CliError> {
     let source = match crate::io_bounded::read_named_in(
+        crate::PathRole::Project,
         target_dir,
         &["src", "Main.ipe"],
         crate::io_bounded::SOURCE_CAP,
@@ -719,7 +720,12 @@ fn parse_init_args(rest: &[String]) -> Result<InitArgs, CliError> {
             }
             positional if target_arg.is_none() => target_arg = Some(positional.to_owned()),
             positional if shape_positional.is_none() => {
-                shape_positional = Some(parse_shape_word(positional)?);
+                shape_positional = Some(parse_shape_word(positional).map_err(|refusal| {
+                    target_arg
+                        .as_deref()
+                        .and_then(|first| swapped_positionals(first, positional, iter.as_slice()))
+                        .unwrap_or(refusal)
+                })?);
             }
             positional if runtime_positional.is_none() => {
                 runtime_positional = Some(parse_runtime_word(positional)?);
@@ -767,6 +773,36 @@ fn parse_init_args(rest: &[String]) -> Result<InitArgs, CliError> {
 /// one pedagogical "unknown shape" message.
 fn parse_shape_word(word: &str) -> Result<InitShape, CliError> {
     InitShape::parse(word).ok_or_else(|| CliError::Usage(text::msg::init_unknown_shape(&word)))
+}
+
+/// The refusal for `ipe init <shape> <directory>`: the first positional names a
+/// shape and the second does not, so the two were typed in the wrong order.
+///
+/// `None` when `first` is no shape, or `second` cannot be pasted back into a
+/// command line as it stands.
+fn swapped_positionals(first: &str, second: &str, rest: &[String]) -> Option<CliError> {
+    let shape = InitShape::parse(first)?;
+    let is_runtime = |word: &str| matches!(crate::delivery::parse_runtime_word(word), Ok(Some(_)));
+    let pastable = second
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+    let command = if is_runtime(second) {
+        shape
+            .has_runtime_choice()
+            .then(|| format!("ipe init <directory> {first} {second}"))?
+    } else if !pastable {
+        return None;
+    } else if let Some(runtime) = rest
+        .first()
+        .filter(|word| shape.has_runtime_choice() && is_runtime(word))
+    {
+        format!("ipe init {second} {first} {runtime}")
+    } else {
+        format!("ipe init {second} {first}")
+    };
+    Some(CliError::Usage(text::msg::init_swapped_positionals(
+        &second, &command,
+    )))
 }
 
 /// Parse a runtime word positional through the delivery grammar's own reader.
@@ -905,12 +941,20 @@ fn run_scaffold(
         scaffold(&root, files, force)?;
         let terminal = Interactive::detect();
         let interactive = should_offer_health_check(terminal.is_some(), force);
+        let web_client = matches!(
+            kind,
+            ScaffoldKind::App {
+                shape: InitShape::Web,
+                runtime: Runtime::Client
+            }
+        );
         match kind {
             ScaffoldKind::Library => print_next_steps_lib(target_arg, project_name),
             ScaffoldKind::App { shape, runtime } => {
                 print_next_steps(target_arg, project_name, interactive, shape, runtime);
             }
         }
+        print_before_first_build(&health::first_build_gaps(web_client));
         if interactive
             && terminal
                 .as_ref()
@@ -1001,10 +1045,12 @@ fn module_name_for(project_name: &str) -> String {
 /// [`CliError::Io`] when it cannot be created or opened.
 fn hold_target(target_dir: &Path) -> Result<HeldDir, CliError> {
     std::fs::create_dir_all(target_dir).map_err(|source| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: target_dir.to_path_buf(),
         source,
     })?;
-    HeldDir::open_following(target_dir)?.ok_or_else(|| CliError::Io {
+    HeldDir::open_following(target_dir, crate::PathRole::BuildOutput)?.ok_or_else(|| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: target_dir.to_path_buf(),
         source: std::io::ErrorKind::NotFound.into(),
     })
@@ -1275,6 +1321,7 @@ fn target_dir_name(target_dir: &Path) -> Result<String, CliError> {
         target_dir.to_path_buf()
     } else {
         let cwd = std::env::current_dir().map_err(|e| CliError::Io {
+            role: crate::PathRole::WorkingDir,
             path: PathBuf::from("."),
             source: e,
         })?;
@@ -1369,6 +1416,34 @@ fn print_next_steps(
         .emit();
 }
 
+/// Name what the machine still lacks to build the new project. It never fails
+/// `init`: the files are written either way.
+fn print_before_first_build(gaps: &[health::Check]) {
+    if let Some(body) = before_first_build_body(gaps) {
+        crate::screen::Screen::new(crate::screen::Stream::Stdout)
+            .line(crate::screen::Tone::UserError, &body)
+            .emit();
+    }
+}
+
+/// The notice listing `gaps` and how to close each, or `None` when there are
+/// none.
+fn before_first_build_body(gaps: &[health::Check]) -> Option<String> {
+    if gaps.is_empty() {
+        return None;
+    }
+    let mut body = text::init_before_first_build().to_owned();
+    for gap in gaps {
+        body.push_str("\n  - ");
+        body.push_str(&gap.detail);
+        for line in gap.suggestion.iter().flat_map(|s| s.lines()) {
+            body.push_str("\n      ");
+            body.push_str(line);
+        }
+    }
+    Some(body)
+}
+
 /// Print the next-steps message for a freshly scaffolded library.
 fn print_next_steps_lib(target_arg: &str, project_name: &str) {
     let body = next_steps_lib_body(target_arg, project_name);
@@ -1379,16 +1454,17 @@ fn print_next_steps_lib(target_arg: &str, project_name: &str) {
 
 /// The next-steps message for a freshly scaffolded library.
 fn next_steps_lib_body(target_arg: &str, project_name: &str) -> String {
-    let build_cmd = if target_arg == "." {
-        "    ipe dev build".to_owned()
+    // `ipe verify`, never `ipe dev build`: a library has no program to build.
+    let verify_cmd = if target_arg == "." {
+        "    ipe verify".to_owned()
     } else {
-        format!("    cd {target_arg} && ipe dev build")
+        format!("    cd {target_arg} && ipe verify")
     };
     format!(
         "Created Ipê library `{project_name}`.\n\
          \n\
          Next steps:\n\
-         {build_cmd}\n\
+         {verify_cmd}\n\
          \n\
          Add public modules under src/ and list each in package.ipe's exposedModules.\n\
          \n\
@@ -1975,6 +2051,36 @@ mod tests {
             parse_init_args(&["app".to_owned(), "wat".to_owned()]).expect_err("unknown shape word");
         let msg = format!("{err:?}");
         assert!(msg.contains("unknown shape"), "names the problem: {msg}");
+    }
+
+    #[test]
+    fn swapped_shape_and_directory_names_the_right_order() {
+        for (args, fix) in [
+            (&["web", "myapp"][..], "ipe init myapp web"),
+            (&["tui", "tuiapp"][..], "ipe init tuiapp tui"),
+            (&["web", "myapp", "client"][..], "ipe init myapp web client"),
+            (&["web", "client"][..], "ipe init <directory> web client"),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let msg = parse_init_args(&args)
+                .err()
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(msg.contains(fix), "{args:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn an_unpastable_word_gets_no_suggested_command() {
+        for args in [["web", "my app"], ["web", "a;b"], ["app", "wat"]] {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let msg = parse_init_args(&args)
+                .err()
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(msg.contains("unknown shape"), "{args:?}: {msg}");
+            assert!(!msg.contains("did you mean"), "{args:?}: {msg}");
+        }
     }
 
     #[test]
@@ -2810,7 +2916,7 @@ mod tests {
 
     /// `dir`, held.
     fn held(dir: &Path) -> HeldDir {
-        HeldDir::open_following(dir)
+        HeldDir::open_following(dir, crate::PathRole::Project)
             .expect("open scratch")
             .expect("scratch exists")
     }
@@ -3040,5 +3146,34 @@ mod tests {
         }
         let body = next_steps_lib_body(".", "demo");
         assert!(body.contains(&pointer), "lib: {body}");
+    }
+
+    #[test]
+    fn the_first_build_notice_names_each_gap_and_its_command() {
+        assert_eq!(before_first_build_body(&[]), None);
+        let gap = health::Check {
+            group: health::Group::Linker,
+            id: "c-toolchain",
+            status: health::Status::Missing,
+            detail: "no linker".to_owned(),
+            suggestion: Some("Install:\n    sudo apt install build-essential".to_owned()),
+            fix: None,
+        };
+        let body = before_first_build_body(&[gap]).unwrap_or_default();
+        assert!(body.contains("no linker"), "{body}");
+        assert!(body.contains("sudo apt install build-essential"), "{body}");
+    }
+
+    /// A library builds no program, so neither its next steps nor its README
+    /// sends the author to a build command, which refuses a library.
+    #[test]
+    fn library_scaffold_names_no_build_command() {
+        for target in [".", "demo"] {
+            let body = next_steps_lib_body(target, "demo");
+            assert!(body.contains("ipe verify"), "{body}");
+            assert!(!body.contains("ipe dev"), "{body}");
+        }
+        assert!(README_LIB_MD.contains("ipe verify"), "{README_LIB_MD}");
+        assert!(!README_LIB_MD.contains("ipe dev"), "{README_LIB_MD}");
     }
 }

@@ -24,13 +24,18 @@ From a checkout, `sh editors/<editor>/configure.sh` does the same with the
 checkout's files. The scripts are idempotent. Every file they change is first
 copied to a fresh `<file>.ipe-backup-<timestamp>`; in a config file they own
 only the block between the `>>> ipe` / `<<< ipe` marker lines, and leave the
-rest of the file byte for byte. Set `IPE_EDITORS_REF` to fetch a branch, tag or full commit id
-instead of `main`.
+rest of the file byte for byte.
 
-Open the folder holding `package.ipe` (not a loose file): go-to-definition and
-the other cross-module features resolve against that package. A standard-library
-name (`List.map`, …) has no source on disk, so it reports "no definition";
-hover still shows its type.
+A piped run resolves `IPE_EDITORS_REF` (default `main`) to one commit and takes
+the installer and every file it installs from that commit. Set
+`IPE_EDITORS_REF` to a branch, tag or full commit id. Resolving a branch or tag
+needs git; a full commit id does not.
+
+Open the folder holding `package.ipe`: go-to-definition and the other
+cross-module features resolve against that package. A folder without one reports
+a diagnostic asking for it, and nothing is type-checked. A standard-library name
+(`List.map`, …) has no source on disk, so it reports "no definition"; hover still
+shows its type.
 
 ---
 
@@ -55,8 +60,7 @@ an item replaces whatever member name is already typed rather than appending to
 it.
 
 Lint findings arrive with the diagnostics, configured by the same `lint.ipe`
-`ipe lint` reads (next to `package.ipe`; a loose file the editor opens reads the
-one next to it). A `lint.ipe`
+`ipe lint` reads, next to `package.ipe`. A `lint.ipe`
 that fails to load — invalid, oversized, or not a regular file — shows one error
 on `lint.ipe` itself and no lint findings until it loads. A file shown before its
 project loads (a broken `package.ipe`, say) gets no lint findings and no
@@ -141,12 +145,11 @@ only from its UI. `editors/zed/configure.sh` assembles the extension —
 2. Choose `~/.local/share/ipe/zed-ipe`.
 
 Zed then compiles the grammar (from the commit the highlight query came from:
-a checkout's committed `HEAD`, or the commit `IPE_EDITORS_REF` names, default
-`main`) and the
-extension's small Rust part — a `cargo build --target wasm32-wasip2`, Zed's own
-extension-compile target — highlights `.ipe` files, and starts `ipe lsp` from
-your `PATH`. This needs a **rustup-managed** Rust toolchain (a distro-packaged
-`rustc` can't add targets); `configure.sh` adds `wasm32-wasip2` up front so a
+a checkout's committed `HEAD`, or the one commit a piped run installs from) and
+the extension's small Rust part (a `cargo build --target wasm32-wasip2`, Zed's
+own extension-compile target), highlights `.ipe` files, and starts `ipe lsp`
+from your `PATH`. This needs a **rustup-managed** Rust toolchain (a
+distro-packaged `rustc` can't add targets); `configure.sh` adds `wasm32-wasip2` up front so a
 missing target surfaces as a clear message instead of Zed's opaque "compiling
 Rust extension" failure, but you can add it yourself first with
 `rustup target add wasm32-wasip2`. Trust the project when Zed asks — language

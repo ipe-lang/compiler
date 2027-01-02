@@ -14,9 +14,7 @@ fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("panic-scan-walk")
         .join(name);
-    // A leftover from an earlier run may be absent; the fresh contents written
-    // afterwards are what the test relies on.
-    let _ = std::fs::remove_dir_all(&dir);
+    e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir).expect("create scratch directory");
     dir
 }

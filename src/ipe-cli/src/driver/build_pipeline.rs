@@ -1,8 +1,4 @@
-#[cfg(not(unix))]
-use super::io_err;
 use super::{CliError, diag_span};
-use crate::env_dir::{HomeDir, HomeRefusal};
-use crate::loose_file::LooseFileError;
 #[cfg(not(unix))]
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::{EmitTarget, OwnedDir, OwnedPath, ProjectPaths};
@@ -26,8 +22,7 @@ use ipe_runtime_rust::encoding::MountBase;
 ///
 /// Every field is derived from the verb or the CLI. A value `package.ipe` owns
 /// (the browser mount base, the `[wasm]` public-env allowlist and mode) has no
-/// field here: [`emit_settings`] reads it from the manifest, or names the
-/// no-manifest constants for a [`SettingsSource::Loose`] build.
+/// field here: [`emit_settings`] reads it from the manifest.
 ///
 /// The static plan is applied post-emit at write time — the compile pipeline
 /// and its on-disk caches stay untouched (their keys deliberately exclude
@@ -119,6 +114,10 @@ pub enum OutTarget<'a> {
     /// scratch role and written under the pinned mtime, and its crate is the
     /// fixed test crate.
     Scratch(&'a crate::scratch::ScratchDir),
+    /// A bare path for an admission gate's build of a package, proven against
+    /// it like [`Self::Path`]; the crate never carries the package's
+    /// toolchain file ([`EmitTarget::for_gate`]).
+    Gate(&'a Path),
 }
 
 impl OutTarget<'_> {
@@ -128,141 +127,42 @@ impl OutTarget<'_> {
             Self::Proven(target) => Ok(target.clone()),
             Self::Path(out_dir) => EmitTarget::at(out_dir, project),
             Self::Scratch(scratch) => EmitTarget::in_scratch(scratch, project),
+            Self::Gate(out_dir) => EmitTarget::for_gate(out_dir, project),
         }
     }
 }
 
-/// The emitted-crate name of a no-manifest (single-file) build: the name
-/// `IPE_EMIT_PACKAGE_NAME` pins when set, the fixed `ipe-app` otherwise.
+/// The manifest a build's emit settings come from, and the host it serves.
 ///
-/// A single-file build carries no `package.ipe`, so its emitted crate is
-/// otherwise always named `ipe-app`. When many single-file builds share ONE
-/// cargo target dir that constant name makes their app-crate cargo
-/// fingerprints collide: cargo could reuse a prior build's compiled `ipe-app`
-/// and mask a genuinely broken emit. Setting a UNIQUE name per build gives
-/// each app crate its own fingerprint, so a broken emit still fails to build
-/// even against a warm target. This is the one read of the variable.
-fn single_file_crate_name() -> ipe_backend_rust::CrateName {
-    ipe_env::registry::EMIT_PACKAGE_NAME.var().ok().map_or(
-        ipe_backend_rust::CrateName::SingleFile,
-        |name| {
-            ipe_backend_rust::CrateName::Pinned(ipe_backend_rust::CargoPackageName::sanitize(&name))
-        },
-    )
-}
-
-/// Where a build's emit settings come from, decided once where the manifest is
-/// found.
-///
-/// A loose shape carries no driver: a build without a manifest links
-/// [`project::UNDECLARED_DB_DRIVER`], so a loose build with any other driver has
-/// no representation.
+/// Every build has a manifest: a project is reached only through its own
+/// directory's `package.ipe`.
 #[derive(Debug, Clone, Copy)]
-pub enum SettingsSource<'a> {
-    /// A project governed by `package.ipe`, built for the host `host` asks for.
-    Manifest {
-        /// The parsed manifest.
-        manifest: &'a project::ProjectManifest,
-        /// The path the manifest was read from, the seed of the crate identity.
-        manifest_path: &'a Path,
-        /// The host the build serves.
-        host: crate::delivery::HostIntent,
-    },
-    /// A build with no manifest: a single file, a loose file, a front check.
-    Loose,
-}
-
-impl<'a> SettingsSource<'a> {
-    /// The shape of a discovered manifest, or [`Self::Loose`] when none was found.
-    #[must_use]
-    pub const fn discovered(
-        found: Option<(&'a project::ProjectManifest, &'a Path)>,
-        host: crate::delivery::HostIntent,
-    ) -> Self {
-        match found {
-            Some((manifest, manifest_path)) => Self::Manifest {
-                manifest,
-                manifest_path,
-                host,
-            },
-            None => Self::Loose,
-        }
-    }
-
-    /// The database driver this build links, the one reader of the fact.
-    #[must_use]
-    pub const fn db_driver(&self) -> ipe_backend_rust::DbDriver {
-        match self {
-            Self::Manifest { manifest, .. } => manifest.driver,
-            Self::Loose => project::UNDECLARED_DB_DRIVER,
-        }
-    }
+pub struct SettingsSource<'a> {
+    /// The parsed manifest.
+    pub manifest: &'a project::ProjectManifest,
+    /// The path the manifest was read from, the seed of the crate identity.
+    pub manifest_path: &'a Path,
+    /// The host the build serves.
+    pub host: crate::delivery::HostIntent,
 }
 
 /// The emit settings of a build from `source`, for the bundle role `role`.
 ///
-/// This is the one entry to both settings constructors, so a build that holds
-/// a manifest always builds with the manifest's settings. `ffi` and
-/// `runtime_dep` stay `None`: the compile core fills both once it has resolved
-/// them.
+/// This is the one entry to the settings constructor, so every build holds the
+/// manifest's settings. `ffi` and `runtime_dep` stay `None`: the compile core
+/// fills both once it has resolved them.
 #[must_use]
 pub fn emit_settings(
     source: &SettingsSource<'_>,
     options: &BuildOptions,
     role: runtime_embed::BundleRole,
 ) -> ipe_backend_rust::EmitSettings {
-    match *source {
-        SettingsSource::Manifest {
-            manifest,
-            manifest_path,
-            host,
-        } => manifest_emit_settings(manifest, manifest_path, options, host, role),
-        SettingsSource::Loose => loose_emit_settings(options, role),
-    }
-}
-
-/// The emit settings of a no-manifest build (a single file, a loose file).
-///
-/// There is no manifest window, so the host is always served, and a loose file
-/// declares no browser delivery: the mount base is [`MountBase::root`], the
-/// public-env allowlist is empty and hydrate mode is off. A scratch emission is
-/// the test runner, named by the fixed [`ipe_backend_rust::CrateName::Test`],
-/// never by the environment.
-fn loose_emit_settings(
-    options: &BuildOptions,
-    role: runtime_embed::BundleRole,
-) -> ipe_backend_rust::EmitSettings {
-    let BuildOptions {
-        target,
-        intent,
-        debugger,
-        hot_appearance,
-        // Consumed by the compile core and the write step, not by emit settings.
-        static_plan: _,
-        runtime_emit: _,
-        tree_shake_vendored: _,
-        runtime_origin: _,
-    } = options;
-    let crate_name = match role {
-        runtime_embed::BundleRole::Out => single_file_crate_name(),
-        runtime_embed::BundleRole::Scratch => ipe_backend_rust::CrateName::Test,
-    };
-    ipe_backend_rust::EmitSettings {
-        db_driver: SettingsSource::Loose.db_driver(),
-        ffi: None,
-        target: *target,
-        wasm_public_env: Vec::new(),
-        mount_base: MountBase::root(),
-        server_origins: ipe_backend_rust::ServerOrigins::none(),
-        frame_origins: ipe_backend_rust::FrameOriginEntries::none(),
-        wasm_hydrate_mode: false,
-        runtime_dep: None,
-        debugger: *debugger,
-        crate_name,
-        hot_appearance: *hot_appearance,
-        host: ipe_backend_rust::EmitHost::Served(ipe_backend_rust::ServedInstall::Off),
-        intent: *intent,
-    }
+    let SettingsSource {
+        manifest,
+        manifest_path,
+        host,
+    } = *source;
+    manifest_emit_settings(manifest, manifest_path, options, host, role)
 }
 
 /// The emit settings of a manifest build, for the host `host` asks for.
@@ -272,8 +172,9 @@ fn loose_emit_settings(
 /// is the one constructor of [`ipe_backend_rust::EmitHost::WebView`], and it
 /// is reached only with a [`crate::delivery::WebViewProof`]. A scratch
 /// emission is the test runner, named by the fixed
-/// [`ipe_backend_rust::CrateName::Test`]; every other emission is named by the
-/// project's identity.
+/// [`ipe_backend_rust::CrateName::Test`]; a tree handed to its owner is named
+/// after the project ([`handed_over_crate_name`]); every other emission is named
+/// by the project's identity.
 fn manifest_emit_settings(
     manifest: &project::ProjectManifest,
     manifest_path: &Path,
@@ -289,7 +190,8 @@ fn manifest_emit_settings(
         // Consumed by the compile core and the write step, not by emit settings.
         static_plan: _,
         runtime_emit: _,
-        tree_shake_vendored: _,
+        // Set only for a tree handed to its owner (`ipe release eject`).
+        tree_shake_vendored,
         runtime_origin: _,
     } = options;
     // The emitted crate identity is uniquified per project so two projects
@@ -298,6 +200,9 @@ fn manifest_emit_settings(
     // directory, so the identity is stable across runs yet distinct per real
     // project location; a symlink/`..` alias resolves to the same slot.
     let crate_name = match role {
+        runtime_embed::BundleRole::Out if *tree_shake_vendored => {
+            handed_over_crate_name(manifest.name.as_str())
+        }
         runtime_embed::BundleRole::Out => {
             ipe_backend_rust::CrateName::Identity(ipe_backend_rust::crate_identity(
                 &ipe_backend_rust::sanitize_cargo_name(manifest.name.as_str()),
@@ -358,6 +263,53 @@ fn manifest_emit_settings(
     }
 }
 
+/// The one comment of a manifest handed to its owner.
+const OWNER_HEADER: &str = "# Generated by `ipe release eject`. This crate is yours to edit.\n";
+
+/// The manifest of a tree handed to its owner: [`OWNER_HEADER`], then
+/// `cargo_toml` without its comment lines, which explain the compiler's build.
+///
+/// The emitted manifest holds no multi-line string, so a line opening with `#`
+/// is always a comment.
+fn owner_manifest(cargo_toml: &str) -> String {
+    let mut owned = String::from(OWNER_HEADER);
+    let mut gap = true;
+    for line in cargo_toml
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+    {
+        if line.trim().is_empty() {
+            gap = true;
+            continue;
+        }
+        if gap {
+            owned.push('\n');
+            gap = false;
+        }
+        owned.push_str(line);
+        owned.push('\n');
+    }
+    owned
+}
+
+/// The package and binary name of a tree handed to its owner: the project's own.
+///
+/// The name takes an `-app` suffix when a crate of the pinned dependency set
+/// holds it, so the package never shares a name with a crate it can depend on.
+/// An unreadable set takes the suffix too.
+fn handed_over_crate_name(project: &str) -> ipe_backend_rust::CrateName {
+    let name = ipe_backend_rust::CargoPackageName::sanitize(project);
+    let taken = crate::pinned_deps::pinned_set().map_or_else(
+        |_| true,
+        |set| set.holds(name.as_str()) || set.holds(&name.as_str().replace('-', "_")),
+    );
+    ipe_backend_rust::CrateName::Pinned(if taken {
+        ipe_backend_rust::CargoPackageName::sanitize(&format!("{}-app", name.as_str()))
+    } else {
+        name
+    })
+}
+
 /// The trusted-frames reach a build of `settings` reports.
 ///
 /// Every intent and target reports a listed origin; a release build and a
@@ -415,7 +367,7 @@ pub(super) fn served_frame_site_step(
 /// A command that judges that build without writing an artifact or opening a
 /// window (the front check, the capability report's frame judge) reads these,
 /// so it judges the program the served build compiles.
-pub(super) fn served_dev_settings(
+pub fn served_dev_settings(
     root: &ProjectRoot,
     base: &BuildOptions,
 ) -> ipe_backend_rust::EmitSettings {
@@ -426,7 +378,7 @@ pub(super) fn served_dev_settings(
         ..base.clone()
     };
     emit_settings(
-        &SettingsSource::Manifest {
+        &SettingsSource {
             manifest: root.manifest(),
             manifest_path: &manifest_path,
             host: crate::delivery::HostIntent::Served,
@@ -619,7 +571,7 @@ pub fn bluegreen_from_env_values(no_bluegreen: Option<&str>, bluegreen: Option<&
 }
 
 impl Default for BuildOptions {
-    /// The vendored, native, release-intent options of a single-file build.
+    /// The vendored, native, release-intent options of a build.
     fn default() -> Self {
         Self {
             static_plan: None,
@@ -638,13 +590,40 @@ impl BuildOptions {
     /// The options of a gate's build: the release, native, served emit linking
     /// only the compiler's embedded runtime.
     ///
-    /// Nothing here is read from the environment or the working directory.
+    /// Nothing here is read from the environment or the working directory, and
+    /// a gate build never uses the build cache.
     #[must_use]
     pub fn gate() -> Self {
         Self {
             runtime_emit: RuntimeEmit::Linked,
             runtime_origin: runtime_embed::RuntimeOrigin::Gate,
             ..Self::default()
+        }
+    }
+
+    /// The build-cache site of a build writing to `out_dir`, `None` when the
+    /// build runs uncached.
+    ///
+    /// A gate or release build never reads `IPE_BUILD_CACHE*`: its verdict and
+    /// its artifact come from the judged sources alone, never from a cached
+    /// emit or an environment-named directory.
+    ///
+    /// # Errors
+    /// [`CliError::EnvSwitchNotRecognised`] or [`CliError::EnvDirNotAbsolute`]
+    /// when a developer or release build's cache variables are malformed.
+    fn cache_site(&self, out_dir: &Path) -> Result<Option<cache::CacheSite>, CliError> {
+        self.cache_site_from(out_dir, cache::env_cache_dir)
+    }
+
+    /// [`Self::cache_site`] with `from_env` as the reader of the environment.
+    fn cache_site_from(
+        &self,
+        out_dir: &Path,
+        from_env: impl FnOnce(&Path) -> Result<Option<cache::CacheSite>, CliError>,
+    ) -> Result<Option<cache::CacheSite>, CliError> {
+        match self.runtime_origin {
+            runtime_embed::RuntimeOrigin::Gate | runtime_embed::RuntimeOrigin::Release => Ok(None),
+            runtime_embed::RuntimeOrigin::Developer => from_env(out_dir),
         }
     }
 
@@ -658,7 +637,7 @@ impl BuildOptions {
     /// The default build options with the emit model resolved from the
     /// environment (dependency-model by default; vendored under
     /// `IPE_RUNTIME_VENDORED=1`). The zero-configuration entrypoints
-    /// ([`build`], [`build_loose_file`], [`build_project`]) seed
+    /// ([`build_project`]) seed
     /// this so a library caller gets the same default emit model a `ipe dev build`
     /// invocation does, rather than the raw `Default` (which is vendored — the
     /// fallback shape).
@@ -671,187 +650,6 @@ impl BuildOptions {
             runtime_emit: RuntimeEmit::from_env()?,
             ..Self::default()
         })
-    }
-}
-
-/// Build `entry` into a Rust Cargo project under `out_dir`.
-///
-/// `runtime_dir` names the runtime crate root explicitly, the slot `--runtime`
-/// fills; [`RuntimeSource::resolve`] proves it once, and a gate's options take
-/// the embedded runtime instead.
-///
-/// # Errors
-/// Returns [`CliError::Pipeline`] when the compiler rejects the program,
-/// [`CliError::Io`] on any filesystem failure, and the refusals of
-/// [`RuntimeSource::resolve`] when `runtime_dir` is not a runtime crate root of
-/// this compiler's version.
-pub fn build(entry: &Path, out_dir: &Path, runtime_dir: &Path) -> Result<(), CliError> {
-    build_with_options(entry, out_dir, runtime_dir, BuildOptions::from_env()?)
-}
-
-/// [`build`] with explicit [`BuildOptions`] (the static-plan-aware variant).
-///
-/// # Errors
-/// As [`build`], plus [`CliError::StaticRefusal`] when the emitted app shape
-/// cannot be static (an `Ipe.WebView` app under a static plan).
-pub fn build_with_options(
-    entry: &Path,
-    out_dir: &Path,
-    runtime_dir: &Path,
-    options: BuildOptions,
-) -> Result<(), CliError> {
-    build_with_options_into(entry, OutTarget::Path(out_dir), runtime_dir, options).map(drop)
-}
-
-/// [`build_with_options`] into `out`, returning the claimed crate directory.
-///
-/// # Errors
-/// As [`build_with_options`], plus [`CliError::OutputRefused`] when `out`
-/// overlaps the entry's directory.
-pub fn build_with_options_into(
-    entry: &Path,
-    out: OutTarget<'_>,
-    runtime_dir: &Path,
-    options: BuildOptions,
-) -> Result<EmittedCrate, CliError> {
-    let target = out.prove(&ProjectPaths::of_file(entry))?;
-    let runtime = RuntimeSource::resolve(
-        options.runtime_origin,
-        Some(runtime_dir),
-        RuntimeRemedy::EnvOnly,
-    )?;
-    let source = crate::io_bounded::read_user_named(entry, crate::io_bounded::SOURCE_CAP)?;
-
-    // Parse ONCE with a throwaway interner to learn the entry's declared module
-    // path. Using the declared name as the entry's `module_path` means the shared
-    // graph core's N0023 (path mismatch) can never fire for a single-file build
-    // (expected == declared by construction), while still routing a single-file
-    // program through the SAME injection-aware pipeline as a project — so a
-    // single file importing `Ipe.Palette` injects the compiled source instead of
-    // 404-ing (design §2.6). For a program with no compiled-source import the
-    // core is emit-byte-identical to a plain single-module path (link over one
-    // module is the identity — regression-covered by the golden suite).
-    let mut name_interner = Interner::new();
-    let pipeline_err = |diag: Diagnostic| CliError::Pipeline {
-        file: entry.to_path_buf(),
-        src: source.clone(),
-        diag: Box::new(diag),
-    };
-    let parsed = ipe_parse::parse_module(&source, &mut name_interner).map_err(&pipeline_err)?;
-    let entry_path: Vec<String> = parsed
-        .name
-        .value
-        .iter()
-        .map(|s| name_interner.resolve(*s).unwrap_or_default().to_owned())
-        .collect();
-
-    let mut sources: BTreeMap<Vec<String>, (PathBuf, String)> = BTreeMap::new();
-    sources.insert(entry_path.clone(), (entry.to_path_buf(), source.clone()));
-    let discovered = vec![project::DiscoveredModule::user(
-        entry.to_path_buf(),
-        entry_path.clone(),
-    )];
-
-    compile_modules(
-        sources,
-        discovered,
-        project::CompiledDeps::none(),
-        &entry_path,
-        &target,
-        &runtime,
-        entry,
-        &SettingsSource::Loose,
-        options,
-    )
-}
-
-/// Build a loose `.ipe` entry file plus the sibling modules it imports.
-///
-/// When no manifest is present, an import `A.B` resolves to `A/B.ipe` under
-/// the entry file's directory, so a multi-file program builds from its entry
-/// file alone.
-///
-/// The module set is the entry plus the sibling modules its imports reach,
-/// resolved by [`crate::loose_file::resolve_loose_file`] (see
-/// [`collect_entry_and_siblings`]); the entry's directory is never listed.
-///
-/// When the entry imports no sibling this function is byte-identical to
-/// `build` (single-module pipeline is the identity over `link`).
-///
-/// # Errors
-/// [`CliError::Pipeline`] when the compiler rejects the program.
-/// [`CliError::Io`] on any filesystem failure.
-/// [`CliError::DiscoveryLimitReached`] when the import closure exceeds
-/// [`crate::loose_file::LooseFileLimits::DEFAULT`].
-pub fn build_loose_file(entry: &Path, out_dir: &Path, runtime_dir: &Path) -> Result<(), CliError> {
-    build_loose_file_with_options(entry, out_dir, runtime_dir, BuildOptions::from_env()?)
-}
-
-/// [`build_loose_file`] with explicit [`BuildOptions`] (the
-/// static-plan-aware variant).
-///
-/// # Errors
-/// As [`build_loose_file`], plus [`CliError::StaticRefusal`]
-/// when the emitted app shape cannot be static.
-pub fn build_loose_file_with_options(
-    entry: &Path,
-    out_dir: &Path,
-    runtime_dir: &Path,
-    options: BuildOptions,
-) -> Result<(), CliError> {
-    build_loose_file_into(entry, OutTarget::Path(out_dir), runtime_dir, options).map(drop)
-}
-
-/// [`build_loose_file_with_options`] into `out`, returning the
-/// claimed crate directory.
-///
-/// # Errors
-/// As [`build_loose_file`], plus [`CliError::OutputRefused`] when
-/// `out` overlaps the entry's directory.
-pub fn build_loose_file_into(
-    entry: &Path,
-    out: OutTarget<'_>,
-    runtime_dir: &Path,
-    options: BuildOptions,
-) -> Result<EmittedCrate, CliError> {
-    let target = out.prove(&ProjectPaths::of_file(entry))?;
-    let runtime = RuntimeSource::resolve(
-        options.runtime_origin,
-        Some(runtime_dir),
-        RuntimeRemedy::EnvOnly,
-    )?;
-    let collected = collect_entry_and_siblings(entry)?;
-
-    compile_modules(
-        collected.sources,
-        collected.discovered,
-        project::CompiledDeps::none(),
-        &collected.entry_module_path,
-        &target,
-        &runtime,
-        entry,
-        &SettingsSource::Loose,
-        options,
-    )
-    .map_err(|error| searched_in_entry_dir(error, entry))
-}
-
-/// `error`, its module-not-found naming the file it looked for in `entry`'s directory.
-///
-/// A loose file's imports resolve under the entry's directory alone, so that
-/// directory is the whole search.
-fn searched_in_entry_dir(error: CliError, entry: &Path) -> CliError {
-    let CliError::Pipeline { file, src, diag } = error else {
-        return error;
-    };
-    let dir = entry
-        .parent()
-        .map_or_else(String::new, |dir| dir.display().to_string());
-    let looked_in = ipe_diagnostics::LookedIn::Dirs([Box::<str>::from(dir)].into());
-    CliError::Pipeline {
-        file,
-        src,
-        diag: Box::new((*diag).with_looked_in(&looked_in)),
     }
 }
 
@@ -886,7 +684,7 @@ pub fn build_test_into(
     let options = test_build_options()?;
     let runtime = RuntimeSource::resolve(options.runtime_origin, None, RuntimeRemedy::EnvOnly)?;
     let settings = emit_settings(
-        &SettingsSource::Manifest {
+        &SettingsSource {
             manifest: root.manifest(),
             manifest_path: &manifest_path,
             host,
@@ -899,7 +697,7 @@ pub fn build_test_into(
     let blame_path = view
         .module(view.entry())
         .map_or_else(|| manifest_path.clone(), |held| held.path().to_path_buf());
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
+    let cache_site = options.cache_site(&target.path()?)?;
     compile_source_set_observed(
         &PackageFrontEnd::cold(super::PackageSourceSet::from_test_view(view)),
         view.entry(),
@@ -925,226 +723,9 @@ pub fn test_build_options() -> Result<BuildOptions, CliError> {
     })
 }
 
-/// A loose entry plus the sibling modules its imports reach, ready to feed the shared compile core.
-pub struct CollectedSources {
-    pub(crate) sources: BTreeMap<Vec<String>, (PathBuf, String)>,
-    pub(crate) discovered: Vec<project::DiscoveredModule>,
-    pub(crate) entry_module_path: Vec<String>,
-}
-
-/// Collect a loose entry plus the transitive closure of sibling modules it imports.
-///
-/// This is the file-path shorthand's source-collection step, shared by the
-/// build path ([`build_loose_file_with_options`]). It
-/// delegates to
-/// [`crate::loose_file::resolve_loose_file`] — the one loose-file resolver
-/// `ipe dev watch` and `ipe lsp` also use — so every surface compiles the same
-/// bounded closure: one probed path per import, regular files contained in
-/// the entry's directory only, within
-/// [`crate::loose_file::LooseFileLimits::DEFAULT`], and no directory
-/// listing. The compiled-source stdlib closure is injected downstream (in
-/// [`compile_modules_observed`]), not here, so
-/// the injection routine stays single-sourced.
-///
-/// # Errors
-/// [`LooseFileError::EntryParse`] when the entry does not parse; otherwise
-/// [`LooseFileError::Refused`] carrying [`CliError::Io`] when the entry or an
-/// imported sibling cannot be read, or [`CliError::DiscoveryLimitReached`]
-/// when the import closure is too large.
-pub fn collect_entry_and_siblings(entry: &Path) -> Result<CollectedSources, LooseFileError> {
-    let loaded = crate::loose_file::resolve_loose_file(
-        entry,
-        None,
-        crate::loose_file::LooseFileLimits::DEFAULT,
-    )?;
-    Ok(CollectedSources {
-        sources: loaded.sources,
-        discovered: loaded.discovered,
-        entry_module_path: loaded.entry_module,
-    })
-}
-
-/// The most directories [`find_manifest_for_ipe_file`] examines on its way up.
-pub const MAX_MANIFEST_WALK_DEPTH: usize = 64;
-
-/// The identity of a directory, independent of the path spelling that reached it.
-///
-/// On Unix the device and inode pair; elsewhere the canonical path. Two
-/// spellings of one directory (a symlinked home, an aliased mount) compare
-/// equal, and two directories never do.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DirIdentity(DirIdentityKey);
-
-#[cfg(unix)]
-type DirIdentityKey = (u64, u64);
-#[cfg(not(unix))]
-type DirIdentityKey = PathBuf;
-
-impl DirIdentity {
-    /// The identity of the directory `dir` resolves to.
-    ///
-    /// # Errors
-    ///
-    /// The I/O error that kept `dir` from being inspected.
-    pub fn read(dir: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            std::fs::metadata(dir).map(|meta| Self((meta.dev(), meta.ino())))
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::canonicalize(dir).map(Self)
-        }
-    }
-}
-
-/// Whether `err` shows that no directory exists at the inspected path.
-fn names_no_directory(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
-}
-
-/// How the user's home bounds a manifest walk.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum HomeCeiling {
-    /// The home variable is unset, or no directory exists at the home it names.
-    ///
-    /// A directory that does not exist is no ancestor of any file, so only
-    /// version-control roots and the depth cap bound the walk.
-    Absent,
-    /// The walk stops at the directory with this identity.
-    At(DirIdentity),
-    /// A home exists but its identity cannot be read, or the home variable is
-    /// set to a value the parser refuses.
-    ///
-    /// No directory above the start can be shown to lie below the home, so
-    /// the walk examines the start directory alone.
-    Unreadable,
-}
-
-impl HomeCeiling {
-    /// The ceiling the parsed `home` sets, read once.
-    ///
-    /// Only an unset home widens the walk to [`Self::Absent`]: a home that is
-    /// set but refused may still name the user's tree, so it fails closed to
-    /// [`Self::Unreadable`] rather than letting the walk climb past it.
-    #[must_use]
-    pub fn of(home: Result<&HomeDir, HomeRefusal>) -> Self {
-        match home {
-            Ok(dir) => match DirIdentity::read(dir.as_path()) {
-                Ok(identity) => Self::At(identity),
-                Err(err) if names_no_directory(&err) => Self::Absent,
-                Err(_) => Self::Unreadable,
-            },
-            Err(HomeRefusal::Unset) => Self::Absent,
-            Err(
-                HomeRefusal::NotUtf8
-                | HomeRefusal::ContainsNul
-                | HomeRefusal::NotAbsolute
-                | HomeRefusal::ParentComponent
-                | HomeRefusal::WindowsDeviceOrVerbatim
-                | HomeRefusal::WindowsUnc,
-            ) => Self::Unreadable,
-        }
-    }
-
-    /// Whether the walk ends at `here` once its manifest has been looked for.
-    ///
-    /// A directory that exists but whose identity cannot be read may be the
-    /// home, so it ends the walk.
-    fn stops_at(&self, here: &Path) -> bool {
-        match self {
-            Self::Absent => false,
-            Self::Unreadable => true,
-            Self::At(home) => match DirIdentity::read(here) {
-                Ok(identity) => identity == *home,
-                Err(err) => !names_no_directory(&err),
-            },
-        }
-    }
-}
-
-/// Walk up from a `.ipe` file's parent to the nearest `package.ipe`.
-///
-/// When given a file entry, the driver locates the project root (where
-/// `package.ipe` lives) before building, so the full module graph is compiled
-/// instead of just the single entry file. The user never named the manifest
-/// this finds, so it is obeyed only once it passes the owner rule
-/// ([`crate::owner_trust::admit_discovered_manifest`]).
-///
-/// The walk stops at a ceiling: the first version-control root or the user's
-/// home directory. A manifest in the ceiling directory itself is still found;
-/// one above it lies outside the user's tree and is never consulted, so
-/// `None` (a loose file) is returned instead. See [`find_manifest_bounded`].
-///
-/// # Errors
-///
-/// As [`find_manifest_bounded`].
-pub fn find_manifest_for_ipe_file(ipe_file: &Path) -> Result<Option<PathBuf>, CliError> {
-    let home = HomeCeiling::of(crate::env_dir::home().as_ref().map_err(|refusal| *refusal));
-    find_manifest_bounded(ipe_file, &home, MAX_MANIFEST_WALK_DEPTH)
-}
-
-/// Walk up from `ipe_file`'s parent to the nearest `package.ipe`, below a ceiling.
-///
-/// At each directory a manifest is looked for first; the walk then ends with
-/// `None` when that directory holds the metadata entry of any
-/// [`ipe_sandbox::VcsKind`] (a version-control root), is
-/// `home`, or is the filesystem root. At most `max_depth` directories are
-/// examined.
-///
-/// The walk steps up the path as given, so a found manifest keeps the
-/// spelling the caller used. The `home` ceiling is matched by the
-/// [`DirIdentity`] of each directory stepped through, never by its
-/// spelling, so a home reached through any alias still stops the walk.
-///
-/// # Errors
-///
-/// [`CliError::TrustRefused`] when the nearest manifest is a link, or another
-/// user owns it or could write or replace it; [`CliError::Io`] when it cannot
-/// be inspected; [`CliError::DiscoveryLimitReached`] when `max_depth`
-/// directories pass with neither a manifest nor a ceiling.
-pub fn find_manifest_bounded(
-    ipe_file: &Path,
-    home: &HomeCeiling,
-    max_depth: usize,
-) -> Result<Option<PathBuf>, CliError> {
-    let mut dir = ipe_file.parent();
-    for _ in 0..max_depth {
-        let Some(here) = dir else {
-            return Ok(None);
-        };
-        if let Some(manifest) = project::manifest_in_dir(here) {
-            crate::owner_trust::admit_discovered_manifest(&manifest)?;
-            return Ok(Some(manifest));
-        }
-        let at_ceiling = home.stops_at(here)
-            || ipe_sandbox::VcsKind::ALL
-                .into_iter()
-                .any(|kind| here.join(kind.entry_name()).symlink_metadata().is_ok());
-        if at_ceiling {
-            return Ok(None);
-        }
-        dir = here.parent();
-    }
-    if dir.is_none() {
-        return Ok(None);
-    }
-    Err(CliError::DiscoveryLimitReached {
-        detail: format!(
-            "the search for `package.ipe` above `{}` passed the {max_depth}-directory ceiling",
-            ipe_file.display()
-        ),
-    })
-}
-
 /// Whether [`compile_modules_observed`] served an on-disk build-cache
 /// hit or ran the full compile pipeline. Exists for tests and future CLI
-/// verbosity — [`compile_modules`] (used by every stable entry point) does
-/// not need it and discards it.
+/// verbosity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CacheOutcome {
     /// A matching, same-epoch [`ipe_backend::EmittedProject`] entry was
@@ -1161,49 +742,12 @@ pub enum CacheOutcome {
     Miss,
 }
 
-/// The shared multi-module compile core: inject the compiled-source stdlib
-/// closure, topologically order the graph, canonicalise each module dep-first
-/// (with its unforgeable [`ipe_canon::ModuleOrigin`]), link, then infer → lower →
-/// emit → write. Both [`build`] and [`build_project`] route through this so the
-/// injection seam is identical on the single-file and project paths.
-///
-/// `blame_path` is the file a cross-file diagnostic with no single owner (an
-/// import cycle) is rendered against; `deps` proves the dependencies of the
-/// manifest the sources were read under were honored or refused.
-///
-/// # Errors
-/// [`CliError::Pipeline`] carrying the first compiler diagnostic; [`CliError::Io`]
-/// on any filesystem failure.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_modules(
-    sources: BTreeMap<Vec<String>, (PathBuf, String)>,
-    discovered: Vec<project::DiscoveredModule>,
-    deps: project::CompiledDeps,
-    entry_path: &[String],
-    target: &EmitTarget,
-    runtime: &RuntimeSource,
-    blame_path: &Path,
-    source: &SettingsSource<'_>,
-    options: BuildOptions,
-) -> Result<EmittedCrate, CliError> {
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
-    compile_modules_observed(
-        sources,
-        discovered,
-        deps,
-        entry_path,
-        target,
-        runtime,
-        blame_path,
-        source,
-        cache_site.as_ref(),
-        options,
-    )
-    .0
-}
-
-/// [`compile_modules`]'s full implementation, with the on-disk build
-/// cache's root made an EXPLICIT parameter (`None` disables the cache
+/// The compile core over unassembled modules, for tests: inject the
+/// compiled-source stdlib closure, then compile through the same core every
+/// build uses. `blame_path` is the file a cross-file diagnostic with no single
+/// owner (an import cycle) is rendered against; `deps` proves the dependencies
+/// of the manifest the sources were read under were honored or refused. The
+/// on-disk build cache's root is an EXPLICIT parameter (`None` disables the cache
 /// entirely) rather than read from the environment internally — the
 /// dependency-injection seam this module's tests use instead of
 /// `std::env::set_var` (which is `unsafe` as of the standard library's
@@ -1223,6 +767,7 @@ pub fn compile_modules(
 /// result is best-effort stored for the next invocation.
 // `options` is taken by value, like every sibling `BuildOptions` entry in this
 // file, so a caller hands over the options it built for this one compile.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub fn compile_modules_observed(
     sources: BTreeMap<Vec<String>, (PathBuf, String)>,
@@ -1242,11 +787,11 @@ pub fn compile_modules_observed(
         return (Err(refusal), CacheOutcome::Miss);
     }
     // The same stdlib-closure and FFI injection capability inference sees.
-    let source_set = match super::PackageSourceSet::assemble(sources, discovered, blame_path, deps)
-    {
-        Ok(set) => set,
-        Err(e) => return (Err(e), CacheOutcome::Miss),
-    };
+    let source_set =
+        match super::PackageSourceSet::assemble(sources, discovered, Some(source.manifest), deps) {
+            Ok(set) => set,
+            Err(e) => return (Err(e), CacheOutcome::Miss),
+        };
     let settings = emit_settings(source, &options, target.bundle_role());
     compile_source_set_observed(
         &PackageFrontEnd::cold(source_set),
@@ -1320,6 +865,38 @@ fn compile_source_set_observed(
     compiled
 }
 
+/// Whether the on-disk build caches may serve a build.
+///
+/// Their keys hold the emit settings and each module's path, text and injected
+/// flag. A build that uses FFI bindings emits from bindings outside those keys,
+/// and a build holding dependency modules is judged by their scopes, which a
+/// library's manifest changes without changing a module text: a hit would skip
+/// the front end and accept an import its package boundary now refuses. Neither
+/// is served from the caches.
+fn source_keyed_caches_apply(ffi_emit: bool, scopes: &ipe_db::PackageScopes) -> bool {
+    !ffi_emit && scopes.is_empty()
+}
+
+/// Whether the program just emitted may be stored under the cache keys.
+///
+/// A hit skips the front end, so a program with warnings would lose them, and a
+/// `CustomElement.fromFile` program would keep serving the file bytes of the
+/// build that stored it: neither is stored.
+fn emit_is_source_determined(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    entry_file: ipe_db::SourceFile,
+) -> bool {
+    ipe_db::typecheck(db, source_root, entry_file)
+        .as_ref()
+        .is_ok_and(|types| types.warnings.is_empty())
+        && ipe_db::linked_program(db, source_root, entry_file)
+            .as_ref()
+            .is_ok_and(|linked| {
+                ipe_canon::custom_element_gate::collect_widget_files(&linked.module).is_empty()
+            })
+}
+
 /// [`compile_source_set_observed`] on the calling thread.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn compile_source_set_here(
@@ -1349,27 +926,27 @@ fn compile_source_set_here(
     // runtime whose bytes cannot be bundled refuses the build here. Native and
     // wasm share the ONE dependency model (the wasm emit selects the crate's
     // `wasm-client` floor + reached surface, built for `wasm32-unknown-unknown`).
-    let runtime_dep = if options.links_runtime_dependency() {
-        match runtime.content_id() {
-            Ok(content) => Some(ipe_backend_rust::RuntimeDep { content }),
+    // Where the crate lives is decided here, before the emit, since the
+    // manifest names it ([`linked_runtime_dep`]).
+    let runtime_dep =
+        match linked_runtime_dep(runtime, target.bundle_role(), settings.intent, options) {
+            Ok(dep) => dep,
             Err(e) => return (Err(e), CacheOutcome::Miss),
-        }
-    } else {
-        None
-    };
+        };
 
-    // The on-disk build caches key only the Ipê sources — the FFI bindings
-    // text and opaque map live OUTSIDE that key, so a cache hit could serve a
-    // stale emitted project after `ipe add`/`ipe remove`. Disable both cache
-    // tiers for FFI-using builds (correctness over warm-start speed).
-    // The dependency-model flag also changes emit shape without changing the
-    // Ipê sources, so a cache keyed only on sources must not serve a
-    // cross-model artifact: disable the caches when the dep model is active.
-    let cache_site = if ffi_emit.is_some() || runtime_dep.is_some() {
-        None
-    } else {
+    // The FFI bindings text and opaque map live outside the cache keys, so a
+    // hit could serve a stale emitted project after `ipe add`/`ipe remove`.
+    // The runtime dependency is an emit setting the project key folds in. A
+    // tree handed to its owner carries no build cache: the default one sits
+    // inside the output directory.
+    let cache_site = if !options.tree_shake_vendored
+        && source_keyed_caches_apply(ffi_emit.is_some(), front.set.compiled_deps().scopes())
+    {
         cache_site
+    } else {
+        None
     };
+    let placement = written_placement(runtime_dep.as_ref());
     let settings = ipe_backend_rust::EmitSettings {
         ffi: ffi_emit.cloned(),
         runtime_dep,
@@ -1394,6 +971,7 @@ fn compile_source_set_here(
                 options.static_plan.as_ref(),
                 options.tree_shake_vendored,
                 floor,
+                &placement,
             ),
             CacheOutcome::Hit,
         );
@@ -1432,6 +1010,7 @@ fn compile_source_set_here(
                     options.static_plan.as_ref(),
                     options.tree_shake_vendored,
                     floor,
+                    &placement,
                 );
                 // Warm the (cheaper-to-hit) EmittedProject tier for the
                 // next build too — advisory, best-effort, and rooted in the
@@ -1487,6 +1066,7 @@ fn compile_source_set_here(
         options.static_plan.as_ref(),
         options.tree_shake_vendored,
         floor,
+        &placement,
     );
 
     // A writable cache root comes only from the claim the write above
@@ -1494,6 +1074,8 @@ fn compile_source_set_here(
     // the target is proven ipe's.
     if let Ok(claimed) = &written
         && let (Some(site), Some(epoch)) = (cache_site, epoch.as_deref())
+        && let Some(entry_file) = source_root.files(db).get(entry_path).copied()
+        && emit_is_source_determined(db, source_root, entry_file)
         && let Some(root) = site.root(claimed.dir())
     {
         cache::store(&root, epoch, &cache_key, &emitted);
@@ -1501,13 +1083,11 @@ fn compile_source_set_here(
         // `ipe_db::lower_program` is a PURE MEMO HIT here — it already ran
         // (transitively, via `compile_prepared`'s `emit_project` demand
         // chain) inside the salsa database above, so this costs nothing
-        // beyond the lookup + relocation-pass serialize. Best-effort: an
-        // entry-file lookup failure or a serialize failure never turns a
-        // successful build into a reported failure (same advisory contract
-        // as the `EmittedProject` tier's own store).
-        if let Some(entry_file) = source_root.files(db).get(entry_path).copied()
-            && let Ok(program) = ipe_db::lower_program(db, source_root, entry_file)
-        {
+        // beyond the lookup + relocation-pass serialize. Best-effort: a
+        // serialize failure never turns a successful build into a reported
+        // failure (same advisory contract as the `EmittedProject` tier's own
+        // store).
+        if let Ok(program) = ipe_db::lower_program(db, source_root, entry_file) {
             let ir_key = cache::compute_ir_key(sources, injected, entry_path, ir_target);
             cache::store_ir(
                 &root,
@@ -1563,8 +1143,9 @@ impl PackageFrontEnd {
         }))
     }
 
-    /// Open the front end of `set` on `db`, minting its inputs and demanding no query.
-    pub(super) fn over(set: super::PackageSourceSet, db: ipe_db::IpeDatabase) -> Self {
+    /// Open the front end of `set` on `db`, minting its inputs and setting its dependency scopes, demanding no query.
+    pub(super) fn over(set: super::PackageSourceSet, mut db: ipe_db::IpeDatabase) -> Self {
+        db.set_package_scopes(set.compiled_deps().scopes().clone());
         let parts = set.parts();
         let root = create_source_root(&db, parts.sources, parts.injected, parts.ffi_injected);
         Self { set, db, root }
@@ -1750,10 +1331,10 @@ pub fn source_for_span_in_linked(
         .unwrap_or_else(|| entry.clone())
 }
 
-/// The source of the module a backend refusal's function lives in.
+/// The source of the module a backend refusal's definition lives in.
 ///
-/// `None` for every diagnostic that names no function, and for a function
-/// whose module has no source in `sources`.
+/// `None` for every diagnostic that names no definition, and for one whose
+/// module has no source in `sources`.
 fn emit_site_source<'s>(
     diag: &Diagnostic,
     sources: &'s BTreeMap<Vec<String>, (PathBuf, String)>,
@@ -1765,7 +1346,8 @@ fn emit_site_source<'s>(
             }
             | ipe_diagnostics::LowerError::BackendTypeTooDeep {
                 func: Some(site), ..
-            },
+            }
+            | ipe_diagnostics::LowerError::InDefinition { site, .. },
         ..
     } = diag
     else {
@@ -1777,6 +1359,45 @@ fn emit_site_source<'s>(
         .map(|segment| String::from(&**segment))
         .collect();
     sources.get(&home)
+}
+
+/// Point a refusal naming its definition at that definition's name, so it
+/// renders with a snippet of the module it is framed against.
+///
+/// Every other diagnostic, and a definition the linked program does not hold,
+/// is returned unchanged.
+fn frame_definition(
+    diag: Diagnostic,
+    linked: &ipe_canon::ast::Module,
+    interner: &ipe_db::SharedInterner,
+) -> Diagnostic {
+    let Diagnostic::Lower {
+        msg: ipe_diagnostics::LowerError::InDefinition { ref site, .. },
+        ..
+    } = diag
+    else {
+        return diag;
+    };
+    let span = {
+        let interner = interner.lock();
+        let text = |sym: ipe_intern::Symbol| interner.resolve(sym);
+        linked
+            .defs
+            .iter()
+            .find(|def| {
+                text(def.name().value) == Some(&*site.name)
+                    && def
+                        .home()
+                        .iter()
+                        .map(|segment| text(*segment))
+                        .eq(site.home.iter().map(|segment| Some(&**segment)))
+            })
+            .map(|def| def.name().span)
+    };
+    match (diag, span) {
+        (Diagnostic::Lower { msg, .. }, Some(span)) => Diagnostic::Lower { span, msg },
+        (diag, _) => diag,
+    }
 }
 
 /// Attribute a post-link pipeline error to the source file that OWNS it.
@@ -1972,6 +1593,35 @@ pub fn widget_file_root(entry_src_path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The dependency whose module `module_path` is, or `None` for a module of the
+/// project, the one package a widget-hook path resolves in.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when the module has no source file in the build,
+/// or is a stdlib or FFI interface module, none of which names a widget file.
+fn widget_dependency_owner(
+    db: &ipe_db::IpeDatabase,
+    source_root: ipe_db::SourceRoot,
+    module_path: &[String],
+) -> Result<Option<ipe_db::DepPackage>, Diagnostic> {
+    let bug = |detail: &str| Diagnostic::CompilerBug {
+        where_: "driver.widget_dependency_owner",
+        detail: detail.to_owned(),
+    };
+    let file = source_root
+        .files(db)
+        .get(module_path)
+        .copied()
+        .ok_or_else(|| bug("a widget constructor names a module with no source file"))?;
+    match ipe_db::package_scope(db, file)? {
+        ipe_db::PackageScope::Project => Ok(None),
+        ipe_db::PackageScope::Dependency(scope) => Ok(Some(scope.package)),
+        ipe_db::PackageScope::Stdlib | ipe_db::PackageScope::Foreign => Err(bug(
+            "a widget constructor sits in a stdlib or FFI interface module",
+        )),
+    }
+}
+
 /// The program's widget manifest: each custom-element tag with the file that minted it and its content.
 ///
 /// The only mutator, [`WidgetManifest::insert`], mints the tag from the
@@ -2069,7 +1719,7 @@ fn admit_widget_file(
     manifest: &mut WidgetManifest,
 ) -> Result<(), WidgetFileRefusal> {
     let contained = contained_path::ContainedRelPath::parse(widget_root, cleaned_path)
-        .map_err(|escape| WidgetFileRefusal::Escapes(widget_path_escape(&escape)))?;
+        .map_err(|escape| widget_containment_refusal(&escape))?;
     let content = crate::io_bounded::read_beneath(
         widget_root,
         contained.resolved(),
@@ -2079,12 +1729,23 @@ fn admit_widget_file(
     manifest.insert(cleaned_path, content)
 }
 
-/// The diagnostic's mirror of a containment escape.
-const fn widget_path_escape(escape: &contained_path::PathEscape) -> WidgetPathEscape {
+/// The diagnostic's mirror of a containment refusal, keeping its cause.
+const fn widget_containment_refusal(escape: &contained_path::PathEscape) -> WidgetFileRefusal {
+    use contained_path::PathEscape;
     match escape {
-        contained_path::PathEscape::ParentTraversal => WidgetPathEscape::ParentTraversal,
-        contained_path::PathEscape::Absolute => WidgetPathEscape::Absolute,
-        contained_path::PathEscape::NotUnderRoot => WidgetPathEscape::OutsideRoot,
+        PathEscape::ParentTraversal => {
+            WidgetFileRefusal::Escapes(WidgetPathEscape::ParentTraversal)
+        }
+        PathEscape::Absolute => WidgetFileRefusal::Escapes(WidgetPathEscape::Absolute),
+        PathEscape::NotUnderRoot => WidgetFileRefusal::Escapes(WidgetPathEscape::OutsideRoot),
+        PathEscape::DanglingLink => WidgetFileRefusal::Unreadable(WidgetUnreadable::Link),
+        PathEscape::RootUnresolvable(kind) | PathEscape::Unresolvable(kind) => {
+            if matches!(kind, std::io::ErrorKind::PermissionDenied) {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Denied)
+            } else {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Io(*kind))
+            }
+        }
     }
 }
 
@@ -2135,7 +1796,7 @@ fn entry_blame_source(
 /// [`ipe_db::linked_program`] (the coarse whole-program spine) → infer → lower →
 /// emit. Returns the emitted project without touching the filesystem.
 ///
-/// This is THE production pipeline — [`compile_modules`] wraps it with input
+/// This is THE production pipeline — every build wraps it with input
 /// creation and disk writes, and the clean-vs-incremental parity gate
 /// drives it against both cold and warm databases, so the gate can
 /// never test a divergent copy of the pipeline.
@@ -2246,16 +1907,16 @@ pub fn compile_prepared(
     let span_attributed_err = |err: ipe_db::PipelineError| {
         attribute_post_link_error(linked, &home_to_source, &entry, err)
     };
-    // A backend refusal raised while emitting a body names its function's
-    // module, so it frames against that module's file even though the emit
-    // query hands it over without a home.
+    // A backend refusal raised while emitting a body names its definition, so
+    // it frames against that module's file even though the emit query hands it
+    // over without a home.
     let homed_err = |(diag, home): (Diagnostic, Vec<ipe_intern::Symbol>)| match emit_site_source(
         &diag, sources,
     ) {
         Some((file, src)) if home.is_empty() => CliError::Pipeline {
             file: file.clone(),
             src: src.clone(),
-            diag: Box::new(diag),
+            diag: Box::new(frame_definition(diag, linked, &shared_interner)),
         },
         _ => span_attributed_err(ipe_db::PipelineError::Lower(diag, home)),
     };
@@ -2347,21 +2008,40 @@ pub fn compile_prepared(
     // widget register once. Empty for a program that uses no widget.
     let mut widget_manifest = WidgetManifest::default();
     for widget in ipe_canon::custom_element_gate::collect_widget_files(linked) {
-        if let Err(refusal) =
-            admit_widget_file(widget_root, &widget.cleaned_path, &mut widget_manifest)
-        {
-            let (file, src) = source_for_span(widget.span);
+        // The path is relative to the root of the package whose module names it,
+        // and only the project has one: a dependency's constructor is refused
+        // before any file is touched.
+        let module_path: Vec<String> = {
+            let interner = shared_interner.lock();
+            widget
+                .home
+                .iter()
+                .map(|sym| interner.resolve(*sym).unwrap_or_default().to_owned())
+                .collect()
+        };
+        let owner =
+            widget_dependency_owner(db, source_root, &module_path).map_err(&pipeline_err)?;
+        let admitted = match owner {
+            Some(package) => Err(CustomElementRefusal::FromDependency {
+                package: package.name().into(),
+            }),
+            None => admit_widget_file(widget_root, &widget.cleaned_path, &mut widget_manifest)
+                .map_err(|refusal| CustomElementRefusal::File {
+                    path: widget.cleaned_path.as_str().into(),
+                    refusal,
+                }),
+        };
+        if let Err(cause) = admitted {
+            let (file, src) = home_to_source
+                .get(&widget.home)
+                .cloned()
+                .unwrap_or_else(|| source_for_span(widget.span));
             return Err(CliError::Pipeline {
                 file,
                 src,
                 diag: Box::new(ipe_diagnostics::Diagnostic::Name {
                     span: widget.span,
-                    msg: ipe_diagnostics::NameError::CustomElementCtorMalformed {
-                        cause: CustomElementRefusal::File {
-                            path: widget.cleaned_path.as_str().into(),
-                            refusal,
-                        },
-                    },
+                    msg: ipe_diagnostics::NameError::CustomElementCtorMalformed { cause },
                 }),
             });
         }
@@ -2634,7 +2314,7 @@ pub fn inject_wasm_widget_bundle(
 /// Under a static plan (see `docs/architecture/static-compilation.md`) the
 /// intended project additionally gets the planned allocator feature spliced
 /// into `Cargo.toml` and a generated `.cargo/config.toml` — and an
-/// `Ipe.WebView` shape is refused BEFORE any file is written (a webview app
+/// non-`Web` shape is refused BEFORE any file is written (a webview app
 /// links the system webview; a "static" artifact would be a lie). A
 /// non-static build removes a stale generated config so `+crt-static` can
 /// never leak from an earlier static build into later ones.
@@ -2648,13 +2328,26 @@ pub fn inject_wasm_widget_bundle(
 /// as it is written ([`crate::run_sandbox::EmitFloor`]), so every binary a
 /// dev-intent path links names its posture, whichever cargo step builds it.
 ///
+/// `placement` is where the manifest names the runtime crate: a
+/// [`RuntimeDepPlacement::Shared`] runtime is not bundled beside the crate. It
+/// must be the one the emit's settings carried ([`written_placement`]), so the
+/// manifest and the files written agree.
+///
+/// [`RuntimeDepPlacement::Shared`]: ipe_backend_rust::RuntimeDepPlacement::Shared
+///
+/// The crate resolves its project's Rust toolchain wherever it is written
+/// ([`pin_crate_toolchain`]), so every cargo and `rustc` step run in it uses
+/// the compiler an in-project build uses.
+///
 /// # Errors
 /// [`CliError::Io`] on any filesystem failure; [`CliError::StaticRefusal`]
 /// for a webview shape under a static plan; [`CliError::Pipeline`] on a
 /// backend-invariant breach (manifest anchor drift);
 /// [`CliError::OutputRefused`] when the target cannot be claimed or was
 /// replaced since it was claimed; [`CliError::Usage`] when a native
-/// development emit has no `src/main.rs` or no `fn main` anchor.
+/// development emit has no `src/main.rs` or no `fn main` anchor;
+/// [`CliError::ToolchainBelowFloor`] when the project's toolchain cannot be
+/// carried to the crate.
 pub fn write_emitted_project(
     emitted: &ipe_backend::EmittedProject,
     target: &EmitTarget,
@@ -2662,11 +2355,12 @@ pub fn write_emitted_project(
     static_plan: Option<&ipe_backend_rust::static_build::StaticPlan>,
     tree_shake_vendored: bool,
     floor: crate::run_sandbox::EmitFloor,
+    placement: &ipe_backend_rust::RuntimeDepPlacement,
 ) -> Result<EmittedCrate, CliError> {
     use ipe_backend_rust::static_build;
 
     let role = target.bundle_role();
-    let mut manifest = build_emit_manifest(emitted, runtime, tree_shake_vendored, role)?;
+    let mut manifest = build_emit_manifest(emitted, runtime, tree_shake_vendored, role, placement)?;
     match floor {
         crate::run_sandbox::EmitFloor::DevelopmentMarker => {
             let main_rs = manifest
@@ -2699,6 +2393,7 @@ pub fn write_emitted_project(
     // The reconcile below prunes and overwrites, so it runs only in a directory
     // proven ipe-owned and disjoint from the project.
     let crate_dir = target.claim()?;
+    pin_crate_toolchain(target, &crate_dir, &mut manifest)?;
     reconcile_emitted_project(&manifest, &assets, &crate_dir, role)?;
     if static_plan.is_none() {
         remove_stale_static_config(&crate_dir)?;
@@ -2706,6 +2401,7 @@ pub fn write_emitted_project(
     Ok(EmittedCrate {
         dir: crate_dir,
         floor,
+        shared_runtime: matches!(placement, ipe_backend_rust::RuntimeDepPlacement::Shared(_)),
     })
 }
 
@@ -2719,6 +2415,7 @@ pub fn write_emitted_project(
 pub struct EmittedCrate {
     dir: OwnedDir,
     floor: crate::run_sandbox::EmitFloor,
+    shared_runtime: bool,
 }
 
 impl EmittedCrate {
@@ -2740,6 +2437,12 @@ impl EmittedCrate {
         self.floor
     }
 
+    /// Whether the crate links a runtime crate other builds share.
+    #[must_use]
+    pub const fn links_shared_runtime(&self) -> bool {
+        self.shared_runtime
+    }
+
     /// Give up the floor witness, keeping only the claimed directory.
     #[must_use]
     pub fn into_dir(self) -> OwnedDir {
@@ -2753,9 +2456,9 @@ impl EmittedCrate {
     /// with any other floor line.
     pub fn dev_marked(&self) -> Result<DevMarkedCrate<'_>, CliError> {
         match self.floor {
-            crate::run_sandbox::EmitFloor::DevelopmentMarker => Ok(DevMarkedCrate {
-                path: self.dir.path(),
-            }),
+            crate::run_sandbox::EmitFloor::DevelopmentMarker => {
+                Ok(DevMarkedCrate { dir: &self.dir })
+            }
             floor @ (crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild
             | crate::run_sandbox::EmitFloor::NoNativeBinary) => Err(floor_mismatch_bug(
                 "ipe_cli::EmittedCrate::dev_marked",
@@ -2772,7 +2475,11 @@ impl EmittedCrate {
         dir: OwnedDir,
         floor: crate::run_sandbox::EmitFloor,
     ) -> Self {
-        Self { dir, floor }
+        Self {
+            dir,
+            floor,
+            shared_runtime: false,
+        }
     }
 }
 
@@ -2780,21 +2487,27 @@ impl EmittedCrate {
 /// a development cargo step outside the floored build may compile.
 #[derive(Clone, Copy, Debug)]
 pub struct DevMarkedCrate<'a> {
-    path: &'a Path,
+    dir: &'a OwnedDir,
 }
 
 impl<'a> DevMarkedCrate<'a> {
     /// The crate directory's path.
     #[must_use]
-    pub const fn path(&self) -> &'a Path {
-        self.path
+    pub fn path(self) -> &'a Path {
+        self.dir.path()
     }
 
-    /// A witness over a hand-staged directory, for unit tests.
+    /// The claimed directory the crate was written into.
+    #[must_use]
+    pub const fn dir(self) -> &'a OwnedDir {
+        self.dir
+    }
+
+    /// A witness over a hand-staged claimed directory, for unit tests.
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn assume(path: &'a Path) -> Self {
-        Self { path }
+    pub(crate) const fn assume(dir: &'a OwnedDir) -> Self {
+        Self { dir }
     }
 }
 
@@ -2817,6 +2530,68 @@ pub fn backend_invariant_err(diag: Diagnostic) -> CliError {
         src: String::new(),
         diag: Box::new(diag),
     }
+}
+
+/// Make the crate in `crate_dir` resolve its project's Rust toolchain.
+///
+/// `rustup` picks the compiler from the directory a cargo step runs in, so a
+/// crate written outside its project (a scratch crate in the temp directory,
+/// an `--out` elsewhere) would build with another directory's toolchain, or
+/// the default. [`crate::toolchain::CrateToolchain::decide`] is the one
+/// decision: when the crate needs the project's toolchain file, its rewritten
+/// copy joins `manifest`; otherwise any copy an earlier build left is
+/// removed. A legacy `rust-toolchain` in the crate is always removed, since
+/// `rustup` would read it before the written file.
+///
+/// A gate's crate carries no toolchain file and is refused under a foreign
+/// one ([`crate::toolchain::CrateToolchain::require_operator`]); a tree ipe
+/// hands over unbuilt is left untouched.
+///
+/// # Errors
+/// [`CliError::ToolchainBelowFloor`] when the decision refuses (an unreadable
+/// or malformed project toolchain file, a foreign one above the crate);
+/// [`CliError::OutputRefused`] for a symlink where a stale file is removed;
+/// [`CliError::Io`] on a filesystem failure.
+fn pin_crate_toolchain(
+    target: &EmitTarget,
+    crate_dir: &OwnedDir,
+    manifest: &mut BTreeMap<PathBuf, String>,
+) -> Result<(), CliError> {
+    use crate::output_dir::ToolchainOwner;
+    use crate::toolchain::{
+        CRATE_TOOLCHAIN_FILE, CrateToolchain, FloorReading, LEGACY_TOOLCHAIN_FILE, PINNED_RELEASE,
+        RustcUnresolved, ToolchainFloorRefusal,
+    };
+
+    let refused = |why: RustcUnresolved| ToolchainFloorRefusal {
+        required: PINNED_RELEASE,
+        found: FloorReading::Unresolved(why),
+    };
+    let decided = match target.toolchain_owner() {
+        ToolchainOwner::Unbuilt => return Ok(()),
+        ToolchainOwner::Operator => {
+            CrateToolchain::require_operator(crate_dir.path()).map_err(refused)?;
+            CrateToolchain::Inherit
+        }
+        ToolchainOwner::Project(project) => {
+            CrateToolchain::decide(project.toolchain_anchor(), crate_dir.path()).map_err(refused)?
+        }
+    };
+    crate_dir
+        .path_to(Path::new(LEGACY_TOOLCHAIN_FILE))?
+        .remove()?;
+    match decided {
+        CrateToolchain::Pinned(pin) => {
+            manifest.insert(PathBuf::from(CRATE_TOOLCHAIN_FILE), pin.into_text());
+        }
+        CrateToolchain::Inherit => {
+            manifest.remove(Path::new(CRATE_TOOLCHAIN_FILE));
+            crate_dir
+                .path_to(Path::new(CRATE_TOOLCHAIN_FILE))?
+                .remove()?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a stale generated `.cargo/config.toml` from the emitted crate.
@@ -2865,12 +2640,13 @@ pub fn remove_stale_static_config(crate_dir: &OwnedDir) -> Result<(), CliError> 
 /// # Errors
 /// The refusals of [`RuntimeSource::module_tree`] and, for an eject, of
 /// [`collect_reachable_runtime_text`] for a vendored emit, and of
-/// [`RuntimeSource::bundled`] for a linked one.
+/// [`RuntimeSource::bundled`] for a linked one bundled beside the crate.
 pub fn build_emit_manifest(
     emitted: &ipe_backend::EmittedProject,
     runtime: &RuntimeSource,
     tree_shake_vendored: bool,
     role: runtime_embed::BundleRole,
+    placement: &ipe_backend_rust::RuntimeDepPlacement,
 ) -> Result<BTreeMap<PathBuf, String>, CliError> {
     let mut manifest = BTreeMap::new();
     // The emit shape is self-describing: a vendored emit always writes
@@ -2912,18 +2688,129 @@ pub fn build_emit_manifest(
         // under that directory so the dep resolves in any environment without
         // a host-absolute path. Its manifest version carries `role` and the
         // bundle's content digest, so cargo never shares a compiled unit
-        // between two bundles that differ.
-        let bundled = runtime.bundled(role)?;
-        for (rel, text) in bundled.files() {
-            manifest.insert(Path::new(RUNTIME_DEP_DIR).join(rel), text.clone());
+        // between two bundles that differ. A shared runtime is proven in its
+        // own directory ([`placement_under`]) and bundles nothing here.
+        match placement {
+            ipe_backend_rust::RuntimeDepPlacement::Bundled => {
+                let bundled = runtime.bundled(role)?;
+                for (rel, text) in bundled.files() {
+                    manifest.insert(Path::new(RUNTIME_DEP_DIR).join(rel), text.clone());
+                }
+            }
+            ipe_backend_rust::RuntimeDepPlacement::Shared(_) => {}
         }
     }
-    manifest.insert(PathBuf::from("Cargo.toml"), emitted.cargo_toml.clone());
+    // The tree-shaken shape is the one handed to an owner.
+    let cargo_toml = if tree_shake_vendored {
+        owner_manifest(&emitted.cargo_toml)
+    } else {
+        emitted.cargo_toml.clone()
+    };
+    manifest.insert(PathBuf::from("Cargo.toml"), cargo_toml);
     for (rel, contents) in &emitted.files {
         manifest.insert(PathBuf::from(rel.as_str()), contents.clone());
     }
     refuse_unlexable_rust(&manifest)?;
     Ok(manifest)
+}
+
+/// The runtime dependency an emit of `options` into a `role` target names.
+///
+/// It names the runtime's content and where its crate lives, or `None` for an
+/// emit that carries the runtime tree itself. Every build, one-shot or
+/// watched, derives it here, so they name one runtime at one path.
+///
+/// # Errors
+/// The runtime's bundling errors and the refusals of [`placement_under`].
+pub fn linked_runtime_dep(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    linked_runtime_dep_under(runtime, role, intent, options, || {
+        runtime_embed::ipe_home().ok()
+    })
+}
+
+/// [`linked_runtime_dep`] with the user's `IPE_HOME` read by `home`.
+///
+/// # Errors
+/// As [`linked_runtime_dep`].
+pub fn linked_runtime_dep_under(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
+    if !options.links_runtime_dependency() {
+        return Ok(None);
+    }
+    let runtime = options.runtime_origin.admitted_runtime(runtime);
+    let content = runtime.content_id()?;
+    let placement = placement_under(runtime, role, intent, options, home)?;
+    Ok(Some(ipe_backend_rust::RuntimeDep { content, placement }))
+}
+
+/// The placement the writer is handed for the emit whose settings carried
+/// `dep`: a vendored emit names no runtime crate, so nothing is shared.
+pub fn written_placement(
+    dep: Option<&ipe_backend_rust::RuntimeDep>,
+) -> ipe_backend_rust::RuntimeDepPlacement {
+    dep.map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
+        dep.placement.clone()
+    })
+}
+
+/// Whether the emit whose settings carried `dep` links a runtime crate other
+/// builds share.
+pub const fn links_shared_runtime(dep: Option<&ipe_backend_rust::RuntimeDep>) -> bool {
+    matches!(
+        dep,
+        Some(ipe_backend_rust::RuntimeDep {
+            placement: ipe_backend_rust::RuntimeDepPlacement::Shared(_),
+            ..
+        })
+    )
+}
+
+/// Where the runtime crate of a linked emit lives, the user's `IPE_HOME` read
+/// by `home` only once the shared bundle is proven lexable.
+///
+/// A development build of the developer's own output directory links the
+/// user's shared runtime directory ([`runtime_embed::shared::admits`]), so
+/// cargo compiles one runtime per runtime content rather than one per
+/// project. Every other emit, and a development build whose shared directory
+/// cannot be proven private and exact or whose `IPE_HOME` cannot be named,
+/// bundles the runtime beside the crate, which links the same bytes.
+///
+/// # Errors
+/// The refusals of [`RuntimeSource::shared_bundle`], and the lexability
+/// refusal of [`refuse_unlexable_rust`] for a shared runtime whose Rust text
+/// the lexer refuses, judged before anything is written.
+fn placement_under(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<ipe_backend_rust::RuntimeDepPlacement, CliError> {
+    use ipe_backend_rust::RuntimeDepPlacement;
+    if !runtime_embed::shared::admits(options.runtime_origin, intent, role, options.runtime_emit) {
+        return Ok(RuntimeDepPlacement::Bundled);
+    }
+    let bundle = runtime.shared_bundle()?;
+    refuse_unlexable_rust(bundle.files())?;
+    let Some(home) = home() else {
+        return Ok(RuntimeDepPlacement::Bundled);
+    };
+    Ok(
+        runtime_embed::shared::SharedRuntimeDir::prove_or_build(bundle, &home)
+            .map_or(RuntimeDepPlacement::Bundled, |dir| {
+                RuntimeDepPlacement::Shared(dir.path().clone())
+            }),
+    )
 }
 
 /// Refuse a manifest whose `.rs` text holds a character the Rust lexer refuses raw.
@@ -3871,7 +3758,7 @@ pub fn reconcile_emitted_project(
 }
 
 /// The directory of an emitted crate the bundled runtime is written under.
-const RUNTIME_DEP_DIR: &str = "ipe_runtime_dep";
+const RUNTIME_DEP_DIR: &str = ipe_backend_rust::BUNDLED_RUNTIME_DIR;
 
 /// Write `contents` to `target` only when the existing content differs.
 ///
@@ -3954,7 +3841,7 @@ fn prune_dir(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(dir, e)),
+        Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
     };
     for entry in entries {
         // Likewise: a file this same walk is iterating over can disappear
@@ -3964,13 +3851,13 @@ fn prune_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(dir, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
         };
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(&path, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, &path, e)),
         };
         if file_type.is_dir() {
             prune_dir(&path, keep, crate_dir, depth.saturating_add(1))?;
@@ -4005,7 +3892,7 @@ fn prune_dir(
 ///    N0024 / N0025 gate).
 /// 6. Link (merge) all canonical modules into one.
 /// 7. Infer → lower → emit as a single-module program (byte-identical to the
-///    single-file pipeline on the entry module).
+///    emit of the entry module alone).
 ///
 /// # Errors
 /// [`CliError::Io`] on any filesystem failure.
@@ -4089,7 +3976,7 @@ pub fn build_parsed_project_into(
     let (sources, discovered, deps) = super::read_package_modules(manifest)?;
     refuse_debugger_without_runtime_dep(options.debugger, options.runtime_emit)?;
     refuse_webview_off_web(host, manifest, &sources)?;
-    let source_set = super::PackageSourceSet::assemble(sources, discovered, manifest_path, deps)?
+    let source_set = super::PackageSourceSet::assemble(sources, discovered, Some(manifest), deps)?
         .searched_in(super::manifest_looked_in(manifest));
     build_from_sources_for(
         manifest,
@@ -4195,7 +4082,7 @@ fn refuse_webview_off_web(
         .map_err(|refusal| CliError::Usage(text::Message::relay(&refusal)))
 }
 
-/// Emit the package `source_set` of `manifest` into `out`, returning the claimed crate directory.
+/// Emit the package `source_set` of `manifest` into `out_dir`, returning the claimed crate directory.
 ///
 /// No package file is read: the emitted crate is a function of `source_set`
 /// and `manifest` alone, so a caller that judged `source_set` (a capability
@@ -4206,7 +4093,9 @@ fn refuse_webview_off_web(
 /// This is the gate's emit: its options are [`BuildOptions::gate`], so the
 /// crate links the compiler's embedded runtime and no caller can hand it a
 /// runtime directory or options another resolver would fill from the
-/// environment or the working directory.
+/// environment or the working directory. Its target is a gate target
+/// ([`OutTarget::Gate`]), so the crate never carries a toolchain file the
+/// judged package wrote.
 ///
 /// # Errors
 /// As [`build_project_into`].
@@ -4214,15 +4103,15 @@ pub fn build_from_sources(
     manifest: &project::ProjectManifest,
     manifest_path: &Path,
     source_set: super::PackageSourceSet,
-    out: OutTarget<'_>,
+    out_dir: &Path,
 ) -> Result<EmittedCrate, CliError> {
     // An audit emits the served program it judges, against the embedded
-    // runtime a gate links.
+    // runtime a gate links, under the gate's own toolchain choice.
     build_from_sources_for(
         manifest,
         manifest_path,
         &PackageFrontEnd::cold(source_set),
-        out,
+        OutTarget::Gate(out_dir),
         &RuntimeSource::Embedded,
         &BuildOptions::gate(),
         crate::delivery::HostIntent::Served,
@@ -4272,7 +4161,7 @@ fn build_from_sources_for(
     // owns it); post-link errors are blamed on the entry file inside the core.
     let target = out.prove(&ProjectPaths::from_manifest(manifest))?;
     let settings = emit_settings(
-        &SettingsSource::Manifest {
+        &SettingsSource {
             manifest,
             manifest_path,
             host,
@@ -4280,7 +4169,7 @@ fn build_from_sources_for(
         options,
         target.bundle_role(),
     );
-    let cache_site = cache::env_cache_dir(&target.path()?)?;
+    let cache_site = options.cache_site(&target.path()?)?;
     compile_source_set_observed(
         front,
         &entry_path,
@@ -4309,10 +4198,32 @@ impl BuildOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
 
     use super::*;
     use crate::output_dir::OutputRefusal;
+
+    /// A build holding a dependency module is never served from the source-keyed caches.
+    #[test]
+    fn a_build_with_dependency_modules_skips_the_caches() {
+        let scopes = ipe_db::PackageScopes::new(std::collections::BTreeMap::from([(
+            vec!["Lib".to_owned()],
+            ipe_db::DepScope {
+                package: ipe_db::DepPackage::new("s-lib"),
+                exposure: ipe_db::Exposure::Exposed,
+                reach: ipe_db::Reach::Direct,
+                imports: ipe_db::DepImports::none(),
+            },
+        )]));
+        assert!(!source_keyed_caches_apply(false, &scopes));
+        assert!(source_keyed_caches_apply(
+            false,
+            &ipe_db::PackageScopes::none()
+        ));
+        assert!(!source_keyed_caches_apply(
+            true,
+            &ipe_db::PackageScopes::none()
+        ));
+    }
 
     /// A bare served emit under `intent` trusting `frame_origins` to frame.
     fn frame_settings(
@@ -4585,6 +4496,7 @@ mod tests {
             &runtime,
             false,
             runtime_embed::BundleRole::Out,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )
         .expect("the vendored manifest builds");
         let linked = build_emit_manifest(
@@ -4598,6 +4510,7 @@ mod tests {
             &runtime,
             false,
             runtime_embed::BundleRole::Out,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )
         .expect("the linked manifest builds");
         assert_eq!(
@@ -4612,6 +4525,121 @@ mod tests {
                 .map(String::as_str),
             Some("// captured\n")
         );
+    }
+
+    /// A linked manifest whose runtime is shared bundles no runtime beside
+    /// the crate; the same manifest bundled carries it under `ipe_runtime_dep/`.
+    #[test]
+    #[allow(clippy::expect_used)] // a refused manifest is the test failure
+    fn a_shared_runtime_is_never_bundled_beside_the_crate() {
+        let placed = |placement: ipe_backend_rust::RuntimeDepPlacement| {
+            build_emit_manifest(
+                &ipe_backend::EmittedProject {
+                    files: BTreeMap::new(),
+                    cargo_toml: String::new(),
+                    uses_webview: false,
+                    links_web_runtime: false,
+                    assets: BTreeMap::new(),
+                },
+                &RuntimeSource::Embedded,
+                false,
+                runtime_embed::BundleRole::Out,
+                &placement,
+            )
+            .expect("the linked manifest builds")
+        };
+        let elsewhere = ipe_backend_rust::TomlPath::absolute(&ipe_test_temp::temp_root())
+            .expect("the scratch root is an absolute UTF-8 path");
+        let shared = placed(ipe_backend_rust::RuntimeDepPlacement::Shared(elsewhere));
+        let bundled = placed(ipe_backend_rust::RuntimeDepPlacement::Bundled);
+        let beside = |manifest: &BTreeMap<PathBuf, String>| {
+            manifest
+                .keys()
+                .filter(|path| path.starts_with(RUNTIME_DEP_DIR))
+                .count()
+        };
+        assert_eq!(
+            beside(&shared),
+            0,
+            "a shared runtime is bundled beside the crate"
+        );
+        assert!(
+            bundled.contains_key(&Path::new(RUNTIME_DEP_DIR).join("Cargo.toml")),
+            "a bundled runtime is missing beside the crate"
+        );
+    }
+
+    /// A shared runtime whose Rust text the lexer refuses is refused before
+    /// `IPE_HOME` is even read, so no shared directory is written; the same
+    /// override without the hazard is linked from a directory under that home.
+    #[test]
+    #[allow(clippy::expect_used)] // a failed scratch setup is the test failure
+    fn an_unlexable_shared_runtime_is_refused_before_its_directory_is_written() {
+        let root = crate::scratch::ScratchDir::new("ipe-shared-runtime-unlexable")
+            .expect("scratch dir")
+            .into_path();
+        let override_with = |name: &str, source: &str| {
+            let runtime_root = root.join(name);
+            fs::create_dir_all(runtime_root.join("src")).expect("create runtime src/");
+            fs::write(
+                runtime_root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{}\"\nversion = \"{}\"\n",
+                    runtime_embed::RUNTIME_PACKAGE,
+                    runtime_embed::COMPILER_VERSION
+                ),
+            )
+            .expect("write the runtime manifest");
+            fs::write(runtime_root.join("src/lib.rs"), source).expect("write the source");
+            RuntimeSource::resolve(
+                runtime_embed::RuntimeOrigin::Developer,
+                Some(&runtime_root),
+                RuntimeRemedy::EnvOnly,
+            )
+            .expect("the scratch runtime proves")
+        };
+        let unlexable = override_with("unlexable", "// a\u{202E}b\n");
+        let clean = override_with("clean", "// clean\n");
+        let home = root.join("home");
+        let options = BuildOptions {
+            runtime_emit: RuntimeEmit::Linked,
+            ..BuildOptions::default()
+        };
+        let read = std::cell::Cell::new(false);
+        let place = |runtime: &RuntimeSource| {
+            placement_under(
+                runtime,
+                runtime_embed::BundleRole::Out,
+                ipe_backend_rust::BuildIntent::Development,
+                &options,
+                || {
+                    read.set(true);
+                    Some(home.clone())
+                },
+            )
+        };
+        let refused = place(&unlexable);
+        let home_read = read.get();
+        let written = home.join("runtime").exists();
+        let linked = place(&clean);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            matches!(&refused, Err(CliError::Pipeline { .. })),
+            "an unlexable shared runtime is placed: {refused:?}"
+        );
+        assert!(!home_read, "IPE_HOME is read before the lexability refusal");
+        assert!(!written, "a shared directory is written before the refusal");
+        if cfg!(unix) {
+            let linked = linked.expect("a clean override is placed");
+            assert!(
+                matches!(
+                    &linked,
+                    ipe_backend_rust::RuntimeDepPlacement::Shared(path)
+                        if Path::new(path.as_str()).starts_with(home.join("runtime"))
+                ),
+                "a clean override is linked from under the home: {linked:?}"
+            );
+        }
     }
 
     /// A gate's compile core emits the embedded runtime when handed an override.
@@ -4648,21 +4676,23 @@ mod tests {
             "the fixture must hand the core an override"
         );
 
-        let project = root.join("project");
-        fs::create_dir_all(&project).expect("project dir");
-        let entry_file = project.join("Main.ipe");
-        let target = EmitTarget::at(&root.join("out"), &ProjectPaths::of_file(&entry_file))
-            .expect("prove out");
+        let written = ProjectRoot::scratch(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\n\nmain : Task Error ()\nmain =\n    Io.println \"hi\"\n",
+        )
+        .expect("the scratch project resolves");
+        let project = written.root();
+        let manifest_path = project.path().join(crate::package_manifest::PACKAGE_IPE);
+        let entry_file = project.path().join("src").join("Main.ipe");
+        let target = EmitTarget::at(
+            &root.join("out"),
+            &ProjectPaths::from_manifest(project.manifest()),
+        )
+        .expect("prove out");
         let role = target.bundle_role();
         let entry_path = vec!["Main".to_owned()];
         let mut sources: BTreeMap<Vec<String>, (PathBuf, String)> = BTreeMap::new();
-        sources.insert(
-            entry_path.clone(),
-            (
-                entry_file.clone(),
-                "module Main exposing (main)\n\nimport Ipe.Io as Io\n\nmain : Task Error ()\nmain =\n    Io.println \"hi\"\n".to_owned(),
-            ),
-        );
+        let source = fs::read_to_string(&entry_file).expect("read the entry");
+        sources.insert(entry_path.clone(), (entry_file.clone(), source));
         let discovered = vec![project::DiscoveredModule::user(
             entry_file,
             entry_path.clone(),
@@ -4674,8 +4704,12 @@ mod tests {
             &entry_path,
             &target,
             &runtime,
-            &project,
-            &SettingsSource::Loose,
+            project.path(),
+            &SettingsSource {
+                manifest: project.manifest(),
+                manifest_path: &manifest_path,
+                host: crate::delivery::HostIntent::Served,
+            },
             None,
             BuildOptions::gate(),
         );
@@ -4732,6 +4766,7 @@ mod tests {
                 &embedded,
                 true,
                 runtime_embed::BundleRole::Out,
+                &ipe_backend_rust::RuntimeDepPlacement::Bundled,
             );
             assert!(
                 matches!(&refused, Err(CliError::Pipeline { .. })),
@@ -4769,6 +4804,7 @@ mod tests {
                     &embedded,
                     true,
                     runtime_embed::BundleRole::Out,
+                    &ipe_backend_rust::RuntimeDepPlacement::Bundled,
                 )
                 .is_ok(),
                 "lexable or non-Rust text in {path} was refused"
@@ -4890,140 +4926,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A fresh scratch directory unique to this test run.
-    fn loose_scratch(tag: &str) -> PathBuf {
-        let dir = ipe_test_temp::temp_root().join(format!(
-            "ipe_loose_build_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
-    }
-
-    fn collected_modules(collected: &CollectedSources) -> Vec<Vec<String>> {
-        collected.sources.keys().cloned().collect()
-    }
-
-    /// A loose build compiles the import closure only, beside an unreadable directory.
-    ///
-    /// An unimported sibling and a `chmod 000` directory next to the entry are
-    /// never touched.
-    #[cfg(unix)]
-    #[test]
-    fn loose_build_loads_the_import_closure_beside_an_unreadable_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = loose_scratch("closure");
-        let entry = dir.join("Main.ipe");
-        fs::write(
-            &entry,
-            "module Main exposing (main)\n\nimport Helper\n\nmain = Helper.h\n",
-        )
-        .expect("write entry");
-        fs::write(
-            dir.join("Helper.ipe"),
-            "module Helper exposing (h)\n\nh = 1\n",
-        )
-        .expect("write helper");
-        fs::write(
-            dir.join("Stray.ipe"),
-            "module Stray exposing (s)\n\ns = ???\n",
-        )
-        .expect("write stray");
-        let locked = dir.join("locked");
-        fs::create_dir_all(&locked).expect("create locked dir");
-        fs::write(
-            locked.join("Hidden.ipe"),
-            "module Hidden exposing (x)\n\nx = 1\n",
-        )
-        .expect("write hidden");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-
-        let collected = collect_entry_and_siblings(&entry);
-        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&dir);
-        let collected = collected.expect("closure loads beside an unreadable dir");
-        assert_eq!(
-            collected_modules(&collected),
-            vec![vec!["Helper".to_owned()], vec!["Main".to_owned()]],
-            "only Main and the Helper it imports are compiled"
-        );
-        assert_eq!(collected.entry_module_path, vec!["Main".to_owned()]);
-    }
-
-    /// A loose build whose import closure passes the module ceiling is refused.
-    #[test]
-    fn loose_build_past_the_module_limit_is_refused() {
-        let dir = loose_scratch("limit");
-        let count = crate::loose_file::MAX_LOOSE_FILE_MODULES;
-        let imports = (0..count).fold(String::new(), |mut acc, i| {
-            let _ = writeln!(acc, "import M{i}");
-            acc
-        });
-        let entry = dir.join("Main.ipe");
-        fs::write(
-            &entry,
-            format!("module Main exposing (main)\n\n{imports}\nmain = 1\n"),
-        )
-        .expect("write entry");
-        for i in 0..count {
-            fs::write(
-                dir.join(format!("M{i}.ipe")),
-                format!("module M{i} exposing (v)\n\nv = 1\n"),
-            )
-            .expect("write sibling");
-        }
-
-        let collected = collect_entry_and_siblings(&entry);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            matches!(
-                collected,
-                Err(LooseFileError::Refused(
-                    CliError::DiscoveryLimitReached { .. }
-                ))
-            ),
-            "the entry plus {count} imported siblings exceeds the ceiling"
-        );
-    }
-
-    /// A loose build refuses an imported sibling that is a symlink out of the entry's directory.
-    #[cfg(unix)]
-    #[test]
-    fn loose_build_does_not_follow_an_escaping_symlink() {
-        let outside = loose_scratch("escape-outside");
-        fs::write(
-            outside.join("Out.ipe"),
-            "module Out exposing (o)\n\no = 1\n",
-        )
-        .expect("write outside module");
-        let dir = loose_scratch("escape");
-        let entry = dir.join("Main.ipe");
-        fs::write(
-            &entry,
-            "module Main exposing (main)\n\nimport Out\n\nmain = Out.o\n",
-        )
-        .expect("write entry");
-        std::os::unix::fs::symlink(outside.join("Out.ipe"), dir.join("Out.ipe"))
-            .expect("plant symlink");
-
-        let collected = collect_entry_and_siblings(&entry);
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&outside);
-        assert!(
-            matches!(
-                collected,
-                Err(LooseFileError::Refused(CliError::SourceRefused {
-                    reason: crate::io_bounded::SourceRefusal::Symlink,
-                    ..
-                }))
-            ),
-            "an imported symlink sibling is refused, never followed"
-        );
     }
 
     /// A fresh scratch directory for a widget-hook test.
@@ -5398,7 +5300,7 @@ main =
         manifest: &'a project::ProjectManifest,
         manifest_path: &'a Path,
     ) -> SettingsSource<'a> {
-        SettingsSource::Manifest {
+        SettingsSource {
             manifest,
             manifest_path,
             host: crate::delivery::HostIntent::Served,
@@ -5451,33 +5353,19 @@ main =
         let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
         let manifest_path = fixture.manifest_path();
         let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");
-        let settings = emit_settings(
-            &served_manifest(&manifest, &manifest_path),
-            &verb_options(),
-            runtime_embed::BundleRole::Out,
-        );
-        assert_eq!(settings.mount_base, MountBase::root());
-        assert!(!settings.wasm_hydrate_mode);
-        assert!(settings.wasm_public_env.is_empty());
-    }
-
-    /// A loose build declares no browser delivery: the root mount base, no
-    /// public env and no hydrate mode, with the verb-derived fields carried over.
-    #[test]
-    fn a_loose_build_declares_no_browser_delivery() {
         let options = verb_options();
         let settings = emit_settings(
-            &SettingsSource::Loose,
+            &served_manifest(&manifest, &manifest_path),
             &options,
             runtime_embed::BundleRole::Out,
         );
-        assert_eq!(settings.mount_base, MountBase::root());
-        assert!(!settings.wasm_hydrate_mode);
-        assert!(settings.wasm_public_env.is_empty());
         assert_eq!(settings.target, options.target);
         assert_eq!(settings.intent, options.intent);
         assert!(settings.debugger);
         assert!(settings.hot_appearance);
+        assert_eq!(settings.mount_base, MountBase::root());
+        assert!(!settings.wasm_hydrate_mode);
+        assert!(settings.wasm_public_env.is_empty());
     }
 
     /// The options the test runner builds with.
@@ -5547,6 +5435,7 @@ main =
             modules: Vec::new(),
             imports_unsafe_submodule: false,
             imported_web_capabilities: std::collections::BTreeSet::new(),
+            effect_demands: Vec::new(),
         };
         assert!(matches!(frame_site_step(&runner, &test), Ok(())));
         assert!(matches!(
@@ -5555,19 +5444,43 @@ main =
         ));
     }
 
-    /// A build without a manifest links the undeclared driver, and its test
-    /// crate is the fixed test crate.
+    /// A manifest naming no database links the undeclared driver, and its
+    /// test crate is the fixed test crate.
     #[test]
-    fn a_project_without_a_manifest_tests_with_the_undeclared_driver() {
-        let source = SettingsSource::Loose;
-        assert_eq!(source.db_driver(), project::UNDECLARED_DB_DRIVER);
+    fn a_manifest_without_a_database_tests_with_the_undeclared_driver() {
+        let tree =
+            crate::project_root::SourceTree::main("module Main exposing (main)\n\nmain = 1\n");
+        let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
+        let manifest_path = fixture.manifest_path();
+        let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");
         let settings = emit_settings(
-            &source,
+            &served_manifest(&manifest, &manifest_path),
             &test_runner_options(),
             runtime_embed::BundleRole::Scratch,
         );
         assert_eq!(settings.db_driver, project::UNDECLARED_DB_DRIVER);
         assert_eq!(settings.crate_name, ipe_backend_rust::CrateName::Test);
+    }
+
+    /// A gate build resolves no cache site, whatever the environment asks; a
+    /// developer build takes what the environment names.
+    #[test]
+    fn gate_options_ignore_ipe_build_cache_env() {
+        let out = Path::new("out");
+        let env_asks = |_: &Path| Ok(Some(cache::CacheSite::Explicit(PathBuf::from("/cache"))));
+        assert!(matches!(
+            BuildOptions::gate().cache_site_from(out, env_asks),
+            Ok(None)
+        ));
+        let release = BuildOptions {
+            runtime_origin: runtime_embed::RuntimeOrigin::Release,
+            ..BuildOptions::default()
+        };
+        assert!(matches!(release.cache_site_from(out, env_asks), Ok(None)));
+        assert!(matches!(
+            BuildOptions::default().cache_site_from(out, env_asks),
+            Ok(Some(_))
+        ));
     }
 
     /// A gate build links the embedded runtime as a dependency, whatever its

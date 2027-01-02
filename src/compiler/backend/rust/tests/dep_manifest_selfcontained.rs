@@ -27,6 +27,7 @@ fn minimal_native_program() -> (Program, Interner) {
     let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main]),
             types: vec![],
@@ -81,9 +82,7 @@ fn minimal_native_program() -> (Program, Interner) {
 /// The identity never reaches the emitted manifest, so any value selects the
 /// dep-model branch without affecting the emitted text.
 const fn dummy_runtime_dep() -> RuntimeDep {
-    RuntimeDep {
-        content: RuntimeContentId::from_digest_bytes([0; 16]),
-    }
+    RuntimeDep::bundled(RuntimeContentId::from_digest_bytes([0; 16]))
 }
 
 fn emit_native_dep_cargo_toml() -> String {

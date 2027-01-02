@@ -4,26 +4,16 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Length — the shared CSS length-unit spelling, as ONE language-level
-SSOT.
+Ipe.Length — the CSS length units that `Ipe.Ui` and `Ipe.Css` share.
 
-`Ipe.Ui.Length` (layout intent) and `Ipe.Css.Length` (typography) are two
-distinct surface types, deliberately not merged: a naive union pollutes each
-(Ui would gain a meaningless `Rem`/`Ch`, Css a meaningless `Fill`/`Min`).
-They share exactly the integer-magnitude units `Px`/`Vh`/`Vw`, whose CSS
-`<n><unit>` spelling MUST be byte-identical across surfaces.
+`Ipe.Ui.Length` (layout) and `Ipe.Css.Length` (typography) are separate types,
+and both offer pixels and viewport units. `Unit` names those shared units
+(`Px`, `Vh`, `Vw`) and `toCss` spells one as CSS. A unit that only one of the
+two has is not here.
 
-This module owns that spelling for the Ipê side — the language-level mirror
-of the runtime carrier `ipe_runtime::length::CssUnit`, which owns the same
-spelling for the native side. `Ipe.Css.lengthToString` folds its shared arms
-through `toCss` here rather than re-deriving `String.fromInt n ++ "px"`, so
-the shared spelling exists in exactly one place per language. The two
-languages cannot import each other, so their byte-equivalence is asserted by
-the `css_length_color_ssot` equivalence gate, never hand-synced.
-
-The unit set is closed to the genuinely-shared units; a surface-specific
-unit (`Ipe.Ui`'s `Fill`/`Content`, `Ipe.Css`'s `Rem`/`Em`/`Ch`/`Fr`) is
-spelled by its own surface, never here.
+```ipe
+Length.toCss 16 Length.Px --> "16px"
+```
 
 ## `Unit`
 

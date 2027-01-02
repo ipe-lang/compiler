@@ -79,6 +79,8 @@ pub struct RequirementsFacts {
     /// The host C toolchain row per installer family, in `PREREQ_FAMILIES`
     /// order.
     pub host_c_toolchain: Vec<HostCToolchainRow>,
+    /// The exact `wasm-bindgen` release the runtime pins.
+    pub wasm_bindgen: String,
 }
 
 /// One installer family's host C toolchain advice.
@@ -123,13 +125,32 @@ fn gather_facts(repo_root: &Path) -> Result<RequirementsFacts, String> {
         .map_err(|e| format!("cannot read {}: {e}", install_sh_path.display()))?;
     let host_c_toolchain = parse_host_c_toolchain(&install_sh_src)?;
 
+    let runtime_toml_path = repo_root.join("src/runtime/rust/Cargo.toml");
+    let runtime_toml_src = std::fs::read_to_string(&runtime_toml_path)
+        .map_err(|e| format!("cannot read {}: {e}", runtime_toml_path.display()))?;
+    let wasm_bindgen = parse_wasm_bindgen_pin(&runtime_toml_src)?;
+
     Ok(RequirementsFacts {
         rust_channel,
         edition,
         sqlite_floor,
         postgres_floor,
         host_c_toolchain,
+        wasm_bindgen,
     })
+}
+
+/// The exact `wasm-bindgen` release the runtime's `Cargo.toml` pins.
+fn parse_wasm_bindgen_pin(runtime_toml: &str) -> Result<String, String> {
+    runtime_toml
+        .lines()
+        .find_map(|line| line.strip_prefix("wasm-bindgen = { version = \"="))
+        .and_then(|rest| rest.split_once('"'))
+        .map(|(version, _)| version.to_owned())
+        .filter(|version| {
+            !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+        .ok_or_else(|| "no exact `wasm-bindgen` pin in the runtime's Cargo.toml".to_owned())
 }
 
 /// The docs name of an installer family, or `None` for a family this page
@@ -324,6 +345,13 @@ pub fn render_requirements_docs(facts: &RequirementsFacts) -> String {
     );
     out.push('\n');
 
+    out.push_str("## Web client\n\n");
+    let _ = writeln!(
+        out,
+        "A web app's browser client also needs the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and `wasm-bindgen` `{version}` exactly (`cargo install wasm-bindgen-cli --version {version} --locked`). `ipe health` checks both.\n",
+        version = facts.wasm_bindgen
+    );
+
     render_target_toolchains(&mut out, &facts.host_c_toolchain);
 
     out
@@ -484,6 +512,7 @@ mod tests {
             edition: "2024".to_owned(),
             sqlite_floor: (3, 35),
             postgres_floor: (9, 5),
+            wasm_bindgen: "0.2.126".to_owned(),
             host_c_toolchain: vec![
                 HostCToolchainRow {
                     host: "Debian, Ubuntu",
@@ -652,6 +681,15 @@ mod tests {
     /// Resolve a workspace-root-relative path.
     fn workspace_path(rel: &str) -> PathBuf {
         workspace_root().join(rel)
+    }
+
+    #[test]
+    fn the_wasm_bindgen_pin_is_read_exactly_or_refused() {
+        let pinned = "wasm-bindgen = { version = \"=0.2.126\", optional = true }\n";
+        assert_eq!(parse_wasm_bindgen_pin(pinned), Ok("0.2.126".to_owned()));
+        for loose in ["", "wasm-bindgen = { version = \"0.2\" }\n"] {
+            assert!(parse_wasm_bindgen_pin(loose).is_err(), "{loose:?}");
+        }
     }
 
     #[test]

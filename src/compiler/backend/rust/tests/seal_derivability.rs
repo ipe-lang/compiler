@@ -41,6 +41,7 @@ fn program_with_web(
     Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![name]),
             types,
@@ -157,7 +158,7 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
     let f = interner.intern("getN")?;
 
     let mut fields = BTreeMap::new();
-    fields.insert(dec, IrType::Decoder(Box::new(IrType::Int)));
+    fields.insert(dec, IrType::decoder(IrType::Int));
     fields.insert(n, IrType::Int);
     let rec = IrType::Record(fields);
 
@@ -185,16 +186,68 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
     assert!(!name.is_empty(), "a Rec struct must be synthesised:\n{src}");
     assert_no_full_derive(&src, "struct", &name);
     assert!(
-        src.contains("IpeStringify::ipe_show(&self.dec)"),
+        src.contains("IpeStringify::ipe_field(&self.dec)"),
         "a non-derivable field with a show row renders through its impl:\n{src}"
     );
     assert!(
-        src.contains("IpeStringify::ipe_show(&self.n)"),
+        src.contains("IpeStringify::ipe_field(&self.n)"),
         "the derivable sibling field renders through its impl:\n{src}"
     );
     assert!(
         !src.contains("\"<function>\""),
         "no field of this record is a function:\n{src}"
+    );
+    Ok(())
+}
+
+/// A read of a field whose stored carrier has no `Clone` impl moves out of the
+/// record instead of calling `.clone()` (E0599). A `Box` function under `Maybe`
+/// moves; a function directly in a field is stored on `Arc` and still clones.
+#[test]
+fn non_clone_field_read_moves_and_arc_fn_field_clones() -> DResult<()> {
+    let mut interner = Interner::new();
+    let main_mod = interner.intern("Main")?;
+    let mf = interner.intern("mf")?;
+    let cb = interner.intern("cb")?;
+    let par = interner.intern("r")?;
+    let f = interner.intern("getMf")?;
+    let g = interner.intern("getCb")?;
+
+    let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+    let shared = IrType::SharedFun(vec![IrType::Int], Box::new(IrType::Int));
+    let maybe_fun = IrType::Maybe(Box::new(fun()));
+    let mut fields = BTreeMap::new();
+    fields.insert(mf, maybe_fun.clone());
+    fields.insert(cb, shared.clone());
+    let rec = IrType::Record(fields);
+
+    let getter = |id, name, field, field_ty: IrType, ret| Func {
+        id: FuncId::from_raw(id),
+        name,
+        home: ModPath(vec![]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(par, rec.clone())],
+        ret,
+        body: Expr::Access {
+            record: Box::new(Expr::Var(par)),
+            field,
+            field_ty,
+        },
+    };
+    let funcs = vec![
+        getter(0, f, mf, maybe_fun.clone(), maybe_fun),
+        getter(1, g, cb, fun(), shared),
+    ];
+    let src = emit(&mut interner, &program(main_mod, vec![], funcs))?;
+
+    assert!(
+        src.contains("(r).mf") && !src.contains("(r).mf.clone()"),
+        "a `Maybe` of a boxed fn field must move, never clone:\n{src}"
+    );
+    assert!(
+        src.contains("(r).cb.clone()"),
+        "an `Arc` fn field keeps its refcount clone:\n{src}"
     );
     Ok(())
 }
@@ -325,7 +378,7 @@ fn record_fields_render_through_their_show_rows() -> DResult<()> {
 
     for field in ["b", "u"] {
         assert!(
-            src.contains(&format!("IpeStringify::ipe_show(&self.{field})")),
+            src.contains(&format!("IpeStringify::ipe_field(&self.{field})")),
             "field `{field}` renders through its show row:\n{src}"
         );
     }
@@ -443,6 +496,60 @@ fn web_html_helper_record_gets_cdpeq_without_serde() -> DResult<()> {
     Ok(())
 }
 
+/// A record field whose Ipê name is a Rust keyword renders as `name_`; in a
+/// serde program the field keeps its Ipê name on the wire through
+/// `#[serde(rename = "…")]`, so a form input `for` reaches the field `for`.
+/// A plain field takes no rename, and a non-serde program emits none.
+fn keyword_field_record_program(interner: &mut Interner, uses_web: bool) -> DResult<Program> {
+    let main_mod = interner.intern("Main")?;
+    let for_field = interner.intern("for")?;
+    let label = interner.intern("label")?;
+    let p = interner.intern("p")?;
+    let f = interner.intern("getLabel")?;
+    let mut fields = BTreeMap::new();
+    fields.insert(for_field, IrType::Str);
+    fields.insert(label, IrType::Str);
+    let func = Func {
+        id: FuncId::from_raw(0),
+        name: f,
+        home: ModPath(vec![]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(p, IrType::Record(fields))],
+        ret: IrType::Str,
+        body: Expr::Access {
+            record: Box::new(Expr::Var(p)),
+            field: label,
+            field_ty: IrType::Str,
+        },
+    };
+    Ok(program_with_web(main_mod, vec![], vec![func], uses_web))
+}
+
+#[test]
+fn keyword_named_field_keeps_its_ipe_name_under_serde() -> DResult<()> {
+    let mut interner = Interner::new();
+    let prog = keyword_field_record_program(&mut interner, true)?;
+    let src = emit(&mut interner, &prog)?;
+    assert!(
+        src.contains("    #[serde(rename = \"for\")]\n    for_: String,\n"),
+        "a keyword-named field must carry its Ipê name for serde:\n{src}"
+    );
+    assert!(
+        !src.contains("rename = \"label\""),
+        "a field whose Rust name is its Ipê name takes no rename:\n{src}"
+    );
+
+    let mut interner = Interner::new();
+    let prog = keyword_field_record_program(&mut interner, false)?;
+    let src = emit(&mut interner, &prog)?;
+    assert!(
+        src.contains("    for_: String,") && !src.contains("#[serde(rename"),
+        "a non-serde record emits no serde attribute:\n{src}"
+    );
+    Ok(())
+}
+
 // ── SEAL regression: capture-clone peel for key/file/bool callbacks ───────────
 //
 // When a Lambda passed to `Ui.onKeyDown` / `Ui.onKeyUp` / `Ui.onFile` /
@@ -511,6 +618,7 @@ fn build_capture_clone_on_key_down(interner: &mut Interner) -> DResult<Program> 
     Ok(Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -627,6 +735,7 @@ fn on_key_up_capture_clone_peeled_outside_arc() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -721,6 +830,7 @@ fn on_file_capture_clone_peeled_outside_arc() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],
@@ -815,6 +925,7 @@ fn on_bool_capture_clone_peeled_outside_arc() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![main_mod]),
             types: vec![],

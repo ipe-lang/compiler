@@ -210,11 +210,11 @@ impl Case {
     }
 
     /// The backend configured for this case.
-    const fn backend<'i>(&self, interner: &'i Interner) -> RustBackend<'i> {
+    fn backend<'i>(&self, interner: &'i Interner) -> RustBackend<'i> {
         RustBackend::new(interner)
-            .with_runtime_dep(Some(RuntimeDep {
-                content: RuntimeContentId::from_digest_bytes([0; 16]),
-            }))
+            .with_runtime_dep(Some(RuntimeDep::bundled(
+                RuntimeContentId::from_digest_bytes([0; 16]),
+            )))
             .with_build_intent(self.intent)
             .with_db_driver(self.driver)
             .with_debugger(self.debugger)
@@ -226,6 +226,7 @@ impl Case {
         Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
+            effect_demands: Vec::new(),
             modules: vec![self.module],
         }
     }

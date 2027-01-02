@@ -41,7 +41,7 @@ fn collect_ir_generic_syms(ty: &IrType, out: &mut BTreeSet<Symbol>) {
         | IrType::Set(inner)
         | IrType::Cmd(inner)
         | IrType::Sub(inner)
-        | IrType::Decoder(inner)
+        | IrType::Decoder { 0: inner, .. }
         | IrType::WebRoute(inner) => {
             collect_ir_generic_syms(inner, out);
         }
@@ -141,6 +141,10 @@ fn collect_ir_generic_syms(ty: &IrType, out: &mut BTreeSet<Symbol>) {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         // `Locale` is non-parametric — no generic syms.
         | IrType::Locale
@@ -185,7 +189,9 @@ pub(super) fn default_generics_to_unit(ty: IrType, targets: &BTreeSet<Symbol>) -
         IrType::Task(inner) => IrType::Task(boxed(inner)),
         IrType::Cmd(inner) => IrType::Cmd(boxed(inner)),
         IrType::Sub(inner) => IrType::Sub(boxed(inner)),
-        IrType::Decoder(inner) => IrType::decoder(default_generics_to_unit(*inner, targets)),
+        IrType::Decoder { 0: inner, .. } => {
+            IrType::decoder(default_generics_to_unit(*inner, targets))
+        }
         IrType::WebRoute(inner) => IrType::WebRoute(boxed(inner)),
         IrType::Result(e, a) => IrType::Result(boxed(e), boxed(a)),
         IrType::Dict(k, v) => IrType::Dict(boxed(k), boxed(v)),
@@ -287,6 +293,10 @@ pub(super) fn default_generics_to_unit(ty: IrType, targets: &BTreeSet<Symbol>) -
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

@@ -1,15 +1,16 @@
 module Main exposing (main)
 
-import Ipe.Io as Io
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.Task as Task
 
 -- Type-error fixture: `chacha20Encrypt` requires a `Key` in the key position.
--- Passing a bare `String` where the key belongs must be a compile error.
+-- Passing a bare `String` (here the literal `"not-a-key"`, but it could just as
+-- easily be a plaintext message or a password) must be a compile error, so
+-- key/message role confusion is unrepresentable.
+
 
 main =
-    case Crypto.chacha20Encrypt "not-a-key" "plaintext" of
-        Ok ciphertext ->
-            Io.println ciphertext
-
-        Err _ ->
-            Io.println "encrypt-failed"
+    Crypto.chacha20Encrypt "not-a-key" (Crypto.aadFromBytes (Bytes.fromString "ctx")) (Bytes.fromString "plaintext")
+        |> Task.andThen (\_ -> Io.println "sealed")

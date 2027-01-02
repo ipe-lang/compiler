@@ -1,27 +1,24 @@
 -- | Ipe.Browser.Storage — read from and write to Web Storage (`localStorage`)
 -- over `Ipe.Ffi.Js` ports.
 --
--- A first-party proof of the per-capability web mechanism spanning BOTH port
--- directions: outbound `JsCmd`s (`get` / `set` / `remove` / `clear`) request a
--- storage operation, and an inbound `JsMsg` carries a read's result or an
--- operation acknowledgement. Both cross the same seal codec and fail-closed port
--- discipline as every other port; there is no second transport.
+-- Outbound `JsCmd`s (`get` / `set` / `remove` / `clear`) request a storage
+-- operation, and an inbound `JsMsg` carries a read's result or an operation
+-- acknowledgement.
 --
--- Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:storage`
--- (import-derived, keyed on the canonical `Ipe.Browser.Storage` path prefix via
--- `WebCapability::for_browser_module`, alias-immune); only the top-level app's
--- `[capabilities] accepts` set can grant it.
+-- Importing this module makes the program need the `js-port:storage`
+-- capability, which only the application can grant, in `capabilities.accepts`
+-- in `package.ipe`.
 --
 -- The two layers:
 --
 --   * `Ipe.Browser.Storage.Internals` publishes the closed outbound/inbound ADTs
 --     and the raw `Ipe.Ffi.Js` wiring.
 --   * this module is the high-level layer: `get` returns a
---     `Task Error (Maybe String)` via the correlated port→Task bridge (a decoded
+--     `Task Error (Maybe String)` (a decoded
 --     value or `Nothing` for an absent key); `set` / `remove` / `clear` remain
 --     `Cmd`-shaped, and `changes` is the inbound subscription folding the narrow
 --     `JsMsg` into a typed `Result Error (Maybe String)`. The inbound `case` is
---     EXHAUSTIVE: an unavailability becomes a typed `Err`, never a silently
+--     exhaustive: an unavailability becomes a typed `Err`, never a silently
 --     dropped variant.
 module Ipe.Browser.Storage exposing
     ( get
@@ -40,12 +37,13 @@ import Ipe.Tea.Web.Sub as Sub
 
 -- | `get key` — read the value stored under `key` as a `Task Error (Maybe String)`.
 --
--- Uses the correlated port→Task bridge (`Js.request`). The served JS handler reads
+-- The served JS handler reads
 -- `localStorage.getItem`; a present key resolves to `Just value`, an absent key to
 -- `Nothing`, and an unavailable store to a typed `Err`.
 --
 -- Importing this module discloses `js-port:storage`; the app must grant it with
--- `accepts = [ JsPort Storage ]` under [capabilities] in package.ipe.
+-- `accepts = [ JsPort Storage ]` in the
+-- `capabilities` record of `package.ipe`.
 get : String -> Task Error (Maybe String)
 get key =
     Internals.requestOne (Internals.Get key)
@@ -75,7 +73,7 @@ clear =
 --
 -- The decoder IS the security gate: every inbound value runs through the total,
 -- bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
--- dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+-- dropped whole. A decoded `JsMsg` is folded into a
 -- `Result Error (Maybe String)` — a `Got` carries the read value, a `Stored` /
 -- `Removed` / `Cleared` acknowledgement carries `Nothing`, and an unavailability
 -- becomes a typed `Err`.

@@ -1,0 +1,59 @@
+-- | Send an HTTP response in pieces, as it is produced.
+--
+-- A handler answers with `stream`, giving the content type and a function that
+-- writes the body. Each `emit` sends a piece to the client at once.
+--
+-- ```ipe
+-- import Ipe.Server.Http as Server
+-- import Ipe.Server.Stream as Stream
+-- import Ipe.Task
+--
+--
+-- events : Server.Request -> Task Error Server.Response
+-- events _req =
+--     Stream.stream "text/event-stream"
+--         (\writer ->
+--             Stream.emit "data: one\n\n" writer
+--                 |> Task.andThen (\_ -> Stream.emit "data: two\n\n" writer)
+--         )
+--
+--
+-- main =
+--     Server.listen 8000 [ Server.get "/events" events ]
+-- ```
+module Stream exposing
+    ( stream
+    , emit
+    , finish
+    , withContentType
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | A streamed response with the given content type.
+--
+-- The body ends when the function's task ends. Pass both arguments where you
+-- call it: `stream` cannot be partially applied.
+stream =
+    Kernel.kernel "Stream_stream"
+
+
+-- | Send the next piece of the body.
+--
+-- It fails once the client has disconnected. After `finish` it does nothing.
+emit =
+    Kernel.kernel "Stream_emit"
+
+
+-- | End the response before the function returns.
+finish =
+    Kernel.kernel "Stream_finish"
+
+
+-- | Does nothing: the headers are already sent when the body is written.
+--
+-- Give the content type to `stream` instead.
+withContentType =
+    Kernel.kernel "Stream_withContentType"

@@ -194,7 +194,8 @@ pub(crate) fn scan_file(file: &syn::File, src: &str) -> Scan {
 ///
 /// Only the builtin `cfg` exempts: a bare `#[test]` names an attribute macro
 /// a program can shadow, so it never marks its node as test code.
-pub(crate) fn attrs_test_only(attrs: &[Attribute]) -> bool {
+#[must_use]
+pub fn attrs_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| meta_is_test_cfg(&attr.meta))
 }
 
@@ -307,7 +308,8 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
 }
 
 /// Whether an item is test-only.
-pub(crate) fn item_test_only(item: &Item) -> bool {
+#[must_use]
+pub fn item_test_only(item: &Item) -> bool {
     let attrs: &[Attribute] = match item {
         Item::Const(i) => &i.attrs,
         Item::Enum(i) => &i.attrs,
@@ -330,7 +332,8 @@ pub(crate) fn item_test_only(item: &Item) -> bool {
 }
 
 /// Whether an impl item is test-only.
-fn impl_item_test_only(item: &ImplItem) -> bool {
+#[must_use]
+pub fn impl_item_test_only(item: &ImplItem) -> bool {
     match item {
         ImplItem::Const(i) => attrs_test_only(&i.attrs),
         ImplItem::Fn(i) => attrs_test_only(&i.attrs),
@@ -341,7 +344,8 @@ fn impl_item_test_only(item: &ImplItem) -> bool {
 }
 
 /// Whether a trait item is test-only.
-fn trait_item_test_only(item: &TraitItem) -> bool {
+#[must_use]
+pub fn trait_item_test_only(item: &TraitItem) -> bool {
     match item {
         TraitItem::Const(i) => attrs_test_only(&i.attrs),
         TraitItem::Fn(i) => attrs_test_only(&i.attrs),

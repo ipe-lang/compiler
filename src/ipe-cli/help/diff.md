@@ -16,4 +16,4 @@ ipe diff <old> <new>  |  check <old> <new> <old-version> <new-version>
 ## Options
 
 - `[--plain]` — print flush-left change / bump records for grep/awk
-- `[--json]` — print the report as a stable JSON object for jq
+- `[--json]` — print the report as one JSON envelope for jq

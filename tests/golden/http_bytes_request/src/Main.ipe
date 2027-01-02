@@ -1,0 +1,46 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Http as Http
+import Ipe.Io as Io
+import Ipe.String
+import Ipe.Task as Task
+
+
+-- The text response and the bytes response share their field names, so one
+-- program using both must emit two distinct records. Nothing listens on port 1,
+-- so each send fails and prints its own line.
+
+
+describeText : Http.HttpResponse -> String
+describeText res =
+    String.fromInt res.status ++ " " ++ res.body
+
+
+describeBytes : Http.HttpBytesResponse -> String
+describeBytes res =
+    String.fromInt res.status ++ " " ++ Bytes.toHex res.body
+
+
+sendText : Http.HttpRequest -> Task Error ()
+sendText req =
+    Http.request (Http.withBody "payload" req)
+        |> Task.andThen (\res -> Io.println (describeText res))
+        |> Task.onError (\_ -> Io.println "text failed")
+
+
+sendBytes : Http.HttpRequest -> Task Error ()
+sendBytes req =
+    Http.requestBytes (Http.withBodyBytes (Bytes.fromString "payload") req)
+        |> Task.andThen (\res -> Io.println (describeBytes res))
+        |> Task.onError (\_ -> Io.println "bytes failed")
+
+
+main =
+    case Http.defaultRequestFromString "http://127.0.0.1:1/" of
+        Ok req ->
+            sendText req
+                |> Task.andThen (\_ -> sendBytes req)
+
+        Err _ ->
+            Io.println "blocked"

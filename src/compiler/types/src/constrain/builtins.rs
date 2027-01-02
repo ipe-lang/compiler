@@ -442,7 +442,7 @@ pub struct Builtins {
     /// `Jwt.encode` / `Jwt.decode`.
     pub jwt_algorithm: Symbol,
     // ── Ipe.Decimal opaque type constructor symbol ────────────────────────────
-    /// `"Decimal"` — the opaque arbitrary-precision decimal type constructor
+    /// `"Decimal"` — the opaque exact decimal type constructor
     /// from `Ipe.Decimal`.  Backed by `ipe_runtime::decimal::Decimal` (wrapping
     /// `rust_decimal::Decimal`).  Zero type arguments.  Lowered to
     /// `IrType::Decimal` by `ir_type_from_ty` / `ir_type_from_canon`.
@@ -458,7 +458,7 @@ pub struct Builtins {
     /// `String` coercion. Lowered to `IrType::CryptoKey`.
     pub crypto_key: Symbol,
     /// `"Mac"` — opaque role-typed MAC output (`ipe_runtime::crypto::Mac`).
-    /// Produced by `hmacSha256WithKey`/`hmacSha512WithKey` or parsed by
+    /// Produced by `hmacSha256WithKey`/`hmacSha512WithKey`/`hmacSha1` or parsed by
     /// `Mac.fromHex`; extracted via `Mac.toHex`.  Lowered to `IrType::CryptoMac`.
     pub crypto_mac: Symbol,
     /// `"Digest"` — opaque algorithm-tagged digest (`ipe_runtime::crypto_core::Digest`).
@@ -466,6 +466,28 @@ pub struct Builtins {
     /// Produced by `sha256`/`sha512`/`sha1`/`md5` over `Bytes`; extracted via
     /// `digestToBytes`/`digestToHex`.  Lowered to `IrType::CryptoDigest`.
     pub crypto_digest: Symbol,
+    /// `"Aad"` — AEAD associated data (`ipe_runtime::crypto_core::Aad`).
+    ///
+    /// Built only by `Crypto.aadFromBytes`.  Lowered to `IrType::CryptoAad`.
+    pub crypto_aad: Symbol,
+    /// `"Ciphertext"` — a sealed AEAD value
+    /// (`ipe_runtime::crypto_core::Ciphertext`).
+    ///
+    /// Produced by `aesGcmEncrypt`/`chacha20Encrypt` or parsed by
+    /// `ciphertextFromBytes`.  Lowered to `IrType::CryptoCiphertext`.
+    pub crypto_ciphertext: Symbol,
+    /// `"PublicKey"` — a parsed public verification key
+    /// (`ipe_runtime::crypto_core::PublicKey`).
+    ///
+    /// Built only by the `publicKeyFrom*` parsers.  Lowered to
+    /// `IrType::CryptoPublicKey`.
+    pub crypto_public_key: Symbol,
+    /// `"Signature"` — unverified signature bytes
+    /// (`ipe_runtime::crypto_core::Signature`).
+    ///
+    /// Built only by `signatureFromBytes`.  Lowered to
+    /// `IrType::CryptoSignature`.
+    pub crypto_signature: Symbol,
     // ── Ipe.Email.EmailAddress ──────────────────────────────────────────────
     /// `"EmailAddress"` — opaque validated email address
     /// (`ipe_runtime::email::EmailAddress`).  The ONLY constructor is
@@ -888,6 +910,10 @@ impl Builtins {
             crypto_key: interner.intern("Key")?,
             crypto_mac: interner.intern("Mac")?,
             crypto_digest: interner.intern("Digest")?,
+            crypto_aad: interner.intern("Aad")?,
+            crypto_ciphertext: interner.intern("Ciphertext")?,
+            crypto_public_key: interner.intern("PublicKey")?,
+            crypto_signature: interner.intern("Signature")?,
             // ── Ipe.Email.EmailAddress ────────────────────────────────────────────
             email_address: interner.intern("EmailAddress")?,
             // ── Ipe.Auth.Principal ────────────────────────────────────────────────

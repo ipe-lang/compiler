@@ -965,7 +965,7 @@ mod tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = ipe_test_temp::temp_root()
             .join(format!("ipe-bundle-www-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        e2e_support::scratch::fresh(&dir);
         std::fs::create_dir_all(&dir).expect("mk scratch");
         dir
     }

@@ -120,6 +120,10 @@ pub(crate) struct Function {
     /// Empty for methods, crate-root free fns, and Go. Free fns only.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) call_path: String,
+    /// The signature holds a concrete type the inspector chose for a generic
+    /// parameter or an `impl Trait`: it is not the item's declared Rust type.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) substituted: bool,
 }
 
 // ── Wall #3 Scheme-A call-AST (mirror of generator ipe_ffi::call) ──
@@ -504,6 +508,9 @@ pub(crate) struct Constant {
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PkgInfo {
+    /// [`ipe_diagnostics::FFI_INSPECTION_SCHEMA`]: which facts this document
+    /// records faithfully.
+    pub(crate) schema: u32,
     pub(crate) pkg: String,
     pub(crate) name: String,
     #[serde(skip_serializing_if = "String::is_empty")]

@@ -29,10 +29,9 @@
 -- Pluggable sinks:
 --
 -- Two concrete sinks ship: `Stderr` (development) and `Jsonl Path` (append a
--- JSONL line to a file). The custom-sink seam (a caller-supplied emit
--- function) is deferred: it requires function-in-union-ctor support (IPE-L0107
--- residual); see the tracking issue. Each sink receives the fully serialised
--- JSON line; PII is already redacted before the line reaches the sink.
+-- JSONL line to a file). A sink of your own (a function you supply) is not
+-- supported yet. Each sink receives the fully serialised JSON line; personal
+-- data is already redacted before the line reaches the sink.
 --
 -- Session and identity:
 --

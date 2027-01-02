@@ -2195,32 +2195,112 @@ pub struct InstalledCrate {
     /// refuses to collapse two nominals whose defining crate resolved to
     /// different versions across members.
     pub dep_versions: std::collections::BTreeMap<String, String>,
-    /// Inspected crate-top-level free-function facts, keyed by fn name — the
-    /// asserted-call compile-time cross-check (`Rust.Ffi.call`, design §5.2
-    /// rule 1). A function absent here is checked by the emitted shim's
-    /// `rustc` build alone.
-    pub inspected_free_fns: std::collections::BTreeMap<String, InspectedFnFact>,
+    /// The inspection facts an asserted call (`Rust.fn`, `Rust.Ffi.call`,
+    /// `Rust.const`) is checked against.
+    pub asserted_surface: AssertedSurface,
+}
+
+/// The inspection facts an asserted call is checked against.
+///
+/// An asserted target absent from these facts is refused: nothing else can
+/// guarantee the emitted shim builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssertedSurface {
+    /// The inspection document was not written at
+    /// [`ipe_diagnostics::FFI_INSPECTION_SCHEMA`], so none of its facts is
+    /// trusted for an asserted call.
+    Outdated,
+    /// Facts from a current inspection document.
+    Recorded(RecordedFacts),
+}
+
+/// The facts of a current inspection document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedFacts {
+    /// Inspected crate-top-level free-function facts, keyed by fn name.
+    pub fns: std::collections::BTreeMap<String, InspectedFnFact>,
     /// Inspected public-constant facts, keyed by the constant's crate-relative
-    /// path (`f64::consts::PI`) — the `Rust.const` type cross-check. A native
-    /// constant must appear here or its assertion is refused (fail-closed, no
-    /// blind trust).
-    pub inspected_consts: std::collections::BTreeMap<String, InspectedConstFact>,
+    /// path (`consts::PI`).
+    pub consts: std::collections::BTreeMap<String, InspectedConstFact>,
+}
+
+impl AssertedSurface {
+    /// The facts `pkg` records, or [`AssertedSurface::Outdated`].
+    #[must_use]
+    pub fn of(pkg: &PkgInfo) -> Self {
+        if pkg.inspection_schema() == ipe_diagnostics::FFI_INSPECTION_SCHEMA {
+            Self::Recorded(RecordedFacts::of(pkg))
+        } else {
+            Self::Outdated
+        }
+    }
+}
+
+impl RecordedFacts {
+    /// Crate-top-level FREE functions only (no receiver, no accessor shape, no
+    /// generics) — the one function shape an asserted path can name. A function
+    /// with a `callPath` lives in a submodule, so its bare name is not a
+    /// top-level path's identity. Decode keeps one binding per name, so a
+    /// receiver-less name appears once; a constant path recorded with two
+    /// types is left out, never taking whichever came last.
+    fn of(pkg: &PkgInfo) -> Self {
+        let mut fns: std::collections::BTreeMap<String, InspectedFnFact> =
+            std::collections::BTreeMap::new();
+        for f in pkg.fns() {
+            let is_free_fn = f.recv_type().is_empty()
+                && f.method_name().is_empty()
+                && f.call_path().is_empty()
+                && f.generic().is_none()
+                && matches!(f.shape(), crate::pkginfo::FnShape::Plain);
+            if !is_free_fn {
+                continue;
+            }
+            let signature = if f.is_substituted() {
+                InspectedSig::Substituted
+            } else {
+                InspectedSig::of(f.params(), f.results().first())
+            };
+            fns.insert(
+                f.name().to_owned(),
+                InspectedFnFact {
+                    signature,
+                    effect: f.effect(),
+                },
+            );
+        }
+        let mut consts: std::collections::BTreeMap<String, InspectedConstFact> =
+            std::collections::BTreeMap::new();
+        let mut conflicted: BTreeSet<&str> = BTreeSet::new();
+        for c in pkg.consts() {
+            let fact = InspectedConstFact {
+                ty: c.rust_type().to_owned(),
+            };
+            let recorded = consts
+                .entry(c.path().to_owned())
+                .or_insert_with(|| fact.clone());
+            if *recorded != fact {
+                conflicted.insert(c.path());
+            }
+        }
+        for path in conflicted {
+            consts.remove(path);
+        }
+        Self { fns, consts }
+    }
 }
 
 impl InstalledCrate {
     /// The Rust lib identifier emitted code names the crate by.
     ///
-    /// The identifier the crate's own inspection resolved for its package
-    /// name, else the package name with `-` turned into `_`. `None` when that
-    /// spelling is no Rust identifier, so a lookup by lib identifier finds
-    /// nothing.
+    /// [`crate::naming::CrateLibIdent::of`] over the identifier the crate's
+    /// own inspection resolved for its package name. `None` when that refuses
+    /// the spelling, so a lookup by lib identifier finds nothing.
     #[must_use]
     pub fn lib_ident(&self) -> Option<crate::naming::RustIdent> {
         let name = &self.package_name;
-        self.dep_idents
-            .get(name.as_str())
-            .cloned()
-            .or_else(|| crate::naming::RustIdent::parse(&name.as_str().replace('-', "_")).ok())
+        crate::naming::CrateLibIdent::of(name, self.dep_idents.get(name.as_str()))
+            .ok()
+            .map(crate::naming::CrateLibIdent::into_ident)
     }
 }
 
@@ -2250,6 +2330,9 @@ pub enum InspectedSig {
     /// function is still recorded, so an assertion over it is refused rather
     /// than left unchecked.
     Undeclared,
+    /// The recorded types include one the inspector chose for a generic
+    /// parameter or an `impl Trait`.
+    Substituted,
 }
 
 impl InspectedSig {
@@ -2480,41 +2563,6 @@ pub fn installed_crate_from_pkg(
         );
         dep_idents.insert(dep.name.as_str().to_owned(), dep.ident.clone());
     }
-    // The asserted-call cross-check facts: crate-top-level FREE functions
-    // only (no receiver, no accessor shape, no generics) — the one shape an
-    // asserted path can name that inspection also records. A function with a
-    // `callPath` lives in a submodule, so its bare name is not a top-level
-    // path's identity.
-    let mut inspected_free_fns: std::collections::BTreeMap<String, InspectedFnFact> =
-        std::collections::BTreeMap::new();
-    for f in pkg.fns() {
-        let is_free_fn = f.recv_type().is_empty()
-            && f.method_name().is_empty()
-            && f.call_path().is_empty()
-            && f.generic().is_none()
-            && matches!(f.shape(), crate::pkginfo::FnShape::Plain);
-        if is_free_fn {
-            inspected_free_fns.insert(
-                f.name().to_owned(),
-                InspectedFnFact {
-                    signature: InspectedSig::of(f.params(), f.results().first()),
-                    effect: f.effect(),
-                },
-            );
-        }
-    }
-    // The `Rust.const` cross-check facts: every inspected public constant,
-    // keyed by its crate-relative path, carrying its recorded Rust type.
-    let mut inspected_consts: std::collections::BTreeMap<String, InspectedConstFact> =
-        std::collections::BTreeMap::new();
-    for c in pkg.consts() {
-        inspected_consts.insert(
-            c.path().to_owned(),
-            InspectedConstFact {
-                ty: c.rust_type().to_owned(),
-            },
-        );
-    }
     let iface = crate::interface::crate_interface(pkg);
     let bindings_source = crate::bindings::emit_bindings(pkg);
     let wrapper_idents: BTreeSet<String> = iface
@@ -2538,8 +2586,7 @@ pub fn installed_crate_from_pkg(
         bindings: iface.bindings,
         wrapper_idents,
         dep_versions,
-        inspected_free_fns,
-        inspected_consts,
+        asserted_surface: AssertedSurface::of(pkg),
     })
 }
 
@@ -3759,6 +3806,21 @@ mod tests {
         assert_eq!(fold("foo_").as_deref(), Ok("foo__"));
         assert_eq!(fold("foo-").as_deref(), Ok("foo__"));
         assert_eq!(fold("match_").as_deref(), Ok("match__"));
+    }
+
+    /// Two packages sharing an Ipê module name also share a module slug, so
+    /// the slug collision refusal covers module and kernel name collisions.
+    #[test]
+    fn packages_sharing_a_module_name_share_a_slug() {
+        let package = |raw| PackageName::parse(raw).expect("a fixture package name");
+        for (first, second) in [("a-b", "a_b"), ("Match", "match"), ("foo-", "foo_")] {
+            assert_eq!(
+                crate::naming::rust_module_name(&package(first)),
+                crate::naming::rust_module_name(&package(second)),
+                "{first} / {second}"
+            );
+            assert_eq!(fold(first), fold(second), "{first} / {second}");
+        }
     }
 
     #[test]

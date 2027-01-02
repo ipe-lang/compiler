@@ -101,6 +101,15 @@ fn http_builders() {
     assert_runs_and_matches_oracle("http_builders");
 }
 
+// ── Bytes request and response ────────────────────────────────────────────────
+
+/// `request` and `requestBytes` in one program: the two response records share
+/// their field names, and each converts into its own emitted struct.
+#[test]
+fn http_bytes_request() {
+    assert_runs_and_matches_oracle("http_bytes_request");
+}
+
 // ── HttpMethod ADT surface: value + total pattern match + converters ──────────
 
 /// Exercises the full `HttpMethod` surface that the ADT rewrite (`#343`)
@@ -146,7 +155,7 @@ fn http_response_fields() {
 /// inline struct-literal emission risked cannot arise.
 ///
 /// This is the default-gate (emit-only, no `IPE_E2E`) companion to
-/// `http_response_fields` above: it needs only `ipe::build` to succeed and
+/// `http_response_fields` above: it needs only `ipe::build_project` to succeed and
 /// inspects the emitted Rust text, so it runs without a cargo build and
 /// cannot be silently reintroduced without failing `cargo nextest` (unlike
 /// the `IPE_E2E`-gated golden, which is invisible to the default gate).

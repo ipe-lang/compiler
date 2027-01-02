@@ -1,10 +1,10 @@
-use super::{nearest_command, nearest_group_member};
+use super::{line_col, nearest_command, nearest_group_member};
 use crate::project_root::SourceDir;
 use crate::style::TerminalSafe;
 use crate::{
-    Diagnostic, Path, PathBuf, Write, api_surface, audit, build_plan, contained_path, delivery,
-    help, io_bounded, machine_output, output_dir, publish, remote_ingest, render, render_json,
-    style, text, toolchain,
+    Diagnostic, Path, PathBuf, PathRole, Write, api_surface, audit, build_plan, contained_path,
+    delivery, help, io_bounded, machine_output, output_dir, publish, remote_ingest, render,
+    render_json, style, text, toolchain,
 };
 
 /// The runtime crate an emitted project linked against: its root and declared
@@ -90,6 +90,11 @@ pub enum CliError {
         /// How it was declared.
         kind: crate::project::DepKind,
     },
+    /// A declared `depPath` library breaks a rule a compiled library must
+    /// keep, refused before any of its modules is compiled.
+    DependencyRefused(Box<crate::dep_library::DepRefusal>),
+    /// A fetching command did not fetch a locked index dependency tree.
+    DependencyFetchRefused(Box<crate::materialize::FetchRefusal>),
     /// A check ran correctly and its verdict on the user's input is "failed"
     /// (e.g. `ipe fmt --check` found unformatted files). Carries the catalog
     /// message with the findings. A verdict is not command misuse, so it exits
@@ -104,6 +109,8 @@ pub enum CliError {
     UnknownCommand { attempted: TerminalSafe },
     /// A filesystem operation failed at `path`.
     Io {
+        /// What `path` is to the command, which decides the remedy offered.
+        role: PathRole,
         path: PathBuf,
         source: std::io::Error,
     },
@@ -115,10 +122,6 @@ pub enum CliError {
     /// source text alongside the diagnostic so [`fmt::Display`] can render a
     /// rustc/Elm-style report (caret snippet + help + `ipe explain` pointer)
     /// rather than a debug dump.
-    ///
-    /// A loose entry's own parse failure is
-    /// [`crate::loose_file::LooseFileError::EntryParse`] until it is rendered;
-    /// its `From` conversion builds this variant.
     ///
     /// `diag` is boxed: a bare [`Diagnostic`] is the widest field of the
     /// widest variant, and every one of the ~200 functions returning
@@ -586,6 +589,8 @@ pub enum CliError {
     /// not open. Raised by [`io_bounded::open_regular`] and the no-follow
     /// module walks built on it.
     SourceRefused {
+        /// What `path` is to the command, which decides the remedy offered.
+        role: PathRole,
         /// The refused path, as the caller spelled it.
         path: PathBuf,
         /// Why the path was refused.
@@ -655,8 +660,8 @@ pub enum CliError {
     FileOutsideRoot {
         /// The file argument.
         arg: PathBuf,
-        /// The directory to run ipe from instead.
-        root: PathBuf,
+        /// The other project directory the argument is spelled under, if any.
+        root: Option<PathBuf>,
     },
     /// A build command was given a file where it takes a project directory (`IPE-E0012`).
     DirectoryExpected {
@@ -824,21 +829,22 @@ impl From<delivery::DeliveryError> for CliError {
 /// return [`CliError::DiagnosticJsonEmitted`] so the caller exits non-zero with
 /// nothing more printed.
 ///
-/// This is the single machine-error routing point for the machine-mode command
-/// bodies (`type-check`, `build`, `run`). It closes the disclosure class every
-/// one of them shared: under a machine format NO error may fall through to the
+/// This is the single machine-error routing point, for a command body and for
+/// the top-level [`crate::report_failure`] alike. It closes the disclosure class
+/// they share: under a machine format NO error may fall through to the
 /// human [`crate::screen::report_error`] on the top-level path — a framed
 /// banner in a `--json` or `--plain` stream is exactly the leak this unification
 /// prevents.
 ///
-/// * A `Pipeline` compile diagnostic under `--json` keeps its established rich
-///   schema ([`render_json`]) — `code`, `severity`, spans, hints — a shape
-///   downstream consumers already parse.
-/// * Every other case renders through the shared
-///   [`machine_output::machine_error`]: the `--json` error envelope, or the
-///   `--plain` flush-left reason. Either way the message is the error's curated
-///   `Display` text, ANSI/control-stripped — never a raw internal string and
+/// * Every case renders through the shared [`machine_output`] envelope: the
+///   `--json` error record, or the `--plain` flush-left reason. The message is
+///   [`machine_reason`], ANSI/control-stripped — never a raw internal string and
 ///   never the human banner.
+/// * A `Pipeline` compile diagnostic under `--json` also carries its structured
+///   form ([`render_json`]) — `code`, `severity`, spans, hints — as
+///   `payload.diagnostic`.
+/// * A silent error is a sentinel whose record is already written, so nothing
+///   is added to the stream.
 ///
 /// The rendering is written to stderr (a machine failure keeps stdout clean) as
 /// best-effort — if stderr is closed the process still exits non-zero via the
@@ -849,9 +855,23 @@ pub fn emit_machine_error(
     err: &CliError,
 ) -> CliError {
     use crate::cli_args::OutputFormat;
+    if err.to_string().is_empty() {
+        return CliError::DiagnosticJsonEmitted;
+    }
     let rendered = match err {
         CliError::Pipeline { file, src, diag } if format == OutputFormat::Json => {
-            render_json(diag, &file.to_string_lossy(), src)
+            machine_output::machine_error_with(
+                format,
+                command,
+                err.machine_kind(),
+                &machine_reason(format, err),
+                &[(
+                    "diagnostic",
+                    render_json(diag, &file.to_string_lossy(), src)
+                        .trim_end()
+                        .to_owned(),
+                )],
+            )
         }
         CliError::DocNotFound { miss } => crate::doc_pick::machine_miss(
             format,
@@ -860,14 +880,50 @@ pub fn emit_machine_error(
             &text::doc_miss_headline(miss),
             miss,
         ),
-        _ => machine_output::machine_error(format, command, err.machine_kind(), &err.to_string()),
+        _ => machine_output::machine_error(
+            format,
+            command,
+            err.machine_kind(),
+            &machine_reason(format, err),
+        ),
     };
     // Best-effort write; if stderr is closed we still exit non-zero.
     let _ = crate::progress::Door::Stderr.write_all(rendered.as_bytes());
     CliError::DiagnosticJsonEmitted
 }
 
+/// The reason a machine failure carries.
+///
+/// These are the error's own words, never the screen its `Display` pairs them
+/// with for a person (a help page, a source snippet).
+fn machine_reason(format: crate::cli_args::OutputFormat, err: &CliError) -> String {
+    match err {
+        CliError::CommandUsage { reason, .. } => reason.as_str().to_owned(),
+        CliError::UnknownCommand { attempted } => {
+            text::cli_unknown_command_line(attempted).to_string()
+        }
+        CliError::UnknownGroupSub { group, attempted } => {
+            text::cli_unknown_group_verb(group, attempted).to_string()
+        }
+        CliError::Pipeline { src, diag, .. } if format == crate::cli_args::OutputFormat::Json => {
+            ipe_diagnostics::plain_message(diag, src)
+        }
+        // The alternate form is the bare message: no snippet, no frame.
+        _ => format!("{err:#}"),
+    }
+}
+
 impl CliError {
+    /// A filesystem failure at `path`, which is a `role` of the running command.
+    #[must_use]
+    pub fn io(role: PathRole, path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            role,
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
     /// The refusal for a directory holding no `package.ipe`.
     ///
     /// Its remedy is chosen by [`ManifestHint::of`].
@@ -931,6 +987,8 @@ impl CliError {
             Self::Usage(_) | Self::FfiPrep(_) => "usage",
             Self::ProjectRefused(_) => "project-refused",
             Self::DependencyNotCompiled { .. } => "dependency-not-compiled",
+            Self::DependencyRefused(_) => "dependency-refused",
+            Self::DependencyFetchRefused(_) => "dependency-fetch-refused",
             Self::CheckFailed(_) => "check-failed",
             Self::UnknownCommand { .. } => "unknown-command",
             Self::Io { .. } => "io",
@@ -956,7 +1014,12 @@ impl CliError {
             Self::TestRunnerStale { .. } => "test-runner-stale",
             Self::TestRunKeyUnavailable { .. } => "test-run-key-unavailable",
             Self::UnknownCode { .. } => "unknown-code",
-            Self::DocNotFound { .. } => "doc-not-found",
+            Self::DocNotFound { miss } => match miss.shape {
+                crate::doc_search::MissShape::Shared => "doc-ambiguous",
+                crate::doc_search::MissShape::Module | crate::doc_search::MissShape::Entry => {
+                    "doc-not-found"
+                }
+            },
             Self::StaticRefusal(_) => "static-refusal",
             Self::CapabilityMismatch { .. } => "capability-mismatch",
             Self::Resolve(_) => "resolve",
@@ -1047,6 +1110,8 @@ impl CliError {
             Self::Usage(_)
             | Self::ProjectRefused(_)
             | Self::DependencyNotCompiled { .. }
+            | Self::DependencyRefused(_)
+            | Self::DependencyFetchRefused(_)
             | Self::CheckFailed(_)
             | Self::UnknownCommand { .. }
             | Self::Io { .. }
@@ -1185,6 +1250,33 @@ pub fn test_failed_message(code: i32) -> String {
     )
 }
 
+/// Write a diagnostic that points at no source: the framed screen, or under the
+/// alternate form (`{:#}`) its bare message.
+fn write_sourceless(f: &mut std::fmt::Formatter<'_>, d: &Diagnostic) -> std::fmt::Result {
+    if f.alternate() {
+        f.write_str(&ipe_diagnostics::plain_message(d, ""))
+    } else {
+        f.write_str(&render(d, "", ""))
+    }
+}
+
+/// A pipeline diagnostic as `file:line:col: message`, without the snippet frame.
+fn bare_pipeline(file: &Path, src: &str, diag: &Diagnostic) -> String {
+    let message = ipe_diagnostics::plain_message(diag, src);
+    let span = diag.primary_span();
+    if file.as_os_str().is_empty() {
+        message
+    } else if span == ipe_diagnostics::Span::DUMMY {
+        format!("{}: {message}", file.display())
+    } else {
+        let offset = usize::try_from(span.lo).unwrap_or(usize::MAX);
+        let (line, col) = line_col(src, offset);
+        format!("{}:{line}:{col}: {message}", file.display())
+    }
+}
+
+/// `{}` is the human screen. `{:#}` is the bare form a machine record carries:
+/// no snippet, no frame.
 impl std::fmt::Display for CliError {
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1195,8 +1287,10 @@ impl std::fmt::Display for CliError {
             Self::DependencyNotCompiled { name, kind } => {
                 f.write_str(&text::msg::dependency_not_compiled(kind, &name.as_str()))
             }
+            Self::DependencyRefused(refusal) => f.write_str(&refusal.message()),
+            Self::DependencyFetchRefused(refusal) => f.write_str(&refusal.message()),
             Self::UnknownCommand { attempted } => fmt_unknown_command(attempted, f),
-            Self::Io { path, source } => fmt_io_error(path, source, f),
+            Self::Io { role, path, source } => fmt_io_error(*role, path, source, f),
             Self::ScratchUnavailable { source } => {
                 f.write_str(&text::cli_scratch_unavailable(&source.kind()))
             }
@@ -1205,7 +1299,11 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::cli_test_run_key_unavailable(&source.kind()))
             }
             Self::Pipeline { file, src, diag } => {
-                f.write_str(&render(diag, &file.to_string_lossy(), src))
+                if f.alternate() {
+                    f.write_str(&bare_pipeline(file, src, diag))
+                } else {
+                    f.write_str(&render(diag, &file.to_string_lossy(), src))
+                }
             }
             Self::CacheHomeUnknown => f.write_str(text::cli_cache_home_unknown()),
             Self::EnvDirNotAbsolute { var } => f.write_str(&text::cli_env_dir_not_absolute(var)),
@@ -1381,7 +1479,7 @@ impl std::fmt::Display for CliError {
                 let d = Diagnostic::HostToolchainUnsupported {
                     detail: refusal.detail(),
                 };
-                f.write_str(&render(&d, "", ""))
+                write_sourceless(f, &d)
             }
             // The full diagnostic report already went to stdout; this stderr
             // line is only the one-line verdict that pairs with the non-zero
@@ -1434,7 +1532,7 @@ impl std::fmt::Display for CliError {
                 detail.push('\n');
                 detail.push_str(origin.guidance());
                 let d = Diagnostic::TargetDirUnlinkable { detail };
-                f.write_str(&render(&d, "", ""))
+                write_sourceless(f, &d)
             }
             Self::BundledManifest { fault } => f.write_str(&text::cli_bundled_manifest(fault)),
             Self::TestTargetBusy { path, wall } => f.write_str(&text::cli_test_target_busy(
@@ -1449,11 +1547,11 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::cli_child_pipe_unread(stream, kind))
             }
             Self::Interrupted => f.write_str(text::cli_transfer_interrupted()),
-            Self::SourceRefused { path, reason } => {
+            Self::SourceRefused { role, path, reason } => {
                 let path = path.display();
                 f.write_str(&match reason {
                     io_bounded::SourceRefusal::NotRegularFile => {
-                        text::cli_source_not_regular_file(&path)
+                        source_not_regular_file(*role, &path)
                     }
                     io_bounded::SourceRefusal::AccessDenied => {
                         text::cli_source_access_denied(&path)
@@ -1489,10 +1587,16 @@ impl std::fmt::Display for CliError {
             Self::SymlinkInSource { path } => {
                 f.write_str(&text::project_symlink_in_source(&path.display()))
             }
-            Self::FileOutsideRoot { arg, root } => f.write_str(&text::project_file_outside_root(
+            Self::FileOutsideRoot {
+                arg,
+                root: Some(root),
+            } => f.write_str(&text::project_file_outside_root(
                 &arg.display(),
                 &root.display(),
             )),
+            Self::FileOutsideRoot { arg, root: None } => {
+                f.write_str(&text::project_file_names_no_module(&arg.display()))
+            }
             Self::DirectoryExpected { verb, arg, parent } => f.write_str(
                 &text::project_directory_expected(&arg.display(), &verb.name(), &parent.display()),
             ),
@@ -1584,24 +1688,62 @@ pub fn fmt_unknown_command(
 }
 
 /// Render [`CliError::Io`] for `Display`, styled and actionable rather than a
-/// raw OS string. A missing file is the common case a first-time user hits, so
-/// it gets a plain-language message with no `os error N` tail and no `io error`
-/// jargon; every other kind keeps the readable OS description under the same
-/// guttered, path-naming frame. Never leaks an errno.
+/// raw OS string. A missing path gets the remedy of its [`PathRole`], with no
+/// `os error N` tail and no `io error` jargon; every other kind keeps the
+/// readable OS description under the same path-naming frame. Never leaks an
+/// errno.
 pub fn fmt_io_error(
+    role: PathRole,
     path: &Path,
     source: &std::io::Error,
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
     // The generic error path in the binary already frames and gutters this
     // (`ipe: <message>`); render only the message body, styled and errno-free.
-    let path = path.display();
     if source.kind() == std::io::ErrorKind::NotFound {
-        f.write_str(&text::cli_io_not_found(&path))
+        f.write_str(&io_not_found(role, path))
     } else {
         // A readable kind description, never the `(os error N)` tail. `ErrorKind`
         // renders as a short human phrase (e.g. "permission denied").
-        f.write_str(&text::cli_io_other(&path, &source.kind()))
+        f.write_str(&text::cli_io_other(&path.display(), &source.kind()))
+    }
+}
+
+/// The message for a missing `path`, by what the path is to the command.
+///
+/// Exhaustive on purpose: a new [`PathRole`] cannot inherit another's remedy.
+fn io_not_found(role: PathRole, path: &Path) -> text::Message {
+    let shown = path.display();
+    match role {
+        PathRole::Entry => text::cli_io_not_found_entry(&shown),
+        PathRole::Module => text::cli_io_not_found_module(&shown),
+        PathRole::Project => text::cli_io_not_found_project(&shown),
+        PathRole::WorkingDir => text::cli_io_not_found_working_dir(&shown),
+        PathRole::BuildOutput => text::cli_io_not_found_build_output(&shown),
+        PathRole::Cache => text::cli_io_not_found_cache(&shown),
+        // A program is named as the user would install it, not by the path ipe tried.
+        PathRole::Tool => {
+            let program = Path::new(path.file_name().unwrap_or(path.as_os_str()));
+            text::cli_io_not_found_tool(&program.display())
+        }
+        PathRole::NamedInput => text::cli_io_not_found_named_input(&shown),
+        PathRole::Stream => text::cli_io_not_found_stream(&shown),
+    }
+}
+
+/// The message for a `path` that is not a regular file.
+///
+/// Only a source path carries the `.ipe` remedy.
+fn source_not_regular_file(role: PathRole, path: &std::path::Display<'_>) -> text::Message {
+    match role {
+        PathRole::Entry | PathRole::Module => text::cli_source_not_regular_file(path),
+        PathRole::Project
+        | PathRole::WorkingDir
+        | PathRole::BuildOutput
+        | PathRole::Cache
+        | PathRole::Tool
+        | PathRole::NamedInput
+        | PathRole::Stream => text::cli_file_not_regular(path),
     }
 }
 
@@ -1772,7 +1914,7 @@ pub fn fmt_emitted_build_failed(
                 text::cli_cargo_fetch_failed_detail(code, what, &trimmed)
             });
             let d = Diagnostic::RegistryUnreachable { detail };
-            f.write_str(&render(&d, "", ""))
+            write_sourceless(f, &d)
         }
         // cargo's own `rust-version` check refused the toolchain: the
         // machine's toolchain, not a miscompile. The driver judges the floor
@@ -1784,6 +1926,14 @@ pub fn fmt_emitted_build_failed(
                 detail: format!(
                     "{detail}\nUpdate the toolchain, then try again:\n    rustup update stable"
                 ),
+            };
+            write_sourceless(f, &d)
+        }
+        // A missing C toolchain component: the machine's install, not a
+        // miscompile, and the remedy is the command that installs it.
+        EmittedBuildCause::HostToolchain(gap) => {
+            let d = Diagnostic::HostToolchainMissing {
+                detail: gap.detail(crate::host_toolchain::HostPlatform::current()),
             };
             f.write_str(&render(&d, "", ""))
         }
@@ -1802,7 +1952,7 @@ pub fn fmt_emitted_build_failed(
             detail.push('\n');
             detail.push_str(text::cli_target_dir_guidance());
             let d = Diagnostic::HostLinkerCannotOpenInput { detail };
-            f.write_str(&render(&d, "", ""))
+            write_sourceless(f, &d)
         }
         // The front-end gate lets only valid programs reach emit, so this cargo
         // failure is a bug in ipe's own emission: a humble ICE whose detail
@@ -1818,7 +1968,7 @@ pub fn fmt_emitted_build_failed(
                 where_: "emit.cargo_build",
                 detail,
             };
-            f.write_str(&render(&ice, "", ""))
+            write_sourceless(f, &ice)
         }
     }
 }
@@ -1835,6 +1985,8 @@ enum EmittedBuildCause {
     RegistryUnreachable,
     /// `cargo` refused the toolchain as older than a package's `rust-version`.
     ToolchainBelowRustVersion,
+    /// A component of the host C toolchain is missing.
+    HostToolchain(crate::host_toolchain::ToolchainGap),
     /// The host linker could not open one of its input files.
     HostLinkerCannotOpenInput(LinkFailure),
     /// Any other failure: the emitted Rust is wrong, a miscompile in ipe.
@@ -1849,6 +2001,7 @@ impl EmittedBuildCause {
         match self {
             Self::RegistryUnreachable
             | Self::ToolchainBelowRustVersion
+            | Self::HostToolchain(_)
             | Self::HostLinkerCannotOpenInput(_) => User,
             Self::MissingRuntimeFeature(_) | Self::Miscompile => Internal,
         }
@@ -1862,6 +2015,8 @@ impl EmittedBuildCause {
                     Self::RegistryUnreachable
                 } else if is_below_rust_version(stderr) {
                     Self::ToolchainBelowRustVersion
+                } else if let Some(gap) = crate::host_toolchain::ToolchainGap::classify(stderr) {
+                    Self::HostToolchain(gap)
                 } else {
                     LinkFailure::parse(stderr)
                         .map_or(Self::Miscompile, Self::HostLinkerCannotOpenInput)
@@ -1902,32 +2057,13 @@ struct LinkFailure {
 
 impl LinkFailure {
     /// The first unopenable-input link failure in `stderr`, if any.
-    ///
-    /// One pass: each line is read once, so the scan stays linear in the
-    /// kept stderr however many link blocks it holds. A block is its header
-    /// line and the empty or indented lines after it; the next header or
-    /// unindented line ends it.
     fn parse(stderr: &str) -> Option<Self> {
-        let mut linker: Option<&str> = None;
-        for line in stderr.lines() {
-            if let Some(rest) = line.trim_start().strip_prefix("error: linking with `") {
-                linker = rest.split_once('`').map(|(name, _)| name);
-                continue;
-            }
-            if !(line.is_empty() || line.starts_with(char::is_whitespace)) {
-                linker = None;
-                continue;
-            }
-            if let Some(name) = linker
-                && let Some(missing) = unopenable_input(line)
-            {
-                return Some(Self {
-                    linker: TerminalSafe::sanitize(name),
-                    missing: TerminalSafe::sanitize(missing),
-                });
-            }
-        }
-        None
+        crate::host_toolchain::link_block_lines(stderr).find_map(|(linker, line)| {
+            unopenable_input(line).map(|missing| Self {
+                linker: TerminalSafe::sanitize(linker),
+                missing: TerminalSafe::sanitize(missing),
+            })
+        })
     }
 }
 
@@ -2103,6 +2239,37 @@ mod tests {
             .machine_kind(),
             "pipeline"
         );
+    }
+
+    /// The alternate form is what a machine record carries: the location and the
+    /// message, with none of the human screen's frame.
+    #[test]
+    fn the_alternate_form_of_a_diagnostic_error_has_no_frame() {
+        let err = CliError::Pipeline {
+            file: PathBuf::from("Main.ipe"),
+            src: "module Main\nfoo".to_owned(),
+            diag: Box::new(Diagnostic::Parse {
+                span: ipe_diagnostics::Span::new(12, 13),
+                msg: ipe_diagnostics::ParseError::Unexpected,
+            }),
+        };
+        let bare = format!("{err:#}");
+        assert!(
+            bare.starts_with("Main.ipe:2:1: "),
+            "location first: {bare:?}"
+        );
+        assert!(!bare.contains('\u{2502}'), "no snippet gutter: {bare:?}");
+        assert_ne!(bare, err.to_string(), "the human screen stays framed");
+
+        let emitted = CliError::EmittedBuildFailed {
+            what: "the emitted program",
+            code: 101,
+            stderr: TerminalSafe::sanitize("error[E0308]: mismatched types"),
+            runtime: None,
+        };
+        let bare = format!("{emitted:#}");
+        assert!(bare.contains("E0308"), "{bare:?}");
+        assert!(!bare.starts_with(['\n', ' ']), "unframed: {bare:?}");
     }
 
     /// A runtime refusal offers the remedy its surface can act on.
@@ -2347,5 +2514,12 @@ error[E0425]: cannot find value `x` in this scope
             LinkFailure::parse("ld: cannot find /tmp/app.o: No such file or directory"),
             None
         );
+    }
+
+    #[test]
+    fn a_missing_linker_is_the_users_toolchain_not_a_miscompile() {
+        let cause = EmittedBuildCause::of("error: linker `cc` not found");
+        assert!(matches!(cause, EmittedBuildCause::HostToolchain(_)));
+        assert_eq!(cause.fault(), crate::screen::Fault::User);
     }
 }

@@ -1,9 +1,19 @@
 module Main exposing (main)
+import Ipe.Bytes as Bytes
 import Ipe.Io as Io
 import Ipe.Task as Task
 import Ipe.Crypto
 
--- Crypto.randomBytes: verify the call compiles and the program exits cleanly.
--- The result is discarded; the effect runs and sequences into the final print.
+-- Crypto.randomBytes: the drawn value is `Bytes` of the requested length.
 main =
-    Crypto.randomBytes 16 |> Task.andThen (\_ -> Io.println "ok")
+    Crypto.randomBytes 16
+        |> Task.andThen
+            (\drawn ->
+                Io.println
+                    (if Bytes.length drawn == 16 then
+                        "ok"
+
+                     else
+                        "wrong length"
+                    )
+            )

@@ -11,16 +11,18 @@
 //! destination is a terminal and `NO_COLOR` is unset. Piped or redirected
 //! output — and any run under `NO_COLOR` — is clean, aligned plain text.
 //!
-//! `--help --json` emits the entire command grammar as a stable JSON object (schema
-//! `"ipe.cli.help/1"`), so tooling can discover every command, flag, and section
-//! without scraping the human-text screen.
+//! `--help --json` emits the entire command grammar as one `ipe.cli.help/2`
+//! envelope, so tooling can discover every command, flag, and section without
+//! scraping the human-text screen.
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 use crate::CliError;
 use crate::help_page::{self, CommandText, SectionText};
+use crate::machine_output::MachineOutput;
 use crate::style::{Palette, gutter};
+use crate::text;
 use crate::verb::{Umbrella, Verb};
 
 /// A command's dispatch handler: it receives the arguments after the command
@@ -394,20 +396,17 @@ const COMMANDS: &[Command] = &[
         page: include_str!("../help/clean.md"),
         hidden: false,
     },
-    // `add`/`remove` edit the package.ipe `dependencies` list, but no
-    // compiling command builds a declared dependency, so they stay
-    // dispatchable (and documented) but withheld from the top-level screen.
     Command {
         name: "add",
         run: crate::pkg::run_add,
         page: include_str!("../help/add.md"),
-        hidden: true,
+        hidden: false,
     },
     Command {
         name: "remove",
         run: crate::pkg::run_remove,
         page: include_str!("../help/remove.md"),
-        hidden: true,
+        hidden: false,
     },
     Command {
         name: "rust",
@@ -568,6 +567,41 @@ pub fn is_command(name: &str) -> bool {
 #[must_use]
 pub fn command_names() -> Vec<&'static str> {
     COMMANDS.iter().map(|c| c.name).collect()
+}
+
+/// The words other toolchains use for a command here, each with the invocation
+/// it stands for.
+const FOREIGN_SPELLINGS: [(&str, &str); 5] = [
+    ("new", "init"),
+    ("format", "fmt"),
+    ("install", "add"),
+    ("uninstall", "remove"),
+    ("publish", "package publish"),
+];
+
+/// Every way a command may be meant, each paired with the invocation (the words
+/// after `ipe`) it stands for: a command or group name, a word of a hyphenated
+/// name, a grouped verb's word or help key, and a [`FOREIGN_SPELLINGS`] word.
+///
+/// The spelling universe of the unknown-command suggestion. A spelling is a
+/// hint only: none of them dispatches.
+pub(crate) fn command_spellings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let names = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .chain(GROUPS.iter().map(Group::name));
+    let words = names
+        .clone()
+        .flat_map(|name| name.split('-').map(move |word| (word, name)));
+    let verbs = members().flat_map(|m| {
+        let invocation = m.verb.name();
+        [(m.verb.sub(), invocation), (m.verb.help_key(), invocation)]
+    });
+    names
+        .map(|name| (name, name))
+        .chain(words)
+        .chain(verbs)
+        .chain(FOREIGN_SPELLINGS)
 }
 
 /// Every documented page key: each top-level command name, then each grouped
@@ -754,16 +788,13 @@ fn command_line(name: &str, args: &str, p: &Palette) -> String {
 fn render_top_level(p: &Palette) -> String {
     let mut out = String::new();
 
-    // The full list: every command by section, each shown as a ready-to-run
-    // `ipe <command> --help`. The `--help` suffix aligns into one column within
-    // the section (names padded to the section's widest) so the lines read as a
-    // tidy block the reader can copy verbatim.
+    // Every command by section, each with its page's summary line, aligned into
+    // one column within the section.
     for section in &sections() {
         out.push('\n');
         let _ = writeln!(out, "{}{}{}", p.bold, section.title, p.reset);
-        // A section entry names either a command or a group; both render as a
-        // ready-to-run `ipe <name> --help` line. Width is measured across every
-        // listed name so the `--help` suffix aligns into one column.
+        // A section entry names either a command or a group. Width is measured
+        // across every listed name so the summaries align.
         let name_w = section
             .commands
             .iter()
@@ -776,45 +807,23 @@ fn render_top_level(p: &Palette) -> String {
             if find(name).is_some_and(|c| c.hidden) {
                 continue;
             }
-            // A group has no `Command` entry; it is still a valid `--help` node.
-            if find(name).is_none() && find_group(name).is_none() {
+            let Some(summary) = node_summary(name) else {
                 continue;
-            }
+            };
             let pad = " ".repeat(name_w.saturating_sub(name.len()));
-            let _ = writeln!(
-                out,
-                "  {}ipe {}{}{pad}  {}--help{}",
-                p.yellow, name, p.reset, p.dim, p.reset,
-            );
+            let _ = writeln!(out, "  {}ipe {name}{}{pad}  {summary}", p.yellow, p.reset);
         }
     }
+    let _ = writeln!(out, "\n{}{}{}", p.dim, text::help_command_footer(), p.reset);
 
     gutter(&out)
 }
 
-/// Emit the full command grammar as a compact JSON object (schema `"ipe.cli.help/1"`).
-///
-/// The payload is a pure read-only view over [`COMMANDS`] and the `.md` pages —
-/// the same data the human screen and the dispatch table read — so the JSON
-/// grammar cannot drift from what the CLI accepts. The schema tag (`"schema"`)
-/// lets a consumer fail closed on a breaking change: additive new fields are
-/// minor (no bump); a removed or retyped field bumps the major version number.
-///
-/// Shape:
-/// ```text
-/// { "schema": "ipe.cli.help/1",
-///   "version": "<cargo-pkg-version>",
-///   "sections": [ { "title": "<name>", "commands": ["<name>",…] }, … ],
-///   "groups": [ { "name": "<name>", "summary": "<text>", "members": ["<verb>",…] }, … ],
-///   "commands": [ { "name": "<name>", "summary": "<text>",
-///                   "args": "<synopsis>",
-///                   "arguments": [ { "name": "<placeholder>", "desc": "<text>" }, … ],
-///                   "subcommands": [ { "name": "<word>", "desc": "<text>" }, … ],
-///                   "notes": ["<text>", …],
-///                   "hidden": <bool>,
-///                   "options": [ { "flag": "<synopsis>", "desc": "<text>" }, … ]
-///                 }, … ] }
-/// ```
+/// The summary line of a top-level node, a command or a group.
+fn node_summary(name: &str) -> Option<&'static str> {
+    command_summary(name).or_else(|| find_group(name).map(Group::summary))
+}
+
 /// A compact JSON array of `{"name":…,"desc":…}` objects, from an Arguments
 /// or Subcommands list.
 fn json_arg_array(items: &[help_page::ArgText]) -> String {
@@ -831,6 +840,28 @@ fn json_arg_array(items: &[help_page::ArgText]) -> String {
     json::array(&objs)
 }
 
+/// Emit the full command grammar as one compact `ipe.cli.help/2` envelope.
+///
+/// The payload is a pure read-only view over [`COMMANDS`] and the `.md` pages —
+/// the same data the human screen and the dispatch table read — so the JSON
+/// grammar cannot drift from what the CLI accepts. The envelope's schema tag
+/// lets a consumer fail closed on a breaking change: additive new fields are
+/// minor (no bump); a removed or retyped field bumps the major version number.
+///
+/// Payload shape:
+/// ```text
+/// { "version": "<cargo-pkg-version>",
+///   "sections": [ { "title": "<name>", "commands": ["<name>",…] }, … ],
+///   "groups": [ { "name": "<name>", "summary": "<text>", "members": ["<verb>",…] }, … ],
+///   "commands": [ { "name": "<name>", "summary": "<text>",
+///                   "args": "<synopsis>",
+///                   "arguments": [ { "name": "<placeholder>", "desc": "<text>" }, … ],
+///                   "subcommands": [ { "name": "<word>", "desc": "<text>" }, … ],
+///                   "notes": ["<text>", …],
+///                   "hidden": <bool>,
+///                   "options": [ { "flag": "<synopsis>", "desc": "<text>" }, … ]
+///                 }, … ] }
+/// ```
 #[must_use]
 pub fn help_json() -> String {
     use crate::cli_args::json;
@@ -900,17 +931,16 @@ pub fn help_json() -> String {
         })
         .collect();
 
-    let obj = json::object(&[
-        ("schema", json::string("ipe.cli.help/1")),
+    let payload = json::object(&[
         ("version", json::string(version)),
         ("sections", json::array(&sections_arr)),
         ("groups", json::array(&groups_arr)),
         ("commands", json::array(&commands_arr)),
     ]);
-    format!("{obj}\n")
+    MachineOutput::ok("ipe.cli.help/2", "help", payload).render_json()
 }
 
-/// Emit one command's grammar as a compact JSON object (schema `"ipe.cli.help/1"`).
+/// Emit one command's grammar as one compact `ipe.cli.help-command/1` envelope.
 ///
 /// Returns `None` when `name` is not a known command (the same condition
 /// [`command`] returns `None` for).
@@ -929,8 +959,7 @@ pub fn command_json(name: &str) -> Option<String> {
             ])
         })
         .collect();
-    let obj = json::object(&[
-        ("schema", json::string("ipe.cli.help/1")),
+    let payload = json::object(&[
         ("name", json::string(c.name())),
         ("summary", json::string(text.summary)),
         ("args", json::string(text.args)),
@@ -947,7 +976,7 @@ pub fn command_json(name: &str) -> Option<String> {
         ),
         ("options", json::array(&opts)),
     ]);
-    Some(format!("{obj}\n"))
+    Some(MachineOutput::ok("ipe.cli.help-command/1", "help", payload).render_json())
 }
 
 /// Render one command's `--help` page: summary, synopsis, the positional
@@ -1155,31 +1184,48 @@ mod tests {
     }
 
     #[test]
-    fn section_commands_show_an_aligned_help_suffix() {
+    fn section_commands_show_an_aligned_summary_column() {
         let plain = render_top_level(&Palette::PLAIN);
         for section in &sections() {
-            // Every command line in a section carries a copy-pasteable `--help`,
-            // and within the section the `--help` column is vertically aligned.
-            let mut help_columns = Vec::new();
+            let mut summary_columns = Vec::new();
             for &name in &section.commands {
                 let needle = format!("ipe {name} ");
-                let col = plain
-                    .lines()
-                    .find(|l| l.trim_start().starts_with(&needle))
-                    .and_then(|l| l.find("--help"));
+                let col = node_summary(name).and_then(|summary| {
+                    plain
+                        .lines()
+                        .find(|l| l.trim_start().starts_with(&needle))
+                        .and_then(|l| l.find(summary))
+                });
                 assert!(
                     col.is_some(),
-                    "`ipe {name}` in {} must render a copy-pasteable --help suffix",
+                    "`ipe {name}` in {} must show its summary",
                     section.title
                 );
-                help_columns.extend(col);
+                summary_columns.extend(col);
             }
             assert!(
-                help_columns
+                summary_columns
                     .windows(2)
                     .all(|w| matches!(w, [a, b] if a == b)),
-                "`--help` column misaligned in section {}: {help_columns:?}",
+                "summary column misaligned in section {}: {summary_columns:?}",
                 section.title
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_has_a_summary_line() {
+        let groups = GROUPS.iter().map(Group::name);
+        for name in command_names().into_iter().chain(groups) {
+            assert!(
+                node_summary(name).is_some_and(|s| !s.trim().is_empty()),
+                "`ipe {name}` has no summary line"
+            );
+        }
+        for key in documented_command_keys() {
+            assert!(
+                command_summary(key).is_some_and(|s| !s.trim().is_empty()),
+                "`{key}` has no summary line"
             );
         }
     }
@@ -1288,33 +1334,26 @@ mod tests {
         );
     }
 
-    /// `add`/`remove` are withheld from the top-level screen while their only
-    /// outcome is a manual-step message, yet they stay dispatchable and keep a
-    /// `--help` page — de-advertised, never removed.
+    /// A consumer finds how to add and remove a dependency on the top-level
+    /// screen: both are advertised, dispatchable and keep a `--help` page.
     #[test]
-    fn add_and_remove_are_hidden_but_dispatchable() {
+    fn add_and_remove_are_advertised_and_dispatchable() {
+        let plain = render_top_level(&Palette::PLAIN);
         for name in ["add", "remove"] {
             let found = find(name);
             assert!(found.is_some(), "{name} must stay in the registry");
             let Some(cmd) = found else {
                 return;
             };
-            assert!(
-                cmd.hidden,
-                "{name} must be hidden from the top-level screen"
-            );
+            assert!(!cmd.hidden, "{name} must be on the top-level screen");
             assert!(handler(name).is_some(), "{name} must stay dispatchable");
-            // Its per-command help page still renders (documentation survives).
+            assert!(
+                plain.contains(&format!("ipe {name}")),
+                "{name} must be advertised:\n{plain}"
+            );
             let page = render_command(Entry::Command(cmd), &Palette::PLAIN);
             assert!(page.contains(&format!("ipe {name}")));
         }
-        // Neither appears on the top-level screen.
-        let plain = render_top_level(&Palette::PLAIN);
-        assert!(!plain.contains("ipe add "), "add must not be advertised");
-        assert!(
-            !plain.contains("ipe remove "),
-            "remove must not be advertised"
-        );
     }
 
     // The single-source-of-truth invariant: dispatch and advertisement are the
@@ -1453,8 +1492,10 @@ mod tests {
         let json = help_json();
         // Schema tag and version must be present.
         assert!(
-            json.contains("\"ipe.cli.help/1\""),
-            "schema tag missing from help_json"
+            json.starts_with(
+                "{\"schema\":\"ipe.cli.help/2\",\"status\":\"ok\",\"command\":\"help\",\"payload\":{"
+            ),
+            "envelope missing from help_json: {json}"
         );
         // Every command name must appear.
         for cmd in entries() {
@@ -1488,7 +1529,7 @@ mod tests {
         assert!(
             version
                 .as_deref()
-                .is_some_and(|j| j.contains("\"ipe.cli.help/1\"")
+                .is_some_and(|j| j.contains("\"ipe.cli.help-command/1\"")
                     && j.contains("\"version\"")
                     && j.ends_with('\n')),
             "version must be a known command with a schema-tagged page"

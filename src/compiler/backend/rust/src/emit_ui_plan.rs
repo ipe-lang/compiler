@@ -728,6 +728,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::BytesToBase64
         | KernelFn::BytesFromBase32
         | KernelFn::BytesToBase32
+        | KernelFn::BytesFromBase64Url
+        | KernelFn::BytesToBase64Url
         | KernelFn::BytesFromList
         | KernelFn::BytesToList
         | KernelFn::BytesGet
@@ -749,6 +751,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::JsonEncList
         | KernelFn::JsonEncObject
         | KernelFn::JsonEncEncode
+        | KernelFn::JsonEncCanonical
         | KernelFn::JsonDecString
         | KernelFn::JsonDecInt
         | KernelFn::JsonDecFloat
@@ -769,6 +772,13 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::JsonDecMap2
         | KernelFn::JsonDecMap3
         | KernelFn::JsonDecMap4
+        | KernelFn::JsonDecMap5
+        | KernelFn::JsonDecMap6
+        | KernelFn::JsonDecMap7
+        | KernelFn::JsonDecMap8
+        | KernelFn::JsonDecKeyValuePairs
+        | KernelFn::JsonDecMaybe
+        | KernelFn::JsonDecDict
         | KernelFn::JsonDecPRequired
         | KernelFn::JsonDecPOptional
         | KernelFn::JsonDecPCustom
@@ -778,7 +788,12 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoSha1
         | KernelFn::CryptoMd5
         | KernelFn::CryptoRsaSha256Sign
-        | KernelFn::CryptoRsaSha256Verify
+        | KernelFn::CryptoPublicKeyFromPem
+        | KernelFn::CryptoPublicKeyFromDer
+        | KernelFn::CryptoPublicKeyFromCertificate
+        | KernelFn::CryptoSignatureFromBytes
+        | KernelFn::CryptoVerifyRsaSha256
+        | KernelFn::CryptoVerifyRsaPkcs1Digest
         | KernelFn::CryptoConstantTimeEqual
         | KernelFn::CryptoAesGcmEncrypt
         | KernelFn::CryptoAesGcmDecrypt
@@ -901,12 +916,14 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::HttpGet
         | KernelFn::HttpPost
         | KernelFn::HttpRequest
+        | KernelFn::HttpRequestBytes
         | KernelFn::HttpParseQuery
         | KernelFn::HttpDefaultRequest
         | KernelFn::HttpDefaultRequestFromString
         | KernelFn::HttpWithMethod
         | KernelFn::HttpWithTimeout
         | KernelFn::HttpWithBody
+        | KernelFn::HttpWithBodyBytes
         | KernelFn::HttpWithHeader
         | KernelFn::HttpWithUrl
         | KernelFn::HttpWithRedirects
@@ -1051,6 +1068,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::ServerHeader
         | KernelFn::ServerGetCookie
         | KernelFn::ServerBody
+        | KernelFn::ServerBodyBytes
         | KernelFn::ServerPath
         | KernelFn::ServerMethod
         | KernelFn::ServerCookieNew
@@ -1275,9 +1293,9 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::FontDisabledColor
         | KernelFn::TerminalAppLines
         | KernelFn::AuthHashPassword
-        | KernelFn::AuthHashPasswordCost
+        | KernelFn::AuthHashPasswordBcrypt
         | KernelFn::AuthVerifyPassword
-        | KernelFn::AuthPasswordStrength
+        | KernelFn::AuthCheckPassword
         | KernelFn::AuthSignToken
         | KernelFn::AuthVerifyToken
         | KernelFn::AuthRegister
@@ -1493,30 +1511,6 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CacheSize
         | KernelFn::CacheStats
         | KernelFn::CacheDestroyRaw
-        | KernelFn::ConfigString
-        | KernelFn::ConfigInt
-        | KernelFn::ConfigFloat
-        | KernelFn::ConfigBool
-        | KernelFn::ConfigNullable
-        | KernelFn::ConfigField
-        | KernelFn::ConfigAt
-        | KernelFn::ConfigList
-        | KernelFn::ConfigSucceed
-        | KernelFn::ConfigFail
-        | KernelFn::ConfigMap
-        | KernelFn::ConfigAndThen
-        | KernelFn::ConfigMap2
-        | KernelFn::ConfigMap3
-        | KernelFn::ConfigMap4
-        | KernelFn::ConfigMap5
-        | KernelFn::ConfigMap6
-        | KernelFn::ConfigMap7
-        | KernelFn::ConfigMap8
-        | KernelFn::ConfigOneOf
-        | KernelFn::ConfigIndex
-        | KernelFn::ConfigKeyValuePairs
-        | KernelFn::ConfigMaybe
-        | KernelFn::ConfigDict
         | KernelFn::ConfigDecodeToml
         | KernelFn::ConfigDecodeYaml
         | KernelFn::ConfigDecodeJson
@@ -1525,11 +1519,16 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoKeyFromString
         | KernelFn::CryptoKeyFromBytes
         | KernelFn::CryptoMacToHex
+        | KernelFn::CryptoMacToBytes
         | KernelFn::CryptoMacFromHex
+        | KernelFn::CryptoAadFromBytes
+        | KernelFn::CryptoCiphertextFromBytes
+        | KernelFn::CryptoCiphertextToBytes
         | KernelFn::CryptoDigestToBytes
         | KernelFn::CryptoDigestToHex
         | KernelFn::CryptoHmacSha256WithKey
         | KernelFn::CryptoHmacSha512WithKey
+        | KernelFn::CryptoHmacSha1
         | KernelFn::CryptoVerifyHmacSha256
         | KernelFn::EmailAddressParse
         | KernelFn::EmailAddressToString

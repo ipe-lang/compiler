@@ -7,25 +7,21 @@
 -- `online`/`offline` window events and `navigator.onLine`, without reading any
 -- connection-quality hint.
 --
--- A first-party proof of the per-capability web mechanism spanning BOTH port
--- directions: an outbound `JsCmd` requests the state (`connected` one-shot or a
--- continuous `watch`), and an inbound `JsMsg` carries the reply — a decoded
--- `Bool` or a typed unavailability. Both cross the same seal codec and
--- fail-closed port discipline as every other port; there is no second transport.
+-- An outbound `JsCmd` requests the state (`connected` one-shot or a continuous
+-- `watch`), and an inbound `JsMsg` carries the reply — a decoded `Bool` or a
+-- typed unavailability.
 --
--- Importing this reserved `Ipe.Browser.<Api>` module discloses
--- `js-port:connectivity` (import-derived, keyed on the canonical
--- `Ipe.Browser.Connectivity` path prefix via `WebCapability::for_browser_module`,
--- alias-immune); only the top-level app's `[capabilities] accepts` set can grant
--- it.
+-- Importing this module makes the program need the `js-port:connectivity`
+-- capability, which only the application can grant, in `capabilities.accepts`
+-- in `package.ipe`.
 --
 -- The two layers:
 --
 --   * `Ipe.Browser.Connectivity.Internals` publishes the closed outbound/inbound ADTs.
 --   * this module is the high-level layer: `connected` returns a `Task Error Bool`
---     via the correlated port→Task bridge; `watch` is `Cmd`-shaped, and `changes`
+--    ; `watch` is `Cmd`-shaped, and `changes`
 --     is the inbound subscription folding the narrow `JsMsg` into a typed
---     `Result Error Bool`. The inbound `case` is EXHAUSTIVE: an unavailability
+--     `Result Error Bool`. The inbound `case` is exhaustive: an unavailability
 --     becomes a typed `Err`, never a silently dropped variant.
 module Ipe.Browser.Connectivity exposing
     ( connected
@@ -43,12 +39,12 @@ import Ipe.Tea.Web.Sub as Sub
 -- | `connected` — read the current online state ONCE, as a `Task Error Bool`.
 --
 -- `True` when `navigator.onLine` is `true` (the browser believes the device is
--- online); `False` when offline. Uses the correlated port→Task bridge
--- (`Js.request`). A typed unavailability resolves the `Task` with `Err`; no
+-- online); `False` when offline. A typed unavailability resolves the `Task` with `Err`; no
 -- companion subscription is needed.
 --
 -- Importing this module discloses `js-port:connectivity`; the app must grant it
--- with `accepts = [ JsPort Connectivity ]` under [capabilities] in package.ipe.
+-- with `accepts = [ JsPort Connectivity ]` in the
+-- `capabilities` record of `package.ipe`.
 connected : Task Error Bool
 connected =
     Internals.requestOne Internals.Query
@@ -66,7 +62,7 @@ watch =
 --
 -- The decoder IS the security gate: every inbound value runs through the total,
 -- bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
--- dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+-- dropped whole. A decoded `JsMsg` is folded into a
 -- `Result Error Bool` — an `Online` state becomes `Ok True`/`Ok False`, an
 -- unavailability a typed `Err`.
 changes : (Result Error Bool -> msg) -> Sub.Sub msg

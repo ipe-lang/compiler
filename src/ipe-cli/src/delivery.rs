@@ -1288,26 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn control_model_word_round_trips_and_rejects_unknown() {
-        for model in [ControlModel::Tea, ControlModel::Direct] {
-            assert_eq!(ControlModel::from_word(model.word()), Some(model));
-        }
-        // A token outside the closed set is None — never a permissive default.
-        // The retired `server` model no longer parses.
-        assert_eq!(ControlModel::from_word("server"), None);
-        assert_eq!(ControlModel::from_word("Direct"), None); // case-sensitive
-        assert_eq!(ControlModel::from_word("telepathy"), None);
-        assert_eq!(ControlModel::from_word(""), None);
-    }
-
-    #[test]
-    fn only_direct_is_the_elevated_unmanaged_model() {
-        // The managed model runs under the runtime's loop; Direct drives itself.
-        assert!(ControlModel::Tea.is_managed());
-        assert!(!ControlModel::Direct.is_managed());
-    }
-
-    #[test]
     fn shape_words_round_trip() {
         for shape in [
             Shape::Script,

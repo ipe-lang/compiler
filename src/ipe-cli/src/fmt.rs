@@ -344,7 +344,8 @@ fn read_fmt_file(file: &FmtFile) -> Result<(String, FileId), CliError> {
 /// The anchor is a directory the user named, or a named file's canonical
 /// parent; only the levels below it are refused as links.
 fn hold_anchor(anchor: &Path) -> Result<HeldDir, CliError> {
-    HeldDir::open_following(anchor)?.ok_or_else(|| CliError::Io {
+    HeldDir::open_following(anchor, crate::PathRole::Project)?.ok_or_else(|| CliError::Io {
+        role: crate::PathRole::Project,
         path: anchor.to_path_buf(),
         source: std::io::ErrorKind::NotFound.into(),
     })
@@ -362,6 +363,7 @@ fn report_check(
     format: crate::cli_args::OutputFormat,
 ) -> Result<(), CliError> {
     use crate::cli_args::{OutputFormat, json};
+    use crate::machine_output::{MachineOutput, MachineStatus};
 
     match format {
         OutputFormat::Json => {
@@ -370,8 +372,13 @@ fn report_check(
                 .map(|p| p.display().to_string())
                 .collect();
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let payload = json::object(&[("unformatted", json::string_array(&refs))]);
-            crate::screen::emit_machine(crate::screen::Stream::Stdout, &format!("{payload}\n"));
+            let record = MachineOutput::report(
+                MachineStatus::of(unformatted.is_empty()),
+                "ipe.cli.fmt/1",
+                "fmt",
+                json::object(&[("unformatted", json::string_array(&refs))]),
+            );
+            crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
             if unformatted.is_empty() {
                 Ok(())
             } else {
@@ -425,6 +432,7 @@ pub struct StdinFormatted {
 /// errors of [`run_fmt`] for a file named `<stdin>`.
 pub fn format_stdin_from(reader: impl Read) -> Result<StdinFormatted, CliError> {
     let source = crate::io_bounded::read_stream_capped(
+        crate::PathRole::Stream,
         reader,
         Path::new("<stdin>"),
         crate::io_bounded::SOURCE_READ_CAP,
@@ -456,6 +464,7 @@ fn run_fmt_stdin_from(reader: impl Read, check: bool) -> Result<(), CliError> {
     } else {
         std::io::Write::write_all(&mut crate::progress::Door::Stdout, formatted.as_bytes())
             .map_err(|e| CliError::Io {
+                role: crate::PathRole::Stream,
                 path: PathBuf::from("<stdout>"),
                 source: e,
             })?;
@@ -533,6 +542,7 @@ impl FmtFile {
     /// The file the user named at `path`, its links followed once.
     fn named(path: &Path) -> Result<Self, CliError> {
         let real = fs::canonicalize(path).map_err(|e| CliError::Io {
+            role: crate::PathRole::NamedInput,
             path: path.to_path_buf(),
             source: e,
         })?;
@@ -634,17 +644,20 @@ impl FmtWalk {
                 )));
             }
             let entries = fs::read_dir(&dir).map_err(|e| CliError::Io {
+                role: crate::PathRole::Project,
                 path: dir.clone(),
                 source: e,
             })?;
             for entry in entries {
                 let entry = entry.map_err(|e| CliError::Io {
+                    role: crate::PathRole::Project,
                     path: dir.clone(),
                     source: e,
                 })?;
                 self.examine(&dir)?;
                 let path = entry.path();
                 let file_type = entry.file_type().map_err(|e| CliError::Io {
+                    role: crate::PathRole::Project,
                     path: path.clone(),
                     source: e,
                 })?;
@@ -689,6 +702,7 @@ fn collect_fmt_files(roots: &[PathBuf], limits: WalkLimits) -> Result<Vec<FmtFil
     for root in roots {
         for file in walk.root(root)? {
             let real = fs::canonicalize(&file.path).map_err(|e| CliError::Io {
+                role: crate::PathRole::Module,
                 path: file.path.clone(),
                 source: e,
             })?;

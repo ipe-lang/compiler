@@ -45,6 +45,7 @@ fn program(name: Symbol, funcs: Vec<Func>, records: Vec<IrType>, entry: Option<F
     Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
+        effect_demands: Vec::new(),
         modules: vec![Module {
             name: ModPath(vec![name]),
             types: vec![],
@@ -220,7 +221,7 @@ fn synthesises_generic_struct_and_signatures() -> DResult<()> {
         out.contains(
             "impl<T1: IpeStringify> IpeStringify for RecValue<T1> {\n    \
              fn ipe_show(&self) -> String {\n        \
-             format!(\"{{{}}}\", IpeStringify::ipe_show(&self.value))\n"
+             format!(\"{{ value = {} }}\", IpeStringify::ipe_field(&self.value))\n"
         ),
         "generic IpeStringify impl missing or wrong:\n{out}"
     );

@@ -73,7 +73,7 @@ impl Principal {
 /// Mint a `Principal` with a subject and no claims — a unit-test fixture for
 /// the principal and revocation tests. Production minting goes through
 /// [`principal_mint_with_claims`] alone, so this exists only under `test`.
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[must_use]
 pub(crate) fn principal_mint(subject: String) -> Principal {
     Principal {
@@ -88,7 +88,10 @@ pub(crate) fn principal_mint(subject: String) -> Principal {
 /// `Principal` in existence carries a subject a valid session proved and
 /// exactly the token's verified payload. Not a registered kernel and not
 /// reachable from Ipê. Gated on `server` + `jwt`, the caller's own gate.
-#[cfg(any(all(feature = "server", feature = "jwt"), test))]
+#[cfg(any(
+    all(feature = "server", feature = "jwt"),
+    all(test, not(target_arch = "wasm32"))
+))]
 #[must_use]
 pub(crate) fn principal_mint_with_claims(
     subject: String,
@@ -148,6 +151,7 @@ fn claim_list_contains(p: &Principal, claim_key: &str, needle: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
 

@@ -1,0 +1,57 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+
+-- String literals inside a list and as a constructor argument with no
+-- trailing catch-all arm, and an aliased cons tail.
+command : List String -> String
+command words =
+    case words of
+        [ "bound", v ] ->
+            "bound " ++ v
+
+        [ "a" ] ->
+            "a"
+
+        _ ->
+            "none"
+
+
+flag : Maybe String -> String
+flag m =
+    case m of
+        Just "another" ->
+            "another"
+
+        Just other ->
+            "just " ++ other
+
+        Nothing ->
+            "nothing"
+
+
+pairSum : List Int -> Int
+pairSum xs =
+    case xs of
+        a :: ((b :: _) as rest) ->
+            a + b + List.length rest
+
+        _ ->
+            0
+
+
+main =
+    Io.println
+        (String.join " "
+            [ command [ "bound", "x" ]
+            , command [ "a" ]
+            , command [ "b" ]
+            , flag (Just "another")
+            , flag (Just "z")
+            , flag Nothing
+            , String.fromInt (pairSum [ 1, 2, 3 ])
+            , String.fromInt (pairSum [ 5 ])
+            ]
+        )

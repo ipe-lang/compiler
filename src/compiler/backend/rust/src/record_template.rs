@@ -316,7 +316,7 @@ fn children_mut(ty: &mut IrType) -> Vec<&mut IrType> {
         | IrType::Task(x)
         | IrType::Cmd(x)
         | IrType::Sub(x)
-        | IrType::Decoder(x)
+        | IrType::Decoder { 0: x, .. }
         | IrType::WebRoute(x)
         | IrType::Ui { msg: x, .. } => vec![&mut **x],
         IrType::Result(x1, x2)
@@ -392,6 +392,10 @@ fn children_mut(ty: &mut IrType) -> Vec<&mut IrType> {
         | IrType::CryptoKey
         | IrType::CryptoMac
         | IrType::CryptoDigest
+        | IrType::CryptoAad
+        | IrType::CryptoCiphertext
+        | IrType::CryptoPublicKey
+        | IrType::CryptoSignature
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

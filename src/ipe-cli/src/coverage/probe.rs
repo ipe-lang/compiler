@@ -77,6 +77,9 @@ pub enum StageOutcome {
     Failed {
         /// The rejecting diagnostic's code, when the failure carried one.
         code: Option<ipe_diagnostics::Code>,
+        /// Why the boundary seal refused, when the rejecting diagnostic is an
+        /// IPE-N0039 seal refusal; `None` for every other failure.
+        seal: Option<ipe_diagnostics::SealRejection>,
         /// The rendered failure message.
         message: String,
     },
@@ -87,6 +90,21 @@ pub enum StageOutcome {
 fn cli_error_code(err: &crate::CliError) -> Option<ipe_diagnostics::Code> {
     match err {
         crate::CliError::Pipeline { diag, .. } => Some(diag.code()),
+        _ => None,
+    }
+}
+
+/// The boundary-seal rejection a [`crate::CliError`] carries, when it is an
+/// IPE-N0039 pipeline refusal.
+fn cli_error_seal(err: &crate::CliError) -> Option<ipe_diagnostics::SealRejection> {
+    match err {
+        crate::CliError::Pipeline { diag, .. } => match diag.as_ref() {
+            ipe_diagnostics::Diagnostic::Name {
+                msg: ipe_diagnostics::NameError::BoundarySealIllegal { reason, .. },
+                ..
+            } => Some(*reason),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -102,7 +120,9 @@ fn cli_error_code(err: &crate::CliError) -> Option<ipe_diagnostics::Code> {
 /// ([`IPE_L0152`]), a `Store.select` terminal that must see its `Store.select`
 /// expression at the call site ([`IPE_L0149`]) — or the reference cannot be
 /// monomorphized because an unused binding leaves the value fully polymorphic
-/// ([`IPE_L0102`]). In each the diagnostic is provoked by the probe form, not by a gap in the symbol's own
+/// ([`IPE_L0102`]), or the same undetermined type reaches a boundary seal,
+/// which refuses a type variable ([`IPE_N0039`] with
+/// [`SealRejection::NonConcrete`]). In each the diagnostic is provoked by the probe form, not by a gap in the symbol's own
 /// lowering, so the column reports the symbol inapplicable rather than a false
 /// hole. This is exactly the "the resolver refuses to pass point-free" /
 /// "fully-polymorphic value with no determinable concrete type" case the columns'
@@ -110,16 +130,20 @@ fn cli_error_code(err: &crate::CliError) -> Option<ipe_diagnostics::Code> {
 /// class: it is a property of the program, so it stays a hole.
 #[must_use]
 pub fn is_probe_form_limitation(outcome: &StageOutcome) -> bool {
-    use ipe_diagnostics::{IPE_L0102, IPE_L0146, IPE_L0149, IPE_L0151, IPE_L0152};
-    matches!(
-        outcome,
-        StageOutcome::Failed { code: Some(code), .. }
-            if *code == IPE_L0102
-                || *code == IPE_L0146
-                || *code == IPE_L0149
-                || *code == IPE_L0151
-                || *code == IPE_L0152
-    )
+    use ipe_diagnostics::{
+        IPE_L0102, IPE_L0146, IPE_L0149, IPE_L0151, IPE_L0152, IPE_N0039, SealRejection,
+    };
+    match outcome {
+        StageOutcome::Failed {
+            code: Some(code),
+            seal,
+            ..
+        } => {
+            [IPE_L0102, IPE_L0146, IPE_L0149, IPE_L0151, IPE_L0152].contains(code)
+                || (*code == IPE_N0039 && *seal == Some(SealRejection::NonConcrete))
+        }
+        _ => false,
+    }
 }
 
 /// The name-resolution rejection code, when a probe fails to even NAME-RESOLVE
@@ -381,6 +405,7 @@ fn probe_root(source: &str, base: &Path) -> Result<ScratchRoot, StageOutcome> {
         .resolve_under(base)
         .map_err(|err| StageOutcome::Failed {
             code: cli_error_code(&err),
+            seal: cli_error_seal(&err),
             message: format!("could not write the probe project: {err}"),
         })
 }
@@ -391,6 +416,7 @@ fn stage_outcome(result: Result<(), crate::CliError>) -> StageOutcome {
         Ok(()) => StageOutcome::Ok,
         Err(err) => StageOutcome::Failed {
             code: cli_error_code(&err),
+            seal: cli_error_seal(&err),
             message: err.to_string(),
         },
     }
@@ -458,6 +484,7 @@ pub fn build_and_run(source: &str, base: &Path) -> StageOutcome {
         Err(e) => {
             return StageOutcome::Failed {
                 code: None,
+                seal: None,
                 message: e.to_string(),
             };
         }
@@ -476,6 +503,7 @@ pub fn build_and_run(source: &str, base: &Path) -> StageOutcome {
         Err(e) => {
             return StageOutcome::Failed {
                 code: None,
+                seal: None,
                 message: format!("{}: {e}", ipe_env::oracle_target::SHARED_VAR),
             };
         }
@@ -525,6 +553,7 @@ fn self_run_outcome(cmd: std::process::Command, ceiling: LocalCeiling) -> StageO
     };
     StageOutcome::Failed {
         code: None,
+        seal: None,
         message,
     }
 }
@@ -536,6 +565,7 @@ mod tests {
     fn failed_with(code: ipe_diagnostics::Code) -> StageOutcome {
         StageOutcome::Failed {
             code: Some(code),
+            seal: None,
             message: String::new(),
         }
     }
@@ -593,12 +623,42 @@ mod tests {
         )));
     }
 
+    /// A boundary seal refusing a type variable is the probe's undetermined type,
+    /// a probe-form limitation; every other seal refusal is a property of the
+    /// symbol and stays a hole.
+    #[test]
+    fn only_a_non_concrete_seal_refusal_is_a_probe_form_limitation() {
+        use ipe_diagnostics::{IPE_N0039, SealRejection};
+        let refused = |seal: Option<SealRejection>| StageOutcome::Failed {
+            code: Some(IPE_N0039),
+            seal,
+            message: String::new(),
+        };
+        assert!(is_probe_form_limitation(&refused(Some(
+            SealRejection::NonConcrete
+        ))));
+        for seal in [
+            None,
+            Some(SealRejection::NotProvenPlain),
+            Some(SealRejection::Function),
+            Some(SealRejection::EffectCarrier),
+            Some(SealRejection::ViewValue),
+            Some(SealRejection::SecretOrSink),
+        ] {
+            assert!(
+                !is_probe_form_limitation(&refused(seal)),
+                "{seal:?} must stay a hole"
+            );
+        }
+    }
+
     /// A success or a code-less failure is never a probe-form limitation.
     #[test]
     fn ok_and_codeless_failure_are_not_probe_form_limitations() {
         assert!(!is_probe_form_limitation(&StageOutcome::Ok));
         assert!(!is_probe_form_limitation(&StageOutcome::Failed {
             code: None,
+            seal: None,
             message: String::new(),
         }));
     }
@@ -607,8 +667,8 @@ mod tests {
 #[cfg(test)]
 mod reference_tests {
     use super::{
-        APPLIED_PROBES, PROBE_ALIAS, ProbeUnavailable, StageOutcome, lower, nested_program,
-        probe_module, reference_program, typechecks,
+        APPLIED_PROBES, PROBE_ALIAS, ProbeUnavailable, StageOutcome, is_probe_form_limitation,
+        lower, nested_program, probe_module, reference_program, typechecks,
     };
     use crate::coverage::contract::{StdlibSymbol, Surface, SymbolKind};
     use crate::coverage::surface::{StdlibSurface, is_module_private};
@@ -624,6 +684,27 @@ mod reference_tests {
 
     fn refused_with(outcome: &StageOutcome, want: ipe_diagnostics::Code) -> bool {
         matches!(outcome, StageOutcome::Failed { code: Some(code), .. } if *code == want)
+    }
+
+    /// The point-free `CustomElement.node` probe leaves the handle's seal types
+    /// undetermined, so the widget seal refuses it as non-concrete: a probe-form
+    /// limitation, not a lowering hole.
+    #[test]
+    fn an_undetermined_widget_handle_is_a_probe_form_limitation() {
+        let base = ScratchDir::new("ipe-probe-widget").expect("scratch base");
+        let outcome = lower(&point_free("Ipe.Ffi.Js.CustomElement", "node"), base.path());
+        assert!(
+            matches!(
+                outcome,
+                StageOutcome::Failed {
+                    code: Some(code),
+                    seal: Some(ipe_diagnostics::SealRejection::NonConcrete),
+                    ..
+                } if code == ipe_diagnostics::IPE_N0039
+            ),
+            "got {outcome:?}"
+        );
+        assert!(is_probe_form_limitation(&outcome));
     }
 
     /// Every row classed private is one the compiler really refuses to an
@@ -760,7 +841,7 @@ mod root_tests {
             .path()
             .join(crate::package_manifest::PACKAGE_IPE);
         crate::driver::emit_settings(
-            &crate::driver::SettingsSource::Manifest {
+            &crate::driver::SettingsSource {
                 manifest: scratch.root().manifest(),
                 manifest_path: &manifest_path,
                 host: crate::delivery::HostIntent::Served,
@@ -848,7 +929,7 @@ mod self_run_tests {
     /// Whether `outcome` is a failure naming the self-run's crossed ceiling.
     fn refused_at_its_ceiling(outcome: &StageOutcome) -> bool {
         let source = LocalSource::SelfRun.to_string();
-        matches!(outcome, StageOutcome::Failed { code: None, message } if message.contains(&source))
+        matches!(outcome, StageOutcome::Failed { code: None, seal: None, message } if message.contains(&source))
     }
 
     #[test]
@@ -902,7 +983,7 @@ mod self_run_tests {
     fn a_self_run_exiting_non_zero_fails_with_its_stderr() {
         let failed = outcome("echo boom >&2; exit 3", SELF_RUN_LIMITS);
         assert!(
-            matches!(&failed, StageOutcome::Failed { code: None, message } if message.contains("boom")),
+            matches!(&failed, StageOutcome::Failed { code: None, seal: None, message } if message.contains("boom")),
             "a non-zero self-run fails with its stderr, got {failed:?}"
         );
         assert!(
