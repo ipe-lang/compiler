@@ -504,6 +504,12 @@ impl IpeError {
     pub fn not_found() -> Self {
         Self::with(IpeErrorKind::NotFound, "not found".to_owned())
     }
+    /// A `NotFound` failure naming what the lookup missed.
+    #[cfg(feature = "decimal")]
+    #[must_use]
+    pub(crate) fn missing(message: String) -> Self {
+        Self::with(IpeErrorKind::NotFound, message)
+    }
     #[must_use]
     pub fn permission_denied() -> Self {
         Self::with(

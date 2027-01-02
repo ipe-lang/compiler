@@ -47,14 +47,7 @@ struct Admitted {
 
 /// Each entry is a refusal that is not a declared ceiling, or one that never
 /// reaches an Ipê `Error`.
-const ADMITTED: &[Admitted] = &[
-    // A malformed currency code, not a ceiling.
-    Admitted {
-        file: "money.rs",
-        prefix: "Money.setRate: currency code too long",
-        count: 1,
-    },
-];
+const ADMITTED: &[Admitted] = &[];
 
 /// The words that name a declared ceiling in a refusal message.
 const CEILING_PHRASES: &[&str] = &[

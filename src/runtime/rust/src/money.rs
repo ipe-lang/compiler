@@ -9,6 +9,7 @@
 use super::decimal::{exact_scaled, fixed_places};
 use super::{Decimal, IpeMaybe, IpeResult, IpeTask, ok_res};
 use crate::core::{CeilingKernel, DecimalOp, RuntimeTrip, trip};
+use crate::error::{FromIpeError, IpeError};
 use rust_decimal::Decimal as RD;
 use rust_decimal::RoundingStrategy;
 use std::collections::HashMap;
@@ -204,7 +205,7 @@ fn rates() -> &'static Mutex<HashMap<(String, String), RD>> {
 /// auto-registered; an inverse that rounds to zero is never registered. The
 /// registry changes when the task runs, not when it is built.
 #[must_use]
-pub fn money_set_rate<E: From<String> + Send + 'static>(
+pub fn money_set_rate<E: FromIpeError + Send + 'static>(
     from: String,
     to: String,
     rate: Decimal,
@@ -213,7 +214,7 @@ pub fn money_set_rate<E: From<String> + Send + 'static>(
 }
 
 /// Registers `rate` and its inverse under one hold of the registry lock.
-fn set_rate<E: From<String>>(from: &str, to: &str, rate: Decimal) -> IpeResult<E, ()> {
+fn set_rate<E: FromIpeError>(from: &str, to: &str, rate: Decimal) -> IpeResult<E, ()> {
     // Reject absurd codes (real ISO-4217 / crypto tickers are ≤ ~5 chars; 16 is
     // generous) so the registry key can't be a memory-amplification vector.
     const MAX_CODE_LEN: usize = 16;
@@ -221,18 +222,24 @@ fn set_rate<E: From<String>>(from: &str, to: &str, rate: Decimal) -> IpeResult<E
     // without limit (memory-DoS). Updating an existing pair is always allowed.
     const MAX_RATES: usize = 4096;
     if rate.0.is_zero() || rate.0.is_sign_negative() {
-        return IpeResult::Err("Money.setRate: rate must be positive".to_string().into());
+        return refused(IpeError::invalid_input(
+            "Money.setRate: rate must be positive".to_owned(),
+        ));
     }
     let from = from.trim().to_uppercase();
     let to = to.trim().to_uppercase();
     if from.len() > MAX_CODE_LEN || to.len() > MAX_CODE_LEN {
-        return IpeResult::Err("Money.setRate: currency code too long".to_string().into());
+        return refused(IpeError::invalid_input(
+            "Money.setRate: currency code too long".to_owned(),
+        ));
     }
     let mut map = rates()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if map.len() >= MAX_RATES && !map.contains_key(&(from.clone(), to.clone())) {
-        return IpeResult::Err("Money.setRate: rate registry is full".to_string().into());
+        return refused(IpeError::limit_exceeded(
+            "Money.setRate: rate registry is full",
+        ));
     }
     map.insert((from.clone(), to.clone()), rate.0);
     // Auto-inverse so consumers don't need both directions, capped at 16 decimal
@@ -259,11 +266,16 @@ fn set_rate<E: From<String>>(from: &str, to: &str, rate: Decimal) -> IpeResult<E
     IpeResult::Ok(())
 }
 
+/// `error` as the failed result of a rate task.
+fn refused<E: FromIpeError, T>(error: IpeError) -> IpeResult<E, T> {
+    IpeResult::Err(E::from_ipe_error(error))
+}
+
 /// `getRate : Code -> Code -> Task Error Decimal`.
 ///
 /// from == to returns 1.0; else looks up when the task runs. Missing → Err.
 #[must_use]
-pub fn money_get_rate<E: From<String> + Send + 'static>(
+pub fn money_get_rate<E: FromIpeError + Send + 'static>(
     from: String,
     to: String,
 ) -> IpeTask<E, Decimal> {
@@ -271,7 +283,7 @@ pub fn money_get_rate<E: From<String> + Send + 'static>(
 }
 
 /// The rate registered for the pair now.
-fn get_rate<E: From<String>>(from: &str, to: &str) -> IpeResult<E, Decimal> {
+fn get_rate<E: FromIpeError>(from: &str, to: &str) -> IpeResult<E, Decimal> {
     let from = from.trim().to_uppercase();
     let to = to.trim().to_uppercase();
     if from == to {
@@ -282,7 +294,9 @@ fn get_rate<E: From<String>>(from: &str, to: &str) -> IpeResult<E, Decimal> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match map.get(&(from.clone(), to.clone())) {
         Some(r) => IpeResult::Ok(Decimal(*r)),
-        None => IpeResult::Err(format!("Money.getRate: no rate registered for {from}→{to}").into()),
+        None => refused(IpeError::missing(format!(
+            "Money.getRate: no rate registered for {from}→{to}"
+        ))),
     }
 }
 
@@ -677,6 +691,41 @@ mod tests {
         );
         assert!(crate::task::block_on(clear).is_ok());
         assert!(!has_rate("QQC", "QQD"));
+    }
+
+    #[test]
+    fn each_rate_refusal_carries_its_kind() {
+        use crate::error::IpeErrorKind;
+        fn kind_of<T>(result: IpeResult<IpeError, T>) -> Option<IpeErrorKind> {
+            match result {
+                IpeResult::Err(IpeError::Error(kind, _)) => Some(kind),
+                IpeResult::Ok(_) => None,
+            }
+        }
+        let _guard = rate_test_lock();
+        clear_rates();
+        assert_eq!(
+            kind_of(set_rate("USD", "EUR", d("0"))),
+            Some(IpeErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            kind_of(set_rate(&"X".repeat(17), "EUR", d("1"))),
+            Some(IpeErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            kind_of(get_rate("USD", "XYZ")),
+            Some(IpeErrorKind::NotFound)
+        );
+        // 2048 distinct pairs, each with its inverse, fill the registry.
+        for n in 0..2048_u32 {
+            let filled: IpeResult<IpeError, ()> = set_rate(&format!("A{n}"), "B", d("2"));
+            assert!(matches!(filled, IpeResult::Ok(())));
+        }
+        assert_eq!(
+            kind_of(set_rate("OVER", "B", d("2"))),
+            Some(IpeErrorKind::LimitExceeded)
+        );
+        clear_rates();
     }
 
     #[test]

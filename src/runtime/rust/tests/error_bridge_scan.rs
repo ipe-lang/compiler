@@ -70,7 +70,6 @@ const TRANSITIONAL_FROM_STRING: &[(&str, usize)] = &[
     ("http_client.rs", 18),
     ("http_stream.rs", 9),
     ("jwt.rs", 2),
-    ("money.rs", 3),
     ("random.rs", 1),
     ("revocation.rs", 4),
     ("server_stream.rs", 2),
