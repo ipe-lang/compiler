@@ -27,8 +27,8 @@ To apply every offered fix non-interactively (for provisioning or CI):
 ipe check health --fix --yes
 ```
 
-The rest of this page documents what `ipe check health --fix` configures and how to do it
-manually when you prefer.
+The rest of this page documents what `ipe check health --fix` configures and how
+to do it manually when you prefer.
 
 ---
 
@@ -37,8 +37,8 @@ manually when you prefer.
 The linker is the last step of a native build, and it runs again on every
 rebuild, so a faster one pays off each time.
 
-**`ipe check health` takes** the first of `mold`, `ld.lld`, `lld` and `ld.gold` on your
-`PATH`, test-links with it, and offers to wire it only if your toolchain accepts
+**`ipe check health --fix` takes** the first of `mold`, `ld.lld`, `lld` and
+`ld.gold` on your `PATH`, test-links with it, and offers to wire it only if your toolchain accepts
 it, by writing a `rustflags` array into `~/.cargo/config.toml` under the host
 target triple. With the MSVC toolchain it offers nothing: `link.exe` has no such
 flag.
