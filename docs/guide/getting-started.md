@@ -151,7 +151,7 @@ verified example.
 - [The Elm Architecture](the-elm-architecture.md) — how a program that reacts
   to input over time (a web page, a terminal UI) is structured.
 - [Faster builds](faster-builds.md) — a fast linker, sccache, shared build
-  directories and the dev profile; run `ipe health` to apply most of it in one
+  directories and the dev profile; run `ipe check health --fix` to apply most of it in one
   step.
 - [Publishing a package](publishing.md) — turn a library into a package other
   developers can `ipe add`: the registry, `ipe login`, the audit gate, and

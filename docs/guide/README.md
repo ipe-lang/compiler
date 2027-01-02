@@ -22,11 +22,11 @@ at the top and follow the links; each page assumes only the ones before it.
   per OS, Rust, `ipe` and a first run.
 - [Installing on Windows](windows.md) — Rust, a C linker and `ipe` without
   administrator rights, then a first run.
-- [Linting](lint.md) — `ipe lint` (+ `--fix`): the idiom, consistency, and
+- [Linting](lint.md) — `ipe check lint` (+ `--fix`): the idiom, consistency, and
   safety-by-convention checks over code that already type-checks, the
   Ipê-native `lint.ipe` config, and inline suppression.
 - [Faster builds](faster-builds.md) — a fast linker (mold/lld), sccache, shared
-  build directories and the dev profile; what `ipe health` configures and how
+  build directories and the dev profile; what `ipe check health --fix` configures and how
   to apply each step manually.
 - [Delivering an app](delivery.md) — shape vs delivery, then packaging a `Web`
   app into a desktop bundle (`ipe release build web desktop`) and a mobile

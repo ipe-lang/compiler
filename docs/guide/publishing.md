@@ -119,12 +119,12 @@ repository.
 Then verify the library:
 
 ```sh
-ipe verify
+ipe check all
 ```
 
-It checks formatting, type-checks your modules and runs `tests/Main.ipe` when you
-have one. It reports the build stage as skipped: a library builds no program, so
-`ipe dev build` refuses it.
+It checks formatting, types, lint and doc comments, and runs `tests/Main.ipe`
+when you have one. It reports the build stage as skipped: a library builds no
+program, so `ipe dev build` refuses it.
 
 ## Declare what your package can do
 
@@ -137,8 +137,8 @@ hidden effect, and a declared-but-unused one is a misleading claim. Both reject.
 See exactly what your package exercises:
 
 ```sh
-ipe capabilities            # the inferred set, human-readable
-ipe capabilities --json     # the same set as a JSON envelope
+ipe check capabilities          # the inferred set, human-readable
+ipe check capabilities --json   # the same set as a JSON envelope
 ```
 
 Declare that set in `package.ipe` so a consumer sees, up front, precisely what
@@ -209,7 +209,7 @@ code is judged through both. An exposed module with native code cannot be named
 `Main`, the module path the test program takes.
 
 A package may depend on index packages (`dep`). `audit` and `publish` compile it
-against the trees `ipe.lock` pins in `.ipe/packages`, so run `ipe type-check`
+against the trees `ipe.lock` pins in `.ipe/packages`, so run `ipe check types`
 first to fetch them; a missing or changed tree is refused. The index gate trusts
 no submitted lock: it fetches each pin again and refuses one the index does not
 record. A `depPath` or `depGit` dependency cannot be published.
@@ -283,9 +283,9 @@ byte of it, writes the requirement into the `dependencies` list of `package.ipe`
 and the exact revisions into `ipe.lock`, and prints the capabilities of each package
 it newly pins. Commit both files: a fresh clone then resolves the same code.
 
-`ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`,
+`ipe check types`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`,
 `ipe release build` and `ipe release run` fetch a locked tree into
-`.ipe/packages` when it is missing (`ipe verify` does too, through its steps),
+`.ipe/packages` when it is missing (`ipe check all` does too, through its steps),
 verify it against `ipe.lock`, and compile your project against the library's
 exposed modules. A cached tree that no longer matches the lock is refused.
 
@@ -333,7 +333,7 @@ versions. `ipe upgrade` upgrades the `ipe` toolchain, not dependencies.
   overwrites it.
 - **The audit rejects.** The reject header names the failing check — map it to
   the list [above](#audit-before-you-publish): a capability mismatch means your
-  `declares` list and `ipe capabilities` disagree; an enforced-semver reject
+  `declares` list and `ipe check capabilities` disagree; an enforced-semver reject
   means the version does not clear the bump `ipe diff` requires; a supply-chain
   reject comes from `cargo-deny`.
 - **The supply-chain check says `cargo-deny` is missing or too old.** Install

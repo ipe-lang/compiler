@@ -188,7 +188,7 @@ Declare the crossing in the app's `package.ipe`:
     , capabilities = { declares = [ NativeFfi ], accepts = [] }
 ```
 
-`ipe capabilities` lists everything the program reaches. An app that reaches Rust
+`ipe check capabilities` lists everything the program reaches. An app that reaches Rust
 is released inside a sandbox wrapper that `ipe` builds from the compiler's source
 tree, so releasing it needs an `ipe` built from a source checkout.
 

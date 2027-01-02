@@ -12,7 +12,7 @@ terminal. Piped or redirected output, or any run with `NO_COLOR` set, is clean
 plain text with no escape codes.
 
 ```text
-$ ipe capabilities examples/shapes/script/release-preflight
+$ ipe check capabilities examples/shapes/script/release-preflight
   This program exercises 2 security capabilities:
     • network
     • clock
@@ -60,7 +60,8 @@ Every `--json` record, success or failure, is one line of the same shape:
 
 - `schema` names the payload's shape and its version.
 - `status` is `ok` when the command exits zero and `error` when it does not, so a
-  failing gate (`lint`, `fmt --check`, `test`, `verify`, `package audit`) writes
+  failing gate (`check lint`, `check format`, `test`, `check all`, `package audit`)
+  writes
   its own record with `status` `error`.
 - `command` is the command that ran.
 - `payload` holds the data.
@@ -72,16 +73,17 @@ carries `payload.diagnostic`. A `doc` miss adds `payload.results` and
 
 | Command | `schema` | `payload` keys |
 |---|---|---|
-| `capabilities` | `ipe.cli.capabilities/1` | `capabilities`, `serves` |
+| `check capabilities` | `ipe.cli.check-capabilities/1` | `capabilities`, `serves` |
 | `version` | `ipe.cli.version/1` | `version` |
-| `lint` | `ipe.cli.lint/2` | `findings`, `gate_tripped` |
-| `fmt --check` | `ipe.cli.fmt/1` | `unformatted` |
+| `check types` | `ipe.cli.check-types/1` | none; a refused program is an `ipe.cli.error/1` record |
+| `check lint` | `ipe.cli.check-lint/1` | `findings`, `gate_tripped` |
+| `check format` | `ipe.cli.check-format/1` | `unformatted` |
 | `clean` | `ipe.cli.clean/2` | `removed` |
 | `diff` | `ipe.cli.diff/1` | `compatibility`, `required`, `floor`, `changes` |
 | `test` | `ipe.cli.test/1` | `result`, `exitCode` on a failing case |
-| `verify` | `ipe.cli.verify/1` | `result`, `stages` or the failing `stage` |
+| `check all` | `ipe.cli.check-all/1` | `result`, then `stages` (and any `skipped`) or the failing `stage` |
 | `package audit` | `ipe.cli.package-audit/1` | `package`, `version`, `certified`, then the tier results or the failing `reason` |
-| `health` | `ipe.cli.health/1` | `checks`, `critical_failure` |
+| `check health` | `ipe.cli.check-health/1` | `checks`, `critical_failure` |
 | `upgrade` | `ipe.cli.upgrade/1` | `current`, `latest`, `upgradeAvailable`, `reachedFeed`, `action` |
 | `upgrade --dry-run` | `ipe.cli.upgrade-dry-run/1` | `wouldRun` |
 | `upgrade --agents` | `ipe.cli.upgrade-agents/1` | `outcome`, `file` |
@@ -94,15 +96,15 @@ carries `payload.diagnostic`. A `doc` miss adds `payload.results` and
 | `--help` | `ipe.cli.help/2` | the command grammar |
 | `<command> --help` | `ipe.cli.help-command/1` | one command's grammar |
 
-### `capabilities`
+### `check capabilities`
 
 ```text
-$ ipe capabilities --plain <entry>
+$ ipe check capabilities --plain <entry>
 network
 clock
 
-$ ipe capabilities --json <entry>
-{"schema":"ipe.cli.capabilities/1","status":"ok","command":"capabilities","payload":{"capabilities":["network","clock"],"serves":null}}
+$ ipe check capabilities --json <entry>
+{"schema":"ipe.cli.check-capabilities/1","status":"ok","command":"check capabilities","payload":{"capabilities":["network","clock"],"serves":null}}
 ```
 
 `--plain` starts with the bare capability names, one per line — a pure program
@@ -120,11 +122,6 @@ that overrides it. A project that lists `delivery.frameOrigins` also gets
 `frame:`, `frame-program:` and `frame-not-applicable:` lines before it. No
 capability name starts with `frame` or `serves:`, so dropping those lines leaves
 the bare names.
-
-> **Migration.** For a program that serves nothing and lists no frame origins,
-> `--plain` is byte-for-byte the old default `ipe capabilities` output. A script
-> that parsed the bare list drops the `frame` and `serves:` lines; the unflagged
-> command is now the human report.
 
 ### `version`
 

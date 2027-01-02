@@ -104,7 +104,7 @@ exact `ipe doc …` command that opens it.
 modules and doc-comments — as an HTML site and serves it read-only on loopback
 (`--port <n>` pins the port). Plain `ipe doc` writes it to disk instead —
 `docs.json`, Markdown, and HTML under `doc/` (`--out <dir>` to change it).
-`ipe doc check` fails when an exposed binding of your project lacks a
+`ipe check docs` fails when an exposed binding of your project lacks a
 doc-comment.
 
 ## Shapes
@@ -134,7 +134,7 @@ A `Server` can host many endpoints and mount a full `Web` app on one port with
 - **Comprehensive stdlib** — web (SSR + SSE), typed HTTP and SQL, auth, email, cache, pub/sub, WebSockets — all behind one `Task Error a` boundary with a typed `Error`.
 - **Compiles to readable Rust**, incrementally (salsa); `ipe dev watch` hot-swaps most edits and recompiles only on a type change. → [faster builds](docs/guide/faster-builds.md)
 - **No authored abrupt failure** — the compiler and runtime carry no `panic!` / `unwrap` / `expect` / index panic; every failure is a typed `Result` or diagnostic.
-- **Capabilities are inferred, not declared** — `ipe capabilities <entry>` reports exactly what a program may do (network, fs, env, ffi, …). → [capabilities](docs/reference/capabilities.md)
+- **Capabilities are inferred, not declared** — `ipe check capabilities <entry>` reports exactly what a program may do (network, fs, env, ffi, …). → [capabilities](docs/reference/capabilities.md)
 - **Accessible by default** — real `<button>`s, semantic landmarks, a contrast-safe focus ring, and reduced-motion honored out of the box.
 - **Rust FFI** — `ipe rust add <crate>` binds a crate as a generated `Rust.<Crate>` interface (sandbox-inspected; discloses the `native-ffi` capability). → [Rust FFI](docs/guide/rust-ffi.md)
 - **Delivery grammar** — `ipe dev build web desktop|ios|android` for a fast dev bundle, `ipe release build web desktop|ios|android` for a production distributable (desktop-webview or mobile system-webview shell). → [delivery](docs/guide/delivery.md)
@@ -143,11 +143,11 @@ A `Server` can host many endpoints and mount a full `Web` app on one port with
 
 ## Tooling
 
-- `ipe lint` / `ipe lint --fix` — advisory static analysis, configured by a `lint.ipe`. → [lint guide](docs/guide/lint.md)
+- `ipe check lint` / `ipe check lint --fix` — advisory static analysis, configured by a `lint.ipe`. → [lint guide](docs/guide/lint.md)
 - `ipe lsp` — completion, go-to-definition, find-references, rename, code actions, semantic tokens over stdio. → [editor setup](docs/topics/editor-integration.md)
 - `ipe dev run --record` / `--replay` — record a cli/worker app's session and re-run `update` over it with no effect fired. Replay runs the program as it is now, so changed `update` logic is accepted; a log is refused only for a different `Msg` type, or a different `Model` type when it starts from a recorded model. → [record and replay](docs/guide/replay.md)
 - `ipe add <pkg>[@<req>]` / `ipe remove <pkg>` — add or remove a package dependency in `package.ipe` and `ipe.lock`. → [package manifest](docs/guide/package.md)
-- `ipe fmt` · `ipe test` · `ipe verify` · `ipe package audit` — format, test, whole-project gate, and the publish quality gate. → [every command](docs/reference/cli.md)
+- `ipe check format --fix` · `ipe test` · `ipe check all` · `ipe package audit` — format, test, whole-project gate, and the publish quality gate. → [every command](docs/reference/cli.md)
 - `ipe package publish` — run the quality gate, compute the package's index entry, and open the index pull request. One-time setup: run `ipe login` (a GitHub device-code flow), which also offers to set up the SSH signing key the commit is signed with (`ipe login --signing-key` does that alone); `IPE_PUBLISH_SIGNING_KEY` points publish at a key of your own instead. The index requires signed commits, so with no login or no signing key publish fails closed. `--dry-run` prints the computed entry and intended PR without touching the network. → [publishing guide](docs/guide/publishing.md)
 
 ## Support

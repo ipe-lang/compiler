@@ -71,7 +71,7 @@ package that declares any.
 A `dep` compiles from the exact tree `ipe.lock` pins, kept under
 `.ipe/packages/<name>-<version>`. `ipe dev build`, `ipe dev run`,
 `ipe dev watch`, `ipe release build`, `ipe release run`, `ipe test` and
-`ipe type-check` fetch a pinned tree that is missing, after checking that the
+`ipe check types` fetch a pinned tree that is missing, after checking that the
 index still publishes the locked source, revision and hash. Every other command
 and the editor never fetch: they refuse a missing tree and name the command
 that fetches it. A cached tree that no longer hashes to the lock is refused,
@@ -235,7 +235,7 @@ the prompt; no capability covers these features.
 non-empty list when `ships` names a desktop, Android or iOS shell, and each
 shell's packer refuses it again.
 
-`ipe dev build`, `ipe release build` and `ipe capabilities` print this notice
+`ipe dev build`, `ipe release build` and `ipe check capabilities` print this notice
 for an app that lists frame origins, with `<origins>` replaced by the list:
 
 <!-- frame-reach-notice:begin -->

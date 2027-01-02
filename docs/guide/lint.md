@@ -1,6 +1,6 @@
 # Linting
 
-`ipe lint` runs extensible static analysis over your source. It reasons about
+`ipe check lint` runs extensible static analysis over your source. It reasons about
 code that already type-checks: the compiler enforces what *must* be true
 (soundness — it may only reject), and the linter suggests what *should* be true
 by convention (idiom, consistency, safety-by-convention). Every finding is
@@ -13,17 +13,19 @@ Every command and configuration on this page has been run as written.
 
 ```sh
 # Lint the current project:
-ipe lint
+ipe check lint
 
 # Lint a single file or a directory:
-ipe lint src/Main.ipe
+ipe check lint src/Main.ipe
 
-# Apply every machine-applicable fix and report what changed:
-ipe lint --fix
+# Apply every machine-applicable fix, then report the findings left:
+ipe check lint --fix
 ```
 
-A finding at or above the configured gate severity exits non-zero, so `ipe lint`
-drops straight into CI as a gate. `ipe lint --help` lists exactly the rules that
+Without `--fix` nothing is written.
+
+A finding at or above the configured gate severity exits non-zero, so
+`ipe check lint` drops straight into CI as a gate. `ipe check lint --help` lists exactly the rules that
 ship — nothing it prints is unimplemented.
 
 The rules judge only modules that parse: one that does not fails the run with
@@ -74,7 +76,7 @@ is a decision — an exported signature to change and thread through every call
 site, a name to choose — not a mechanical edit. `prefer-pipeline` is the
 exception — `x |> f` and `f <| x` both desugar to exactly `f x`, so either
 rewrite is provably equivalent; `--fix` applies the `|>` form. Re-running
-`ipe lint --fix` is idempotent: it reports "no machine-applicable fixes" once
+`ipe check lint --fix` is idempotent: it reports "no machine-applicable fixes" once
 every fix has landed.
 
 ## Configuring it — `lint.ipe`
@@ -140,6 +142,6 @@ by rule name — there are no numeric codes to memorise.
 ## In the editor
 
 The LSP surfaces lint findings as diagnostics alongside the compiler's own, so
-the same advice you get from `ipe lint` appears live as you type — the way clippy
+the same advice you get from `ipe check lint` appears live as you type — the way clippy
 flows through rust-analyzer. See [editor integration](../topics/editor-integration.md)
 for setup.

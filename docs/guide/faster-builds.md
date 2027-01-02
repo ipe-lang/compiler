@@ -4,24 +4,30 @@ The Ipê compiler translates your program to Rust and hands it to Cargo. Most of
 your build time is therefore Rust build time. This page explains the tools that
 cut it most and how to apply them.
 
-## Start with `ipe health`
+## Start with `ipe check health`
 
 ```sh
-ipe health
+ipe check health
 ```
 
-`ipe health` probes the tools listed on this page and tells you which are
-missing or not yet wired in. For each fix it offers, it shows a preview of the
-change and the file it touches, then asks `[Y/n]`. `--plain` and `--json` only
-report.
+`ipe check health` probes the tools listed on this page and tells you which are
+missing or not yet wired in. It only reads. To apply the suggested fixes:
+
+```sh
+ipe check health --fix
+```
+
+For each fix it offers, it shows a preview of the change and the file it
+touches, then asks `[Y/n]`. `--plain` and `--json` only report, and take no
+`--fix`.
 
 To apply every offered fix non-interactively (for provisioning or CI):
 
 ```sh
-ipe health --yes
+ipe check health --fix --yes
 ```
 
-The rest of this page documents what `ipe health` configures and how to do it
+The rest of this page documents what `ipe check health --fix` configures and how to do it
 manually when you prefer.
 
 ---
@@ -31,7 +37,7 @@ manually when you prefer.
 The linker is the last step of a native build, and it runs again on every
 rebuild, so a faster one pays off each time.
 
-**`ipe health` takes** the first of `mold`, `ld.lld`, `lld` and `ld.gold` on your
+**`ipe check health` takes** the first of `mold`, `ld.lld`, `lld` and `ld.gold` on your
 `PATH`, test-links with it, and offers to wire it only if your toolchain accepts
 it, by writing a `rustflags` array into `~/.cargo/config.toml` under the host
 target triple. With the MSVC toolchain it offers nothing: `link.exe` has no such
@@ -39,7 +45,7 @@ flag.
 
 ### Linux
 
-**mold** is the one `ipe health` prefers. Install it from your package manager:
+**mold** is the one `ipe check health` prefers. Install it from your package manager:
 
 ```sh
 # Debian / Ubuntu
@@ -52,7 +58,7 @@ sudo dnf install mold
 sudo pacman -S mold
 ```
 
-Then tell Cargo to use it for every native build — this is exactly what `ipe health` writes:
+Then tell Cargo to use it for every native build — this is exactly what `ipe check health --fix` writes:
 
 ```toml
 # ~/.cargo/config.toml
@@ -83,7 +89,7 @@ Then add to `~/.cargo/config.toml`:
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 ```
 
-Use `x86_64-apple-darwin` for Intel Macs. `ipe health` applies the same
+Use `x86_64-apple-darwin` for Intel Macs. `ipe check health --fix` applies the same
 `-fuse-ld` flag form on macOS.
 
 ### Windows (platform-specific — not verified on Linux)
@@ -116,7 +122,7 @@ matters most for:
 cargo install sccache
 ```
 
-**Wire it as the Rust compiler wrapper** — this is exactly what `ipe health` writes:
+**Wire it as the Rust compiler wrapper** — this is exactly what `ipe check health --fix` writes:
 
 ```toml
 # ~/.cargo/config.toml
@@ -139,7 +145,7 @@ runtime kept in `<IPE_HOME>/runtime/`, so a second project reuses what the first
 one compiled. Release builds compile beside the crate they emit, so each project
 pays for its own.
 
-**`ipe health` offers to configure one shared target for both** under
+**`ipe check health --fix` offers to configure one shared target for both** under
 `$IPE_HOME/target` by writing to `$IPE_HOME/config.toml`:
 
 ```toml
@@ -154,7 +160,7 @@ With it set, development builds compile into that directory and release builds
 into its `release-ipe/` subdirectory, whichever project they belong to.
 `CARGO_TARGET_DIR` takes precedence over it.
 
-> `ipe health` writes the key to `$IPE_HOME/config.toml`, not to
+> `ipe check health --fix` writes the key to `$IPE_HOME/config.toml`, not to
 > `~/.cargo/config.toml`, so it applies only to `ipe` builds. If you want the
 > same directory for your own Cargo projects too, copy the key to
 > `~/.cargo/config.toml`.

@@ -63,7 +63,7 @@ greeting name =
 Check it from the project directory:
 
 ```sh
-ipe type-check
+ipe check types
 ipe test
 ```
 
@@ -114,7 +114,7 @@ ipe doc list         # every module, each dependency's under its package
 ipe doc Mypackage    # one module's signatures
 ```
 
-`ipe doc` fetches nothing: in a fresh clone, run `ipe type-check` first.
+`ipe doc` fetches nothing: in a fresh clone, run `ipe check types` first.
 
 [Update or remove a dependency](publishing.md#update-or-remove-a-dependency) says
 how to move to a newer version; `ipe remove mypackage` drops the package.

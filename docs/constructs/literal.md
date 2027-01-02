@@ -67,7 +67,7 @@ half =
 - **A minus in front negates the literal.** As a function argument it needs
   parentheses: `f (-1)`, `f (-0x10)`. In a `case` pattern a negative literal
   stands alone: `-0x01 ->`.
-- **`ipe fmt` keeps the radix you wrote.** It writes hex digits uppercase,
+- **`ipe check format --fix` keeps the radix you wrote.** It writes hex digits uppercase,
   zero-padded to 2, 4, 8 or 16 digits: `0xff` becomes `0xFF`, `0x663` becomes
   `0x0663`.
 
