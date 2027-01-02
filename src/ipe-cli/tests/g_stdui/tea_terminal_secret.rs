@@ -8,11 +8,10 @@
 //! Gated on `IPE_E2E=1`. Run:
 //!
 //! ```text
-//! IPE_E2E=1 cargo nextest run -p ipe --test tea_terminal_secret
+//! IPE_E2E=1 cargo nextest run -p ipe --test g_stdui tea_terminal_secret
 //! ```
 
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;

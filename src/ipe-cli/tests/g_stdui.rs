@@ -70,3 +70,5 @@ mod golden_ui_html_wiring_batch;
 mod golden_ui_length_color_json;
 #[path = "g_stdui/golden_ui_mediaquery.rs"]
 mod golden_ui_mediaquery;
+#[path = "g_stdui/tea_terminal_secret.rs"]
+mod tea_terminal_secret;
