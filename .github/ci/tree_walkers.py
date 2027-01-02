@@ -310,31 +310,10 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/usage_route_scan.rs": Bounded(("src/ipe-cli/",)),
     # root: the crate's src/.
     "src/ipe-cli/tests/user_file_write_scan.rs": Bounded(("src/ipe-cli/",)),
-    # roots: SCANNED_TREES, docs/{guide,reference,idioms,topics,constructs}
-    # and the SCANNED_ROOT_FILES; PROSE (`scope_of`, from `e2e_support::prose`)
-    # and every other tracked path is set aside.
+    # roots: every tracked file outside PROSE (the retired-spelling rule, which
+    # also sets CHANGELOG.md aside).
     "src/ipe-cli/tests/verb_prose_ratchet.rs": Gated(
-        reads=(
-            "src/",
-            "tests/",
-            "examples/",
-            "tools/",
-            ".github/",
-            "editors/",
-            "packages/",
-            ".config/",
-            ".cargo/",
-            "docs/constructs/",
-            "docs/guide/",
-            "docs/idioms/",
-            "docs/reference/",
-            "docs/topics/",
-            "AGENTS.md",
-            "PRINCIPLES.md",
-            "README.md",
-            "install.sh",
-        ),
-        skips=(),
+        reads=(WHOLE_TREE,), skips=ALL_PROSE
     ),
     # roots: examples/wasm/hydration/ and the emitted out dir.
     "src/ipe-cli/tests/wasm_target_gate.rs": Bounded(("examples/wasm/", "src/ipe-cli/")),

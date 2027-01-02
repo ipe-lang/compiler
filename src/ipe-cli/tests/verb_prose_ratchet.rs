@@ -1,6 +1,16 @@
 #![forbid(unsafe_code)]
 //! Refuses every tracked mention of a verb form the CLI no longer accepts.
 //!
+//! Two rules share this file. The verb rule below covers the build verbs. The
+//! retired-spelling rule covers every name in
+//! [`ipe::help::RETIRED_SPELLINGS`], the project checks grouped under
+//! `ipe check`: it reads every tracked file except the PROSE set, the generated
+//! changelog and this scan, and refuses the binary followed by a retired name,
+//! the same name as a quoted argument beside the binary or first in an argument
+//! list of the CLI crates, the name carrying one of its flags, its old JSON
+//! schema name, and the unmistakable names alone in backticks. A bare `fmt`,
+//! `lint` or `verify` is cargo, Rust or CI vocabulary and is not matched.
+//!
 //! The build, run, and watch verbs live under `dev`, and the shipping verbs
 //! under `release`; the bare forms are refused at parse time. A doc, script,
 //! template, or comment that still spells a bare form teaches a command that
@@ -9,10 +19,10 @@
 //! names the `ipe` binary followed by a bare `build`, `run`, `exec`, `watch`,
 //! or `eject`, or by `release` and anything but one of its verbs. The six
 //! grouped build verbs take a project directory, never a file, so one of them
-//! followed by an argument naming an `.ipe` file is refused too; the analysis
-//! verbs (`type-check`, `lint`, ...) still take a module file.
+//! followed by an argument naming an `.ipe` file is refused too; the
+//! `ipe check` subcommands still take a module file.
 //!
-//! The scan reads only the trees it lists. A tracked tree it neither lists nor
+//! The verb rule reads only the trees it lists. A tracked tree it neither lists nor
 //! sets aside is refused, so a new tree cannot slip past unscanned; the files
 //! it sets aside are history or licensing text that no build or test reads,
 //! the PROSE set (read from `e2e_support::prose`) first among them, since a
@@ -34,10 +44,30 @@ use std::sync::LazyLock;
 
 use e2e_support::prose::ProseSet;
 use ipe::CliError;
+use ipe::help::RETIRED_SPELLINGS;
 use ipe::io_bounded::{SOURCE_READ_CAP, read_leaf_capped};
 
 /// Files allowed to spell a refused form: this scan, whose fixtures must.
 const EXEMPT: &[&str] = &["src/ipe-cli/tests/verb_prose_ratchet.rs"];
+
+/// The generated release history, which the retired-spelling rule sets aside.
+const CHANGELOG: &str = "CHANGELOG.md";
+
+/// Lines matching the retired-spelling rule that name no command, as exact
+/// `(file, trimmed line)` pairs.
+const FALSE_POSITIVES: &[(&str, &str)] = &[
+    // A crate name paired with the compiler surface it covers.
+    (
+        "src/ipe-cli/src/coverage/compiler_surface.rs",
+        "(\"ipe_lint\", \"lint\"),",
+    ),
+];
+
+/// The crate trees whose argument lists spell argv without naming the binary.
+const CLI_CRATES: &[&str] = &["src/ipe-cli/", "src/lsp/", "src/ipe-docs/"];
+
+/// The flags a retired name was written with.
+const RETIRED_FLAGS: &[&str] = &["--fix", "--check", "--stdin", "--yes", "--json", "--plain"];
 
 /// Top-level trees whose every tracked file is scanned.
 const SCANNED_TREES: &[&str] = &[
@@ -123,6 +153,8 @@ fn is_word(c: char) -> bool {
 
 /// One spelling of the `ipe` binary in a line.
 struct Invocation {
+    /// Byte offset where the spelling starts.
+    start: usize,
     /// Byte offset just past the spelling.
     end: usize,
     /// Whether the spelling is a backticked `` `ipe` ``, a command only when
@@ -134,9 +166,11 @@ struct Invocation {
 fn invocations(line: &str) -> Vec<Invocation> {
     line.char_indices()
         .filter_map(|(at, c)| match c {
-            '$' => {
-                variable_end(line, at + c.len_utf8()).map(|end| Invocation { end, ticked: false })
-            }
+            '$' => variable_end(line, at + c.len_utf8()).map(|end| Invocation {
+                start: at,
+                end,
+                ticked: false,
+            }),
             'i' => binary(line, at),
             _ => None,
         })
@@ -188,6 +222,7 @@ fn binary(line: &str, at: usize) -> Option<Invocation> {
         |rest| (true, rest),
     );
     Some(Invocation {
+        start: at,
         end: line.len() - rest.len(),
         ticked,
     })
@@ -199,8 +234,13 @@ fn after_blanks(text: &str) -> Option<&str> {
     (rest.len() < text.len()).then_some(rest)
 }
 
-/// Whether `line` names a refused verb form.
+/// Whether `line` is refused by either rule.
 fn refused(line: &str) -> bool {
+    refused_verb(line) || retired(line)
+}
+
+/// Whether `line` names a refused verb form.
+fn refused_verb(line: &str) -> bool {
     invocations(line).iter().any(|inv| {
         let Some(rest) = line.get(inv.end..).and_then(after_blanks) else {
             return false;
@@ -236,7 +276,11 @@ fn file_argued_build_verb(rest: &str) -> bool {
 /// Whether the word opening `rest` is followed by an argument: the end of the
 /// line, a flag, a path, a placeholder, a variable, or a quoted word.
 fn argued(rest: &str) -> bool {
-    let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    argued_tail(rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// Whether `tail`, the text after a verb, opens with an argument or is empty.
+fn argued_tail(tail: &str) -> bool {
     let Some(next) = after_blanks(tail) else {
         return tail.is_empty();
     };
@@ -279,13 +323,192 @@ fn foreign_release_word(rest: &str) -> bool {
     !RELEASE_MEMBERS.contains(&word)
 }
 
+/// `tail` when it continues no word and no hyphenated name.
+fn ended(tail: &str) -> Option<&str> {
+    tail.chars()
+        .next()
+        .is_none_or(|c| !is_word(c) && c != '-')
+        .then_some(tail)
+}
+
+/// The retired names that are a single word.
+fn retired_words() -> impl Iterator<Item = &'static str> {
+    RETIRED_SPELLINGS
+        .iter()
+        .map(|(old, _)| *old)
+        .filter(|old| !old.contains(' '))
+}
+
+/// Whether `line` names a retired spelling in any form one line can show.
+fn retired(line: &str) -> bool {
+    retired_invocation(line)
+        || retired_beside_binary(line)
+        || retired_with_flag(line)
+        || retired_schema(line)
+        || retired_ticked(line)
+}
+
+/// Whether the binary is followed by a retired name, past an optional `dev`.
+fn retired_invocation(line: &str) -> bool {
+    invocations(line).iter().any(|inv| {
+        let dotted = line
+            .get(..inv.start)
+            .is_some_and(|head| head.ends_with('.'));
+        let Some(rest) = line.get(inv.end..).and_then(after_blanks) else {
+            return false;
+        };
+        let rest = rest
+            .strip_prefix("dev")
+            .and_then(after_blanks)
+            .unwrap_or(rest);
+        !dotted
+            && RETIRED_SPELLINGS.iter().any(|(old, _)| {
+                rest.strip_prefix(old)
+                    .and_then(ended)
+                    .is_some_and(|tail| !inv.ticked || argued_tail(tail))
+            })
+    })
+}
+
+/// Whether a name holding `ipe` is followed by a comma and a quoted retired
+/// name, as an argument list in any language spells it.
+fn retired_beside_binary(line: &str) -> bool {
+    line.match_indices("ipe").any(|(at, found)| {
+        let rest = line.get(at + found.len()..).unwrap_or_default();
+        let rest = rest.trim_start_matches(is_word);
+        let rest = rest.strip_prefix(['"', '\'', ']']).unwrap_or(rest);
+        rest.trim_start()
+            .strip_prefix(',')
+            .and_then(|next| next.trim_start().strip_prefix(['"', '\'']))
+            .is_some_and(|quoted| {
+                retired_words().any(|word| {
+                    quoted
+                        .strip_prefix(word)
+                        .is_some_and(|tail| tail.starts_with(['"', '\'']))
+                })
+            })
+    })
+}
+
+/// Whether a retired name carries one of its flags without `check` or `cargo`
+/// before it.
+fn retired_with_flag(line: &str) -> bool {
+    retired_words().any(|word| {
+        line.match_indices(word).any(|(at, _)| {
+            let head = line.get(..at).unwrap_or_default();
+            let flagged = line
+                .get(at + word.len()..)
+                .and_then(after_blanks)
+                .is_some_and(|tail| {
+                    RETIRED_FLAGS
+                        .iter()
+                        .any(|flag| tail.strip_prefix(flag).and_then(ended).is_some())
+                });
+            flagged
+                && !head.ends_with(|c: char| is_word(c) || matches!(c, '-' | '/' | '.' | '$'))
+                && !head.ends_with("check ")
+                && !after_cargo(head)
+        })
+    })
+}
+
+/// Whether `head` ends with `cargo`, or `cargo +toolchain`, and blanks.
+fn after_cargo(head: &str) -> bool {
+    let blanks = [' ', '\t'];
+    let trimmed = head.trim_end_matches(blanks);
+    if trimmed.len() == head.len() {
+        return false;
+    }
+    let cargo = |text: &str| {
+        text.strip_suffix("cargo")
+            .is_some_and(|before| !before.ends_with(|c: char| is_word(c) || c == '-'))
+    };
+    cargo(trimmed)
+        || trimmed.rsplit_once(blanks).is_some_and(|(before, last)| {
+            last.starts_with('+') && cargo(before.trim_end_matches(blanks))
+        })
+}
+
+/// Whether `line` names the JSON schema of a retired name.
+fn retired_schema(line: &str) -> bool {
+    retired_words().any(|word| line.contains(&format!("ipe.cli.{word}/")))
+}
+
+/// Whether a retired name that is no ordinary word opens a backticked span.
+fn retired_ticked(line: &str) -> bool {
+    RETIRED_SPELLINGS
+        .iter()
+        .filter(|(old, _)| old.contains(['-', ' ']))
+        .any(|(old, _)| {
+            line.match_indices(&format!("`{old}"))
+                .any(|(at, found)| line.get(at + found.len()..).and_then(ended).is_some())
+        })
+}
+
+/// The line numbers where an argument list of a CLI crate opens with a retired
+/// name, read over the whole text so a list split across lines counts.
+fn retired_argv(text: &str) -> Vec<usize> {
+    let line_of = |at: usize| text.get(..at).map_or(0, |head| head.matches('\n').count()) + 1;
+    let mut lines: Vec<usize> = retired_words()
+        .flat_map(|word| {
+            text.match_indices(&format!("\"{word}\""))
+                .filter(|(at, _)| {
+                    let head = text.get(..*at).unwrap_or_default().trim_end();
+                    head.ends_with('[') || head.ends_with(".arg(")
+                })
+                .map(|(at, _)| line_of(at))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (old, _) in RETIRED_SPELLINGS {
+        let Some((group, verb)) = old.split_once(' ') else {
+            continue;
+        };
+        let second = format!("\"{verb}\"");
+        lines.extend(
+            text.match_indices(&format!("\"{group}\""))
+                .filter(|(at, found)| {
+                    text.get(at + found.len()..)
+                        .and_then(|tail| tail.trim_start().strip_prefix(','))
+                        .is_some_and(|tail| tail.trim_start().starts_with(&second))
+                })
+                .map(|(at, _)| line_of(at)),
+        );
+    }
+    lines.sort_unstable();
+    lines
+}
+
+/// The `(line number, trimmed line)` of each retired spelling in `text`, the
+/// content of the tracked file `rel`.
+fn retired_lines<'a>(rel: &str, text: &'a str) -> Vec<(usize, &'a str)> {
+    let argv = if rel.ends_with(".rs") && CLI_CRATES.iter().any(|tree| rel.starts_with(tree)) {
+        retired_argv(text)
+    } else {
+        Vec::new()
+    };
+    text.lines()
+        .enumerate()
+        .map(|(n, line)| (n + 1, line))
+        .filter(|(n, line)| retired(line) || argv.contains(n))
+        .map(|(n, line)| (n, line.trim()))
+        .collect()
+}
+
+/// Whether the retired-spelling rule reads the tracked path `rel`.
+fn reads_for_retired(rel: &str) -> bool {
+    rel != CHANGELOG
+        && !EXEMPT.contains(&rel)
+        && !PROSE.as_ref().is_ok_and(|prose| prose.covers(rel))
+}
+
 /// The workspace root.
 fn workspace() -> PathBuf {
     e2e_support::manifest_dir!().join("../..")
 }
 
-/// Every tracked workspace-relative path the scan covers.
-fn tracked() -> Vec<String> {
+/// Every tracked workspace-relative path.
+fn listed() -> Vec<String> {
     assert!(
         PROSE.is_ok(),
         "the PROSE inventory must parse: {:?}",
@@ -311,10 +534,24 @@ fn tracked() -> Vec<String> {
     let Ok(listed) = listed else {
         return Vec::new();
     };
-    let all: Vec<&str> = listed.split('\0').filter(|rel| !rel.is_empty()).collect();
-    let unclassified: Vec<&str> = all
+    let all: Vec<String> = listed
+        .split('\0')
+        .filter(|rel| !rel.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        all.len() <= MAX_FILES,
+        "the tracked tree holds {} files, past the scan ceiling {MAX_FILES}",
+        all.len()
+    );
+    all
+}
+
+/// Every tracked workspace-relative path the verb rule covers.
+fn tracked() -> Vec<String> {
+    let all = listed();
+    let unclassified: Vec<&String> = all
         .iter()
-        .copied()
         .filter(|rel| scope_of(rel) == Scope::Unclassified)
         .collect();
     assert!(
@@ -322,17 +559,9 @@ fn tracked() -> Vec<String> {
         "these tracked paths sit in a tree the verb scan neither scans nor sets \
          aside; classify the tree in `scope_of`'s tables: {unclassified:?}"
     );
-    let paths: Vec<String> = all
-        .into_iter()
+    all.into_iter()
         .filter(|rel| scope_of(rel) == Scope::Scanned)
-        .map(str::to_owned)
-        .collect();
-    assert!(
-        paths.len() <= MAX_FILES,
-        "the tracked tree holds {} files, past the scan ceiling {MAX_FILES}",
-        paths.len()
-    );
-    paths
+        .collect()
 }
 
 /// The text of `path`, `None` for a file that is not UTF-8.
@@ -354,7 +583,7 @@ fn text_of(path: &Path) -> Option<String> {
 fn hits(rel: &str, text: &str) -> Vec<String> {
     text.lines()
         .enumerate()
-        .filter(|(_, line)| refused(line))
+        .filter(|(_, line)| refused_verb(line))
         .map(|(n, line)| format!("{rel}:{}: {}", n + 1, line.trim()))
         .collect()
 }
@@ -374,6 +603,140 @@ fn tracked_tree_names_no_refused_verb_form() {
          (`ipe dev build`, `ipe release run`, ...):\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn tracked_tree_names_no_retired_spelling() {
+    let root = workspace();
+    let mut read = 0_usize;
+    let mut found = Vec::new();
+    for rel in listed().iter().filter(|rel| reads_for_retired(rel)) {
+        let Some(text) = text_of(&root.join(rel)) else {
+            continue;
+        };
+        read += 1;
+        found.extend(
+            retired_lines(rel, &text)
+                .into_iter()
+                .filter(|(_, line)| !FALSE_POSITIVES.contains(&(rel.as_str(), *line)))
+                .map(|(n, line)| format!("{rel}:{n}: {line}")),
+        );
+    }
+    assert!(read > 0, "the retired-spelling rule read no file");
+    assert!(
+        found.is_empty(),
+        "these lines spell a retired command; write the `ipe check` form:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn every_false_positive_still_matches() {
+    let root = workspace();
+    for (rel, line) in FALSE_POSITIVES {
+        let text = text_of(&root.join(rel)).unwrap_or_default();
+        assert!(
+            retired_lines(rel, &text).iter().any(|(_, hit)| hit == line),
+            "{rel} no longer holds the false positive {line:?}; drop its entry"
+        );
+    }
+}
+
+#[test]
+fn a_retired_name_after_the_binary_is_reported() {
+    for line in [
+        "ipe type-check src/Main.ipe",
+        "ipe dev lint src/Helper.ipe",
+        "ipe fmt src/Main.ipe",
+        "run `ipe verify`",
+        "ipe.exe fix",
+        "\"$ipe_bin\" capabilities",
+        "${IPE} health",
+        "ipe doc check .",
+        "`ipe` lint src/Main.ipe",
+    ] {
+        assert!(retired_invocation(line), "{line:?} must be reported");
+    }
+    for line in [
+        "ipe fixture",
+        "ipe lint-free",
+        "gitignore.ipe fmt",
+        "the `ipe` fmt step",
+        "ipe check format",
+    ] {
+        assert!(!retired_invocation(line), "{line:?} must not be reported");
+    }
+}
+
+#[test]
+fn a_retired_name_beside_the_binary_in_an_argument_list_is_reported() {
+    for line in [
+        "[ipe_bin, \"fmt\", d]",
+        "run(ipe, 'health')",
+        "subprocess.run([env[ipe], \"lint\"])",
+    ] {
+        assert!(retired_beside_binary(line), "{line:?} must be reported");
+    }
+    assert!(!retired_beside_binary("[ipe_bin, \"check\", \"format\"]"));
+}
+
+#[test]
+fn a_retired_name_opening_a_cli_argument_list_is_reported() {
+    let text = "run(&[\"type-check\"]);\ncmd.arg(\"verify\");\nrun(&[\n    \"lint\",\n]);\nrun(&[\"doc\", \"check\"]);";
+    assert_eq!(retired_argv(text), vec![1, 2, 4, 6]);
+    assert_eq!(
+        retired_lines("src/ipe-cli/tests/x.rs", "run(&[\"fmt\"]);"),
+        vec![(1, "run(&[\"fmt\"]);")]
+    );
+    assert!(retired_lines("src/compiler/x.rs", "run(&[\"fmt\"]);").is_empty());
+    assert!(retired_argv("run(&[\"check\", \"lint\"]);").is_empty());
+}
+
+#[test]
+fn a_retired_name_with_its_flag_is_reported() {
+    for line in ["run fmt --check first", "`lint --fix`", "health --json"] {
+        assert!(retired_with_flag(line), "{line:?} must be reported");
+    }
+    for line in [
+        "cargo fmt --check",
+        "cargo +nightly fmt --check",
+        "ipe check lint --fix",
+        "types --fix --yes",
+        "scripts/lint --json",
+    ] {
+        assert!(!retired_with_flag(line), "{line:?} must not be reported");
+    }
+}
+
+#[test]
+fn a_retired_schema_name_is_reported() {
+    assert!(retired_schema("\"schema\":\"ipe.cli.fmt/1\""));
+    assert!(!retired_schema("\"schema\":\"ipe.cli.check-format/1\""));
+}
+
+#[test]
+fn a_retired_name_in_backticks_is_reported() {
+    for line in ["the `type-check` errors", "the `doc check` gate"] {
+        assert!(retired_ticked(line), "{line:?} must be reported");
+    }
+    for line in [
+        "the `lint` job",
+        "a `type-checker`",
+        "the `check docs` gate",
+    ] {
+        assert!(!retired_ticked(line), "{line:?} must not be reported");
+    }
+}
+
+#[test]
+fn the_retired_rule_sets_aside_only_prose_the_changelog_and_this_scan() {
+    assert!(reads_for_retired("Cargo.toml"));
+    assert!(reads_for_retired("newtree/file.md"));
+    assert!(!reads_for_retired(CHANGELOG));
+    assert!(!reads_for_retired("CONTRIBUTING.md"));
+    assert!(!reads_for_retired(
+        "src/ipe-cli/tests/verb_prose_ratchet.rs"
+    ));
 }
 
 #[test]
@@ -502,9 +865,10 @@ fn a_grouped_verb_is_not_reported() {
         "ipe dev run",
         "ipe dev build . --out out",
         "ipe release build examples/app",
-        "ipe type-check src/Main.ipe",
-        "ipe dev lint src/Helper.ipe",
-        "ipe fmt src/Main.ipe",
+        "ipe check types src/Main.ipe",
+        "ipe check lint",
+        "ipe check format --fix",
+        "cargo fmt --check",
         "ipe dev build --target wasm",
         "ipe dev build web client",
         "ipe release run dist/app",
