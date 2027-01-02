@@ -4013,19 +4013,20 @@ impl<'a> EmitCtx<'a> {
         generics: emit_types::GenericScope,
     ) -> DResult<String> {
         let pins = match pin {
-            CallPin::User(pins) => pins,
-            CallPin::None
-            | CallPin::DefaultI64
-            | CallPin::DefaultDict
-            | CallPin::DefaultResultMapErr
-            | CallPin::ErrIpeError => {
-                return pin.kernel_turbofish().map(str::to_owned).ok_or_else(|| {
-                    Diagnostic::CompilerBug {
-                        where_: "ipe_backend_rust::EmitCtx::call_pin_turbofish",
-                        detail: "a kernel pin rendered no turbofish".to_owned(),
-                    }
-                });
+            CallPin::None => return Ok(String::new()),
+            CallPin::Kernel(types) => {
+                let entries = types
+                    .iter()
+                    .map(|ty| {
+                        ty.as_ref().map_or_else(
+                            || Ok("_".to_owned()),
+                            |ty| emit_types::render_type(self, ty, generics),
+                        )
+                    })
+                    .collect::<DResult<Vec<_>>>()?;
+                return Ok(format!("::<{}>", entries.join(", ")));
             }
+            CallPin::User(pins) => pins,
         };
         let id = match callee {
             Callee::Func(id) => *id,

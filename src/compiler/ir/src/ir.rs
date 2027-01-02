@@ -3818,22 +3818,11 @@ pub enum CallPin {
     /// No turbofish — the common case (rustc infers every type parameter).
     #[default]
     None,
-    /// A single free element/value type defaulted to `i64` — `::<i64>`.
-    /// Used by `list_head` / `list_tail` / `set_empty` and the `task_fail`
-    /// main-crate wrapper (`fn task_fail<A>(…) -> IpeTask<A>`, error already
-    /// pinned to `IpeError`).
-    DefaultI64,
-    /// A free key AND value defaulted to a String-keyed i64-valued map —
-    /// `::<String, i64>`. Used by `dict_empty` (`fn dict_empty<K, V>()`).
-    DefaultDict,
-    /// Two inferred leading parameters and a trailing free type defaulted to
-    /// `i64` — `::<_, _, i64>`. Used by `ipe_result_map_error<E, F, A>` where
-    /// the `Ok` type `A` is discarded (the value comes only from an `Err`).
-    DefaultResultMapErr,
-    /// A single free error/phantom parameter pinned to the project's canonical
-    /// error type — `::<IpeError>`. Used by `decimal_from_string<E: From<String>>`
-    /// when the `Err` channel is discarded.
-    ErrIpeError,
+    /// A kernel's explicit generics, in declaration order: `Some` names the
+    /// type the parameter takes, `None` renders `_`. A free parameter takes the
+    /// type the lowerer reads that variable as at every other position, so the
+    /// pin and the use sites agree.
+    Kernel(Vec<Option<IrType>>),
     /// A USER generic function's type parameters this use pins, keyed by the
     /// callee [`Func::type_params`] symbol; every other parameter renders `_`.
     /// Only a [`Callee::Func`] call carries it.
@@ -3907,45 +3896,21 @@ impl UserPin {
 }
 
 impl CallPin {
-    /// The turbofish suffix this pin renders immediately after a kernel's name
-    /// (before its `(` argument list): `dict_empty::<String, i64>(…)`, etc.
-    /// [`Self::None`] renders the empty string, so an unpinned call emits no
-    /// turbofish. [`Self::User`] has no fixed suffix — its rendering needs
-    /// the callee's generic layout — so it is `None`.
-    ///
-    /// The concrete default types (`i64` / `String` / `IpeError`) mirror the
-    /// polymorphic-kernel defaults: a genuinely
-    /// unconstrained parameter has no observable effect on behaviour (the value
-    /// is discarded / the collection is empty / the task never yields), so any
-    /// inhabited default is sound — `i64` and `String` are the reference's
-    /// canonical choices, `IpeError` the project's canonical error type.
-    #[must_use]
-    pub const fn kernel_turbofish(&self) -> Option<&'static str> {
-        match self {
-            Self::None => Some(""),
-            Self::DefaultI64 => Some("::<i64>"),
-            Self::DefaultDict => Some("::<String, i64>"),
-            Self::DefaultResultMapErr => Some("::<_, _, i64>"),
-            Self::ErrIpeError => Some("::<IpeError>"),
-            Self::User(_) => None,
-        }
-    }
-
     /// Every type this pin may render, the one source the type-mention walkers
     /// read so a pinned type keeps its definitions and features alive.
     pub fn pinned_types(&self) -> impl Iterator<Item = &IrType> {
-        let pins = match self {
-            Self::User(pins) => Some(pins.values()),
-            Self::None
-            | Self::DefaultI64
-            | Self::DefaultDict
-            | Self::DefaultResultMapErr
-            | Self::ErrIpeError => None,
+        let (pins, kernel) = match self {
+            Self::User(pins) => (Some(pins.values()), None),
+            Self::Kernel(types) => (None, Some(types.iter().flatten())),
+            Self::None => (None, None),
         };
-        pins.into_iter().flatten().filter_map(|pin| match pin {
-            UserPin::Instance(ty) => Some(ty),
-            UserPin::Unit | UserPin::Unlowered(_) | UserPin::Open(..) => None,
-        })
+        pins.into_iter()
+            .flatten()
+            .filter_map(|pin| match pin {
+                UserPin::Instance(ty) => Some(ty),
+                UserPin::Unit | UserPin::Unlowered(_) | UserPin::Open(..) => None,
+            })
+            .chain(kernel.into_iter().flatten())
     }
 }
 

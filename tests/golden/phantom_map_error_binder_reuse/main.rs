@@ -26,6 +26,7 @@ type IpeInt = i64;
 type IpeFloat = f64;
 type IpeBool = bool;
 type IpeString = String;
+type Value = JsonVal;
 
 // ===========================================
 // USER TYPES
@@ -44,6 +45,7 @@ pub fn recursion_guard() -> ipe_runtime::core::RecursionGuard {
 }
 
 pub type IpeTask<A> = ipe_runtime::IpeTask<IpeError, A>;
+pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>;
 
 pub fn ok_res<A>(a: A) -> IpeResult<IpeError, A> {
     ipe_runtime::core::ok_res(a)
@@ -278,7 +280,7 @@ pub fn main_label(failed: bool) -> String {
 pub fn ipe_main() -> IpeTask<()> {
     let _ipe_recursion_guard = crate::recursion_guard();
     ({
-        let e = ipe_result_map_error::<_, _, i64>(IpeResult::Err("boom".to_string()), {
+        let e = ipe_result_map_error::<_, _, JsonVal>(IpeResult::Err("boom".to_string()), {
             let __ipe_fn: Box<dyn Fn(String) -> i64 + Send + Sync + 'static> =
                 Box::new(move |__u_eta_0: String| -> i64 { string_length(__u_eta_0) });
             __ipe_fn

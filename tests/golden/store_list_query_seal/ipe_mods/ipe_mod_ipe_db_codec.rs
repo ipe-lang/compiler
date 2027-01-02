@@ -254,7 +254,7 @@ pub(crate) fn user_ipe_db_codec_scalar_cell_to_value(
                 }
             }
             IpeCodecColType::CDecimal => {
-                match decimal_from_string::<IpeError>(cell.clone()) {
+                match decimal_from_string::<ipe_runtime::error::IpeError>(cell.clone()) {
                     IpeResult::Ok(_) => {
                         return IpeResult::Ok(json_enc_string(cell));
                     }

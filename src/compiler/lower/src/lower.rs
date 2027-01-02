@@ -1200,187 +1200,6 @@ fn list_arg_bug() -> Diagnostic {
     )
 }
 
-/// context suppression (let-bound shape). Recursively clear a
-/// [`CallPin::DefaultI64`] from any `task_fail(…)` call that is the VALUE of a
-/// `let` / `Destructure` binding: the binding slot's type (emitted as an
-/// explicit `let eta_N: IpeTask<T> = …` annotation) already fixes the phantom
-/// success, so an `::<i64>` turbofish there would be an E0308 conflict (the
-/// pipe/eta shape `Task.fail e |> Task.andThen f`). A bare / lambda-tail
-/// `task_fail` — never a binding value — keeps its needed default pin.
-///
-/// Total over every [`Expr`] arm (no wildcard) so a future variant that can
-/// host a `task_fail` value is a compile error here, not a silent miss.
-#[allow(clippy::too_many_lines)] // one arm per Expr variant; exhaustive by design
-fn clear_let_bound_task_fail_pins(expr: Expr) -> Expr {
-    // Clear the pin on a `task_fail` sitting directly in a binding value; every
-    // other value shape is returned unchanged (then still recursed into).
-    fn declaw_binding_value(value: Expr) -> Expr {
-        match value {
-            Expr::Call {
-                callee: Callee::Kernel(KernelFn::TaskFail),
-                args,
-                pin: CallPin::DefaultI64,
-                on_form,
-            } => Expr::Call {
-                callee: Callee::Kernel(KernelFn::TaskFail),
-                args: args
-                    .into_iter()
-                    .map(clear_let_bound_task_fail_pins)
-                    .collect(),
-                pin: CallPin::None,
-                on_form,
-            },
-            other => clear_let_bound_task_fail_pins(other),
-        }
-    }
-    let recur = clear_let_bound_task_fail_pins;
-    match expr {
-        Expr::Let { name, value, body } => Expr::Let {
-            name,
-            value: Box::new(declaw_binding_value(*value)),
-            body: Box::new(recur(*body)),
-        },
-        Expr::Destructure {
-            binder,
-            value,
-            body,
-        } => Expr::Destructure {
-            binder,
-            value: Box::new(declaw_binding_value(*value)),
-            body: Box::new(recur(*body)),
-        },
-        Expr::If { cond, then_, else_ } => Expr::If {
-            cond: Box::new(recur(*cond)),
-            then_: Box::new(recur(*then_)),
-            else_: Box::new(recur(*else_)),
-        },
-        Expr::Match(m) => {
-            Expr::Match(m.map_bodies(recur, |_, body, guard| (recur(body), guard.map(recur))))
-        }
-        Expr::Call {
-            callee,
-            args,
-            pin,
-            on_form,
-        } => Expr::Call {
-            callee,
-            args: args.into_iter().map(recur).collect(),
-            pin,
-            on_form,
-        },
-        Expr::Ctor {
-            home,
-            ty,
-            variant,
-            args,
-        } => Expr::Ctor {
-            home,
-            ty,
-            variant,
-            args: args.into_iter().map(recur).collect(),
-        },
-        Expr::TailRecur { args } => Expr::TailRecur {
-            args: args.into_iter().map(recur).collect(),
-        },
-        // An `Expr::Apply` applies a first-class function value whose parameter
-        // types are concrete, so every argument slot is typed — a `task_fail`
-        // in argument position is pinned by that slot (the backend materialises
-        // it as a typed `let eta_N: IpeTask<T> = <arg>` binding), exactly like a
-        // `let` value. This is the pipe/eta shape `Task.fail e |> Task.andThen f`
-        // that never reaches `lower_call_uniform`'s equal-arity path. Declaw the
-        // `task_fail` pin here so the slot's type wins (E0308 otherwise).
-        Expr::Apply { func, args } => Expr::Apply {
-            func: Box::new(recur(*func)),
-            args: args.into_iter().map(declaw_binding_value).collect(),
-        },
-        Expr::Lambda { params, ret, body } => Expr::Lambda {
-            params,
-            ret,
-            body: Box::new(recur(*body)),
-        },
-        Expr::SharedLambda { params, ret, body } => Expr::SharedLambda {
-            params,
-            ret,
-            body: Box::new(recur(*body)),
-        },
-        Expr::OnceLambda {
-            params,
-            ret,
-            body,
-            capture,
-        } => Expr::OnceLambda {
-            params,
-            ret,
-            body: Box::new(recur(*body)),
-            capture,
-        },
-        Expr::TailLoop { params, body } => Expr::TailLoop {
-            params,
-            body: Box::new(recur(*body)),
-        },
-        Expr::BinOp { op, lhs, rhs } => Expr::BinOp {
-            op,
-            lhs: Box::new(recur(*lhs)),
-            rhs: Box::new(recur(*rhs)),
-        },
-        Expr::Cons { head, tail } => Expr::Cons {
-            head: Box::new(recur(*head)),
-            tail: Box::new(recur(*tail)),
-        },
-        Expr::Tuple(items) => Expr::Tuple(items.into_iter().map(recur).collect()),
-        Expr::List { elem, items } => Expr::List {
-            elem,
-            items: items.into_iter().map(recur).collect(),
-        },
-        Expr::Record { fields, ty } => Expr::Record {
-            fields: fields.into_iter().map(|(k, v)| (k, recur(v))).collect(),
-            ty,
-        },
-        Expr::Access {
-            record,
-            field,
-            field_ty,
-        } => Expr::Access {
-            record: Box::new(recur(*record)),
-            field,
-            field_ty,
-        },
-        Expr::Update { record, fields } => Expr::Update {
-            record: Box::new(recur(*record)),
-            fields: fields.into_iter().map(|(k, v)| (k, recur(v))).collect(),
-        },
-        Expr::TaskSeq { effect, rest } => Expr::TaskSeq {
-            effect: Box::new(recur(*effect)),
-            rest: Box::new(recur(*rest)),
-        },
-        Expr::CaptureClones { syms, body } => Expr::CaptureClones {
-            syms,
-            body: Box::new(recur(*body)),
-        },
-        Expr::ListIndexClone { list, index, elem } => Expr::ListIndexClone {
-            list: Box::new(recur(*list)),
-            index,
-            elem,
-        },
-        Expr::ListLenCheck { list, len, exact } => Expr::ListLenCheck {
-            list: Box::new(recur(*list)),
-            len,
-            exact,
-        },
-        // Leaves that cannot host a `task_fail` value — returned unchanged.
-        leaf @ (Expr::Int(_)
-        | Expr::Bool(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::CustomElementRef { .. }
-        | Expr::Char(_)
-        | Expr::Unit
-        | Expr::Var(_)
-        | Expr::CloneVar(_)
-        | Expr::FuncValue { .. }) => leaf,
-    }
-}
-
 /// The built-in, heap-boxed OPAQUE wrapper type constructors whose payload the
 /// runtime stores behind a `Box<dyn Fn>` / trait object and NEVER derives
 /// `Clone`/`Debug`/`PartialEq`/`IpeStringify` over.
@@ -13951,6 +13770,15 @@ fn flip_fun_in_storage_element(elem: IrType) -> IrType {
     }
 }
 
+/// The pin over a kernel's generics, or none when every one is inferred.
+fn kernel_pin(slots: Vec<Option<IrType>>) -> CallPin {
+    if slots.iter().all(Option::is_none) {
+        CallPin::None
+    } else {
+        CallPin::Kernel(slots)
+    }
+}
+
 /// Convert a record's function-valued FIELD VALUE to the `Arc<dyn Fn>` carrier
 /// so it constructs with `Arc::new`, matching the `SharedFun` struct field the
 /// type-side normalization produced. A top-level-function reference
@@ -18527,7 +18355,7 @@ impl<'a> Lowerer<'a> {
             // (via `home_to_source`) instead of byte-guessing across merged
             // modules. `def.home()` is the def's defining-module byte-namespace
             // path — the same key `home_to_source` is built on.
-            let mut func = self
+            let func = self
                 .lower_def(def, id)
                 .map_err(|d| (d, def.home().to_vec()))?;
             // A direct-function instance of a `Clone`-bounded kernel variable
@@ -18544,16 +18372,6 @@ impl<'a> Lowerer<'a> {
                     def.home().to_vec(),
                 ));
             }
-            // context suppression, applied UNIFORMLY to every lowered body
-            // regardless of which `lower_def` branch produced it (typed / untyped
-            // fn / nullary binding). Clears a `task_fail` turbofish pin whose
-            // phantom success type a `let` or `Apply` slot already supplies (the
-            // pipe/eta `Task.fail e |> Task.andThen f` shape) — leaving it would
-            // emit `task_fail::<i64>` into a differently-typed slot (E0308). A
-            // bare / lambda-tail `task_fail` (never a binding/arg value) keeps
-            // its needed default pin. Centralised here so no `lower_def` branch
-            // can silently miss it.
-            func.body = clear_let_bound_task_fail_pins(func.body);
             // Every `FnOnce`-only closure (eta-rebuilt or source) must sit
             // where it is called at most once; checked on the final body so no
             // later rewrite can move one into a position that calls it again.
@@ -24428,7 +24246,7 @@ impl<'a> Lowerer<'a> {
                     // otherwise `dict_empty()` / `set_empty()` hits E0282/E0283.
                     // Arity-0 kernels bypass `lower_call`, so the pin is computed
                     // here at the reference site instead of the call site.
-                    let pin = self.kernel_turbofish_pin(&callee, &[], e.span);
+                    let pin = self.kernel_turbofish_pin(&callee, &[], e.span)?;
                     return Ok(Expr::Call {
                         callee,
                         args: Vec::new(),
@@ -25985,18 +25803,20 @@ impl<'a> Lowerer<'a> {
     /// kernel whose relevant parameter came out concrete (rustc infers it) or
     /// is bound by an enclosing generic signature.
     ///
+    /// A free parameter is pinned to the type [`Self::pin_slot`] lowers, the
+    /// same reading every other position of that variable takes.
+    ///
     /// The affected kernels and the position each inspects on the SOLVED result
     /// type at `call_span`:
     ///
     /// * `List.head` / `List.tail` — `Maybe elem` / `Maybe (List elem)`; the
-    ///   element `elem` (`list_head<T>` / `list_tail<T>`). Default `::<i64>`.
-    /// * `Set.empty` — `Set elem`; the element (`set_empty<A>`). `::<i64>`.
-    /// * `Dict.empty` — `Dict k v`; either key OR value free
-    ///   (`dict_empty<K, V>`). Default `::<String, i64>`.
+    ///   element `elem` (`list_head<T>` / `list_tail<T>`).
+    /// * `Set.empty` — `Set elem`; the element (`set_empty<A>`).
+    /// * `Dict.empty` — `Dict k v`; key and value (`dict_empty<K, V>`).
     /// * `Task.fail` — `Task a`; the phantom success `a` (the main-crate wrapper
-    ///   `task_fail<A>` already pins the error to `IpeError`). `::<i64>`.
+    ///   `task_fail<A>` already pins the error to `IpeError`).
     /// * `Result.mapError` — `Result f a`; the `Ok` type `a` when the input was
-    ///   an `Err` (`ipe_result_map_error<E, F, A>`). `::<_, _, i64>`.
+    ///   an `Err` (`ipe_result_map_error<E, F, A>`).
     /// * `Decimal.fromString` / `Decimal.div` / `Decimal.mod` — `Result e
     ///   Decimal`; the discarded error `e`
     ///   (`decimal_from_string`/`decimal_div`/`decimal_mod<E: From<String>>`).
@@ -26007,194 +25827,103 @@ impl<'a> Lowerer<'a> {
     /// result, so rustc cannot infer it when that argument is an empty list of a
     /// still-free element type (`List.isEmpty []` → `list_is_empty(Vec::new())`):
     ///
-    /// * `List.isEmpty` / `List.length` — pin `::<i64>` ONLY when the single
-    ///   list argument's solved element type is a genuinely-free variable (an
-    ///   empty literal in an unconstrained position). A concrete-element list
-    ///   (`[1, 2, 3]`, or any non-empty literal) is left unpinned so the real
-    ///   element type flows through — pinning it would be a wrong `i64` cast.
+    /// * `List.isEmpty` / `List.length` — pin the element ONLY when the single
+    ///   list argument is an empty literal whose element is free. Any other
+    ///   list carries its element type into the call.
     #[allow(clippy::too_many_lines)] // one match arm per covered kernel; splitting hurts locality
     fn kernel_turbofish_pin(
         &self,
         resolved: &Callee,
         args: &[canon::Expr],
         call_span: Span,
-    ) -> CallPin {
+    ) -> DResult<CallPin> {
         let Callee::Kernel(k) = resolved else {
-            return CallPin::None;
+            return Ok(CallPin::None);
         };
         // Argument-driven list kernels: pin from the list arg's element type,
         // not the result type (the result — `Bool` / `Int` — carries no `T`).
-        //
-        // Restricted to a LITERAL empty list argument (`List.isEmpty []`). A
-        // DERIVED list whose element the solver leaves free at THIS site but
-        // another kernel's own pin later fixes — e.g. `List.length (Dict.keys
-        // Dict.empty)`, where `dict_empty`'s pin makes the keys `String` — must
-        // NOT be pinned to `i64` here, or the two defaults disagree and rustc
-        // reports a `HashMap<i64, _>` vs `HashMap<String, i64>` mismatch. A
-        // literal `[]` has no such downstream anchor, so its `i64` default is
-        // the only one and is always consistent.
+        // Only a LITERAL empty list argument has no other anchor for `T`.
         if matches!(k, KernelFn::ListIsEmpty | KernelFn::ListLength) {
-            let arg_is_empty_list_literal = matches!(
-                args.first().map(|a| &a.value),
-                Some(canon::Expr_::List(elems)) if elems.is_empty()
-            );
-            if !arg_is_empty_list_literal {
-                return CallPin::None;
-            }
-            return match args.first().and_then(|a| self.region_ty(a.span)) {
+            let empty_literal = args
+                .first()
+                .filter(|a| matches!(&a.value, canon::Expr_::List(elems) if elems.is_empty()));
+            return match empty_literal.and_then(|a| self.region_ty(a.span)) {
                 Some(Ty::Con {
                     name,
                     args: list_args,
                     ..
-                }) if self.interner.resolve(*name) == Some("List")
-                    && list_args
-                        .first()
-                        .is_some_and(|e| self.ty_is_unbound_free(e)) =>
-                {
-                    CallPin::DefaultI64
+                }) if self.interner.resolve(*name) == Some("List") => {
+                    let elem = self.pin_slot(list_args.first(), call_span)?;
+                    Ok(kernel_pin(vec![elem]))
                 }
-                _ => CallPin::None,
+                _ => Ok(CallPin::None),
             };
         }
-        // The result-driven kernels this fix covers; anything else keeps
-        // `CallPin::None`.
-        if !matches!(
-            k,
-            KernelFn::ListHead
-                | KernelFn::ListTail
-                | KernelFn::SetEmpty
-                | KernelFn::DictEmpty
-                | KernelFn::TaskFail
-                | KernelFn::ResultMapError
-                | KernelFn::DecFromString
+        // No solved region type → conservatively no pin (never a wrong pin).
+        let Some(Ty::Con {
+            name,
+            args: ty_args,
+            ..
+        }) = self.region_ty(call_span)
+        else {
+            return Ok(CallPin::None);
+        };
+        // The outer constructor of each kernel's result; an unexpected shape
+        // (well-typed input never produces one) takes no pin.
+        let head = self.interner.resolve(*name);
+        let pin = match (k, head) {
+            (KernelFn::ListHead, Some("Maybe"))
+            | (KernelFn::SetEmpty, Some("Set"))
+            | (KernelFn::TaskFail, Some("Task")) => {
+                kernel_pin(vec![self.pin_slot(ty_args.first(), call_span)?])
+            }
+            (KernelFn::ListTail, Some("Maybe")) => match ty_args.first() {
+                Some(Ty::Con {
+                    name: inner,
+                    args: inner_args,
+                    ..
+                }) if self.interner.resolve(*inner) == Some("List") => {
+                    kernel_pin(vec![self.pin_slot(inner_args.first(), call_span)?])
+                }
+                _ => CallPin::None,
+            },
+            (KernelFn::DictEmpty, Some("Dict")) => kernel_pin(vec![
+                self.pin_slot(ty_args.first(), call_span)?,
+                self.pin_slot(ty_args.get(1), call_span)?,
+            ]),
+            // The discarded `Ok` type is `ipe_result_map_error`'s third generic.
+            (KernelFn::ResultMapError, Some("Result")) => {
+                kernel_pin(vec![None, None, self.pin_slot(ty_args.get(1), call_span)?])
+            }
+            // A `<E: From<String>>` error channel: Ipê fixes it to `Error`, but
+            // rustc cannot back-infer it once the `Err` arm is discarded, so
+            // the pin is unconditional.
+            (
+                KernelFn::DecFromString
                 | KernelFn::DecDiv
                 | KernelFn::DecMod
                 | KernelFn::PathFromString
                 | KernelFn::PathUnder
                 | KernelFn::RegexCompile
-                | KernelFn::UrlFromString
-        ) {
-            return CallPin::None;
-        }
-        // No solved region type → conservatively no pin (never a wrong pin).
-        let Some(ty) = self.region_ty(call_span) else {
-            return CallPin::None;
-        };
-        // Peel the result type's relevant position and test it for a genuinely-
-        // unbound free variable. Matching on the outer constructor keeps this
-        // total — an unexpected shape (well-typed input never produces one)
-        // falls through to `CallPin::None`, the safe default.
-        match k {
-            // `Maybe elem` — pin when `elem` is free.
-            KernelFn::ListHead => match ty {
-                Ty::Con { name, args, .. }
-                    if self.interner.resolve(*name) == Some("Maybe")
-                        && args.first().is_some_and(|e| self.ty_is_unbound_free(e)) =>
-                {
-                    CallPin::DefaultI64
-                }
-                _ => CallPin::None,
-            },
-            // `Maybe (List elem)` — pin when the inner list's `elem` is free.
-            KernelFn::ListTail => match ty {
-                Ty::Con { name, args, .. } if self.interner.resolve(*name) == Some("Maybe") => {
-                    match args.first() {
-                        Some(Ty::Con {
-                            name: inner,
-                            args: inner_args,
-                            ..
-                        }) if self.interner.resolve(*inner) == Some("List")
-                            && inner_args
-                                .first()
-                                .is_some_and(|e| self.ty_is_unbound_free(e)) =>
-                        {
-                            CallPin::DefaultI64
-                        }
-                        _ => CallPin::None,
-                    }
-                }
-                _ => CallPin::None,
-            },
-            // `Set elem` — pin when `elem` is free.
-            KernelFn::SetEmpty => match ty {
-                Ty::Con { name, args, .. }
-                    if self.interner.resolve(*name) == Some("Set")
-                        && args.first().is_some_and(|e| self.ty_is_unbound_free(e)) =>
-                {
-                    CallPin::DefaultI64
-                }
-                _ => CallPin::None,
-            },
-            // `Dict k v` — pin when EITHER key or value is free (rustc could not
-            // resolve one of them from context).
-            KernelFn::DictEmpty => match ty {
-                Ty::Con { name, args, .. }
-                    if self.interner.resolve(*name) == Some("Dict")
-                        && args.iter().any(|a| self.ty_is_unbound_free(a)) =>
-                {
-                    CallPin::DefaultDict
-                }
-                _ => CallPin::None,
-            },
-            // `Task a` — pin when the success `a` is free (the wrapper's error is
-            // already `IpeError`).
-            KernelFn::TaskFail => match ty {
-                Ty::Con { name, args, .. }
-                    if self.interner.resolve(*name) == Some("Task")
-                        && args.first().is_some_and(|a| self.ty_is_unbound_free(a)) =>
-                {
-                    CallPin::DefaultI64
-                }
-                _ => CallPin::None,
-            },
-            // `Result f a` — pin the discarded `Ok` type `a` (2nd arg) when free.
-            KernelFn::ResultMapError => match ty {
-                Ty::Con { name, args, .. }
-                    if self.interner.resolve(*name) == Some("Result")
-                        && args.get(1).is_some_and(|a| self.ty_is_unbound_free(a)) =>
-                {
-                    CallPin::DefaultResultMapErr
-                }
-                _ => CallPin::None,
-            },
-            // `Result e Decimal` — pin the error channel `e` (1st arg). Ipê's
-            // `Decimal.fromString : String -> Result Error Decimal` fixes `e` to
-            // the canonical `Error`, whose only Rust inhabitant is `IpeError`, so
-            // the pin is unconditional whenever the result is a `Result`. Unlike
-            // the free-collection kernels, the ambiguity here is NOT a free var:
-            // the solver DOES resolve `e` to `Error`, but the runtime bound
-            // `decimal_from_string<E: From<String>>` cannot be back-inferred once
-            // the `Err` arm is discarded (`ipe_test_err` / `result_with_default`),
-            // so rustc reports E0283 even though Ipê knows the type. Pinning
-            // `::<IpeError>` restores it without changing behaviour.
-            // `decimal_div` / `decimal_mod` share the same
-            // `<E: From<String>>` shape and the same erased-error ambiguity as
-            // `decimal_from_string` (e.g. `ipe_test_err (Dec.div a zero)`).
-            // `Path.fromString : String -> Result Error Path` and
-            // `Regex.compile : String -> Result Error Regex` share the runtime
-            // `<E: From<String>>` shape and the same erased-error E0283 as
-            // `decimal_from_string` when the `Err` arm is discarded — pin
-            // `::<IpeError>` to restore inference without changing behaviour.
-            KernelFn::DecFromString
-            | KernelFn::DecDiv
-            | KernelFn::DecMod
-            | KernelFn::PathFromString
-            // `Path.under : Path -> Path -> Result Error Path` shares the same
-            // `<E: From<String>>` runtime shape and erased-error E0283.
-            | KernelFn::PathUnder
-            | KernelFn::RegexCompile
-            // `Url.fromString : String -> Result Error Url` shares the same
-            // `<E: From<String>>` runtime shape and erased-error E0283.
-            | KernelFn::UrlFromString => match ty {
-                Ty::Con { name, .. } if self.interner.resolve(*name) == Some("Result") => {
-                    CallPin::ErrIpeError
-                }
-                _ => CallPin::None,
-            },
-            // Unreachable in practice: the outer guard admits only the arms
-            // above; a new kernel added to that guard without an arm here keeps
-            // the safe `CallPin::None` default rather than a wrong pin.
+                | KernelFn::UrlFromString,
+                Some("Result"),
+            ) => CallPin::Kernel(vec![Some(IrType::Error)]),
             _ => CallPin::None,
+        };
+        Ok(pin)
+    }
+
+    /// The type a pin gives the kernel generic standing for `ty`.
+    ///
+    /// `None` when `ty` is determined, so rustc infers it from the call.
+    fn pin_slot(&self, ty: Option<&Ty>, span: Span) -> DResult<Option<IrType>> {
+        match ty {
+            Some(ty) if self.ty_is_unbound_free(ty) || self.ty_mentions_position_read_var(ty) => {
+                Ok(Some(flip_fun_in_storage_element(
+                    self.ir_type_from_ty_json(ty, span)?,
+                )))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -26756,7 +26485,7 @@ impl<'a> Lowerer<'a> {
                         let pin = match &resolved {
                             Callee::Func(_) => self.user_func_pin(callee),
                             Callee::Kernel(_) | Callee::Ffi { .. } => {
-                                self.kernel_turbofish_pin(&resolved, args, call_span)
+                                self.kernel_turbofish_pin(&resolved, args, call_span)?
                             }
                         };
                         // re-align a `Result.mapError` wildcard-handler

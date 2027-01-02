@@ -1598,3 +1598,66 @@ main =
         "one,b,other,other,7,two,other,other\n",
     );
 }
+
+#[test]
+fn free_kernel_generics_agree_with_their_uses_builds_and_runs() {
+    assert_accepted(
+        "free_kernel_generics",
+        r#"module Main exposing (main)
+
+import Ipe.Decimal as Decimal
+import Ipe.Dict as Dict
+import Ipe.Error as Error
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Result as Result
+import Ipe.Set as Set
+import Ipe.Maybe as Maybe
+import Ipe.Task as Task
+
+
+main : Task Error ()
+main =
+    let
+        failed =
+            Task.andThen (\_ -> Io.writeStdout "never") (Task.fail (Error.unexpected "a"))
+
+        mapped =
+            Task.andThen (\_ -> Io.writeStdout "never")
+                (Task.map (\_ -> 1) (Task.fail (Error.unexpected "b")))
+
+        sorted =
+            List.sort []
+
+        biggest =
+            List.maximum []
+
+        members =
+            Set.toList (Set.fromList [])
+
+        pairs =
+            Dict.toList (Dict.fromList [])
+
+        folded =
+            Set.foldl (\_ acc -> acc) 0 Set.empty
+
+        counted =
+            Dict.foldl (\_ _ acc -> acc) 0 Dict.empty
+
+        head =
+            Maybe.map (\_ -> "x") (List.head [])
+
+        tail =
+            Maybe.map (List.map (\_ -> "x")) (List.tail [])
+
+        parsed =
+            Result.mapError (\_ -> "x") (Decimal.fromString "1")
+
+        errored =
+            Result.map (\_ -> 1) (Result.mapError (\_ -> "y") (Err "x"))
+    in
+    Io.writeStdout "ok"
+"#,
+        "ok",
+    );
+}

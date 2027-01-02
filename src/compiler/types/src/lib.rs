@@ -1010,6 +1010,16 @@ fn infer_core(
         .map(|w| uf.find(*w))
         .collect::<Result<_, _>>()
         .map_err(InferError::unsited)?;
+    // The variables a binding's type names, the only ones it may keep generic.
+    let mut signature_vars: BTreeSet<u32> = BTreeSet::new();
+    for var in generated
+        .untyped
+        .values()
+        .map(|def| def.var)
+        .chain(generic_roots.iter().copied())
+    {
+        collect_var_raws(&lift!(zonk(&mut uf, budget, var)), &mut signature_vars);
+    }
     // Every pinned variable's deep check reads its nested variables, which a
     // LATER entry's default may still pin (`{ x = n }` compared before
     // `n + 1` defaults `n` to `Int`). The checks therefore run after every
@@ -1153,7 +1163,36 @@ fn infer_core(
                     }),
                 ));
             }
-            // An unpinned ordering / equality flex stays generic. A super var is
+            // A `comparable` flex no binding's type names can never be
+            // instantiated, so it is `Int`: its runtime bounds (`Ord`, `Hash`)
+            // hold there, and every emitted position reads one type.
+            Content::Super {
+                rigid: None,
+                bounds,
+                ..
+            } if (bounds.has_ord() || bounds.has_comparable_key())
+                && !signature_vars.contains(&SolverVar::from_var(root).raw())
+                && super_bounds_satisfied(
+                    interner,
+                    bounds,
+                    &Ty::Con {
+                        module: Vec::new(),
+                        name: int_sym,
+                        args: Vec::new(),
+                    },
+                    &enum_embeds,
+                ) =>
+            {
+                lift!(uf.set_content(
+                    root,
+                    Content::Structure(FlatType::Con {
+                        module: Vec::new(),
+                        name: int_sym,
+                        args: Vec::new(),
+                    }),
+                ));
+            }
+            // Any other unpinned ordering / equality flex stays generic. A super var is
             // never a plain `Flex` / `Rigid` after solving (it merges as a
             // `Super`, pins to a `Structure`, or adopts a skolem's rigidity as a
             // rigid `Super`), but those arms are covered for totality and need no
@@ -1713,6 +1752,30 @@ fn infer_core(
         },
         interface,
     ))
+}
+
+/// Collect the raw id of every type and open-row variable `ty` mentions.
+fn collect_var_raws(ty: &Ty, out: &mut BTreeSet<u32>) {
+    let mut stack: Vec<&Ty> = vec![ty];
+    while let Some(t) = stack.pop() {
+        match t {
+            Ty::Var(raw) => {
+                out.insert(*raw);
+            }
+            Ty::Record(fields, tail) => {
+                stack.extend(fields.values());
+                if let RowTail::Open(raw) = tail {
+                    out.insert(*raw);
+                }
+            }
+            Ty::Fun(arg, result) => {
+                stack.push(arg);
+                stack.push(result);
+            }
+            Ty::Con { args, .. } | Ty::Tuple(args) => stack.extend(args),
+            Ty::Unit | Ty::Wildcard => {}
+        }
+    }
 }
 
 /// Every solver variable a binding emits as its own Rust generic, with its owners.
