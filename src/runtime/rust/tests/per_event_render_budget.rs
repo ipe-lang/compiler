@@ -16,7 +16,9 @@ use std::cell::Cell;
 
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
-use ipe_runtime_rust::dom::{PageUrl, RENDER_HISTORY_DEPTH, Rendered, SessionKeys};
+use ipe_runtime_rust::dom::{
+    PageUrl, PinnedRoom, RENDER_HISTORY_DEPTH, Rendered, SessionKeys, TabId,
+};
 use ipe_runtime_rust::html::{Attribute, Event, Html, RuntimeMarker, assign_ipe_ids};
 use ipe_runtime_rust::{Bytes, RetainedBytes};
 
@@ -25,6 +27,9 @@ const ROWS: usize = 5000;
 
 /// Nodes in the fixture's handler-free chrome subtree.
 const CHROME: usize = 200;
+
+/// The room for the pinned render tier; these histories pin nothing.
+const ROOM: PinnedRoom = PinnedRoom(Bytes::mib(2));
 
 thread_local! {
     /// How many times a [`TestMsg`] has been measured on this thread.
@@ -125,7 +130,7 @@ fn full_history() -> Rendered<TestMsg> {
     let mut rendered = Rendered::first(keys(), view(0), PageUrl::Unrouted);
     for selected in 1..=RENDER_HISTORY_DEPTH.get().saturating_add(1) {
         rendered
-            .commit(view(selected), PageUrl::Unrouted)
+            .commit(view(selected), PageUrl::Unrouted, ROOM)
             .expect("commit");
     }
     rendered
@@ -149,7 +154,7 @@ fn a_commit_measures_each_handler_once_for_the_view_and_once_for_its_index() {
     let mut rendered = full_history();
     let next = view(ROWS.saturating_sub(1));
     let before = measures();
-    assert!(rendered.commit(next, PageUrl::Unrouted).is_ok());
+    assert!(rendered.commit(next, PageUrl::Unrouted, ROOM).is_ok());
     let visits = measures().saturating_sub(before);
     assert_eq!(Some(visits), rows().checked_mul(2));
 }
@@ -170,7 +175,9 @@ fn the_cached_charge_equals_a_fresh_walk_after_every_commit() {
             &TestMsg::Select("k".repeat(selected)),
             Some("t".repeat(selected.saturating_mul(13))),
         );
-        rendered.commit(sized, PageUrl::Unrouted).expect("commit");
+        rendered
+            .commit(sized, PageUrl::Unrouted, ROOM)
+            .expect("commit");
         let view_bytes = rendered.last_view().view_bytes();
         assert!(
             !seen.contains(&view_bytes),
@@ -194,7 +201,9 @@ fn the_cached_charge_equals_a_fresh_walk_after_every_commit() {
 #[test]
 fn a_grown_view_moves_the_cache_and_the_fresh_walk_alike() {
     let mut rendered = full_history();
-    rendered.commit(view(1), PageUrl::Unrouted).expect("commit");
+    rendered
+        .commit(view(1), PageUrl::Unrouted, ROOM)
+        .expect("commit");
     let cached = rendered.resident_bytes().map(Bytes::get);
     let fresh = rendered.measured_fresh().map(Bytes::get);
     let plain = rendered.last_view().view_bytes().map(Bytes::get);
@@ -203,6 +212,7 @@ fn a_grown_view_moves_the_cache_and_the_fresh_walk_alike() {
         .commit(
             view_with(2, &TestMsg::Select(String::new()), Some(text)),
             PageUrl::Unrouted,
+            ROOM,
         )
         .expect("commit");
     let grown = rendered.last_view().view_bytes().map(Bytes::get);
@@ -230,24 +240,70 @@ fn an_unmeasured_render_keeps_the_charge_unmeasured_until_it_is_evicted() {
     let mut rendered = full_history();
     assert!(rendered.resident_bytes().is_some());
     rendered
-        .commit(view_with(0, &TestMsg::Unmeasured, None), PageUrl::Unrouted)
+        .commit(
+            view_with(0, &TestMsg::Unmeasured, None),
+            PageUrl::Unrouted,
+            ROOM,
+        )
         .expect("commit");
     assert_eq!(rendered.resident_bytes(), None);
     assert_eq!(rendered.measured_fresh(), None);
     // The unmeasured render leaves the current view but stays in the history.
-    rendered.commit(view(1), PageUrl::Unrouted).expect("commit");
+    rendered
+        .commit(view(1), PageUrl::Unrouted, ROOM)
+        .expect("commit");
     assert_eq!(rendered.resident_bytes(), None);
     assert_eq!(rendered.measured_fresh(), None);
     for selected in 2..RENDER_HISTORY_DEPTH.get() {
         rendered
-            .commit(view(selected), PageUrl::Unrouted)
+            .commit(view(selected), PageUrl::Unrouted, ROOM)
             .expect("commit");
         assert_eq!(rendered.resident_bytes(), None, "commit {selected}");
     }
     // One more commit evicts the unmeasured render.
-    rendered.commit(view(0), PageUrl::Unrouted).expect("commit");
+    rendered
+        .commit(view(0), PageUrl::Unrouted, ROOM)
+        .expect("commit");
     assert!(rendered.resident_bytes().is_some());
     assert_eq!(rendered.resident_bytes(), rendered.measured_fresh());
+}
+
+// A history holding a pinned tier charges exactly what a fresh walk finds, and
+// so does the ring left once the tier is shed.
+#[allow(clippy::expect_used)] // the fixture commits far below the counter's end
+#[test]
+fn the_cached_charge_equals_a_fresh_walk_with_a_pinned_tier() {
+    let room = PinnedRoom(Bytes::mib(64));
+    let tab = TabId::parse(&"0".repeat(32)).expect("32 hex digits");
+    let mut rendered = Rendered::first(keys(), view(0), PageUrl::Unrouted);
+    let first = rendered.epoch();
+    assert!(
+        rendered
+            .resolve(&first, Some(tab), "none", "click", &[])
+            .is_ok()
+    );
+    for selected in 1..=RENDER_HISTORY_DEPTH.get().saturating_add(3) {
+        rendered
+            .commit(view(selected), PageUrl::Unrouted, room)
+            .expect("commit");
+        assert_eq!(
+            rendered.resident_bytes(),
+            rendered.measured_fresh(),
+            "commit {selected}"
+        );
+    }
+    assert!(
+        rendered.resolve(&first, None, "none", "click", &[]).is_ok(),
+        "the pinned render is still held"
+    );
+    let held = rendered.resident_bytes();
+    rendered.shed_pinned();
+    let shed = rendered.resident_bytes();
+    assert_eq!(shed, rendered.measured_fresh());
+    assert!(
+        shed.zip(held).is_some_and(|(ring, all)| ring < all),
+        "shedding frees the tier: {shed:?} {held:?}"
+    );
 }
 
 /// Every allocation of this test binary goes through the counting wrapper, so

@@ -902,6 +902,19 @@ impl<Model: RetainedBytes, Msg: RetainedBytes> SessionEntry<Model, Msg> {
         let bytes = self.resident_bytes().ok_or(budget::OverBudget::Session)?;
         self.charge.recharge(bytes)
     }
+
+    /// Drop the pinned render tier and recharge to what remains.
+    ///
+    /// The tier is soft: it is shed before any refusal, close or eviction its
+    /// bytes would cause.
+    ///
+    /// # Errors
+    ///
+    /// The bound the session still passes without the tier.
+    fn shed_pinned_tier(&mut self) -> Result<(), budget::OverBudget> {
+        self.rendered.shed_pinned();
+        self.recharge_resident()
+    }
 }
 
 #[cfg(feature = "web")]
@@ -1863,34 +1876,11 @@ fn log_unrenderable(route: &PageUrl) {
 
 /// The number of tabs whose last event seq a session remembers.
 #[cfg(feature = "web")]
-pub const TAB_SEQ_CAP: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN.saturating_add(15);
+pub const TAB_SEQ_CAP: std::num::NonZeroUsize = TAB_CAP;
 
-/// The random id a browser tab mints once per page load and echoes with its events.
+/// The room every commit of a session grants its pinned render tier.
 #[cfg(feature = "web")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TabId(u128);
-
-#[cfg(feature = "web")]
-impl TabId {
-    /// Parse exactly 32 lowercase hex characters; anything else is `None`.
-    #[must_use]
-    pub fn parse(token: &str) -> Option<Self> {
-        let well_formed = token.len() == 32
-            && token
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !well_formed {
-            return None;
-        }
-        u128::from_str_radix(token, 16).ok().map(Self)
-    }
-
-    /// The 32 lowercase hex characters `parse` reads back.
-    #[must_use]
-    pub fn to_token(self) -> String {
-        format!("{:032x}", self.0)
-    }
-}
+const PINNED_ROOM: PinnedRoom = PinnedRoom(budget::PINNED_HISTORY_BYTES);
 
 /// One browser event of one tab: the tab it named and that tab's seq for it.
 #[cfg(feature = "web")]
@@ -2622,7 +2612,9 @@ where
 {
     let short = {
         let mut e = entry.lock().unwrap_or_else(|e| e.into_inner());
-        match e.recharge_resident() {
+        // The pinned tier goes before this session is closed or another is
+        // evicted for its room.
+        match e.recharge_resident().or_else(|_| e.shed_pinned_tier()) {
             Ok(()) => return true,
             Err(budget::OverBudget::Session) => None,
             Err(budget::OverBudget::Process) => e.resident_bytes().map(|bytes| {
@@ -3231,7 +3223,7 @@ where
     }
     let committed = {
         let mut e = strong.lock().unwrap_or_else(|e| e.into_inner());
-        match e.rendered.commit(tree, route) {
+        match e.rendered.commit(tree, route, PINNED_ROOM) {
             Ok(step) => {
                 e.model = entered.model.clone();
                 e.entered_path = Some(path);
@@ -3672,7 +3664,7 @@ async fn drive_session<Model, Msg, FUpdate, FView, FSubs>(
             // The commit builds the handler index and mints the epoch with the
             // page's URL, then moves the tree into the last view, avoiding a
             // deep VDOM clone.
-            match e.rendered.commit(tree, route) {
+            match e.rendered.commit(tree, route, PINNED_ROOM) {
                 Ok(step) => {
                     e.model = next.clone();
                     e.seq += 1;
@@ -4507,7 +4499,7 @@ async fn apply_literal_patch_to_web_sessions<Model, Msg, FView>(
             let patches = e.rendered.diff_to(&tree);
             // The model is unchanged, so the page and its URL are too.
             let route = e.rendered.route().clone();
-            match e.rendered.commit(tree, route) {
+            match e.rendered.commit(tree, route, PINNED_ROOM) {
                 Ok(step) => {
                     e.seq += 1;
                     Some((patches, step, e.seq, e.sse_tx.clone()))
@@ -6520,7 +6512,7 @@ mod handlers {
         body: axum::body::Bytes,
     ) -> Response
     where
-        Model: Clone + Send + 'static,
+        Model: RetainedBytes + Clone + Send + 'static,
         Msg: RetainedBytes + Clone + Send + 'static,
         FInit: Send + Sync + 'static,
         FUpdate: Send + Sync + 'static,
@@ -6600,10 +6592,12 @@ mod handlers {
                         .collect()
                 })
                 .unwrap_or_default();
-            pubsub::with_session(&scope, || e.rendered.resolve_form(&at, &hid, &event, fd))
+            pubsub::with_session(&scope, || {
+                e.rendered.resolve_form(&at, tab, &hid, &event, fd)
+            })
         } else {
             let args: Vec<String> = parsed.args.iter().map(value_to_string).collect();
-            pubsub::with_session(&scope, || e.rendered.resolve(&at, &hid, &event, &args))
+            pubsub::with_session(&scope, || e.rendered.resolve(&at, tab, &hid, &event, &args))
         };
         let msg = match resolved {
             Ok(msg) => msg,
@@ -6623,7 +6617,12 @@ mod handlers {
                 let charged = msg
                     .retained_bytes()
                     .ok_or(budget::OverBudget::Session)
-                    .and_then(|bytes| e.charge.budget().try_charge(bytes));
+                    .and_then(|bytes| {
+                        e.charge.budget().try_charge(bytes).or_else(|refused| {
+                            e.shed_pinned_tier().map_err(|_| refused)?;
+                            e.charge.budget().try_charge(bytes)
+                        })
+                    });
                 match charged {
                     Ok(charge) => Some(QueuedEvent {
                         msg,
@@ -7307,7 +7306,7 @@ mod handlers {
         log_unrenderable(&route);
         let tree = render(model);
         let mut e = handle.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = e.rendered.commit(tree, route.clone()).ok()?.to;
+        let epoch = e.rendered.commit(tree, route.clone(), PINNED_ROOM).ok()?.to;
         Some((epoch, e.rendered.page(), route))
     }
 
@@ -9075,7 +9074,7 @@ mod hot_appearance_push_tests {
                 .try_recv()
                 .expect("an SSE-attached session must receive a patches frame");
             let json = parse_patch_frame(&frame.0);
-            let e = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut e = handle.lock().unwrap_or_else(|e| e.into_inner());
             let after = e.rendered.epoch();
             assert_ne!(after, before, "an appearance commit must mint a new epoch");
             let from = before.to_token();
@@ -9089,7 +9088,7 @@ mod hot_appearance_push_tests {
                 Some(to.as_str())
             );
             assert_eq!(
-                e.rendered.resolve(&before, "r", "click", &[]),
+                e.rendered.resolve(&before, None, "r", "click", &[]),
                 Ok(None),
                 "the previous epoch stays in the history"
             );
@@ -11464,7 +11463,7 @@ mod sse_reconnect_reconcile_tests {
         let (entered, _) = reconnect(&mut fx, "/", "").await;
         assert_eq!(entered, 1);
 
-        let g = fx.entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = fx.entry.lock().unwrap_or_else(|e| e.into_inner());
         let body = render_html(g.rendered.last_view());
         assert!(
             body.contains("data-ipe-hid=\"r\""),
@@ -11474,8 +11473,9 @@ mod sse_reconnect_reconcile_tests {
             body.contains("ipe-id=\"r\""),
             "entered resync body must stamp ipe-id: {body}"
         );
+        let shown = g.rendered.epoch();
         assert_eq!(
-            g.rendered.resolve(&g.rendered.epoch(), "r", "click", &[]),
+            g.rendered.resolve(&shown, None, "r", "click", &[]),
             Ok(Some(())),
             "entered handler index must resolve the stamped ipe-id"
         );
@@ -15116,7 +15116,7 @@ mod emitted_router_behavior_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rendered
-            .commit(tree, super::PageUrl::Unrouted);
+            .commit(tree, super::PageUrl::Unrouted, super::PINNED_ROOM);
         assert!(step.is_ok(), "a fresh history mints another epoch");
     }
 
@@ -15274,6 +15274,210 @@ mod emitted_router_behavior_tests {
                 rx.try_recv().map(|queued| queued.msg).is_err(),
                 "a refused event must not dispatch"
             );
+        });
+    }
+
+    /// The token of the tab that keeps posting under an old render.
+    const LAG_TAB: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The fixture view of a fresh model, stamped as a commit stamps it.
+    fn same_view() -> Html<Msg> {
+        stamped(view(Model {
+            count: 0,
+            last_username: String::new(),
+        }))
+    }
+
+    /// A session whose pinned tier holds renders older than the ring.
+    struct Lagging {
+        sid: String,
+        plus: String,
+        first: String,
+        rx: mpsc::Receiver<QueuedEvent<Msg>>,
+    }
+
+    /// [`LAG_TAB`] posts one click under the first render, then more renders
+    /// than the ring commit.
+    #[allow(clippy::expect_used)] // the page is a fixture
+    async fn lagging_session(store: &Arc<Store>) -> Lagging {
+        let (sid, body) = get(make_router(store.clone()), "/", None).await;
+        let plus = hid_near_text(&body, "+").expect("data-ipe-hid near >+<");
+        let first = epoch_of(&body).expect("the page carries its render epoch");
+        let (tx, rx) = mpsc::channel::<QueuedEvent<Msg>>(4);
+        capture_dispatches(store, &sid, tx).await;
+        let sent = click_body(&plus, Some(&first), Some((LAG_TAB, 1)));
+        let (status, _, _) = post_event_full(make_router(store.clone()), &sid, &sent).await;
+        assert_eq!(status, StatusCode::OK);
+        for _ in 0..RENDER_HISTORY_DEPTH.get() + 2 {
+            commit_view(store, &sid, same_view()).await;
+        }
+        Lagging {
+            sid,
+            plus,
+            first,
+            rx,
+        }
+    }
+
+    /// Whether the session still resolves the epoch `token`, asked under no tab.
+    #[allow(clippy::expect_used)] // the token was minted by the session
+    fn retains(entry: &SessionHandle<Model, Msg>, token: &str, hid: &str) -> bool {
+        let at = RenderEpoch::parse(token).expect("a minted epoch token");
+        entry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rendered
+            .resolve(&at, None, hid, "click", &[])
+            .is_ok()
+    }
+
+    /// The bytes the session keeps resident now.
+    #[allow(clippy::expect_used)] // the fixture state is measurable
+    fn resident(entry: &SessionHandle<Model, Msg>) -> crate::retained::Bytes {
+        entry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_bytes()
+            .expect("a measured session")
+    }
+
+    /// Move the session's charge to `held` bytes on a session budget of
+    /// `ceiling` nested in `process`.
+    #[allow(clippy::expect_used)] // the callers charge within both budgets
+    fn recharge_on(
+        entry: &SessionHandle<Model, Msg>,
+        process: &Arc<crate::web::budget::SessionBudget>,
+        ceiling: crate::retained::Bytes,
+        held: crate::retained::Bytes,
+    ) {
+        let charge = crate::web::budget::SessionBudget::session(process, ceiling)
+            .try_charge(held)
+            .expect("the charge fits the fixture budgets");
+        entry.lock().unwrap_or_else(|e| e.into_inner()).charge = charge;
+    }
+
+    /// A tab still posting under an old render keeps it past the ring.
+    #[test]
+    fn a_tab_posting_under_one_epoch_keeps_it_across_commits() {
+        with_csrf_off(|| async {
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let mut lag = lagging_session(&store).await;
+            let again = click_body(&lag.plus, Some(&lag.first), Some((LAG_TAB, 2)));
+            let (status, _, _) =
+                post_event_full(make_router(store.clone()), &lag.sid, &again).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(lag.rx.try_recv().is_ok(), "the first click dispatched");
+            assert!(lag.rx.try_recv().is_ok(), "the lagging click dispatched");
+        });
+    }
+
+    /// A tab that pinned nothing gets the ring's horizon.
+    #[test]
+    #[allow(clippy::expect_used)] // the page and the refusal JSON are fixtures
+    fn a_fresh_tab_replaying_an_evicted_epoch_is_refused() {
+        with_csrf_off(|| async {
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let (sid, body) = get(make_router(store.clone()), "/", None).await;
+            let plus = hid_near_text(&body, "+").expect("data-ipe-hid near >+<");
+            let first = epoch_of(&body).expect("the page carries its render epoch");
+            for _ in 0..RENDER_HISTORY_DEPTH.get() + 2 {
+                commit_view(&store, &sid, same_view()).await;
+            }
+            let (tx, mut rx) = mpsc::channel::<QueuedEvent<Msg>>(4);
+            capture_dispatches(&store, &sid, tx).await;
+
+            let replay = click_body(&plus, Some(&first), Some((LAG_TAB, 1)));
+            let (status, _, reply) =
+                post_event_full(make_router(store.clone()), &sid, &replay).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let json: serde_json::Value =
+                serde_json::from_str(&reply).expect("the refusal body is JSON");
+            assert_eq!(
+                json.get("refused").and_then(serde_json::Value::as_str),
+                Some("stale-render")
+            );
+            assert!(rx.try_recv().is_err(), "a refused event must not dispatch");
+        });
+    }
+
+    /// A session whose ring fits its ceiling, but not its ring and pinned
+    /// tier, sheds the tier and stays open.
+    #[test]
+    fn a_session_over_its_ceiling_sheds_its_pinned_tier_before_closing() {
+        with_csrf_off(|| async {
+            use crate::retained::Bytes;
+            use crate::web::budget::{SESSION_BUDGET, SessionBudget};
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let lag = lagging_session(&store).await;
+            let entry = session_of(&store, &lag.sid).await;
+            assert!(retains(&entry, &lag.first, &lag.plus), "the tier is held");
+            let short = Bytes::new(resident(&entry).get().saturating_sub(1));
+            let process = SessionBudget::process(SESSION_BUDGET);
+            recharge_on(&entry, &process, short, Bytes::ZERO);
+
+            assert!(super::keep_resident(&entry, store.as_ref()).await);
+
+            assert!(!retains(&entry, &lag.first, &lag.plus), "the tier is shed");
+            assert_eq!(process.used(), resident(&entry));
+        });
+    }
+
+    /// Process pressure takes a session's own pinned tier before it evicts
+    /// another session.
+    #[test]
+    fn process_pressure_sheds_the_pinned_tier_before_evicting_another_session() {
+        with_csrf_off(|| async {
+            use crate::retained::Bytes;
+            use crate::web::budget::{SESSION_CEILING, SessionBudget};
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let (other, _) = get(make_router(store.clone()), "/", None).await;
+            let lag = lagging_session(&store).await;
+            let bystander = session_of(&store, &other).await;
+            let entry = session_of(&store, &lag.sid).await;
+            let theirs = resident(&bystander);
+            let short = Bytes::new(
+                theirs
+                    .get()
+                    .saturating_add(resident(&entry).get())
+                    .saturating_sub(1),
+            );
+            let process = SessionBudget::process(short);
+            recharge_on(&bystander, &process, SESSION_CEILING, theirs);
+            recharge_on(&entry, &process, SESSION_CEILING, Bytes::ZERO);
+            drop(bystander);
+
+            assert!(super::keep_resident(&entry, store.as_ref()).await);
+
+            assert!(!retains(&entry, &lag.first, &lag.plus), "the tier is shed");
+            assert!(
+                store.get(&other).await.is_some(),
+                "no other session is evicted for the tier"
+            );
+        });
+    }
+
+    /// A live event whose charge only the pinned tier crowds out is queued
+    /// once the tier is shed, never refused.
+    #[test]
+    fn a_queued_event_sheds_the_pinned_tier_before_it_is_refused() {
+        with_csrf_off(|| async {
+            use crate::web::budget::{SESSION_BUDGET, SessionBudget};
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let mut lag = lagging_session(&store).await;
+            assert!(lag.rx.try_recv().is_ok(), "the first click dispatched");
+            let entry = session_of(&store, &lag.sid).await;
+            let full = resident(&entry);
+            let process = SessionBudget::process(SESSION_BUDGET);
+            recharge_on(&entry, &process, full, full);
+
+            let current = current_epoch(&store, &lag.sid).await;
+            let click = click_body(&lag.plus, Some(&current), None);
+            let (status, _, _) =
+                post_event_full(make_router(store.clone()), &lag.sid, &click).await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert!(lag.rx.try_recv().is_ok(), "the click dispatched");
+            assert!(!retains(&entry, &lag.first, &lag.plus), "the tier is shed");
         });
     }
 
@@ -20898,8 +21102,8 @@ mod tab_seq_window_tests {
 #[cfg(not(target_arch = "wasm32"))]
 mod render_origin_tests {
     use super::{
-        Addressed, Attribute, Html, Origin, PageUrl, Rendered, SessionKeys, TabEvent, TabId,
-        assign_ipe_ids, patches_json, route,
+        Addressed, Attribute, Html, Origin, PINNED_ROOM, PageUrl, Rendered, SessionKeys, TabEvent,
+        TabId, assign_ipe_ids, patches_json, route,
     };
 
     const A: TabId = TabId(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
@@ -20960,7 +21164,7 @@ mod render_origin_tests {
         let new = panel(true);
         let addressed = Addressed::of(origin, &old, &new);
         let mut rendered = Rendered::first(SessionKeys::distinct(), old, PageUrl::Unrouted);
-        let step = rendered.commit(new, url);
+        let step = rendered.commit(new, url, PINNED_ROOM);
         assert!(step.is_ok(), "a fresh history mints another epoch");
         let Ok(step) = step else {
             return serde_json::Value::Null;
@@ -21015,7 +21219,7 @@ mod render_origin_tests {
     fn the_committed_route_is_the_steps_route() {
         let mut rendered =
             Rendered::first(SessionKeys::distinct(), panel(false), PageUrl::Unrouted);
-        let step = rendered.commit(panel(true), about());
+        let step = rendered.commit(panel(true), about(), PINNED_ROOM);
         assert!(step.is_ok_and(|step| step.route() == rendered.route()));
         assert_eq!(rendered.route().path(), Some("/app/about"));
     }
