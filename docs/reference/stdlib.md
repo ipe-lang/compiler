@@ -1566,6 +1566,8 @@ Ipe.Csv — CSV encode + decode.
 | `parseWithDelimiter` | `parseWithDelimiter delim text` — like `parse` but with a |
 | `encode` | `encode csv` — encode `csv` back to a comma-delimited string. |
 | `encodeWithDelimiter` | `encodeWithDelimiter delim csv` — like `encode` but with a |
+| `encodeRaw` | `encodeRaw csv` — like `encode`, but every cell keeps its exact text, so |
+| `encodeRawWithDelimiter` | `encodeRawWithDelimiter delim csv` — like `encodeRaw` but with a |
 | `parseStreamFromFile` | `parseStreamFromFile path` — stream-read a CSV file at the |
 
 ## Db
@@ -2373,8 +2375,8 @@ Ipe.Io — read from standard input and write to standard output and error.
 
 | Export | Summary |
 |--------|----------|
-| `readLine` | (no summary) |
-| `readSecret` | Write a prompt to stdout, then read one line from stdin with terminal echo |
+| `readLine` | `readLine ()` — read one line from stdin, without its newline. End of input |
+| `readSecret` | `readSecret prompt` — write `prompt` to stdout, then read one line from stdin |
 | `writeStdout` | (no summary) |
 | `writeStderr` | (no summary) |
 | `println` | (no summary) |
@@ -2630,8 +2632,8 @@ Ipe.Money — amounts of money that carry their currency.
 | `isKnownCode` | Check whether an ISO 4217 code string is a recognised currency, via the |
 | `parseCurrency` | Parse an ISO 4217 currency code string into a `Currency`. |
 | `setRate` | Register an FX rate. Rejects a non-positive rate; auto-registers the |
-| `getRate` | Look up a registered rate (identity for from == to; missing → Err). |
-| `hasRate` | (no summary) |
+| `getRate` | Look up a registered rate (identity for from == to; a missing rate fails |
+| `hasRate` | Whether a rate is registered for the pair when the task runs. |
 | `clearRates` | Drop every registered rate (test / admin). |
 | `convert` | Convert Money to a target currency using the registered rate, quantizing the rated amount to the target currency's minor units. |
 
@@ -3022,15 +3024,14 @@ Ipe.System -- process environment, arguments and termination.
 | `args` | `args ()` -- the command-line arguments after the program name. |
 | `getArg` | `getArg n` -- zero-indexed positional arg lookup over the whole |
 | `getenv` | `getenv key` -- the value of the environment variable `key`. |
-| `getenvOr` | `getenvOr key default` -- returns the env value if present, |
+| `getenvOr` | `getenvOr key default` -- the value of the environment variable |
 | `getenvInt` | `getenvInt key` -- the environment variable `key` as an integer. |
 | `getenvBool` | `getenvBool key` -- the environment variable `key` as a boolean. |
 | `setenv` | (no summary) |
 | `unsetenv` | (no summary) |
 | `cwd` | (no summary) |
-| `getcwd` | Alias for `cwd` -- kept for backward compatibility. |
 | `loadEnv` | Load environment variables from `./.env` (the `.env` file in the |
-| `exit` | End the process with exit status `code`; only `0` reports success. |
+| `exit` | A task that ends the process with exit status `code`; only `0` reports |
 
 ## Task
 
@@ -3548,6 +3549,11 @@ A kernel module: `ipe doc Ipe.Ui.Font` lists its types and values.
 | `run` | `run form pairs` — check submitted name/value pairs against `form`. |
 | `blank` | The `State` of a form nobody has submitted: no text and no problems. |
 | `strength` | `strength field password` — rate `password` against the rules of |
+| `describe` | `describe problem` — the sentence `input` shows for `problem`. |
+| `Answer` | One field's answer, read on its own, for `runAnswers`. |
+| `answer` | `answer field text` — `text` as the answer to the text field `field`. |
+| `answerSecret` | `answerSecret input secret` — `secret` as the answer to the password field |
+| `runAnswers` | `runAnswers form answers` — check answers read one at a time against |
 | `input` | `input state field label` — the labelled text input of `field`, holding |
 | `secretInput` | `secretInput state field label` — the labelled password input of `field`, |
 | `onSubmit` | `onSubmit form toMsg` — on submit, run `form` over the fields and send the |

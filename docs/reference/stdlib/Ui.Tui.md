@@ -18,6 +18,14 @@ colours). DOM-only attributes (`Ui.onClick`, `Ui.scrollbars`, `Ui.inFront`,
 error rather than an attribute the renderer quietly discards. Terminal input
 (keys) arrives through subscriptions (`Ipe.Tea.Tui.Sub`), not view attributes.
 
+## Reading a line or a password
+
+A running `Tui.tea` app owns the keyboard. An `Io.readLine` or `Io.readSecret`
+task run from a `Cmd` draws a prompt line over the last row of the view, and
+the keys typed there answer the task alone: `onKey` never sees them. Enter
+answers; Escape or Ctrl-C cancels, and the task fails. A password shows only
+its prompt.
+
 ## `none`
 
 ```ipe

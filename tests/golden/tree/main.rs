@@ -190,7 +190,7 @@ pub fn system_getenv(key: String) -> IpeTask<String> {
     ipe_runtime::system::system_getenv(key)
 }
 
-pub fn system_getenv_or(key: String, default: String) -> String {
+pub fn system_getenv_or(key: String, default: String) -> IpeTask<String> {
     ipe_runtime::system::system_getenv_or(key, default)
 }
 
@@ -210,15 +210,11 @@ pub fn system_cwd(_: ()) -> IpeTask<String> {
     ipe_runtime::system::system_cwd(())
 }
 
-pub fn system_getcwd(_: ()) -> IpeTask<String> {
-    ipe_runtime::system::system_getcwd(())
-}
-
 pub fn system_load_env(_: ()) -> IpeTask<()> {
     ipe_runtime::system::system_load_env(())
 }
 
-pub fn system_exit(code: i64) -> ! {
+pub fn system_exit<A: 'static>(code: i64) -> IpeTask<A> {
     ipe_runtime::system::system_exit(code)
 }
 

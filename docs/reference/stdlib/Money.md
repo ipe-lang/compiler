@@ -11,6 +11,10 @@ so an amount cannot be read without knowing its currency. The module offers
 arithmetic, comparison, percentages, formatting, splitting an amount fairly
 with `allocate`, and exchange rates you register yourself.
 
+The rate table is one mutable table shared by the whole program, so every
+function that writes or reads it (`setRate`, `getRate`, `hasRate`,
+`clearRates`, `convert`) is a `Task`: it acts when the task runs.
+
 ## `Money`
 
 ## `Currency`
@@ -302,7 +306,7 @@ a passthrough for codes outside the known set.
 ## `setRate`
 
 ```ipe
-setRate : Currency -> Currency -> Decimal -> Result Error ()
+setRate : Currency -> Currency -> Decimal -> Task Error ()
 ```
 
 Register an FX rate. Rejects a non-positive rate; auto-registers the
@@ -312,21 +316,24 @@ directions. An inverse that rounds to zero is not registered.
 ## `getRate`
 
 ```ipe
-getRate : Currency -> Currency -> Result Error Decimal
+getRate : Currency -> Currency -> Task Error Decimal
 ```
 
-Look up a registered rate (identity for from == to; missing → Err).
+Look up a registered rate (identity for from == to; a missing rate fails
+the task).
 
 ## `hasRate`
 
 ```ipe
-hasRate : Currency -> Currency -> Bool
+hasRate : Currency -> Currency -> Task Error Bool
 ```
+
+Whether a rate is registered for the pair when the task runs.
 
 ## `clearRates`
 
 ```ipe
-clearRates : () -> Result Error ()
+clearRates : () -> Task Error ()
 ```
 
 Drop every registered rate (test / admin).
@@ -334,11 +341,11 @@ Drop every registered rate (test / admin).
 ## `convert`
 
 ```ipe
-convert : Currency -> Money -> Result Error Money
+convert : Currency -> Money -> Task Error Money
 ```
 
 Convert Money to a target currency using the registered rate, quantizing the rated amount to the target currency's minor units.
 Rounds half-away-from-zero (matching `format`), so the result already
 satisfies that currency's precision invariant — a converted value never
-carries sub-minor-unit precision.
+carries sub-minor-unit precision. The rate is read when the task runs.
 

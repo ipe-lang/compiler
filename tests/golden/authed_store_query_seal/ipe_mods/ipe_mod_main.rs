@@ -466,10 +466,7 @@ pub(crate) fn main_handle_mask_docs(
 pub(crate) fn main_auth_cfg() -> ipe_runtime::server::AuthConfig {
     let _ipe_recursion_guard = crate::recursion_guard();
     server_auth_config(
-        secret_from_string(system_getenv_or(
-            "SIGNING_KEY".to_string(),
-            "this-is-a-32-byte-or-longer-secret-key-value".to_string(),
-        )),
+        ipe_app_from_env_required("SIGNING_KEY".to_string()),
         server_token_bearer(),
     )
 }

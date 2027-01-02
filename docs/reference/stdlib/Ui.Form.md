@@ -74,6 +74,20 @@ In `update`, `SignIn (Err state)` stores `state` in the model to show the
 problems, and `SignIn (Ok login)` carries the typed value. A model starts
 with `Form.blank`.
 
+In a terminal the same `Form` reads the answers one at a time. `answer` and
+`answerSecret` name the field they fill, `runAnswers` checks the set as `run`
+checks a submit, and `describe` words a `Problem` as `input` does:
+
+    signIn : String -> Secret -> Result Form.State Login
+    signIn email secret =
+        Form.runAnswers loginForm
+            [ Form.answer emailField email
+            , Form.answerSecret passwordField secret
+            ]
+
+`Io.readSecret` reads the password with nothing shown, and hands it over as a
+`Secret`.
+
 `strength` rates a password against its field's rules by length: refused,
 `Good` below 20 characters, `Strong` from 20. For a `newPassword` field
 `secretInput` also shows the same rating in the browser while the user types,
@@ -308,6 +322,49 @@ run (secretField (password "password")) (Dict.fromList [ ( "password", "short" )
     |> Maybe.map (strength (newPassword "password" []))
     --> Just (Err (TooShort 15))
 ```
+
+## `describe`
+
+```ipe
+describe : Problem -> String
+```
+
+`describe problem` — the sentence `input` shows for `problem`.
+
+## `Answer`
+
+One field's answer, read on its own, for `runAnswers`.
+
+## `answer`
+
+```ipe
+answer : Field a -> String -> Answer
+```
+
+`answer field text` — `text` as the answer to the text field `field`.
+
+## `answerSecret`
+
+```ipe
+answerSecret : SecretField -> Secret -> Answer
+```
+
+`answerSecret input secret` — `secret` as the answer to the password field
+`input`.
+
+## `runAnswers`
+
+```ipe
+runAnswers : Form a -> List Answer -> Result State a
+```
+
+`runAnswers form answers` — check answers read one at a time against
+`form`, with the checks `run` makes on a submit.
+
+`Ok` carries the typed value. `Err` carries the `State`, which never holds a
+password. A field with no answer is `Missing`. An answer to a field `form` does
+not declare, or a second answer to the same field, sets `unexpected` and refuses
+the whole form.
 
 ## `input`
 

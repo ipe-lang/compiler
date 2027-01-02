@@ -6,11 +6,8 @@
 
 Ipe.System -- process environment, arguments and termination.
 
-Most reads / writes are effectful (`Task Error _`) since they
-touch process-global state that can change between invocations.
-`getenvOr` is the exception -- when a default is supplied at the
-call site, the operation can't fail, so the return is bare
-`String`.
+Every read and write is effectful (`Task Error _`): each touches
+process-global state that can change between invocations.
 
 The OS temp-root names (`TMPDIR`, `TMP`, `TEMP`) always read as
 unset: temporary files live in the runtime's private scratch space,
@@ -59,18 +56,17 @@ is not valid Unicode.  A message names the variable, never its value.
 ## `getenvOr`
 
 ```ipe
-getenvOr : String -> String -> String
+getenvOr : String -> String -> Task Error String
 ```
 
-`getenvOr key default` -- returns the env value if present,
-otherwise the supplied default.  Sync (no Task) because the
-default handles the missing case.
+`getenvOr key default` -- the value of the environment variable
+`key`, or `default` when it is not set, read each time the task runs.
+The task never fails.
 
 A variable set to a value that is not valid Unicode answers the
-default too, as an unset one does: the bare `String` return has no
-failure to report it through.  Do not use `getenvOr` for a security
-setting whose default is the permissive branch; read it with `getenv`
-and refuse on `InvalidInput`.
+default too, as an unset one does.  Do not use `getenvOr` for a
+security setting whose default is the permissive branch; read it with
+`getenv` and refuse on `InvalidInput`.
 
 ## `getenvInt`
 
@@ -114,14 +110,6 @@ unsetenv : String -> Task Error ()
 cwd : () -> Task Error String
 ```
 
-## `getcwd`
-
-```ipe
-getcwd : () -> Task Error String
-```
-
-Alias for `cwd` -- kept for backward compatibility.
-
 ## `loadEnv`
 
 ```ipe
@@ -138,13 +126,13 @@ precedence — the process environment wins.  A missing or unreadable
 ## `exit`
 
 ```ipe
-exit : Int -> a
+exit : Int -> Task Error a
 ```
 
-End the process with exit status `code`; only `0` reports success.
-`0` through `125` are reported unchanged on every target. Any other
-value (negative, or 126 and above) ends the process with status `1`,
-so a failure code can never be read as success.  Polymorphic return
-type so this can be the last expression in any case branch (it never
-returns to the caller).
+A task that ends the process with exit status `code`; only `0` reports
+success.  `0` through `125` are reported unchanged on every target. Any
+other value (negative, or 126 and above) ends the process with status `1`,
+so a failure code can never be read as success.  The process ends when the
+task runs, not when it is built: perform it from `update` with
+`Cmd.perform`, or sequence it in a task.  It never yields a value.
 

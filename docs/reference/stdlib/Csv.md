@@ -14,6 +14,10 @@ without materialising the whole document.
 Delimiter handling: `parse` / `encode` use ',' by default.  Use
 `parseWithDelimiter` / `encodeWithDelimiter` for ';', '\\t', etc.
 
+Spreadsheet formulas: `encode` and `encodeWithDelimiter` neutralise all text
+a spreadsheet would run as a formula.  `encodeRaw` and
+`encodeRawWithDelimiter` keep the exact text, for output no spreadsheet opens.
+
 ## `Csv`
 
 A parsed CSV document.
@@ -79,9 +83,16 @@ encode : Csv -> String
 
 `encode csv` — encode `csv` back to a comma-delimited string.
 Cells containing the delimiter, double quotes, or newlines are
-quoted per RFC 4180. A cell starting with `=`, `+`, `-`, `@`, a tab or a
-carriage return gets a leading `'` so a spreadsheet does not run it as a
-formula, unless `IPE_CSV_SANITIZE_FORMULAS` is off.
+quoted per RFC 4180.
+
+A spreadsheet runs a field starting with `=`, `+`, `-` or `@` (or their
+full-width forms) as a formula, and may split a line on another separator
+than the one written. So such a character gets a `'` before it at the start
+of a cell, and inside a cell after a `,`, `;`, `|`, tab or line break, also
+when only quotes or spaces stand between. A cell starting with a tab, a
+carriage return or a line feed gets a leading `'` too. This changes the
+data: `-5` is written `'-5`, `a;=1` is written `a;'=1`, and `parse` reads
+the `'` back.
 
 ## `encodeWithDelimiter`
 
@@ -90,6 +101,26 @@ encodeWithDelimiter : String -> Csv -> String
 ```
 
 `encodeWithDelimiter delim csv` — like `encode` but with a
+custom delimiter. A delimiter of `=`, `+`, `-` or `@` would start a formula,
+so a comma is written in its place.
+
+## `encodeRaw`
+
+```ipe
+encodeRaw : Csv -> String
+```
+
+`encodeRaw csv` — like `encode`, but every cell keeps its exact text, so
+the output parses back to the same document.  A spreadsheet runs a cell such
+as `=1+1` as a formula: never use it for output a spreadsheet opens.
+
+## `encodeRawWithDelimiter`
+
+```ipe
+encodeRawWithDelimiter : String -> Csv -> String
+```
+
+`encodeRawWithDelimiter delim csv` — like `encodeRaw` but with a
 custom delimiter.
 
 ## `parseStreamFromFile`
