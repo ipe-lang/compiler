@@ -8189,6 +8189,11 @@ impl StdlibKernel {
         if self.is_reactor_free_time_or_system() {
             return false;
         }
+        // The one `Io` member that needs the reactor: a hidden terminal read
+        // restores echo through the stop-signal relay, which runs on it.
+        if matches!(self, Self::IoReadSecret) {
+            return true;
+        }
         // Whole-family pure qualifiers: every kernel under these qualifiers
         // resolves without the reactor (synchronous computation, or a
         // synchronous `std` effect wrapped in an already-`Ready` future).
@@ -10008,7 +10013,9 @@ mod tests {
                     | "Io"
                     | "Sql"
             );
-            pure_time_system || pure_whole_family
+            // A hidden terminal read restores echo through the stop-signal
+            // relay, which runs on the reactor.
+            (pure_time_system || pure_whole_family) && !matches!(k, StdlibKernel::IoReadSecret)
         };
         for k in StdlibKernel::ALL {
             let q = k.decl().qualifier;

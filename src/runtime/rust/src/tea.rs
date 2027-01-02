@@ -881,6 +881,10 @@ pub(crate) enum CliEvent<M> {
     /// no longer turns it into a signal; it ends the program with
     /// [`ProcessStatus::INTERRUPTED`](crate::system::ProcessStatus::INTERRUPTED). Constructed only by the `tui` raw-key reader.
     Interrupt,
+    /// A task asks the loop that owns stdin for a line (`Io.readLine`,
+    /// `Io.readSecret`). Sent to the Tui loop; the Cli loop's reader thread
+    /// serves requests itself.
+    Request(crate::io::LineRequest),
     Msg(M),
     PerformDone(M),
     Eof,
@@ -1010,42 +1014,321 @@ enum ReadLine {
     Dropped(crate::tui::InputEnd),
 }
 
+/// The line requests the Cli stdin reader serves between lines.
+#[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
+pub(crate) struct StdinRequests {
+    rx: std::sync::mpsc::Receiver<crate::io::LineRequest>,
+    /// Readable once a request is queued, so a reader waiting on stdin wakes.
+    #[cfg(unix)]
+    wake: std::os::unix::net::UnixStream,
+}
+
+/// Makes the calling loop the owner of stdin, handing its reader the requests.
+#[cfg(all(unix, feature = "tui"))]
+fn claim_line_requests() -> Result<StdinRequests, crate::IpeError> {
+    use std::io::Write;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pair = std::os::unix::net::UnixStream::pair().and_then(|(wake, waker)| {
+        wake.set_nonblocking(true)?;
+        waker.set_nonblocking(true)?;
+        Ok((wake, waker))
+    });
+    let (wake, waker) = pair.map_err(|e| {
+        crate::IpeError::from_io_kind(
+            e.kind(),
+            format!("the stdin reader could not start: {}", e.kind()),
+        )
+    })?;
+    crate::io::claim_stdin(move |request| {
+        if tx.send(request).is_ok() {
+            // A full buffer already holds a wake the reader has not taken.
+            let _ = (&waker).write(&[1]);
+        }
+    })?;
+    Ok(StdinRequests { rx, wake })
+}
+
+/// Makes the calling loop the owner of stdin, handing its reader the requests.
+///
+/// With no way to wake a blocked read, a request takes the next line, and a
+/// terminal, whose echo cannot be turned off here, refuses a hidden read.
+#[cfg(all(not(unix), not(target_arch = "wasm32"), feature = "tui"))]
+fn claim_line_requests() -> Result<StdinRequests, crate::IpeError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::io::claim_stdin(move |request| {
+        #[cfg(feature = "secret")]
+        if let crate::io::LineRequest::Hidden { .. } = request {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                request.answer_ended(Err(crate::io::LineRefusal::EchoUnavailable));
+                return;
+            }
+        }
+        // A failed send drops the request, and the asking read refuses.
+        let _ = tx.send(request);
+    })?;
+    Ok(StdinRequests { rx })
+}
+
+/// `inner`, counting the bytes it holds buffered: bytes a wait on the
+/// descriptor cannot see.
+#[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
+struct Lookahead<'r, R> {
+    inner: &'r mut R,
+    buffered: usize,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
+impl<R: std::io::BufRead> std::io::Read for Lookahead<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = std::io::Read::read(&mut std::io::BufRead::fill_buf(self)?, out)?;
+        std::io::BufRead::consume(self, read);
+        Ok(read)
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
+impl<R: std::io::BufRead> std::io::BufRead for Lookahead<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let available = self.inner.fill_buf()?;
+        self.buffered = available.len();
+        Ok(available)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.buffered = self.buffered.saturating_sub(amount);
+        self.inner.consume(amount);
+    }
+}
+
+/// What ended a reader's wait.
+#[cfg(all(unix, feature = "tui"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Input,
+    Request,
+}
+
+/// Waits until stdin is readable or a request is queued.
+///
+/// A failed wait reports input, so the read that follows surfaces the fault.
+#[cfg(all(unix, feature = "tui"))]
+fn wait_for_input(wake: &std::os::unix::net::UnixStream) -> Waited {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let stdin = std::io::stdin();
+    loop {
+        let mut fds = [
+            PollFd::new(&stdin, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                break if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+                    drain_wake(wake)
+                } else {
+                    Waited::Input
+                };
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => break Waited::Input,
+        }
+    }
+}
+
+/// Empties the wake stream. A closed one reports input, never a spin.
+#[cfg(all(unix, feature = "tui"))]
+fn drain_wake(mut wake: &std::os::unix::net::UnixStream) -> Waited {
+    let mut sink = [0_u8; 64];
+    loop {
+        match std::io::Read::read(&mut wake, &mut sink) {
+            Ok(0) => return Waited::Input,
+            Ok(_) => {}
+            Err(_) => return Waited::Request,
+        }
+    }
+}
+
+/// Reports to the loop a line it must not see, so it knows the cursor moved.
+#[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
+fn report_closed_line<M>(
+    end: crate::tui::InputEnd,
+    budget: &InputBudget,
+    line_tx: &tokio::sync::mpsc::UnboundedSender<CliEvent<M>>,
+) {
+    if let Some(permit) = budget.acquire(|| line_tx.is_closed()) {
+        // A loop that is gone has no cursor state left to update.
+        let _ = line_tx.send(CliEvent::LineClosed(end, permit));
+    }
+}
+
+/// Reads the line one request asks for; it reaches the asker alone.
+#[cfg(all(unix, feature = "tui"))]
+fn serve_request<R: std::io::BufRead, M>(
+    request: crate::io::LineRequest,
+    reader: &mut R,
+    budget: &InputBudget,
+    line_tx: &tokio::sync::mpsc::UnboundedSender<CliEvent<M>>,
+) {
+    use crate::io::{LINE_CAP_BYTES, LineRefusal, LineRequest};
+    match request {
+        LineRequest::Shown(reply) => {
+            let cap = usize::try_from(LINE_CAP_BYTES).unwrap_or(MAX_LINE_BYTES);
+            let (read, end) = match read_bounded_line(reader, cap) {
+                Ok(Some(BoundedLine::Line(line, end))) => (Ok(line), Some(end)),
+                Ok(Some(BoundedLine::TooLong(end))) => (
+                    Err(LineRefusal::TooLong {
+                        cap: LINE_CAP_BYTES,
+                    }),
+                    Some(end),
+                ),
+                Ok(Some(BoundedLine::NotUtf8(end))) => (Err(LineRefusal::NotUtf8), Some(end)),
+                Ok(None) => (Ok(String::new()), None),
+                Err(e) => (Err(LineRefusal::Io(e.kind())), None),
+            };
+            // Reported before the reply, so the loop hears of the line before
+            // it hears the asking task's result.
+            if let Some(end) = end {
+                report_closed_line(end, budget, line_tx);
+            }
+            let _ = reply.send(read);
+        }
+        #[cfg(feature = "secret")]
+        LineRequest::Hidden { prompt, reply } => {
+            let (read, ended_line) = crate::io::read_hidden_stdin(reader, &prompt);
+            if ended_line {
+                report_closed_line(crate::tui::InputEnd::Newline, budget, line_tx);
+            }
+            let _ = reply.send(read);
+        }
+    }
+}
+
+/// Answers a pending request with a line already read.
+#[cfg(all(not(unix), not(target_arch = "wasm32"), feature = "tui"))]
+fn answer_with(request: crate::io::LineRequest, read: Result<String, crate::io::LineRefusal>) {
+    use crate::io::LineRequest;
+    match request {
+        LineRequest::Shown(reply) => {
+            let _ = reply.send(read);
+        }
+        #[cfg(feature = "secret")]
+        LineRequest::Hidden { reply, .. } => {
+            let _ = reply.send(read.map(crate::secret::secret_from_string));
+        }
+    }
+}
+
 /// Read `reader`'s lines into `line_tx` until input ends, then send `Eof`.
 ///
 /// Every line read is reported, so the loop knows when an echoed Enter ended
 /// the open prompt line: a line within the ceiling as [`CliEvent::Line`], and a
-/// dropped one (over-long, or the non-UTF-8 line that ends input) as
-/// [`CliEvent::LineClosed`]. End of input or a read error ends input with no
-/// line. Once the loop is gone nothing more is sent.
+/// dropped one (over-long, or the non-UTF-8 line that ends input) or one read
+/// for a request as [`CliEvent::LineClosed`]. End of input or a read error ends
+/// input with no line. Once the loop is gone nothing more is sent, and only
+/// `requests` are still served.
+///
+/// Returns how input ended, which answers any later request.
 #[cfg(all(not(target_arch = "wasm32"), feature = "tui"))]
 pub(crate) fn pump_stdin_lines<R: std::io::BufRead, M>(
     reader: &mut R,
     max_bytes: usize,
     budget: &InputBudget,
     line_tx: &tokio::sync::mpsc::UnboundedSender<CliEvent<M>>,
-) {
-    loop {
-        let (read, ends_input) = match read_bounded_line(reader, max_bytes) {
-            Ok(Some(BoundedLine::Line(line, end))) => (ReadLine::Deliver(line, end), false),
-            Ok(Some(BoundedLine::TooLong(end))) => (ReadLine::Dropped(end), false),
+    requests: Option<&StdinRequests>,
+) -> Result<(), crate::io::LineRefusal> {
+    use crate::io::LineRefusal;
+    let mut reader = Lookahead {
+        inner: reader,
+        buffered: 0,
+    };
+    let ended = loop {
+        #[cfg(unix)]
+        if let Some(requests) = requests
+            && let Ok(request) = requests.rx.try_recv()
+        {
+            serve_request(request, &mut reader, budget, line_tx);
+            continue;
+        }
+        // A requested read that could not drain its line left stdin inside it.
+        if requests.is_some() && crate::io::stdin_desynced() {
+            break Err(LineRefusal::Desynced);
+        }
+        #[cfg(unix)]
+        if let Some(requests) = requests
+            && reader.buffered == 0
+            && wait_for_input(&requests.wake) == Waited::Request
+        {
+            continue;
+        }
+        // Without a wake, a request takes whichever line is read next, so the
+        // read admits the longer line a request may ask for.
+        #[cfg(not(unix))]
+        let cap = requests.map_or(max_bytes, |_| {
+            usize::try_from(crate::io::LINE_CAP_BYTES).unwrap_or(max_bytes)
+        });
+        #[cfg(unix)]
+        let cap = max_bytes;
+        let next = read_bounded_line(&mut reader, cap);
+        #[cfg(not(unix))]
+        if let Some(request) = requests.and_then(|requests| requests.rx.try_recv().ok()) {
+            let (read, end) = match next {
+                Ok(Some(BoundedLine::Line(line, end))) => (Ok(line), Some(end)),
+                Ok(Some(BoundedLine::TooLong(end))) => (
+                    Err(LineRefusal::TooLong {
+                        cap: crate::io::LINE_CAP_BYTES,
+                    }),
+                    Some(end),
+                ),
+                Ok(Some(BoundedLine::NotUtf8(end))) => (Err(LineRefusal::NotUtf8), Some(end)),
+                Ok(None) => (Ok(String::new()), None),
+                Err(e) => (Err(LineRefusal::Io(e.kind())), None),
+            };
+            if let Some(end) = end {
+                report_closed_line(end, budget, line_tx);
+            }
+            let ended = end.is_none();
+            answer_with(request, read);
+            if ended {
+                break Ok(());
+            }
+            continue;
+        }
+        let (read, ends_input) = match next {
+            Ok(Some(BoundedLine::Line(line, end))) if line.len() <= max_bytes => {
+                (ReadLine::Deliver(line, end), false)
+            }
+            Ok(Some(BoundedLine::Line(_, end) | BoundedLine::TooLong(end))) => {
+                (ReadLine::Dropped(end), false)
+            }
             Ok(Some(BoundedLine::NotUtf8(end))) => (ReadLine::Dropped(end), true),
-            Ok(None) | Err(_) => break,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(LineRefusal::Io(e.kind())),
         };
-        let Some(permit) = budget.acquire(|| line_tx.is_closed()) else {
-            return;
-        };
-        let event = match read {
-            ReadLine::Deliver(line, end) => CliEvent::Line(line, end, permit),
-            ReadLine::Dropped(end) => CliEvent::LineClosed(end, permit),
-        };
-        if line_tx.send(event).is_err() {
-            return;
+        let delivered = budget
+            .acquire(|| line_tx.is_closed())
+            .is_some_and(|permit| {
+                let event = match read {
+                    ReadLine::Deliver(line, end) => CliEvent::Line(line, end, permit),
+                    ReadLine::Dropped(end) => CliEvent::LineClosed(end, permit),
+                };
+                line_tx.send(event).is_ok()
+            });
+        if !delivered {
+            // The loop is gone; a later task may still ask for a line.
+            #[cfg(unix)]
+            if let Some(requests) = requests {
+                while let Ok(request) = requests.rx.recv() {
+                    serve_request(request, &mut reader, budget, line_tx);
+                }
+            }
+            return Ok(());
         }
         if ends_input {
-            break;
+            break Err(LineRefusal::NotUtf8);
         }
-    }
+    };
     let _ = line_tx.send(CliEvent::Eof);
+    ended
 }
 
 /// Read the next line from `reader`, buffering at most `max_bytes` of it.
@@ -1397,12 +1680,28 @@ where
         //
         // A refused reader thread ends the app with an `Unavailable` error
         // before any input is read.
+        // This loop owns stdin from here on: `Io.readLine` and `Io.readSecret`
+        // ask its reader, and no other code reads the descriptor.
+        let requests = match claim_line_requests() {
+            Ok(requests) => requests,
+            Err(refused) => return IpeResult::Err(E::from_ipe_error(refused)),
+        };
         let line_tx = tx.clone();
         let started = crate::threads::spawn_named(STDIN_READER_THREAD, move || {
             let budget = InputBudget::new(MAX_QUEUED_INPUT);
             let stdin = std::io::stdin();
             let mut reader = stdin.lock();
-            pump_stdin_lines(&mut reader, MAX_LINE_BYTES, &budget, &line_tx);
+            let ended = pump_stdin_lines(
+                &mut reader,
+                MAX_LINE_BYTES,
+                &budget,
+                &line_tx,
+                Some(&requests),
+            );
+            drop(reader);
+            while let Ok(request) = requests.rx.recv() {
+                request.answer_ended(ended);
+            }
         });
         if let Err(e) = started {
             return IpeResult::Err(
@@ -1493,6 +1792,9 @@ where
                     continue;
                 }
                 CliEvent::Key(..) => continue, // Cli has no keys
+                // The reader thread takes requests itself; one sent here is
+                // dropped, and the asking read refuses.
+                CliEvent::Request(_) => continue,
                 CliEvent::Interrupt => {
                     submgr.stop_all();
                     crate::system::exit_process(crate::system::ProcessStatus::INTERRUPTED)
@@ -2723,7 +3025,7 @@ mod bounded_input_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CliEvent<()>>();
         let budget = InputBudget::new(16);
         let mut reader = std::io::BufReader::with_capacity(4, input);
-        pump_stdin_lines(&mut reader, max, &budget, &tx);
+        let _ = pump_stdin_lines(&mut reader, max, &budget, &tx, None);
         let mut out = Vec::new();
         while let Ok(event) = rx.try_recv() {
             out.push(match event {
@@ -2731,6 +3033,7 @@ mod bounded_input_tests {
                 CliEvent::LineClosed(end, _permit) => ("closed", Some(end)),
                 CliEvent::Eof => ("eof", None),
                 CliEvent::Key(..)
+                | CliEvent::Request(_)
                 | CliEvent::Interrupt
                 | CliEvent::Msg(())
                 | CliEvent::PerformDone(())
@@ -3462,6 +3765,33 @@ fn by_not_test() { tokio::spawn(async {}); }
                 [(file, line)] if file == "task.rs" && line.starts_with("pub(crate) struct")
             ),
             "{declared:?}"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "tui"))]
+mod field_ceiling_tests {
+    const FORM: &str = include_str!("../../../stdlib/Ipe/Ui/Form.ipe");
+
+    // A field a form accepts fits one terminal line at four UTF-8 bytes a
+    // character, and a line the loop reads is within the task readers' ceiling,
+    // so no accepted value is dropped by either reader.
+    #[test]
+    fn a_field_at_its_ceiling_fits_one_line() {
+        let field_ceiling = FORM
+            .split_once("\nfieldCeiling =\n")
+            .and_then(|(_, body)| body.split_whitespace().next())
+            .and_then(|digits| digits.parse::<usize>().ok());
+        assert!(
+            field_ceiling
+                .and_then(|chars| chars.checked_mul(4))
+                .is_some_and(|bytes| bytes <= super::MAX_LINE_BYTES),
+            "Form.ipe fieldCeiling {field_ceiling:?} does not fit MAX_LINE_BYTES"
+        );
+        assert!(
+            u64::try_from(super::MAX_LINE_BYTES)
+                .is_ok_and(|bytes| bytes <= crate::io::LINE_CAP_BYTES),
+            "a loop line is longer than the task readers accept"
         );
     }
 }

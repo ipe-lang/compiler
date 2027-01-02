@@ -7,7 +7,7 @@ use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The longest stdin line a read admits, in bytes, newline excluded.
-const LINE_CAP_BYTES: u64 = 1024 * 1024;
+pub(crate) const LINE_CAP_BYTES: u64 = 1024 * 1024;
 
 /// The most bytes a refused over-long line's rest is discarded through to reach its newline.
 const DRAIN_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -40,7 +40,7 @@ enum LineEnd {
 
 /// Why a line read was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LineRefusal {
+pub(crate) enum LineRefusal {
     /// The line ran past `cap` bytes; it was discarded, never split.
     TooLong { cap: u64 },
     /// An earlier read stopped inside a line, so the next byte is not a line start.
@@ -49,6 +49,15 @@ enum LineRefusal {
     NotUtf8,
     /// The read failed with this OS error kind.
     Io(std::io::ErrorKind),
+    /// Echo could not be turned off, so nothing was read.
+    #[cfg(feature = "secret")]
+    EchoUnavailable,
+    /// The user dismissed the terminal app's prompt.
+    #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+    Cancelled,
+    /// The terminal app that owns stdin ended before it answered.
+    #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+    OwnerGone,
 }
 
 impl LineRefusal {
@@ -73,7 +82,117 @@ impl LineRefusal {
                 kind,
                 format!("{operation}: reading stdin failed: {kind}"),
             )),
+            #[cfg(feature = "secret")]
+            Self::EchoUnavailable => E::from_ipe_error(IpeError::unavailable(format!(
+                "{operation}: terminal echo could not be turned off; nothing was read"
+            ))),
+            #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+            Self::Cancelled => E::from_ipe_error(IpeError::from_io_kind(
+                std::io::ErrorKind::Interrupted,
+                format!("{operation}: the read was cancelled"),
+            )),
+            #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+            Self::OwnerGone => E::from_ipe_error(IpeError::unavailable(format!(
+                "{operation}: the terminal app ended before a line was read"
+            ))),
         }
+    }
+}
+
+/// Whether an earlier read left stdin inside a line.
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+pub(crate) fn stdin_desynced() -> bool {
+    STDIN_DESYNCED.load(Ordering::Acquire)
+}
+
+/// A prompt safe to write to a terminal: each control or format character is a space.
+#[cfg(feature = "secret")]
+pub(crate) struct Prompt(String);
+
+#[cfg(feature = "secret")]
+impl Prompt {
+    pub(crate) fn new(raw: &str) -> Self {
+        Self(
+            raw.chars()
+                .map(|c| {
+                    if crate::system::is_log_hazard(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A line asked of the terminal app that owns stdin.
+///
+/// The line answers the request alone: no `onLine` or `onKey` handler sees it.
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+pub(crate) enum LineRequest {
+    /// `Io.readLine`: the next line, echoed as typed.
+    Shown(tokio::sync::oneshot::Sender<Result<String, LineRefusal>>),
+    /// `Io.readSecret`: a line typed with nothing shown.
+    #[cfg(feature = "secret")]
+    Hidden {
+        prompt: Prompt,
+        reply: tokio::sync::oneshot::Sender<Result<crate::secret::Secret, LineRefusal>>,
+    },
+}
+
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+impl LineRequest {
+    /// Answers a request no line can reach: empty at end of input, else the refusal.
+    pub(crate) fn answer_ended(self, end: Result<(), LineRefusal>) {
+        // A send fails only when the asking task is gone, and then nothing waits.
+        match self {
+            Self::Shown(reply) => {
+                let _ = reply.send(end.map(|()| String::new()));
+            }
+            #[cfg(feature = "secret")]
+            Self::Hidden { reply, .. } => {
+                let _ = reply.send(end.map(|()| crate::secret::secret_from_string(String::new())));
+            }
+        }
+    }
+}
+
+/// How the one owner of stdin takes a request.
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+type StdinSink = Box<dyn Fn(LineRequest) + Send + Sync>;
+
+/// The terminal app that owns stdin, once one has started; no other code reads it.
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+static STDIN_OWNER: std::sync::OnceLock<StdinSink> = std::sync::OnceLock::new();
+
+/// Makes `sink` the owner of stdin for the rest of the process.
+///
+/// A sink that cannot serve a request drops it, and the asking read refuses.
+///
+/// # Errors
+/// An `Unavailable` error when stdin already has an owner.
+#[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+pub(crate) fn claim_stdin(
+    sink: impl Fn(LineRequest) + Send + Sync + 'static,
+) -> Result<(), IpeError> {
+    STDIN_OWNER.set(Box::new(sink)).map_err(|_| {
+        IpeError::unavailable("another terminal app already reads standard input".to_owned())
+    })
+}
+
+/// A finished read as the task's result.
+fn read_result<T, E: FromLimitExceeded + FromIpeError>(
+    read: Result<T, LineRefusal>,
+    operation: &str,
+) -> IpeResult<E, T> {
+    match read {
+        Ok(value) => ok_res(value),
+        Err(refusal) => IpeResult::Err(refusal.into_error(operation)),
     }
 }
 
@@ -183,17 +302,26 @@ fn read_text_line<R: BufRead>(
 /// Every stdin line read goes through [`read_line_into`] over the process-wide
 /// buffered `StdinLock`, so bytes past one line stay for the next read. A line
 /// over 1 MiB is refused as `LimitExceeded` and discarded through its newline,
-/// never returned truncated with its tail left as the next answer.
+/// never returned truncated with its tail left as the next answer. While a
+/// terminal app runs, it owns stdin and reads the line for the caller; no
+/// `onLine` handler sees that line.
 #[must_use]
 pub fn io_read_line<E: Send + FromLimitExceeded + FromIpeError + 'static>(
     _: (),
 ) -> IpeTask<E, String> {
     Box::pin(async move {
-        let mut stdin = std::io::stdin().lock();
-        match read_text_line(&mut stdin, STDIN_CAPS, &STDIN_DESYNCED) {
-            Ok(line) => ok_res(line),
-            Err(refusal) => IpeResult::Err(refusal.into_error("Io.readLine")),
+        #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+        if let Some(owner) = STDIN_OWNER.get() {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            owner(LineRequest::Shown(reply));
+            let read = answer.await.unwrap_or(Err(LineRefusal::OwnerGone));
+            return read_result(read, "Io.readLine");
         }
+        let mut stdin = std::io::stdin().lock();
+        read_result(
+            read_text_line(&mut stdin, STDIN_CAPS, &STDIN_DESYNCED),
+            "Io.readLine",
+        )
     })
 }
 
@@ -222,21 +350,20 @@ fn read_secret_line<R: BufRead>(
     }
 }
 
-/// Restores the saved terminal attributes when dropped, so echo is turned back
-/// on even if the read errors or the thread unwinds. This is the fail-safe: the
-/// terminal is never left with echo disabled once the guard leaves scope.
+/// Terminal echo turned off on `fd`; dropping it restores the prior attributes.
 #[cfg(all(unix, feature = "secret"))]
-struct EchoGuard<F: std::os::fd::AsFd> {
+struct EchoGuard<F: std::os::fd::AsFd, A> {
     fd: F,
     prior: rustix::termios::Termios,
+    /// The exit-path restore, retired after the attributes are back.
+    _armed: A,
 }
 
 #[cfg(all(unix, feature = "secret"))]
-impl<F: std::os::fd::AsFd> Drop for EchoGuard<F> {
+impl<F: std::os::fd::AsFd, A> Drop for EchoGuard<F, A> {
     fn drop(&mut self) {
-        // Best-effort restore; a failure here cannot itself be surfaced from
-        // `drop`, and there is no safer state to fall back to than "re-apply the
-        // attributes we captured before we changed them".
+        // A failed restore cannot surface from `drop`, and no safer state
+        // exists than the attributes captured before the change.
         let _ = rustix::termios::tcsetattr(
             &self.fd,
             rustix::termios::OptionalActions::Flush,
@@ -245,75 +372,207 @@ impl<F: std::os::fd::AsFd> Drop for EchoGuard<F> {
     }
 }
 
-/// Disable terminal echo on `fd`, returning a guard that restores the prior mode on drop.
+/// Turns echo off on `fd`.
 ///
-/// `None` when `fd` is not a tty (nothing to toggle — the caller then reads with
-/// echo unchanged, i.e. a plain line read).
+/// `Ok(None)` when `fd` is no terminal, so nothing echoes. On a terminal every
+/// failure refuses: nothing may be read while echo could be on. `arm` runs
+/// before echo changes, so no exit leaves the terminal silent.
 #[cfg(all(unix, feature = "secret"))]
-fn suppress_echo<F: std::os::fd::AsFd>(fd: F) -> Option<EchoGuard<F>> {
-    // Not a terminal (piped/redirected stdin): there is no echo state to change,
-    // so report "no guard" and let the caller fall back to a normal read.
+fn hide_echo<F: std::os::fd::AsFd, A>(
+    fd: F,
+    set: impl FnOnce(std::os::fd::BorrowedFd<'_>, &rustix::termios::Termios) -> rustix::io::Result<()>,
+    arm: impl FnOnce(std::os::fd::BorrowedFd<'_>, &rustix::termios::Termios) -> Result<A, LineRefusal>,
+) -> Result<Option<EchoGuard<F, A>>, LineRefusal> {
+    use rustix::termios::LocalModes;
+    use std::os::fd::AsFd as _;
     if !rustix::termios::isatty(&fd) {
-        return None;
+        return Ok(None);
     }
-    let prior = rustix::termios::tcgetattr(&fd).ok()?;
-    let mut raw = prior.clone();
-    raw.local_modes.remove(rustix::termios::LocalModes::ECHO);
-    rustix::termios::tcsetattr(&fd, rustix::termios::OptionalActions::Flush, &raw).ok()?;
-    Some(EchoGuard { fd, prior })
+    let prior = rustix::termios::tcgetattr(&fd).map_err(|_| LineRefusal::EchoUnavailable)?;
+    let armed = arm(fd.as_fd(), &prior)?;
+    let guard = EchoGuard {
+        fd,
+        prior,
+        _armed: armed,
+    };
+    let mut hidden = guard.prior.clone();
+    hidden
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ECHONL);
+    set(guard.fd.as_fd(), &hidden).map_err(|_| LineRefusal::EchoUnavailable)?;
+    // `tcsetattr` succeeds when any one change took, so the flag is read back.
+    let now = rustix::termios::tcgetattr(&guard.fd).map_err(|_| LineRefusal::EchoUnavailable)?;
+    if now.local_modes.contains(LocalModes::ECHO) {
+        return Err(LineRefusal::EchoUnavailable);
+    }
+    Ok(Some(guard))
 }
 
-/// `Io.readSecret : String -> Task Error Secret`. Writes `prompt` to stdout,
-/// then reads one line from stdin with terminal echo suppressed (a password
-/// read) and strips the trailing newline. The prior terminal mode is always
-/// restored on return — success, error, or unwind — via an RAII guard.
+/// The attributes a stop signal's exit restores while a hidden read runs.
+#[cfg(all(unix, feature = "secret", feature = "tokio"))]
+static HIDDEN_ECHO: std::sync::Mutex<Option<(std::os::fd::OwnedFd, rustix::termios::Termios)>> =
+    std::sync::Mutex::new(None);
+
+/// The pre-exit stage of a hidden read.
+#[cfg(all(unix, feature = "secret", feature = "tokio"))]
+fn restore_hidden_echo(_out: &mut std::io::StdoutLock<'static>) {
+    let held = HIDDEN_ECHO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((fd, prior)) = held {
+        let _ = rustix::termios::tcsetattr(&fd, rustix::termios::OptionalActions::Flush, &prior);
+    }
+}
+
+/// The exit stage armed for one hidden read; dropping it retires the stage.
+#[cfg(all(unix, feature = "secret", feature = "tokio"))]
+struct EchoRestore(Option<crate::system::pre_exit::StageTicket<'static>>);
+
+#[cfg(all(unix, feature = "secret", feature = "tokio"))]
+impl Drop for EchoRestore {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() {
+            ticket.retire();
+        }
+    }
+}
+
+/// Makes a stop signal during a hidden read restore `prior` before it exits.
+#[cfg(all(unix, feature = "secret", feature = "tokio"))]
+fn arm_echo_restore(
+    fd: std::os::fd::BorrowedFd<'_>,
+    prior: &rustix::termios::Termios,
+) -> Result<EchoRestore, LineRefusal> {
+    use crate::system::pre_exit::{Registration, register};
+    crate::system::exit_signals::install().map_err(|_| LineRefusal::EchoUnavailable)?;
+    let fd = fd
+        .try_clone_to_owned()
+        .map_err(|_| LineRefusal::EchoUnavailable)?;
+    *HIDDEN_ECHO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fd, prior.clone()));
+    let ticket = register(Registration::TerminalRestore(restore_hidden_echo))
+        .map_err(|_| LineRefusal::EchoUnavailable)?;
+    Ok(EchoRestore(Some(ticket)))
+}
+
+#[cfg(all(unix, feature = "secret", not(feature = "tokio")))]
+type EchoRestore = std::convert::Infallible;
+
+/// Without the stop-signal relay a signal would leave echo off, so a terminal
+/// read refuses.
+#[cfg(all(unix, feature = "secret", not(feature = "tokio")))]
+fn arm_echo_restore(
+    _fd: std::os::fd::BorrowedFd<'_>,
+    _prior: &rustix::termios::Termios,
+) -> Result<EchoRestore, LineRefusal> {
+    Err(LineRefusal::EchoUnavailable)
+}
+
+/// Turns echo off on stdin, as [`hide_echo`] does.
+#[cfg(all(unix, feature = "secret"))]
+fn hide_stdin_echo() -> Result<Option<EchoGuard<std::io::Stdin, EchoRestore>>, LineRefusal> {
+    hide_echo(
+        std::io::stdin(),
+        |fd, attrs| rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Flush, attrs),
+        arm_echo_restore,
+    )
+}
+
+/// This target has no echo switch, so a terminal read refuses.
+#[cfg(all(not(unix), feature = "secret"))]
+fn hide_stdin_echo() -> Result<Option<()>, LineRefusal> {
+    use std::io::IsTerminal;
+    without_echo_switch(std::io::stdin().is_terminal())
+}
+
+/// Where echo cannot be turned off, only a non-terminal is read.
+#[cfg(all(feature = "secret", any(not(unix), test)))]
+fn without_echo_switch(is_terminal: bool) -> Result<Option<()>, LineRefusal> {
+    if is_terminal {
+        return Err(LineRefusal::EchoUnavailable);
+    }
+    Ok(None)
+}
+
+/// Reads one line with echo off and seals it, writing `prompt` to `out` first.
 ///
-/// The read line is sealed into an opaque [`crate::secret::Secret`] before it is
-/// handed back — never returned as a bare `String`. The plaintext is reachable
-/// only through the scoped `Secret.use` / `Secret.reveal` API, so a freshly-read
-/// secret cannot flow into a log line, an error message, or a serialized payload
-/// by accident. Gated behind the `secret` feature: a program that reads a secret
-/// necessarily holds a `Secret`-typed value, which turns the feature on.
+/// `hide` refuses before anything is read when it cannot turn echo off;
+/// `Ok(None)` means there is no terminal. The second value is whether this read
+/// wrote the newline that ends the prompt line.
+#[cfg(feature = "secret")]
+fn read_hidden<R: BufRead, W: Write, G>(
+    reader: &mut R,
+    out: &mut W,
+    hide: impl FnOnce() -> Result<Option<G>, LineRefusal>,
+    prompt: &Prompt,
+    caps: ReadCaps,
+    desynced: &AtomicBool,
+) -> (Result<crate::secret::Secret, LineRefusal>, bool) {
+    let guard = match hide() {
+        Ok(guard) => guard,
+        Err(refusal) => return (Err(refusal), false),
+    };
+    let _ = out.write_all(prompt.as_str().as_bytes());
+    let _ = out.flush();
+    let secret = read_secret_line(reader, caps, desynced);
+    // The user's Enter was not echoed; a non-terminal stays byte-clean.
+    let ended_line = guard.is_some();
+    if ended_line {
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+    drop(guard);
+    (secret, ended_line)
+}
+
+/// [`read_hidden`] over `reader`, which holds the process's stdin.
+#[cfg(feature = "secret")]
+pub(crate) fn read_hidden_stdin<R: BufRead>(
+    reader: &mut R,
+    prompt: &Prompt,
+) -> (Result<crate::secret::Secret, LineRefusal>, bool) {
+    read_hidden(
+        reader,
+        &mut std::io::stdout(),
+        hide_stdin_echo,
+        prompt,
+        STDIN_CAPS,
+        &STDIN_DESYNCED,
+    )
+}
+
+/// `Io.readSecret : String -> Task Error Secret`. Reads one line with nothing
+/// shown as it is typed, the trailing newline stripped, and seals it into a
+/// [`crate::secret::Secret`], never a bare `String`.
 ///
-/// On a non-tty stdin (piped/redirected) there is no echo state to toggle, so
-/// this degrades to a plain line read. On non-Unix targets, where no echo
-/// toggle is wired, it also reads with echo unchanged. Bounded by the same
-/// reader and caps as `readLine`: an over-long line is refused, never truncated.
+/// On a terminal, echo is off for the read and restored on return, on unwind,
+/// and on a stop signal; a terminal whose echo cannot be turned off refuses
+/// with `Unavailable` before anything is read, as does every terminal on a
+/// target with no echo switch. Piped or redirected stdin has no echo and is
+/// read as a plain line. Control and format characters in `prompt` are written
+/// as spaces. Bounded by the same caps as `readLine`.
+///
+/// While a terminal app runs, it owns stdin and reads the line for the caller:
+/// `Tui.tea` shows only the prompt, `Cli.tea` reads the next line, and no
+/// `onKey` or `onLine` handler sees it.
 #[cfg(feature = "secret")]
 #[must_use]
 pub fn io_read_secret<E: Send + FromLimitExceeded + FromIpeError + 'static>(
     prompt: String,
 ) -> IpeTask<E, crate::secret::Secret> {
     Box::pin(async move {
-        {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(prompt.as_bytes());
-            let _ = out.flush();
+        let prompt = Prompt::new(&prompt);
+        #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
+        if let Some(owner) = STDIN_OWNER.get() {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            owner(LineRequest::Hidden { prompt, reply });
+            let read = answer.await.unwrap_or(Err(LineRefusal::OwnerGone));
+            return read_result(read, "Io.readSecret");
         }
-
-        #[cfg(unix)]
-        let _echo_guard = suppress_echo(std::io::stdin());
-
-        // Sealed into `Secret` at the read boundary: the bare plaintext never
-        // escapes `read_secret_line`, so the sealed value's redaction /
-        // no-`Debug` / zeroize-on-`Drop` protections cover it from the read on.
-        let result = {
-            let mut stdin = std::io::stdin().lock();
-            match read_secret_line(&mut stdin, STDIN_CAPS, &STDIN_DESYNCED) {
-                Ok(secret) => ok_res(secret),
-                Err(refusal) => IpeResult::Err(refusal.into_error("Io.readSecret")),
-            }
-        };
-        // Echo was suppressed, so the user's Enter produced no visible newline;
-        // emit one so following output starts on a fresh line. Skipped on a
-        // non-tty (no guard) to keep piped output byte-clean.
-        #[cfg(unix)]
-        if _echo_guard.is_some() {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(b"\n");
-            let _ = out.flush();
-        }
-        result
+        let mut stdin = std::io::stdin().lock();
+        read_result(read_hidden_stdin(&mut stdin, &prompt).0, "Io.readSecret")
     })
 }
 
@@ -699,8 +958,20 @@ mod line_reader_tests {
 // are gated the same way.
 #[cfg(all(test, unix, feature = "secret"))]
 mod echo_guard_tests {
-    use super::suppress_echo;
-    use std::os::fd::OwnedFd;
+    use super::{EchoGuard, LineRefusal, Prompt, STDIN_CAPS, hide_echo, read_hidden};
+    use std::io::Cursor;
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::sync::atomic::AtomicBool;
+
+    /// The production terminal write.
+    fn set(fd: BorrowedFd<'_>, attrs: &rustix::termios::Termios) -> rustix::io::Result<()> {
+        rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Flush, attrs)
+    }
+
+    /// No exit stage: these tests never signal the process.
+    fn no_arm(_: BorrowedFd<'_>, _: &rustix::termios::Termios) -> Result<(), LineRefusal> {
+        Ok(())
+    }
 
     /// Read the current `ECHO` bit of a tty fd.
     fn echo_on(fd: &OwnedFd) -> bool {
@@ -732,41 +1003,31 @@ mod echo_guard_tests {
         })
     }
 
-    // On a real tty, `suppress_echo` turns ECHO off for the guard's lifetime and
-    // restores the prior mode (ECHO on) the moment the guard is dropped.
-    #[test]
-    fn suppresses_then_restores_echo_on_a_tty() {
-        let pty = open_pty();
-        assert!(pty.is_some(), "pty allocation failed");
-        let Some(pty) = pty else { return };
-        // Ensure the starting state has ECHO on.
-        let start = rustix::termios::tcgetattr(&pty.replica);
-        assert!(start.is_ok(), "tcgetattr failed");
-        let Ok(mut t) = start else { return };
-        t.local_modes.insert(rustix::termios::LocalModes::ECHO);
-        assert!(
-            rustix::termios::tcsetattr(&pty.replica, rustix::termios::OptionalActions::Now, &t)
-                .is_ok()
-        );
-        assert!(echo_on(&pty.replica), "precondition: ECHO on");
-
-        {
-            let guard = suppress_echo(&pty.replica);
-            assert!(guard.is_some(), "a tty must yield an echo guard");
-            assert!(
-                !echo_on(&pty.replica),
-                "ECHO must be off while the guard lives"
-            );
-        } // guard drops here
-
-        assert!(
-            echo_on(&pty.replica),
-            "ECHO must be restored after the guard drops"
-        );
+    /// A pty whose replica has `ECHO` on.
+    fn echoing_pty() -> Option<Pty> {
+        let pty = open_pty()?;
+        let mut attrs = rustix::termios::tcgetattr(&pty.replica).ok()?;
+        attrs.local_modes.insert(rustix::termios::LocalModes::ECHO);
+        set(std::os::fd::AsFd::as_fd(&pty.replica), &attrs).ok()?;
+        echo_on(&pty.replica).then_some(pty)
     }
 
-    // A non-tty fd (a pipe) has no echo state to toggle: `suppress_echo` returns
-    // `None`, so the caller falls back to a plain read — never panics.
+    // On a real tty, echo is off for the guard's lifetime and restored the
+    // moment the guard is dropped.
+    #[test]
+    fn hides_then_restores_echo_on_a_tty() {
+        let pty = echoing_pty();
+        assert!(pty.is_some(), "pty allocation failed");
+        let Some(pty) = pty else { return };
+        {
+            let guard = hide_echo(&pty.replica, set, no_arm);
+            assert!(matches!(guard, Ok(Some(_))), "a tty yields an echo guard");
+            assert!(!echo_on(&pty.replica), "ECHO is off while the guard lives");
+        }
+        assert!(echo_on(&pty.replica), "ECHO is restored on drop");
+    }
+
+    // A pipe has no echo state, so no guard and no refusal.
     #[test]
     fn non_tty_yields_no_guard() {
         let fds = rustix::pipe::pipe();
@@ -774,9 +1035,83 @@ mod echo_guard_tests {
         let Ok((read_fd, _write_fd)) = fds else {
             return;
         };
-        assert!(
-            suppress_echo(&read_fd).is_none(),
-            "a pipe is not a tty; no echo guard"
+        assert!(matches!(hide_echo(&read_fd, set, no_arm), Ok(None)));
+    }
+
+    // A terminal whose echo cannot be turned off refuses before the prompt is
+    // written and before a byte is read, whether the write fails or does not take.
+    #[test]
+    fn a_tty_that_cannot_hide_echo_is_never_read() {
+        type Set = fn(BorrowedFd<'_>, &rustix::termios::Termios) -> rustix::io::Result<()>;
+        let failing: Set = |_, _| Err(rustix::io::Errno::IO);
+        let ignored: Set = |_, _| Ok(());
+        for broken in [failing, ignored] {
+            let pty = echoing_pty();
+            assert!(pty.is_some(), "pty allocation failed");
+            let Some(pty) = pty else { return };
+            let mut input = Cursor::new(b"typed\n".to_vec());
+            let mut out = Vec::new();
+            let (read, ended_line) = read_hidden(
+                &mut input,
+                &mut out,
+                || hide_echo(&pty.replica, broken, no_arm),
+                &Prompt::new("Password: "),
+                STDIN_CAPS,
+                &AtomicBool::new(false),
+            );
+            assert_eq!(read.err(), Some(LineRefusal::EchoUnavailable));
+            assert!(!ended_line);
+            assert_eq!(input.position(), 0, "nothing is read");
+            assert!(out.is_empty(), "no prompt asks for input that is refused");
+            assert!(echo_on(&pty.replica), "the terminal is left as found");
+        }
+    }
+
+    // Piped input has no echo: the line is read and no newline is added.
+    #[test]
+    fn a_non_terminal_secret_is_read_as_a_plain_line() {
+        let mut input = Cursor::new(b"piped\n".to_vec());
+        let mut out = Vec::new();
+        let (read, ended_line) = read_hidden(
+            &mut input,
+            &mut out,
+            || Ok(None::<()>),
+            &Prompt::new("Password: "),
+            STDIN_CAPS,
+            &AtomicBool::new(false),
         );
+        assert_eq!(
+            read.ok().map(crate::secret::secret_reveal),
+            Some("piped".to_owned())
+        );
+        assert!(!ended_line);
+        assert_eq!(out, b"Password: ");
+    }
+
+    // A prompt carrying terminal control sequences reaches the terminal inert.
+    #[test]
+    fn a_prompt_cannot_drive_the_terminal() {
+        let mut input = Cursor::new(b"v\n".to_vec());
+        let mut out = Vec::new();
+        let _ = read_hidden(
+            &mut input,
+            &mut out,
+            || Ok(None::<()>),
+            &Prompt::new("\x1b]0;x\x07Password\r\u{202e}: "),
+            STDIN_CAPS,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(out, b" ]0;x Password  : ");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "secret"))]
+mod no_echo_switch_tests {
+    use super::{LineRefusal, without_echo_switch};
+
+    #[test]
+    fn a_terminal_with_no_echo_switch_is_never_read() {
+        assert_eq!(without_echo_switch(true), Err(LineRefusal::EchoUnavailable));
+        assert_eq!(without_echo_switch(false), Ok(None));
     }
 }

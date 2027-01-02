@@ -76,7 +76,7 @@ getrandom = "0.2"
 # pseudo-terminal for child processes, file and process control, and the
 # listener `ipe release run` hands a served app.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std", "net", "stdio"] }
+rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std", "net", "stdio", "event"] }
 
 [profile.dev]
 debug = 0
