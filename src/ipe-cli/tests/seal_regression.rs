@@ -2002,3 +2002,485 @@ main =
         "z?z?z?l?;z!;y?;z?z?2??z?z?",
     );
 }
+
+/// One value kind of the use-position matrix.
+struct MatrixKind {
+    name: &'static str,
+    ty: &'static str,
+    literal: &'static str,
+    /// The body of `show_<name> k`.
+    show: &'static str,
+    /// What `literal` renders as.
+    shown: &'static str,
+}
+
+/// One way of using a value `v` more than once, rendered through `show`.
+struct MatrixPosition {
+    name: &'static str,
+    body: &'static str,
+    /// How many times the output renders `v`.
+    renders: usize,
+    /// Whether a function value may stand in this position.
+    takes_fun: bool,
+    /// Whether `v` may be a type variable in this position.
+    takes_generic: bool,
+}
+
+const MATRIX_KINDS: &[MatrixKind] = &[
+    MatrixKind {
+        name: "int",
+        ty: "Int",
+        literal: "7",
+        show: "String.fromInt k",
+        shown: "7",
+    },
+    MatrixKind {
+        name: "str",
+        ty: "String",
+        literal: r#""s""#,
+        show: "k",
+        shown: "s",
+    },
+    MatrixKind {
+        name: "list",
+        ty: "List String",
+        literal: r#"[ "a", "b" ]"#,
+        show: r#"String.join "," k"#,
+        shown: "a,b",
+    },
+    MatrixKind {
+        name: "rec",
+        ty: "Person",
+        literal: r#"{ name = "r", age = 1 }"#,
+        show: "k.name ++ String.fromInt k.age",
+        shown: "r1",
+    },
+    MatrixKind {
+        name: "adt",
+        ty: "Shape",
+        literal: r#"(Named "x")"#,
+        show: "showShape k",
+        shown: "x",
+    },
+    MatrixKind {
+        name: "tup",
+        ty: "( Int, String )",
+        literal: r#"( 1, "t" )"#,
+        show: "showPair k",
+        shown: "1t",
+    },
+    MatrixKind {
+        name: "may",
+        ty: "Maybe String",
+        literal: r#"(Just "m")"#,
+        show: r#"Maybe.withDefault "" k"#,
+        shown: "m",
+    },
+    MatrixKind {
+        name: "res",
+        ty: "Result String String",
+        literal: r#"(Ok "o")"#,
+        show: r#"Result.withDefault "" k"#,
+        shown: "o",
+    },
+    MatrixKind {
+        name: "dict",
+        ty: "Dict String Int",
+        literal: r#"(Dict.fromList [ ( "k", 1 ) ])"#,
+        show: "String.fromInt (Dict.size k)",
+        shown: "1",
+    },
+    MatrixKind {
+        name: "set",
+        ty: "Set Int",
+        literal: "(Set.fromList [ 1, 2 ])",
+        show: "String.fromInt (Set.size k)",
+        shown: "2",
+    },
+    MatrixKind {
+        name: "fun",
+        ty: "String -> String",
+        literal: r#"(\z -> z ++ "!")"#,
+        show: r#"k "z""#,
+        shown: "z!",
+    },
+    MatrixKind {
+        name: "lrec",
+        ty: "List Person",
+        literal: r#"[ { name = "q", age = 2 } ]"#,
+        show: r#"String.join "" (List.map .name k)"#,
+        shown: "q",
+    },
+    MatrixKind {
+        name: "nest",
+        ty: "Maybe (List Shape)",
+        literal: "(Just [ Circle 3 ])",
+        show: r#"String.join "" (List.map showShape (Maybe.withDefault [] k))"#,
+        shown: "3",
+    },
+    MatrixKind {
+        name: "chr",
+        ty: "Char",
+        literal: "'c'",
+        show: "String.fromChar k",
+        shown: "c",
+    },
+    MatrixKind {
+        name: "flt",
+        ty: "Float",
+        literal: "1.5",
+        show: "String.fromFloat k",
+        shown: "1.5",
+    },
+    MatrixKind {
+        name: "bool",
+        ty: "Bool",
+        literal: "True",
+        show: r#"if k then "T" else "F""#,
+        shown: "T",
+    },
+    MatrixKind {
+        name: "unit",
+        ty: "()",
+        literal: "()",
+        show: r#""u""#,
+        shown: "u",
+    },
+];
+
+const MATRIX_POSITIONS: &[MatrixPosition] = &[
+    MatrixPosition {
+        name: "twice",
+        body: "show v ++ show v",
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "closure",
+        body: r#"String.join "" (List.map (\_ -> show v) [ 1, 2 ]) ++ show v"#,
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "listed",
+        body: r#"String.join "" (List.map show [ v, v ]) ++ show v"#,
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "tupled",
+        body: "case ( v, v ) of
+        ( a, b ) ->
+            show a ++ show b ++ show v",
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "recorded",
+        body: "let
+        r =
+            { left = v, right = v }
+    in
+    show r.left ++ show r.right ++ show v",
+        renders: 3,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "maybed",
+        body: r#"Maybe.withDefault "" (Maybe.map show (Just v)) ++ show v"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "picked",
+        body: "show (pick True v v) ++ show (identity v)",
+        renders: 2,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "dictval",
+        body: r#"Maybe.withDefault "" (Maybe.map show (Dict.get 1 (Dict.fromList [ ( 1, v ) ]))) ++ show v"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "partial",
+        body: "let
+        g =
+            pick True v
+    in
+    show (g v) ++ show (g v)",
+        renders: 2,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "wrapped",
+        body: "case Wrap v of
+        Wrap x ->
+            show x ++ show v",
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "listpat",
+        body: r#"case [ v, v ] of
+        x :: rest ->
+            show x ++ show x ++ String.join "" (List.map show rest)
+
+        [] ->
+            """#,
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "folded",
+        body: r#"List.foldl (\_ acc -> acc ++ show v) "" [ 1, 2, 3 ]"#,
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "thunks",
+        body: r#"let
+        fs =
+            [ \_ -> show v, \_ -> show v ]
+    in
+    String.join "" (List.map (\f -> f 1) fs)"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "result",
+        body: r#"Result.withDefault "" (Result.map show (Ok v)) ++ show v"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "branch",
+        body: "show
+        (if String.length (show v) > 0 then
+            v
+
+         else
+            v
+        )",
+        renders: 1,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "update",
+        body: "let
+        r =
+            { left = v, right = v }
+
+        s =
+            { r | left = r.right }
+    in
+    show s.left ++ show r.left",
+        renders: 2,
+        takes_fun: false,
+        takes_generic: false,
+    },
+    MatrixPosition {
+        name: "letpoly",
+        body: "let
+        dup x =
+            ( x, x )
+    in
+    case dup v of
+        ( a, _ ) ->
+            show a ++ show v",
+        renders: 2,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "repeat",
+        body: r#"String.join "" (List.map show (List.repeat 2 v)) ++ show v"#,
+        renders: 3,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "filtered",
+        body: r#"String.join "" (List.map show (List.filter (\_ -> True) (List.reverse [ v ]))) ++ show v"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "mapped",
+        body: r#"String.join "" (List.map (\_ -> show v) (List.map (\_ -> v) [ 1, 2 ])) ++ show v"#,
+        renders: 3,
+        takes_fun: false,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "concat",
+        body: r#"String.join "" (List.map show (List.concat [ [ v ], [ v ] ])) ++ show v"#,
+        renders: 3,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "zipped",
+        body: r#"String.join "" (List.map (\( a, b ) -> show a ++ show b) (List.map2 (\a b -> ( a, b )) [ v ] [ v ]))"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "ctorfn",
+        body: r#"String.join "" (List.map (\w -> case w of
+        Wrap x ->
+            show x) (List.map Wrap [ v, v ]))"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+    MatrixPosition {
+        name: "justfn",
+        body: r#"String.join "" (List.map (\m -> Maybe.withDefault "" (Maybe.map show m)) (List.map Just [ v, v ]))"#,
+        renders: 2,
+        takes_fun: true,
+        takes_generic: true,
+    },
+];
+
+const MATRIX_HEAD: &str = "module Main exposing (main)
+
+import Ipe.Dict as Dict
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.Result as Result
+import Ipe.Set as Set
+import Ipe.String as String
+
+
+type alias Person =
+    { name : String, age : Int }
+
+
+type Shape
+    = Circle Int
+    | Named String
+
+
+type Wrap a
+    = Wrap a
+
+
+showShape : Shape -> String
+showShape s =
+    case s of
+        Circle n ->
+            String.fromInt n
+
+        Named x ->
+            x
+
+
+showPair : ( Int, String ) -> String
+showPair p =
+    case p of
+        ( n, s ) ->
+            String.fromInt n ++ s
+
+
+pick : Bool -> a -> a -> a
+pick b x y =
+    if b then
+        x
+
+    else
+        y
+
+
+identity : a -> a
+identity x =
+    x
+";
+
+/// The matrix program and the output it must print: every kind in every
+/// position, with `v` as a parameter, a `let` local, and a type variable.
+fn use_position_matrix() -> (String, String) {
+    let mut defs: Vec<String> = Vec::new();
+    let mut calls: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+    for kind in MATRIX_KINDS {
+        let ty = if kind.ty.contains("->") {
+            format!("({})", kind.ty)
+        } else {
+            kind.ty.to_owned()
+        };
+        defs.push(format!(
+            "show_{} : {ty} -> String\nshow_{} k =\n    {}\n",
+            kind.name, kind.name, kind.show
+        ));
+    }
+    for pos in MATRIX_POSITIONS {
+        let (p, body) = (pos.name, pos.body);
+        if pos.takes_generic {
+            defs.push(format!(
+                "gen_{p} : (a -> String) -> a -> String\ngen_{p} show v =\n    {body}\n"
+            ));
+        }
+        for kind in MATRIX_KINDS {
+            let (k, literal) = (kind.name, kind.literal);
+            let is_fun = kind.ty.contains("->");
+            if is_fun && !pos.takes_fun {
+                continue;
+            }
+            let ty = if is_fun {
+                format!("({})", kind.ty)
+            } else {
+                kind.ty.to_owned()
+            };
+            let rendered = kind.shown.repeat(pos.renders);
+            defs.push(format!(
+                "par_{p}_{k} : {ty} -> String\npar_{p}_{k} v =\n    let\n        show =\n            show_{k}\n    in\n    {body}\n"
+            ));
+            calls.push(format!("par_{p}_{k} {literal}"));
+            expected.push(rendered.clone());
+            defs.push(format!(
+                "loc_{p}_{k} : String\nloc_{p}_{k} =\n    let\n        v =\n            {literal}\n\n        show =\n            show_{k}\n    in\n    {body}\n"
+            ));
+            calls.push(format!("loc_{p}_{k}"));
+            expected.push(rendered.clone());
+            // A function at a type variable is refused (IPE-L0107).
+            if pos.takes_generic && !is_fun {
+                calls.push(format!("gen_{p} show_{k} {literal}"));
+                expected.push(rendered);
+            }
+        }
+    }
+    let source = format!(
+        "{MATRIX_HEAD}\n\n{}\n\nmain : Task Error ()\nmain =\n    Io.writeStdout\n        (String.join \";\"\n            [ {}\n            ]\n        )\n",
+        defs.join("\n\n"),
+        calls.join("\n            , ")
+    );
+    (source, expected.join(";"))
+}
+
+/// Value kinds crossed with the ways a value is reused: ownership, carrier, and
+/// trait bounds must hold in every cell, not only in the shapes a fixture names.
+#[test]
+fn every_value_kind_in_every_use_position_builds_and_runs() {
+    let (source, expected) = use_position_matrix();
+    assert_accepted("use_position_matrix", &source, &expected);
+}
