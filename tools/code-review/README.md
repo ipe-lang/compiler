@@ -302,16 +302,16 @@ From this directory, type-check the app itself, then run its tests and the
 formatter check:
 
 ```bash
-ipe type-check src/Main.ipe   # the shipped app's entry, refused or accepted
-ipe test                      # builds and runs tests/Main.ipe, reports pass/fail
-ipe fmt --check               # lists unformatted files without rewriting them
+ipe check types src/Main.ipe   # the shipped app's entry, refused or accepted
+ipe test                       # builds and runs tests/Main.ipe, reports pass/fail
+ipe check format               # lists unformatted files without rewriting them
 ```
 
 `ipe test` compiles `tests/Main.ipe` and the modules it imports, never
 `src/Main.ipe`, so a green test run says nothing about whether the app itself
-compiles: the `ipe type-check` step is what proves it. `tests/Main.ipe` gathers
+compiles: the `ipe check types` step is what proves it. `tests/Main.ipe` gathers
 every test module's checks into one run; `ipe test` exits non-zero on a failing
-check. `ipe fmt` without `--check` rewrites the
+check. `ipe check format --fix` rewrites the
 files.
 
 ## Running
@@ -326,7 +326,7 @@ IPE_INDEX_DB=../../.ipe-index/index.db IPE_INDEX_ROOT=../.. ipe dev run
 to listen on another port, e.g. `IPE_SERVER_PORT=8123 ipe dev run`, or the same
 assignment before a built binary; a value that is
 not a decimal port in `1..=65535` (empty, non-numeric, signed, `0`, or too
-large) refuses startup, naming the variable. `ipe type-check` runs a fast check with
+large) refuses startup, naming the variable. `ipe check types` runs a fast check with
 no runtime, and `ipe dev build` compiles to a native binary.
 
 The review page is unauthenticated, so the server listens on loopback only:

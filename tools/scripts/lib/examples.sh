@@ -273,14 +273,14 @@ build_set() {
 run_set()  { build_set; }
 perf_set() { build_set; }
 
-# ── first_party_check_set: the `ipe type-check`-only FLOOR over shipped examples ─
+# ── first_party_check_set: the `ipe check types`-only FLOOR over shipped examples ─
 # The first-party examples the project SHIPS and expects to type-check: every
 # flat `examples/shapes/*/*` and `examples/wasm/*` dir with a `src/Main.ipe`
 # entry. Emitted one per line.
 #
 # SCOPE — this is a floor, not the parity sweep:
 #   • INCLUDE examples/shapes/** and examples/wasm/** — authored, expected to
-#     `ipe type-check` clean; a non-compiling one is a shipped regression.
+#     `ipe check types` clean; a non-compiling one is a shipped regression.
 #   • EXCLUDE an FFI-gated example — one that declares Rust FFI crates
 #     with no generated bindings cache (needs_ffi_install). Its `import Rust.<Crate>`
 #     modules are absent until `ipe rust install --allow-build-scripts` runs its

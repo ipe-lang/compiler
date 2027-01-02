@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Ipê FIRST-PARTY `ipe type-check` FLOOR — the cheap, gating compile floor.
+# Ipê FIRST-PARTY `ipe check types` FLOOR — the cheap, gating compile floor.
 #
-# Runs `ipe type-check` (type inference + IR lowering, no Rust emission, no cargo)
+# Runs `ipe check types` (type inference + IR lowering, no Rust emission, no cargo)
 # over every shipped first-party example (first_party_check_set in
 # tools/scripts/lib/examples.sh: examples/shapes/** + examples/wasm/**, minus the
-# FFI-gated ones). A shipped example that type-check refuses FAILS this floor LOUD,
-# naming each broken
-# entry — so a compiler change that reddens a canonical example breaks the gate
+# FFI-gated ones). A shipped example that `check types` refuses FAILS this floor
+# LOUD, naming each broken entry — so a compiler change that reddens a canonical example breaks the gate
 # instead of rotting silently in the tree.
 #
 # This is a FLOOR, complementary to (not a duplicate of) the heavier check:
-#   • ci.yml's `shapes-examples` build gate — `ipe type-check` + `ipe dev build` +
+#   • ci.yml's `shapes-examples` build gate — `ipe check types` + `ipe dev build` +
 #     cargo over the shape examples. This floor is check-only but WIDER: it also
-#     covers examples/wasm/**, which otherwise only reaches `ipe type-check` in the
+#     covers examples/wasm/**, which otherwise only reaches `ipe check types` in the
 #     non-gating nightly E2E suite.
 #
 # Exit: 0 = every first-party example type-checks · 1 = one or more failed ·
@@ -55,9 +54,9 @@ checked=0
 while IFS= read -r dir; do
   [ -z "$dir" ] && continue
   checked=$((checked + 1))
-  # `ipe type-check` type-checks the source graph reachable from the entry; it emits
+  # `ipe check types` type-checks the source graph reachable from the entry; it emits
   # no Rust and runs no cargo, so the floor stays fast and deterministic.
-  if ( cd "$dir" && timeout 120 "$IPE_BIN" type-check src/Main.ipe ) >"$log" 2>&1; then
+  if ( cd "$dir" && timeout 120 "$IPE_BIN" check types src/Main.ipe ) >"$log" 2>&1; then
     printf '  ok    %s\n' "$dir"
   else
     printf '  FAIL  %s\n' "$dir"
@@ -73,7 +72,7 @@ fi
 
 echo
 if [ "${#failed[@]}" -gt 0 ]; then
-  echo "=== VERDICT: FAIL — ${#failed[@]} of $checked first-party example(s) do not 'ipe type-check' clean:"
+  echo "=== VERDICT: FAIL — ${#failed[@]} of $checked first-party example(s) do not 'ipe check types' clean:"
   for d in "${failed[@]}"; do echo "  BROKEN: $d"; done
   echo
   echo "A shipped first-party example must type-check. Fix the compiler regression"

@@ -28,7 +28,7 @@ STEP_RUN = "python3 tools/scripts/ipe-fmt-check.py"
 # The one condition the step may carry: the release-only skip of a trivial-pass job.
 RELEASE_SKIP = "needs.changes.outputs.release_only != 'true'"
 FLOOR_JOB = "first-party-check-floor"
-FLOOR_CONTEXT = "first-party check floor (ipe type-check only)"
+FLOOR_CONTEXT = "first-party check floor (types only)"
 
 # A stand-in `ipe` that reports drift (exit 1) for every directory named in
 # $FAKE_IPE_DIRTY and is clean (exit 0) otherwise; it records each call.
@@ -156,7 +156,7 @@ class TestVerdict(unittest.TestCase):
 
     def test_clean_projects_pass_and_each_is_checked_in_machine_mode(self) -> None:
         self.assertEqual(self.repo.run(), 0)
-        self.assertEqual(self.repo.calls(), ["fmt --check --plain a", "fmt --check --plain b/c"])
+        self.assertEqual(self.repo.calls(), ["check format --plain a", "check format --plain b/c"])
 
     def test_an_unformatted_project_fails(self) -> None:
         self.assertEqual(self.repo.run(dirty=["b/c"]), 1)

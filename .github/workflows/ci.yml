@@ -1315,7 +1315,7 @@ jobs:
 
   # First-party shape examples — the representative user-facing gate. Every
   # committed example under examples/shapes/ (one per shape: script, terminal,
-  # web) must `ipe type-check`, `ipe dev build`, and cargo-build its emitted crate on
+  # web) must `ipe check types`, `ipe dev build`, and cargo-build its emitted crate on
   # every code change. This is the fast, non-flaky core of the examples proof: it catches
   # a compiler change that makes a shipped example stop type-checking or emit a
   # crate that no longer compiles — the two ways a user first feels a regression.
@@ -1405,8 +1405,8 @@ jobs:
           for toml in examples/shapes/*/*/package.ipe; do
             dir="$(dirname "$toml")"
             echo "::group::$dir"
-            if ! "$IPE" type-check "$dir"; then
-              echo "::error::ipe type-check regressed: $dir"; fail=1; echo "::endgroup::"; continue
+            if ! "$IPE" check types "$dir"; then
+              echo "::error::ipe check types regressed: $dir"; fail=1; echo "::endgroup::"; continue
             fi
             # A package that declares a wasm client builds as its `web client`
             # bundle: that build compiles the wasm32 crate and runs wasm-bindgen
@@ -1446,11 +1446,11 @@ jobs:
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: python3 tools/scripts/example-contract.py --run
 
-  # `ipe type-check`-only FLOOR over the WHOLE first-party example set — the cheap,
+  # `ipe check types`-only FLOOR over the WHOLE first-party example set — the cheap,
   # gating compile floor (scripts/first-party-check-floor.sh, set derived in
   # scripts/lib/examples.sh `first_party_check_set`). It type-checks every shipped
   # examples/shapes/** and examples/wasm/** entry (FFI-gated examples excluded)
-  # and fails loud, naming each that does not `ipe type-check` clean.
+  # and fails loud, naming each that does not `ipe check types` clean.
   #
   # Complementary, not redundant, to `shapes-examples` above: that job BUILDS +
   # cargo-compiles the 4 shapes; this floor is check-only (no cargo) but WIDER —
@@ -1459,7 +1459,7 @@ jobs:
   # type-checking (e.g. a pub/sub contract change) breaks a PR here instead of
   # rotting in the tree.
   first-party-check-floor:
-    name: first-party check floor (ipe type-check only)
+    name: first-party check floor (types only)
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
     if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
@@ -1492,7 +1492,7 @@ jobs:
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: bash tools/scripts/first-party-check-floor.sh
       # Every tracked Ipê project (a directory holding a tracked `package.ipe`,
-      # test inputs under a `tests` directory aside) must be `ipe fmt --check`
+      # test inputs under a `tests` directory aside) must be `ipe check format`
       # clean; the set is discovered from git, so a new project is held at once.
       - if: needs.changes.outputs.release_only != 'true'
         name: Every in-repo Ipê project is ipe-fmt clean

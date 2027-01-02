@@ -61,6 +61,19 @@ const FALSE_POSITIVES: &[(&str, &str)] = &[
         "src/ipe-cli/src/coverage/compiler_surface.rs",
         "(\"ipe_lint\", \"lint\"),",
     ),
+    // Test binary names paired with their crate, not command lines.
+    (
+        "tools/e2e-support/tests/suite/test_binaries.rs",
+        "(\"ipe\", \"capabilities\", Reason::Unconsolidated),",
+    ),
+    (
+        "tools/e2e-support/tests/suite/test_binaries.rs",
+        "(\"ipe\", \"fmt\", Reason::Unconsolidated),",
+    ),
+    (
+        "tools/e2e-support/tests/suite/test_binaries.rs",
+        "(\"ipe\", \"lint\", Reason::Unconsolidated),",
+    ),
 ];
 
 /// The crate trees whose argument lists spell argv without naming the binary.

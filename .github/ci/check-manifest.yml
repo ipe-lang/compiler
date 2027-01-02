@@ -263,7 +263,7 @@ checks:
           env:
             IPE_BIN: "{ipe_bin}"
             IPE_RUNTIME_DIR: "{repo_root}/src/runtime/rust/src"
-  - context: "first-party check floor (ipe type-check only)"
+  - context: "first-party check floor (types only)"
     disposition: gate
     producer: ci.yml
     local:

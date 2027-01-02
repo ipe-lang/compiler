@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verdict: every in-repo Ipê project is `ipe fmt --check` clean.
+"""Verdict: every in-repo Ipê project is `ipe check format` clean.
 
 A project is a directory holding a git-tracked `package.ipe`; the set is
 discovered from `git ls-files`, never hand-kept, so a new project is held to
@@ -9,7 +9,7 @@ bytes, deliberately unparseable ones included, are what its test pins — so the
 formatter does not judge it. A `tests` directory that is not a Cargo test tree
 exempts nothing: the exemption is proven by the crate manifest, never by name.
 
-Each project is checked with `$IPE_BIN fmt --check --plain <dir>`, and the
+Each project is checked with `$IPE_BIN check format --plain <dir>`, and the
 verdict is that command's exit status alone: any non-zero exit (drift, a parse
 error, a missing path, a signal, a timeout) fails the project.
 
@@ -65,16 +65,16 @@ def run_ipe(argv: Sequence[str], cwd: str) -> int:
     try:
         return subprocess.run(argv, cwd=cwd, timeout=TIMEOUT_SECS, check=False).returncode
     except subprocess.TimeoutExpired:
-        print(f"ipe fmt check: timed out after {TIMEOUT_SECS}s: {' '.join(argv)}", file=sys.stderr)
+        print(f"ipe format check: timed out after {TIMEOUT_SECS}s: {' '.join(argv)}", file=sys.stderr)
         return 1
     except OSError as e:
-        print(f"ipe fmt check: could not run {argv[0]!r}: {e}", file=sys.stderr)
+        print(f"ipe format check: could not run {argv[0]!r}: {e}", file=sys.stderr)
         return 1
 
 
 def unformatted(ipe_bin: str, root: str, dirs: Sequence[str], run: Runner = run_ipe) -> list[str]:
-    """The projects in `dirs` whose `ipe fmt --check --plain` exits non-zero."""
-    return [d for d in dirs if run([ipe_bin, "fmt", "--check", "--plain", d], root) != 0]
+    """The projects in `dirs` whose `ipe check format --plain` exits non-zero."""
+    return [d for d in dirs if run([ipe_bin, "check", "format", "--plain", d], root) != 0]
 
 
 def main(argv: list[str], env: dict[str, str], root: str = ROOT, run: Runner = run_ipe) -> int:
@@ -83,26 +83,26 @@ def main(argv: list[str], env: dict[str, str], root: str = ROOT, run: Runner = r
         return 2
     ipe_bin = env.get("IPE_BIN", "")
     if not ipe_bin or not os.path.isfile(ipe_bin) or not os.access(ipe_bin, os.X_OK):
-        print(f"ipe fmt check: IPE_BIN {ipe_bin!r} is not an executable file", file=sys.stderr)
+        print(f"ipe format check: IPE_BIN {ipe_bin!r} is not an executable file", file=sys.stderr)
         return 2
     try:
         dirs = projects(tracked_files(root))
     except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as e:
-        print(f"ipe fmt check: could not list the tracked files: {e}", file=sys.stderr)
+        print(f"ipe format check: could not list the tracked files: {e}", file=sys.stderr)
         return 2
     if not dirs:
         print(
-            f"ipe fmt check: no tracked {MANIFEST} discovered under {root}; refusing to pass an empty set",
+            f"ipe format check: no tracked {MANIFEST} discovered under {root}; refusing to pass an empty set",
             file=sys.stderr,
         )
         return 2
     bad = unformatted(ipe_bin, root, dirs, run)
     if bad:
-        print(f"ipe fmt check: {len(bad)} of {len(dirs)} project(s) are not `ipe fmt` clean:", file=sys.stderr)
+        print(f"ipe format check: {len(bad)} of {len(dirs)} project(s) are not `ipe check format` clean:", file=sys.stderr)
         for d in bad:
-            print(f"  {d}  (fix: ipe fmt {d})", file=sys.stderr)
+            print(f"  {d}  (fix: ipe check format --fix {d})", file=sys.stderr)
         return 1
-    print(f"ipe fmt check: all {len(dirs)} project(s) are `ipe fmt` clean")
+    print(f"ipe format check: all {len(dirs)} project(s) are `ipe check format` clean")
     return 0
 
 

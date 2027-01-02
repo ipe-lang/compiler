@@ -82,7 +82,7 @@ HEAVY_BINARIES = (
     "secured_store_e2e",
     "server_shutdown_e2e",
     "test_command",
-    "verify",
+    "check_all",
     "stdlib_coverage_dynamic",
 )
 HEAVY = " | ".join(f"binary({b})" for b in HEAVY_BINARIES)

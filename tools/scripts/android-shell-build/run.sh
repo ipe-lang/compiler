@@ -73,7 +73,7 @@ build_shell() {
   echo "::group::android shell: $name"
   cp -R -- "$project" "$copy"
   rm -rf -- "$copy/out"
-  timeout 600 "$ipe" type-check "$copy"
+  timeout 600 "$ipe" check types "$copy"
   timeout 1800 "$ipe" release build "$copy" web client android
   shell="$copy/out/release/web-client-android/dist/android/$name-android"
   [ -f "$shell/README.txt" ] || die "$name: no Android shell at $shell"
