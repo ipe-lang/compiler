@@ -1722,8 +1722,7 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 /// Concrete wrappers appended to `main.rs` when the program uses Ipe.Auth
 /// kernels.  Each wrapper specialises the generic `E` type parameter to
 /// `IpeError` so call sites in user function bodies compile without requiring
-/// a turbofish annotation. `auth_verify_token` is the exception: its error is
-/// the closed, payload-free `ipe_runtime::IpeAuthError`.
+/// a turbofish annotation.
 ///
 /// Every password and signing key crosses this boundary as a Ipê-typed
 /// `ipe_runtime::secret::Secret`, never a `String` ("secrets are typed, never
@@ -1752,7 +1751,7 @@ pub fn auth_sign_token(\n    \
 ) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_sign_token(ipe_runtime::secret::secret_reveal(secret), claims, expiry_seconds)\n\
 }\n\n\
-pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> IpeResult<ipe_runtime::IpeAuthError, HashMap<String, String>> {\n    \
+pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> IpeTask<HashMap<String, String>> {\n    \
     ipe_runtime::auth::auth_verify_token(ipe_runtime::secret::secret_reveal(secret), token)\n\
 }\n\
 ";

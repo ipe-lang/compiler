@@ -502,6 +502,7 @@ impl RetainedBytes for IpeErrorDetails {
             Self::HttpStatus(n) => inline.plus(n),
             Self::JsonDecode(s) | Self::Custom(s) => inline.plus(s),
             Self::Database(f) => inline.plus(f),
+            Self::Authentication(a) => inline.plus(a),
         }
     }
 }

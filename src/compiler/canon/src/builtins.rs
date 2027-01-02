@@ -207,7 +207,7 @@ pub const BUILTIN_UNIONS: &[BuiltinUnion] = &[
         exhaust_union: true,
         qualified_home: None,
     },
-    // `ErrorDetails` — the 6-variant enrichment union carried on
+    // `ErrorDetails` — the 7-variant enrichment union carried on
     // `ErrorInfo.details : Maybe ErrorDetails`. Index order matches
     // `ipe_types::constrain`'s ctor scheme registration and the runtime's
     // `IpeErrorDetails` enum.
@@ -220,6 +220,7 @@ pub const BUILTIN_UNIONS: &[BuiltinUnion] = &[
             ("JsonDecode", 3, 1),
             ("Custom", 4, 1),
             ("Database", 5, 1),
+            ("Authentication", 6, 1),
         ],
         exhaust_union: true,
         qualified_home: None,

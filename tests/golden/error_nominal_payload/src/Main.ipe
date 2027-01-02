@@ -54,6 +54,9 @@ describe err =
                 Just (Database _) ->
                     "Database"
 
+                Just (Authentication _) ->
+                    "Authentication"
+
                 Nothing ->
                     "plain: " ++ describeInfo info
 

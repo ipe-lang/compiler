@@ -14044,10 +14044,17 @@ mod tests {
                     match on_message.clone() {
                         OnMessage::Report => {}
                         OnMessage::Verify => {
-                            // Verified at call time, as an emitted callback's
-                            // pure code is.
-                            let _ =
-                                crate::auth::auth_verify_token(SECRET.to_string(), text.clone());
+                            // Verified by the returned task, as an emitted
+                            // callback's `verifyToken` is.
+                            let verify = crate::auth::auth_verify_token::<String>(
+                                SECRET.to_string(),
+                                text.clone(),
+                            );
+                            return Box::pin(async move {
+                                let _ = verify.await;
+                                let _ = seen.send(text);
+                                ok_res(())
+                            }) as IpeTask<String, ()>;
                         }
                         OnMessage::Hold(release) => {
                             let _ = seen.send(text);
@@ -14360,7 +14367,8 @@ mod tests {
             let cap = crate::jwt::now_unix_seconds() + 7200;
             let token = hs256(&session_claims("ws-public-subject", "ws-public-jti", cap));
             let (credentials, gate) = in_request_scope(async move {
-                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                let verified =
+                    crate::auth::auth_verify_token::<String>(SECRET.to_string(), token).await;
                 assert!(
                     matches!(verified, IpeResult::Ok(_)),
                     "the armed kernel admits the token"
@@ -14391,7 +14399,8 @@ mod tests {
             let cap = crate::jwt::now_unix_seconds() + 5;
             let token = hs256(&session_claims("ws-life-subject", "ws-life-jti", cap));
             let (credentials, gate) = in_request_scope(async move {
-                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                let verified =
+                    crate::auth::auth_verify_token::<String>(SECRET.to_string(), token).await;
                 assert!(
                     matches!(verified, IpeResult::Ok(_)),
                     "the kernel admits the token"
@@ -14491,20 +14500,19 @@ mod tests {
             crate::revocation::arm_process();
             let cap = crate::jwt::now_unix_seconds() + 7200;
             let token = hs256(&session_claims("dispatch-subject", "dispatch-jti", cap));
-            // The verify runs when the handler is CALLED, as an emitted
-            // handler's pure code does, not when its task is awaited.
+            // The verify task is built when the handler is CALLED, as an
+            // emitted handler builds it, and run by the task it returns.
             let route =
                 server_get::<String, _>("/public".to_string(), move |_req: ServerRequest| {
-                    let verified = matches!(
-                        crate::auth::auth_verify_token(SECRET.to_string(), token.clone()),
-                        IpeResult::Ok(_)
-                    );
-                    let bound = request_bindings()
-                        .and_then(|bindings| bindings.lock().ok().map(|held| held.len()))
-                        .unwrap_or_default();
-                    Box::pin(std::future::ready(ok_res::<String, _>(server_text(
-                        format!("{verified}|{bound}"),
-                    )))) as IpeTask<String, ServerResponse>
+                    let verify =
+                        crate::auth::auth_verify_token::<String>(SECRET.to_string(), token.clone());
+                    Box::pin(async move {
+                        let verified = matches!(verify.await, IpeResult::Ok(_));
+                        let bound = request_bindings()
+                            .and_then(|bindings| bindings.lock().ok().map(|held| held.len()))
+                            .unwrap_or_default();
+                        ok_res::<String, _>(server_text(format!("{verified}|{bound}")))
+                    }) as IpeTask<String, ServerResponse>
                 });
             let RouteTarget::Handler(_, h) = route.target else {
                 panic!("a GET route carries a handler");
@@ -14562,7 +14570,7 @@ mod tests {
             let bound = in_request_scope(async move {
                 let verify: IpeTask<String, bool> = Box::pin(async move {
                     ok_res::<String, _>(matches!(
-                        crate::auth::auth_verify_token(SECRET.to_string(), token),
+                        crate::auth::auth_verify_token::<String>(SECRET.to_string(), token).await,
                         IpeResult::Ok(_)
                     ))
                 });
@@ -14691,12 +14699,15 @@ mod tests {
                     crate::server_stream::server_stream_stream::<String, _>(
                         "text/plain".to_string(),
                         move |writer| {
-                            // Verified at call time, as an emitted handler's pure
-                            // code is.
-                            let _ =
-                                crate::auth::auth_verify_token(SECRET.to_string(), token.clone());
+                            // Built at call time, as an emitted handler's
+                            // `verifyToken` is, and run by the stream task.
+                            let verify = crate::auth::auth_verify_token::<String>(
+                                SECRET.to_string(),
+                                token.clone(),
+                            );
                             let release = Arc::clone(&release);
                             Box::pin(async move {
+                                let _ = verify.await;
                                 let _ = crate::server_stream::server_stream_emit::<String>(
                                     "first".to_string(),
                                     writer,
@@ -14847,7 +14858,8 @@ mod tests {
             let cap = crate::jwt::now_unix_seconds() + 7200;
             let token = hs256(&session_claims("ws-upgrade-subject", "ws-upgrade-jti", cap));
             let status = in_request_scope(async move {
-                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                let verified =
+                    crate::auth::auth_verify_token::<String>(SECRET.to_string(), token).await;
                 assert!(matches!(verified, IpeResult::Ok(_)), "the token verifies");
                 crate::revocation::revoke_session("ws-upgrade-jti".to_string(), cap)
                     .expect("revoke");

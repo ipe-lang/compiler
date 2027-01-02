@@ -88,12 +88,18 @@ signToken =
 
 -- | Check a token and give back its claims.
 --
--- `Auth.verifyToken secret token` checks the signature, `exp`, `nbf` and `cap`.
--- A refusal is an `AuthError`, one of `Auth.Malformed`, `Auth.BadSignature`,
--- `Auth.Expired`, `Auth.NotYetValid`, `Auth.MissingClaim`, `Auth.Revoked`,
+-- `Auth.verifyToken secret token` is a `Task` that checks the signature, `exp`,
+-- `nbf` and `cap` against the clock at the time it runs. A task built while
+-- serving a session or a request runs only for that session or request.
+--
+-- A refusal is an `Error` whose details are `Authentication e`, where `e` is an
+-- `AuthError`: one of `Auth.Malformed`, `Auth.BadSignature`, `Auth.Expired`,
+-- `Auth.NotYetValid`, `Auth.MissingClaim`, `Auth.Revoked`,
 -- `Auth.RevocationUnavailable`, `Auth.TooManyCredentials` or
--- `Auth.SecretTooShort`. When revocation checking is on, a revoked token and a
--- token without `sub` or `jti` are refused too.
+-- `Auth.SecretTooShort`. The error kind is `PermissionDenied`, or `Unavailable`
+-- for `Auth.RevocationUnavailable`. The message does not tell one refusal from
+-- another, so keep `e` out of what a client sees. When revocation checking is
+-- on, a revoked token and a token without `sub` or `jti` are refused too.
 verifyToken =
     Kernel.kernel "Auth_verifyToken"
 

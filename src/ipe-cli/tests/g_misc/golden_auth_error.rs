@@ -1,4 +1,5 @@
-//! A token refusal reaches Ipê code as a typed `AuthError`.
+//! A token refusal reaches Ipê code as a typed `AuthError` in the failed
+//! task's `ErrorDetails.Authentication`.
 //!
 //! The `auth_error_typed` golden verifies a token under another key, a token
 //! with a spliced payload, a zero-lifetime token, a token whose `nbf` is far in
@@ -18,7 +19,7 @@ const GOLDEN: &str = "auth_error_typed";
 /// Build and run the `auth_error_typed` golden under `IPE_E2E=1`, asserting its
 /// stdout matches the oracle.
 ///
-/// Each refusal line names the constructor `case` read from the `Err`, so a
+/// Each refusal line names the constructor `case` read from the details, so a
 /// misclassified refusal or a token that no longer fails turns its line red.
 /// Under `IPE_E2E=1` the emitted project is built and run, so `ipe` accepting
 /// a match over `AuthError` is proven to `cargo build`.

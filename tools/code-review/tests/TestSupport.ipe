@@ -1830,6 +1830,9 @@ dbFailureOf e =
                 Just (Custom _) ->
                     Nothing
 
+                Just (Authentication _) ->
+                    Nothing
+
                 Just (FfiPanic _) ->
                     Nothing
 

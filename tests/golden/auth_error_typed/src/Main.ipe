@@ -1,8 +1,8 @@
 module Main exposing (main)
 
--- `Auth.verifyToken` refuses with the closed `AuthError`, never text to
--- parse. Each check verifies one token and prints the constructor it was
--- refused with:
+-- A refused `Auth.verifyToken` task fails with `ErrorDetails.Authentication`
+-- carrying the closed `AuthError`, never text to parse. Each check verifies one
+-- token and prints the constructor it was refused with:
 --
 --   * a token signed under another key is `BadSignature`;
 --   * a token whose payload is spliced from another token is `BadSignature`;
@@ -20,13 +20,13 @@ module Main exposing (main)
 import Describe
 import Ipe.Auth as Auth exposing (AuthError(..))
 import Ipe.Dict
+import Ipe.Error as Error
 import Ipe.Io as Io
 import Ipe.List
 import Ipe.Maybe
 import Ipe.Secret
 import Ipe.String
 import Ipe.System as System
-import Ipe.Task as Task
 import Ipe.Task as Task
 
 
@@ -64,23 +64,33 @@ splice token donor =
         )
 
 
-verdict : String -> Result AuthError (Dict String String) -> String
-verdict label result =
-    case result of
-        Ok claims ->
-            label ++ ": valid " ++ Maybe.withDefault "?" (Dict.get "sub" claims)
+-- The name of the refusal a failed verify carries.
+refusal : Error -> String
+refusal err =
+    case err of
+        Error _ info ->
+            case info.details of
+                Just (Authentication Expired) ->
+                    "Expired"
 
-        Err Expired ->
-            label ++ ": Expired"
+                Just (Authentication cause) ->
+                    Describe.describe cause
 
-        Err err ->
-            label ++ ": " ++ Describe.describe err
+                _ ->
+                    "not an authentication refusal: " ++ Error.toString err
+
+
+verdict : String -> Task Error (Dict String String) -> Task Error String
+verdict label check =
+    check
+        |> Task.map (\claims -> label ++ ": valid " ++ Maybe.withDefault "?" (Dict.get "sub" claims))
+        |> Task.onError (\err -> Task.succeed (label ++ ": " ++ refusal err))
 
 
 -- One line per check, over the minted tokens.
-report : String -> String -> String -> String -> String
+report : String -> String -> String -> String -> Task Error String
 report token donor expired early =
-    String.join "\n"
+    Task.sequence
         [ verdict "own key" (Auth.verifyToken signingKey token)
         , verdict "other key" (Auth.verifyToken otherKey token)
         , verdict "spliced payload" (Auth.verifyToken signingKey (splice token donor))
@@ -88,8 +98,12 @@ report token donor expired early =
         , verdict "future nbf" (Auth.verifyToken signingKey early)
         , verdict "not a token" (Auth.verifyToken signingKey "not-a-token")
         , verdict "short key" (Auth.verifyToken shortKey token)
-        , "constructed: " ++ Describe.describe Auth.Revoked
         ]
+        |> Task.map
+            (\lines ->
+                String.join "\n"
+                    (List.append lines [ "constructed: " ++ Describe.describe Auth.Revoked ])
+            )
 
 
 main =
@@ -98,5 +112,6 @@ main =
         (mint "mallory" [] 3600)
         (mint "alice" [] 0)
         (mint "alice" [ ( "nbf", "4102444800" ) ] 3600)
+        |> Task.andThen identity
         |> Task.andThen Io.println
         |> Task.onError (\_ -> Io.println "sign-failed")

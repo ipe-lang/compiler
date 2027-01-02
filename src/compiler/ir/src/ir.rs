@@ -1698,7 +1698,7 @@ pub enum IrType {
     /// structural).
     Error,
 
-    /// The built-in `ErrorDetails` type — the 5-variant enrichment union
+    /// The built-in `ErrorDetails` type — the 7-variant enrichment union
     /// carried optionally on `ErrorInfo.details`.
     ///
     /// Renders as `ipe_runtime::error::IpeErrorDetails`. Constructor names

@@ -1396,12 +1396,9 @@ pub const DICT_SS_TO_INT_TO_TASK_STRING: TyShape =
     TyShape::Fun(&DICT_STRING_STRING, &TyShape::Fun(&INT, &TASK_STRING));
 pub const AUTH_SIGN_TOKEN: TyShape = TyShape::Fun(&SECRET, &DICT_SS_TO_INT_TO_TASK_STRING);
 pub const STRING_TO_RESULT_ERR_DICT_SS: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_DICT_SS);
-// Auth.verifyToken : Secret -> String -> Result AuthError (Dict String String).
-pub const AUTH_ERROR: TyShape = TyShape::Con(BuiltinTag::AuthError, &[]);
-pub const RESULT_AUTH_ERROR_DICT_SS: TyShape =
-    TyShape::Con(BuiltinTag::Result, &[AUTH_ERROR, DICT_STRING_STRING]);
-pub const AUTH_VERIFY_TOKEN: TyShape =
-    TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &RESULT_AUTH_ERROR_DICT_SS));
+// Auth.verifyToken : Secret -> String -> Task (Dict String String).
+pub const TASK_DICT_SS: TyShape = TyShape::Con(BuiltinTag::Task, &[DICT_STRING_STRING]);
+pub const AUTH_VERIFY_TOKEN: TyShape = TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &TASK_DICT_SS));
 pub const STRING_TO_RESULT_ERR_BOOL: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_BOOL);
 // Auth passwords cross as `Secret`; a stored hash stays a `String`.
 pub const SECRET_TO_TASK_STRING: TyShape = TyShape::Fun(&SECRET, &TASK_STRING);

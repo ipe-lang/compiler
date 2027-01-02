@@ -3106,6 +3106,38 @@ fn get_page(
     })
 }
 
+/// `GET path` until the page contains `marker`.
+///
+/// `cookie` must name a live session, so every poll rejoins it.
+///
+/// # Errors
+///
+/// Returns an error when a request fails or no page shows `marker` within
+/// [`CAP_POLL_CEILING`].
+fn await_page(
+    test_name: &str,
+    addr: &str,
+    path: &str,
+    cookie: &str,
+    marker: &str,
+) -> Result<Page, BoxError> {
+    let deadline = Instant::now() + CAP_POLL_CEILING;
+    loop {
+        let page = get_page(test_name, addr, path, Some(cookie))?;
+        if page.body.contains(marker) {
+            return Ok(page);
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "{test_name}: GET {path} never showed `{marker}`\n--- body ---\n{}",
+                head(&page.body, 2000)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// POST one `+` click against `page` and return `(raw_headers, body)`.
 ///
 /// # Errors
@@ -3137,7 +3169,8 @@ fn post_click(
 
 /// A `Server` that issues a token for `alice`, revokes its bearer's subject,
 /// and mounts a single-page `Web.embed` app whose `init` verifies the `auth`
-/// cookie and shows who it admitted.
+/// cookie in a `Cmd` and shows who it admitted: `unsigned` until the verdict
+/// arrives, `anon` once it is a refusal.
 ///
 /// The program never calls `Server.withRevocation`: the revocation gate is
 /// armed only by the operator env floor, so one binary runs armed and unarmed.
@@ -3168,6 +3201,7 @@ signingKey =
 
 type Msg
     = Increment
+    | Verified (Result Error (Dict String String))
 
 
 type alias Model =
@@ -3176,19 +3210,11 @@ type alias Model =
     }
 
 
-userOf : String -> String
-userOf token =
-    case Auth.verifyToken signingKey token of
-        Ok claims ->
-            Maybe.withDefault "anon" (Dict.get "sub" claims)
-
-        Err _ ->
-            "anon"
-
-
 init : WebReq -> ( Model, Cmd Msg )
 init req =
-    ( { user = userOf (Maybe.withDefault "" (Dict.get "auth" req.cookies)), count = 0 }, Cmd.none )
+    ( { user = "unsigned", count = 0 }
+    , Cmd.perform (Auth.verifyToken signingKey (Maybe.withDefault "" (Dict.get "auth" req.cookies))) Verified
+    )
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -3196,6 +3222,12 @@ update msg model =
     case msg of
         Increment ->
             ( { model | count = model.count + 1 }, Cmd.none )
+
+        Verified (Ok claims) ->
+            ( { model | user = Maybe.withDefault "anon" (Dict.get "sub" claims) }, Cmd.none )
+
+        Verified (Err _) ->
+            ( { model | user = "anon" }, Cmd.none )
 
 
 htmlView : Model -> Html Msg
@@ -3347,13 +3379,13 @@ fn revoke_during_session(test_name: &str, addr: &str) -> Result<RevokedRun, BoxE
     }
     let auth_cookie = format!("auth={token}");
 
-    let (path, page) = first_mounted_page(test_name, addr, &auth_cookie)?;
-    if !page.body.contains(">user:alice<") {
-        return Err(format!(
-            "{test_name}: the mounted page did not admit alice's verified token\n--- body ---\n{}",
-            head(&page.body, 2000)
-        )
-        .into());
+    let (path, opened) = first_mounted_page(test_name, addr, &auth_cookie)?;
+    let cookie = format!("{}; {auth_cookie}", opened.cookie);
+    let page = await_page(test_name, addr, &path, &cookie, ">user:alice<")?;
+    if page.sid != opened.sid {
+        return Err(
+            format!("{test_name}: a reload before revocation must keep the session").into(),
+        );
     }
 
     let event_path = "/app/_ipe/event";
@@ -3424,10 +3456,12 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
             reload.sid, run.page.sid,
             "{test_name}: the reload must not rejoin the revoked session"
         );
+        let fresh_cookie = format!("{}; {}", reload.cookie, run.auth_cookie);
+        let refused = await_page(test_name, &addr, &run.path, &fresh_cookie, ">user:anon<")?;
         assert!(
-            reload.body.contains(">user:anon<") && !reload.body.contains(">user:alice<"),
+            !refused.body.contains(">user:alice<"),
             "{test_name}: the reload must not admit the revoked token\n--- body ---\n{}",
-            head(&reload.body, 2000)
+            head(&refused.body, 2000)
         );
     }
 
@@ -3451,8 +3485,8 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
 }
 
 /// A standalone `Web.appWith` app armed by `Web.withRevocation` whose `init`
-/// signs a token that `update` verifies, so every session carries a credential
-/// whose cap the operator sets.
+/// signs a token that `update` verifies in a `Cmd`, so every session carries a
+/// credential whose cap the operator sets.
 const IPE_WEB_CAPPED_SESSION: &str = r#"module Main exposing (main)
 
 import Ipe.Auth as Auth
@@ -3476,22 +3510,13 @@ signingKey =
 type Msg
     = Increment
     | Signed (Result Error String)
+    | Verified (Result Error (Dict String String))
 
 
 type alias Model =
     { user : String
     , count : Int
     }
-
-
-userOf : String -> String
-userOf token =
-    case Auth.verifyToken signingKey token of
-        Ok claims ->
-            Maybe.withDefault "anon" (Dict.get "sub" claims)
-
-        Err _ ->
-            "anon"
 
 
 init : WebReq -> ( Model, Cmd Msg )
@@ -3508,10 +3533,16 @@ update msg model =
             ( { model | count = model.count + 1 }, Cmd.none )
 
         Signed (Ok token) ->
-            ( { model | user = userOf token }, Cmd.none )
+            ( model, Cmd.perform (Auth.verifyToken signingKey token) Verified )
 
         Signed (Err _) ->
             ( model, Cmd.none )
+
+        Verified (Ok claims) ->
+            ( { model | user = Maybe.withDefault "anon" (Dict.get "sub" claims) }, Cmd.none )
+
+        Verified (Err _) ->
+            ( { model | user = "anon" }, Cmd.none )
 
 
 htmlView : Model -> Html Msg
@@ -3597,24 +3628,10 @@ fn standalone_web_tea_session_ends_at_cap() -> Result<(), BoxError> {
         let _guard = spawn_ready_with(test_name, &exe, port, &launch)?;
         let addr = format!("127.0.0.1:{port}");
 
-        // `init`'s token is signed by a `Cmd`, so the admitted user shows on a
-        // render after the first.
+        // `init`'s token is signed and verified by `Cmd`s, so the admitted user
+        // shows on a render after the first.
         let opened = get_page(test_name, &addr, "/", None)?;
-        let deadline = Instant::now() + CAP_POLL_CEILING;
-        let page = loop {
-            let page = get_page(test_name, &addr, "/", Some(&opened.cookie))?;
-            if page.body.contains(">user:alice<") {
-                break page;
-            }
-            if Instant::now() > deadline {
-                return Err(format!(
-                    "{test_name}: the session did not admit its own token\n--- body ---\n{}",
-                    head(&page.body, 2000)
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let page = await_page(test_name, &addr, "/", &opened.cookie, ">user:alice<")?;
         assert_eq!(
             page.sid, opened.sid,
             "{test_name}: a reload must keep the session"

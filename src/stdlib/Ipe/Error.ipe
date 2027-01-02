@@ -7,12 +7,18 @@
 -- round-tripping without widening the public interface.
 --
 -- `ErrorDetails` is `FfiPanic`, `TypeMismatch`, `HttpStatus`, `JsonDecode`,
--- `Custom` or `Database`. A failed `Ipe.Db` operation carries
+-- `Custom`, `Database` or `Authentication`. A failed `Ipe.Db` operation carries
 -- `Database f`, where `f` is the closed `DbFailure` cause
 -- (`Db.UniqueViolation`, `Db.TriggerRaised`, `Db.ReadOnlyDatabase`, ...,
 -- `Db.OtherFailure`): match on it, never on the message text, which names no
 -- driver code. Bring the causes into bare pattern scope with
 -- `import Ipe.Db as Db exposing (DbFailure(..))`.
+--
+-- A refused `Auth.verifyToken` carries `Authentication e`, where `e` is the
+-- closed `AuthError` (`Auth.Expired`, `Auth.Revoked`, ...). Its kind is
+-- `PermissionDenied`, or `Unavailable` for `Auth.RevocationUnavailable`, and
+-- its message is the same for every refusal of that kind. Bring the causes
+-- into bare pattern scope with `import Ipe.Auth as Auth exposing (AuthError(..))`.
 --
 -- Constructors fall into two groups:
 --

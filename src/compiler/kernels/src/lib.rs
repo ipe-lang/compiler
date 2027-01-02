@@ -459,7 +459,8 @@ pub enum BuiltinTag {
     RedirectPolicy,
     /// `DbFailure` — the closed database-failure-cause ADT carried by `ErrorDetails.Database`.
     DbFailure,
-    /// `AuthError` — the closed, payload-free refusal of `Auth.verifyToken`:
+    /// `AuthError` — the closed, payload-free refusal of `Auth.verifyToken`,
+    /// carried by `ErrorDetails.Authentication`:
     /// `Malformed | BadSignature | Expired | NotYetValid | MissingClaim |
     /// Revoked | RevocationUnavailable | TooManyCredentials | SecretTooShort`,
     /// each `Auth.`-qualified.
@@ -1958,25 +1959,18 @@ pub const fn shape_yields_effect(shape: &TyShape) -> bool {
 ///
 /// A kernel declaring [`Capability::Random`] or [`Capability::Clock`] answers
 /// through a `Task` or a `Sub`, so the same arguments never give a pure
-/// expression two values; an unschemed one is refused. `answers_now` is
-/// [`StdlibKernel::answers_undeferred`], and is refused on any kernel that
-/// needs no such exception.
+/// expression two values; an unschemed one is refused.
 #[must_use]
 pub const fn capability_result_agrees(
     capability: Option<Capability>,
     shape: Option<&TyShape>,
-    answers_now: bool,
 ) -> bool {
     let nondeterministic = matches!(capability, Some(Capability::Random | Capability::Clock));
     let deferred = match shape {
         Some(shape) => shape_yields_effect(shape),
         None => false,
     };
-    if answers_now {
-        nondeterministic && !deferred
-    } else {
-        !nondeterministic || deferred
-    }
+    !nondeterministic || deferred
 }
 
 /// Whether every kernel of `kernels` satisfies [`capability_result_agrees`].
@@ -1984,11 +1978,7 @@ pub const fn capability_result_agrees(
 pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
     let mut rest = kernels;
     while let Some((kernel, tail)) = rest.split_first() {
-        if !capability_result_agrees(
-            kernel.row().capability,
-            kernel.scheme_shape(),
-            kernel.answers_undeferred(),
-        ) {
+        if !capability_result_agrees(kernel.row().capability, kernel.scheme_shape()) {
             return false;
         }
         rest = tail;
@@ -2000,7 +1990,7 @@ pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> 
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
     nondeterministic_kernels_are_deferred(StdlibKernel::ALL),
-    "a kernel declaring Random or Clock must yield a Task or Sub, and StdlibKernel::answers_undeferred must name only those that do not",
+    "a kernel declaring Random or Clock must yield a Task or Sub",
 );
 
 /// Whether a kernel's result type agrees with its reach into process-global state.
@@ -6905,6 +6895,7 @@ impl StdlibKernel {
             self,
             Self::TaskSucceed
                 | Self::AuthSignToken
+                | Self::AuthVerifyToken
                 | Self::AuthHashPassword
                 | Self::AuthHashPasswordBcrypt
                 | Self::RateLimitAllow
@@ -7999,14 +7990,6 @@ impl StdlibKernel {
                 | Self::CharIsUpper
                 | Self::CharIsAlphaNum
         )
-    }
-
-    /// `true` for the kernel declaring [`Capability::Clock`] that answers as a plain value.
-    ///
-    /// `Auth.verifyToken` is a verdict on a token at the current time.
-    #[must_use]
-    pub const fn answers_undeferred(self) -> bool {
-        matches!(self, Self::AuthVerifyToken)
     }
 
     /// `true` when this kernel's runtime reads or writes a process-global mutable registry.
@@ -9445,14 +9428,11 @@ mod tests {
         const DEFERRED: &TyShape = &super::schemes::AUTH_SIGN_TOKEN;
         for capability in [Capability::Random, Capability::Clock] {
             let capability = Some(capability);
-            assert!(!capability_result_agrees(capability, Some(PLAIN), false));
-            assert!(!capability_result_agrees(capability, None, false));
-            assert!(capability_result_agrees(capability, Some(DEFERRED), false));
-            assert!(capability_result_agrees(capability, Some(PLAIN), true));
-            assert!(!capability_result_agrees(capability, Some(DEFERRED), true));
+            assert!(!capability_result_agrees(capability, Some(PLAIN)));
+            assert!(!capability_result_agrees(capability, None));
+            assert!(capability_result_agrees(capability, Some(DEFERRED)));
         }
-        assert!(capability_result_agrees(None, Some(PLAIN), false));
-        assert!(!capability_result_agrees(None, Some(PLAIN), true));
+        assert!(capability_result_agrees(None, Some(PLAIN)));
     }
 
     /// A kernel reaching process-global state is refused a plain or missing scheme.

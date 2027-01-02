@@ -9810,40 +9810,66 @@ mod tests {
         );
     }
 
-    /// `Auth.verifyToken`'s error is the closed `AuthError`, not text: matching
-    /// its `Err` against a `String` literal is a type error, and the
-    /// constructor match is the control. CI job: `test` (nextest `ipe_types`).
+    /// `Auth.verifyToken` is a `Task`, never a value a `case` reads as a
+    /// `Result`, and its refusal is the closed `AuthError` in the error's
+    /// details, not text. CI job: `test` (nextest `ipe_types`).
     #[test]
-    fn verify_token_error_is_auth_error_not_text() {
-        let program = |arm: &str| {
+    fn verify_token_is_a_task_refusing_with_auth_error() {
+        let program = |body: &str| {
             [
                 "module Main exposing (check)\n\n\
                  import Ipe.Auth as Auth exposing (AuthError(..))\n\
-                 import Ipe.Secret as Secret\n\n\
-                 check : String -> Int\n\
-                 check token =\n    \
-                 case Auth.verifyToken (Secret.fromString \"s\") token of\n        \
-                 Ok _ -> 0\n        ",
-                arm,
-                " -> 1\n        _ -> 2\n",
+                 import Ipe.Error as Error\n\
+                 import Ipe.Secret as Secret\n\
+                 import Ipe.Task as Task\n\n\
+                 verify token =\n    \
+                 Auth.verifyToken (Secret.fromString \"s\") token\n\n\
+                 check : String -> ",
+                body,
             ]
             .concat()
         };
-        let typed = program("Err Expired");
+        let handled = |arm: &str| {
+            program(&[
+                "Task Error Int\n\
+                 check token =\n    \
+                 verify token\n        \
+                 |> Task.map (\\_ -> 0)\n        \
+                 |> Task.onError\n            \
+                 (\\err ->\n                \
+                 case err of\n                    \
+                 Error _ info ->\n                        \
+                 case info.details of\n                            ",
+                arm,
+                " -> Task.succeed 1\n                            _ -> Task.succeed 2\n            )\n",
+            ]
+            .concat())
+        };
+        let typed = handled("Just (Authentication Expired)");
         let (m, mut i) = canon_src(&typed).expect("the AuthError-arm fixture must canonicalise");
         let solved = infer(&m, &mut i);
         assert!(
             solved.is_ok(),
-            "an `Err Expired` arm must type-check: {solved:?}"
+            "an `Authentication Expired` arm must type-check: {solved:?}"
         );
 
-        let text = program("Err \"text\"");
-        let (m2, mut i2) = canon_src(&text).expect("the text-arm fixture must canonicalise");
-        let solved = infer(&m2, &mut i2);
-        assert!(
-            matches!(solved, Err(Diagnostic::Type { .. })),
-            "an `Err \"text\"` arm against `Auth.verifyToken` must be a type error: {solved:?}"
-        );
+        for refused in [
+            handled("Just (Authentication \"text\")"),
+            program(
+                "Int\n\
+                 check token =\n    \
+                 case verify token of\n        \
+                 Ok _ -> 0\n        \
+                 Err _ -> 1\n",
+            ),
+        ] {
+            let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "must be a type error: {solved:?}\n{refused}"
+            );
+        }
     }
 
     /// The `ConstructorNotFound` name and suggestion count of `r`, if any.

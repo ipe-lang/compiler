@@ -24,11 +24,11 @@ main =
     Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600
         |> Task.andThen
             (\token ->
-                case Auth.verifyToken signingKey token of
-                    Ok claims ->
-                        Io.println (Maybe.withDefault "?" (Dict.get "sub" claims))
-
-                    Err _ ->
-                        Io.println "verify-failed"
+                Auth.verifyToken signingKey token
+                    |> Task.andThen
+                        (\claims ->
+                            Io.println (Maybe.withDefault "?" (Dict.get "sub" claims))
+                        )
+                    |> Task.onError (\_ -> Io.println "verify-failed")
             )
         |> Task.onError (\_ -> Io.println "sign-failed")

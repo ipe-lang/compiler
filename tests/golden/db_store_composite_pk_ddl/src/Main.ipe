@@ -274,6 +274,9 @@ refusedBy label expected task =
                         Just (Custom _) ->
                             Task.succeed (String.concat [ label, ":FAIL-not-database:", Error.message e ])
 
+                        Just (Authentication _) ->
+                            Task.succeed (String.concat [ label, ":FAIL-not-database:", Error.message e ])
+
                         Just (FfiPanic _) ->
                             Task.succeed (String.concat [ label, ":FAIL-not-database:", Error.message e ])
 

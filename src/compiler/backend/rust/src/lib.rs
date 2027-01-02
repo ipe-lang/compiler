@@ -3917,7 +3917,7 @@ impl<'a> EmitCtx<'a> {
             // `ErrorDetails` is backed by `IpeErrorDetails`. Constructor names
             // match Ipê source verbatim:
             // `FfiPanic` / `TypeMismatch` / `HttpStatus` / `JsonDecode` /
-            // `Custom` / `Database`.
+            // `Custom` / `Database` / `Authentication`.
             Some("ErrorDetails") => Some("IpeErrorDetails"),
             // `DbFailure` is backed by `IpeDbFailure`; `Db.UniqueViolation`
             // emits `IpeDbFailure::UniqueViolation`, variant names verbatim.
