@@ -157,6 +157,8 @@ fn stage_ipe(source: &str) -> Staged {
         .arg(&out_root)
         .arg("--runtime")
         .arg(runtime_dir())
+        // The jail masks `$HOME`, so the crate must carry its own runtime.
+        .env("IPE_RUNTIME_VENDORED", "1")
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
         .output()
         .expect("spawn ipe dev build");
@@ -207,6 +209,8 @@ fn stage_scaffold_only() -> Staged {
         .arg(&out_root)
         .arg("--runtime")
         .arg(runtime_dir())
+        // The jail masks `$HOME`, so the crate must carry its own runtime.
+        .env("IPE_RUNTIME_VENDORED", "1")
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
         .output()
         .expect("spawn ipe dev build");
