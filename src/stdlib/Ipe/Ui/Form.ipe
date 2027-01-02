@@ -54,6 +54,13 @@
 --             , password = Form.secretField passwordField
 --             }
 --
+--     signIn : String -> Secret -> Result Form.State Login
+--     signIn email secret =
+--         Form.runAnswers loginForm
+--             [ Form.answer emailField email
+--             , Form.answerSecret passwordField secret
+--             ]
+--
 --     type Msg
 --         = SignIn (Result Form.State Login)
 --
@@ -68,19 +75,11 @@
 -- problems, and `SignIn (Ok login)` carries the typed value. A model starts
 -- with `Form.blank`.
 --
--- In a terminal the same `Form` reads the answers one at a time. `answer` and
--- `answerSecret` name the field they fill, `runAnswers` checks the set as `run`
--- checks a submit, and `describe` words a `Problem` as `input` does:
---
---     signIn : String -> Secret -> Result Form.State Login
---     signIn email secret =
---         Form.runAnswers loginForm
---             [ Form.answer emailField email
---             , Form.answerSecret passwordField secret
---             ]
---
--- `Io.readSecret` reads the password with nothing shown, and hands it over as a
--- `Secret`.
+-- In a terminal the same `Form` reads the answers one at a time, as `signIn`
+-- above does. `answer` and `answerSecret` name the field they fill,
+-- `runAnswers` checks the set as `run` checks a submit, and `describe` words a
+-- `Problem` as `input` does. `Io.readSecret` reads the password with nothing
+-- shown, and hands it over as a `Secret`.
 --
 -- `strength` rates a password against its field's rules by length: refused,
 -- `Good` below 20 characters, `Strong` from 20. For a `newPassword` field
