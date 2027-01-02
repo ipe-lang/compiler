@@ -35,9 +35,13 @@
 //!   arms — they can never reach this function on a well-typed program (the
 //!   Model-admissibility gate runs first), but a total match is cheaper to
 //!   keep correct than a partial one.
-//! * Fuel-bounded recursion (the same belt-and-braces `64` the
-//!   `emit_model_gate` walk uses) — the type checker forbids infinite value
-//!   types, so the bound only guards a compiler bug in THAT invariant.
+//! * An enum reference hashes its identity and type arguments; each referenced
+//!   definition then hashes once, so a recursive or widely shared type costs
+//!   one visit per definition.
+//! * Fuel bounds the nesting of one type expression (the same `64` the
+//!   `emit_model_gate` walk uses).
+
+use std::collections::BTreeSet;
 
 use ipe_diagnostics::{DResult, Diagnostic};
 use ipe_intern::Symbol;
@@ -75,8 +79,33 @@ const WIRE_EPOCH: &str = "ipe-live-model-schema-v2";
 pub fn model_schema_tag(ctx: &EmitCtx, model_ty: &IrType) -> DResult<[u8; 32]> {
     let mut h = Sha256::new();
     update_str(&mut h, WIRE_EPOCH);
-    hash_ty(ctx, model_ty, &mut h, FUEL)?;
+    let mut defs = EnumDefQueue::default();
+    hash_ty(ctx, model_ty, &mut h, &mut defs, FUEL)?;
+    // Each referenced enum definition is folded in exactly once, in the order
+    // its first reference was hashed, so the walk is linear in the program's
+    // types however the definitions refer to each other.
+    let mut next = 0;
+    while let Some((home, name)) = defs.order.get(next).cloned() {
+        hash_enum_def(ctx, &home, name, &mut h, &mut defs)?;
+        next += 1;
+    }
     Ok(h.finalize().into())
+}
+
+/// The enum definitions a schema walk has referenced, each listed once.
+#[derive(Default)]
+struct EnumDefQueue {
+    seen: BTreeSet<(ModPath, Symbol)>,
+    order: Vec<(ModPath, Symbol)>,
+}
+
+impl EnumDefQueue {
+    fn reference(&mut self, home: &ModPath, name: Symbol) {
+        let key = (home.clone(), name);
+        if self.seen.insert(key.clone()) {
+            self.order.push(key);
+        }
+    }
 }
 
 /// The runtime module holding the cli/worker session codecs.
@@ -132,9 +161,8 @@ fn tag_literal(tag: &[u8; 32]) -> String {
     format!("[{}]", bytes.join(", "))
 }
 
-/// Recursion budget — the same belt-and-braces bound
-/// `emit_model_gate::leaf_of_bounded` uses; unreachable on well-typed input
-/// (the type checker forbids infinite value types).
+/// Nesting budget of one type expression — the same bound
+/// `emit_model_gate::leaf_of_bounded` uses.
 const FUEL: u32 = 64;
 
 /// Hash `bytes` with an explicit little-endian length prefix so two distinct
@@ -280,7 +308,13 @@ const TAG_FUEL_EXHAUSTED: u8 = 0xFF;
 /// # Errors
 /// Propagates `ctx.resolve_ident` failures (see [`model_schema_tag`]).
 #[allow(clippy::too_many_lines)] // one arm per IrType variant, deliberately exhaustive
-fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()> {
+fn hash_ty(
+    ctx: &EmitCtx,
+    ty: &IrType,
+    h: &mut Sha256,
+    defs: &mut EnumDefQueue,
+    fuel: u32,
+) -> DResult<()> {
     if fuel == 0 {
         // Belt-and-braces only; unreachable on well-typed input.
         h.update([TAG_FUEL_EXHAUSTED]);
@@ -376,56 +410,56 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
 
         IrType::Task(inner) => {
             h.update([TAG_TASK]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::Maybe(inner) => {
             h.update([TAG_MAYBE]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::List(inner) => {
             h.update([TAG_LIST]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::Set(inner) => {
             h.update([TAG_SET]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::Decoder { 0: inner, .. } => {
             h.update([TAG_DECODER]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::Cmd(inner) => {
             h.update([TAG_CMD]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::Sub(inner) => {
             h.update([TAG_SUB]);
-            hash_ty(ctx, inner, h, next)?;
+            hash_ty(ctx, inner, h, defs, next)?;
         }
         IrType::WebRoute(page) => {
             h.update([TAG_LIVE_ROUTE]);
-            hash_ty(ctx, page, h, next)?;
+            hash_ty(ctx, page, h, defs, next)?;
         }
         IrType::CustomElement { down, up } => {
             h.update([TAG_CUSTOM_ELEMENT]);
-            hash_ty(ctx, down, h, next)?;
-            hash_ty(ctx, up, h, next)?;
+            hash_ty(ctx, down, h, defs, next)?;
+            hash_ty(ctx, up, h, defs, next)?;
         }
         IrType::Result(err, ok) => {
             h.update([TAG_RESULT]);
-            hash_ty(ctx, err, h, next)?;
-            hash_ty(ctx, ok, h, next)?;
+            hash_ty(ctx, err, h, defs, next)?;
+            hash_ty(ctx, ok, h, defs, next)?;
         }
         IrType::Dict(k, v) => {
             h.update([TAG_DICT]);
-            hash_ty(ctx, k, h, next)?;
-            hash_ty(ctx, v, h, next)?;
+            hash_ty(ctx, k, h, defs, next)?;
+            hash_ty(ctx, v, h, defs, next)?;
         }
         IrType::Tuple(elems) => {
             h.update([TAG_TUPLE]);
             update_count(h, elems.len());
             for e in elems {
-                hash_ty(ctx, e, h, next)?;
+                hash_ty(ctx, e, h, defs, next)?;
             }
         }
         IrType::Record(fields) => {
@@ -441,12 +475,12 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             update_count(h, named.len());
             for (name, field_ty) in named {
                 update_str(h, name);
-                hash_ty(ctx, field_ty, h, next)?;
+                hash_ty(ctx, field_ty, h, defs, next)?;
             }
         }
         IrType::Enum { home, name, args } => {
             h.update([TAG_ENUM]);
-            hash_enum(ctx, home, *name, args, h, next)?;
+            hash_enum_ref(ctx, home, *name, args, h, defs, next)?;
         }
         IrType::Fun(params, ret) => {
             // Never serde-admissible — unreachable behind the Model gate,
@@ -455,9 +489,9 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             h.update([TAG_FUN]);
             update_count(h, params.len());
             for p in params {
-                hash_ty(ctx, p, h, next)?;
+                hash_ty(ctx, p, h, defs, next)?;
             }
-            hash_ty(ctx, ret, h, next)?;
+            hash_ty(ctx, ret, h, defs, next)?;
         }
         IrType::SharedFun(params, ret) => {
             // A distinct Rust type from `Fun` (`Arc<dyn Fn>` vs `Box<dyn Fn>`),
@@ -466,17 +500,17 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             h.update([TAG_SHARED_FUN]);
             update_count(h, params.len());
             for p in params {
-                hash_ty(ctx, p, h, next)?;
+                hash_ty(ctx, p, h, defs, next)?;
             }
-            hash_ty(ctx, ret, h, next)?;
+            hash_ty(ctx, ret, h, defs, next)?;
         }
         IrType::FnOnceChain(params, ret) => {
             h.update([TAG_FN_ONCE_CHAIN]);
             update_count(h, params.len());
             for p in params {
-                hash_ty(ctx, p, h, next)?;
+                hash_ty(ctx, p, h, defs, next)?;
             }
-            hash_ty(ctx, ret, h, next)?;
+            hash_ty(ctx, ret, h, defs, next)?;
         }
         IrType::Generic(sym) => {
             h.update([TAG_GENERIC]);
@@ -496,7 +530,7 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
             // over-invalidates (fail-soft), never mis-accepts.
             h.update([TAG_UI]);
             update_str(h, &format!("{ctor:?}"));
-            hash_ty(ctx, msg, h, next)?;
+            hash_ty(ctx, msg, h, defs, next)?;
         }
         IrType::UiPlain(plain) => {
             h.update([TAG_UI_PLAIN]);
@@ -506,15 +540,17 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
     Ok(())
 }
 
-/// Fold one user enum into the hash. See the module doc: nominal identity
-/// (home + name) + type arguments + each variant's payload shapes, in
-/// declaration order.
-fn hash_enum(
+/// Fold one reference to a user enum into the hash.
+///
+/// Folds its nominal identity and type arguments, and queues the definition for
+/// [`hash_enum_def`].
+fn hash_enum_ref(
     ctx: &EmitCtx,
     home: &ModPath,
     name: Symbol,
     args: &[IrType],
     h: &mut Sha256,
+    defs: &mut EnumDefQueue,
     fuel: u32,
 ) -> DResult<()> {
     // Nominal identity: Ipê ADTs are nominal, so the type name AND its home
@@ -529,8 +565,23 @@ fn hash_enum(
     // share the definition's payload template but serialize differently.
     update_count(h, args.len());
     for a in args {
-        hash_ty(ctx, a, h, fuel)?;
+        hash_ty(ctx, a, h, defs, fuel)?;
     }
+    defs.reference(home, name);
+    Ok(())
+}
+
+/// Fold one enum definition into the hash.
+///
+/// Folds each variant's name and payload shapes, in declaration order. See the
+/// module doc.
+fn hash_enum_def(
+    ctx: &EmitCtx,
+    home: &ModPath,
+    name: Symbol,
+    h: &mut Sha256,
+    defs: &mut EnumDefQueue,
+) -> DResult<()> {
     let variants = ctx.enum_variant_payloads(home, name);
     update_count(h, variants.len());
     for (variant_sym, payload) in variants {
@@ -543,7 +594,7 @@ fn hash_enum(
         update_str(h, ctx.resolve_ident(*variant_sym)?);
         update_count(h, payload.len());
         for field_ty in payload {
-            hash_ty(ctx, field_ty, h, fuel)?;
+            hash_ty(ctx, field_ty, h, defs, FUEL)?;
         }
     }
     Ok(())
@@ -872,6 +923,44 @@ mod tests {
             "a fuel-exhausted walk degrades to the exhaustion marker, never \
              an error or a hang: {result:?}"
         );
+        Ok(())
+    }
+
+    /// A branching recursive enum hashes each definition once.
+    ///
+    /// A change in any variant payload still changes the tag.
+    #[test]
+    fn branching_recursive_enum_hashes_each_definition_once() -> DResult<()> {
+        let mut interner = Interner::new();
+        let home = ipe_ir::ModPath(vec![interner.intern("Main")?]);
+        let tree = interner.intern("Tree")?;
+        let leaf = interner.intern("Leaf")?;
+        let node = interner.intern("Node")?;
+        let tree_ty = IrType::Enum {
+            home: home.clone(),
+            name: tree,
+            args: vec![],
+        };
+        let tag_of = |label: IrType| -> DResult<[u8; 32]> {
+            let def = enum_def(
+                home.clone(),
+                tree,
+                vec![
+                    ipe_ir::Variant {
+                        name: leaf,
+                        fields: vec![],
+                    },
+                    ipe_ir::Variant {
+                        name: node,
+                        fields: vec![tree_ty.clone(), label, tree_ty.clone()],
+                    },
+                ],
+            );
+            let program = program_with_types(home.clone(), vec![def]);
+            let ctx = EmitCtx::build(&interner, &program, crate::EmitSettings::unconfigured())?;
+            model_schema_tag(&ctx, &tree_ty)
+        };
+        assert_ne!(tag_of(IrType::Str)?, tag_of(IrType::Int)?);
         Ok(())
     }
 
