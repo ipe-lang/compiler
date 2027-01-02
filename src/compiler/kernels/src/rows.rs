@@ -4132,14 +4132,6 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::UNIT_TO_TASK_STRING),
             ),
-            Self::SystemGetcwd => row!(
-                d("System", "getcwd", 1, Pure, "system_getcwd", IpeOrder),
-                Some(Capability::Filesystem),
-                None,
-                None,
-                NO_SLOTS,
-                Schemed(&s::UNIT_TO_TASK_STRING),
-            ),
             Self::SystemLoadEnv => row!(
                 d("System", "loadEnv", 1, Pure, "system_load_env", IpeOrder),
                 Some(Capability::Filesystem),

@@ -3365,9 +3365,6 @@ pub enum StdlibKernel {
     SystemSetenv,
     SystemUnsetenv,
     SystemCwd,
-    /// `System.getcwd : () -> Task Error String` — backward-compatible alias of
-    /// `System.cwd`; both resolve to the same `system_getcwd` runtime effect.
-    SystemGetcwd,
     SystemLoadEnv,
     SystemExit,
     // ── Random ──────────────────────────────────────────────────────────────
@@ -5658,7 +5655,6 @@ impl StdlibKernel {
         Self::SystemSetenv,
         Self::SystemUnsetenv,
         Self::SystemCwd,
-        Self::SystemGetcwd,
         Self::SystemLoadEnv,
         Self::SystemExit,
         // Random
@@ -6982,7 +6978,6 @@ impl StdlibKernel {
                 | Self::SystemSetenv
                 | Self::SystemUnsetenv
                 | Self::SystemCwd
-                | Self::SystemGetcwd
                 | Self::SystemLoadEnv
                 | Self::RandomInt
                 | Self::RandomFloat

@@ -18,7 +18,7 @@ module Ipe.System exposing
     ( args, getArg
     , getenv, getenvOr, getenvInt, getenvBool
     , setenv, unsetenv
-    , cwd, getcwd
+    , cwd
     , loadEnv
     , exit
     )
@@ -100,11 +100,6 @@ unsetenv = Kernel.kernel "System_unsetenv"
 
 cwd : () -> Task Error String
 cwd = Kernel.kernel "System_cwd"
-
-
--- | Alias for `cwd` -- kept for backward compatibility.
-getcwd : () -> Task Error String
-getcwd = Kernel.kernel "System_getcwd"
 
 
 -- .env loading

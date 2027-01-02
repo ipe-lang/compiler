@@ -7028,32 +7028,23 @@ fn resolve_qual_var(
     // user gets a clear migration diagnostic rather than "no such member".
     // Checked ahead of the import gate since the surface binding is gone
     // regardless of whether the module was imported.
-    if qualifier_text == Some("Task") {
-        match name_text {
-            Some("run") => {
-                return Err(Diagnostic::Name {
-                    span,
-                    msg: NameError::RemovedSurface {
-                        qualifier: "Task".into(),
-                        name: "run".into(),
-                        // The entry boundary auto-runs a Task-typed `main`;
-                        // mid-flow forcing can use `Task.andThen` chains.
-                        replacement: "".into(),
-                    },
-                });
-            }
-            Some("perform") => {
-                return Err(Diagnostic::Name {
-                    span,
-                    msg: NameError::RemovedSurface {
-                        qualifier: "Task".into(),
-                        name: "perform".into(),
-                        replacement: "Task.attempt".into(),
-                    },
-                });
-            }
-            _ => {}
-        }
+    let removed = match (qualifier_text, name_text) {
+        // The entry boundary runs a Task-typed `main`; a step in the middle
+        // is a `Task.andThen` chain, so `run` has no replacement.
+        (Some("Task"), Some("run")) => Some(("Task", "run", "")),
+        (Some("Task"), Some("perform")) => Some(("Task", "perform", "Task.attempt")),
+        (Some("System"), Some("getcwd")) => Some(("System", "getcwd", "System.cwd")),
+        _ => None,
+    };
+    if let Some((qualifier, name, replacement)) = removed {
+        return Err(Diagnostic::Name {
+            span,
+            msg: NameError::RemovedSurface {
+                qualifier: qualifier.into(),
+                name: name.into(),
+                replacement: replacement.into(),
+            },
+        });
     }
     // Unary minus desugars (in the parser) to a `Basics.negate` reference. Its
     // qualified form resolves DIRECTLY to the negate kernel here, bypassing the

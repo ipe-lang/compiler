@@ -716,9 +716,9 @@ mod tests {
 
     #[test]
     fn unknown_value_suggests_close_name() {
-        // `getcw` is one edit from the `Ipe.System` member `getcwd`.
+        // `unsetnv` is one edit from the `Ipe.System` member `unsetenv`.
         let err = canon_err(
-            "module Main exposing (main)\nimport Ipe.System as System\n\nmain = System.getcw\n",
+            "module Main exposing (main)\nimport Ipe.System as System\n\nmain = System.unsetnv\n",
         );
         assert!(
             matches!(
@@ -742,10 +742,10 @@ mod tests {
         else {
             return;
         };
-        assert_eq!(&*member, "getcw");
+        assert_eq!(&*member, "unsetnv");
         assert!(
-            suggestions.names().any(|s| s == "getcwd"),
-            "suggestions should include `getcwd`, got {suggestions:?}"
+            suggestions.names().any(|s| s == "unsetenv"),
+            "suggestions should include `unsetenv`, got {suggestions:?}"
         );
     }
 
@@ -5423,11 +5423,12 @@ mod tests {
         }
     }
 
-    /// `Task.run` and `Task.perform` are removed from the Ipê surface.
-    /// Any use of either must produce `IPE-N0036` (`RemovedSurface`), not a
-    /// successful resolution.
+    /// `Task.run`, `Task.perform` and `System.getcwd` are not on the surface.
+    ///
+    /// Any use produces `IPE-N0036` (`RemovedSurface`), not a successful
+    /// resolution. CI job: `test` (nextest `ipe_canon`).
     #[test]
-    fn task_run_and_perform_emit_removed_surface_diagnostic() {
+    fn removed_names_emit_removed_surface_diagnostic() {
         // `RemovedSurface` fires before the import gate, so the import line is
         // intentionally absent — the diagnostic must fire on the bare qualifier use.
         // The removed name must appear FIRST in the expression so no earlier
@@ -5443,6 +5444,11 @@ mod tests {
                  main = Task.perform ()\n",
                 "perform",
             ),
+            (
+                "module Main exposing (main)\n\
+                 main = System.getcwd ()\n",
+                "getcwd",
+            ),
         ] {
             let diag = canon_err(src);
             assert!(
@@ -5453,7 +5459,7 @@ mod tests {
                         ..
                     }) if name.as_ref() == removed_name
                 ),
-                "`Task.{removed_name}` must produce IPE-N0036 RemovedSurface; got: {diag:?}"
+                "`{removed_name}` must produce IPE-N0036 RemovedSurface; got: {diag:?}"
             );
         }
     }

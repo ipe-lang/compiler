@@ -4584,13 +4584,6 @@ pub fn system_cwd<E: Send + From<IpeError> + 'static>(_: ()) -> IpeTask<E, Strin
     })
 }
 
-/// `System.getcwd : () -> Task Error String` — backward-compat alias for `cwd`.
-/// Wraps `System_cwd` with a unit arg.
-#[must_use]
-pub fn system_getcwd<E: Send + From<IpeError> + 'static>(unit: ()) -> IpeTask<E, String> {
-    system_cwd(unit)
-}
-
 /// Blocking half of `system_load_env`: read + parse `.env` in the CWD and set
 /// each var. Never fails — a missing/unreadable `.env` is silently a no-op,
 /// matching the Ipê-facing contract (`loadEnv` never returns `Err`).
