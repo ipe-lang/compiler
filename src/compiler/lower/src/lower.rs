@@ -25994,6 +25994,36 @@ impl<'a> Lowerer<'a> {
             .then_some(self.wildcard_marker)
     }
 
+    /// The pin of a `System.exit` call whose success type nothing need fix.
+    ///
+    /// The task never completes, so no use of it constrains its success type in
+    /// the emitted Rust when the solved type holds an open variable. The pin is
+    /// the carrier lowering gives that type, which is the one a consumer (a
+    /// wildcard `\_` continuation) is emitted with. A fixed type stays
+    /// unpinned: rustc infers it from the use.
+    ///
+    /// # Errors
+    ///
+    /// The refusal [`Self::ir_type_from_ty_json`] returns for the success type.
+    fn exit_success_pin(&self, call_span: Span) -> DResult<CallPin> {
+        let Some(Ty::Con { name, args, .. }) = self.region_ty(call_span) else {
+            return Ok(CallPin::None);
+        };
+        if self.interner.resolve(*name) != Some("Task") {
+            return Ok(CallPin::None);
+        }
+        match args.first() {
+            Some(success)
+                if self.ty_is_unbound_free(success)
+                    || self.ty_mentions_position_read_var(success) =>
+            {
+                let carried = self.ir_type_from_ty_json(success, call_span)?;
+                Ok(CallPin::TaskSuccess(Box::new(carried)))
+            }
+            _ => Ok(CallPin::None),
+        }
+    }
+
     /// The turbofish pin for a polymorphic kernel whose free result type
     /// parameter the HM solver left unconstrained at THIS call site. Returns
     /// [`CallPin::None`] for every non-affected kernel and for every affected
@@ -26027,36 +26057,6 @@ impl<'a> Lowerer<'a> {
     ///   empty literal in an unconstrained position). A concrete-element list
     ///   (`[1, 2, 3]`, or any non-empty literal) is left unpinned so the real
     ///   element type flows through — pinning it would be a wrong `i64` cast.
-    /// The pin of a `System.exit` call whose success type nothing need fix.
-    ///
-    /// The task never completes, so no use of it constrains its success type in
-    /// the emitted Rust when the solved type holds an open variable. The pin is
-    /// the carrier lowering gives that type, which is the one a consumer (a
-    /// wildcard `\_` continuation) is emitted with. A fixed type stays
-    /// unpinned: rustc infers it from the use.
-    ///
-    /// # Errors
-    ///
-    /// The refusal [`Self::ir_type_from_ty_json`] returns for the success type.
-    fn exit_success_pin(&self, call_span: Span) -> DResult<CallPin> {
-        let Some(Ty::Con { name, args, .. }) = self.region_ty(call_span) else {
-            return Ok(CallPin::None);
-        };
-        if self.interner.resolve(*name) != Some("Task") {
-            return Ok(CallPin::None);
-        }
-        match args.first() {
-            Some(success)
-                if self.ty_is_unbound_free(success)
-                    || self.ty_mentions_position_read_var(success) =>
-            {
-                let carried = self.ir_type_from_ty_json(success, call_span)?;
-                Ok(CallPin::TaskSuccess(Box::new(carried)))
-            }
-            _ => Ok(CallPin::None),
-        }
-    }
-
     #[allow(clippy::too_many_lines)] // one match arm per covered kernel; splitting hurts locality
     fn kernel_turbofish_pin(
         &self,

@@ -6972,6 +6972,7 @@ impl StdlibKernel {
                 | Self::TimeUnixMillis
                 | Self::SystemArgs
                 | Self::SystemGetenv
+                | Self::SystemGetenvOr
                 | Self::SystemGetArg
                 | Self::SystemGetenvInt
                 | Self::SystemGetenvBool
