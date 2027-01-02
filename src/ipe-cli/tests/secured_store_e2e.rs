@@ -44,6 +44,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// The served Ipê program: one route per secured write, plus setup and dumps.
 const PROGRAM: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Codec as Codec exposing (Codec)
 import Ipe.Db as Db exposing (Db)
@@ -148,7 +149,7 @@ stampedDraft =
 
 signingKey : Secret.Secret
 signingKey =
-    Secret.fromString (System.getenvOr "SIGNING_KEY" "secured-store-e2e-signing-key-of-32-bytes-or-more")
+    App.fromEnvRequired "SIGNING_KEY"
 
 
 authCfg : Server.AuthConfig
@@ -158,9 +159,13 @@ authCfg =
 
 connect : Task Error Db
 connect =
-    Path.fromString (System.getenvOr "STORE_DB" "secured-store-e2e.db")
-        |> Result.andThen (Location.file CreateIfMissing)
-        |> Task.fromResult
+    System.getenvOr "STORE_DB" "secured-store-e2e.db"
+        |> Task.andThen
+            (\raw ->
+                Path.fromString raw
+                    |> Result.andThen (Location.file CreateIfMissing)
+                    |> Task.fromResult
+            )
         |> Task.andThen (\location -> Db.open location)
 
 
@@ -413,7 +418,7 @@ handleToken req =
 main : Task Error ()
 main =
     Server.listen
-        (Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080")))
+        8080
         [ Server.get "/token/:who" handleToken
         , Server.get "/setup" handleSetup
         , Server.get "/share" handleShare
@@ -501,6 +506,10 @@ fn spawn_server(
         .env("IPE_SERVER_PORT", port.to_string())
         .env("IPE_HTTP_BIND", "127.0.0.1")
         .env("STORE_DB", db)
+        .env(
+            "SIGNING_KEY",
+            "secured-store-e2e-signing-key-of-32-bytes-or-more",
+        )
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()

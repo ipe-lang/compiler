@@ -532,14 +532,14 @@ fn emit_web_app_inner(
 /// codec follows them.
 ///
 /// Both reads go through the runtime's overlay-first accessor
-/// (`system::system_getenv_or`, the one `System.getenvOr` uses), so a value the
+/// (`system::env_text_or`, the read `System.getenvOr` runs), so a value the
 /// program set or loaded is observed and no emitted read bypasses the runtime's
 /// env policy. The variable names come from the runtime's registry keys.
 fn web_store_args() -> String {
     format!(
-        "ipe_runtime::system::system_getenv_or(\
+        "ipe_runtime::system::env_text_or(\
          ::std::string::String::from({store}), ::std::string::String::from(\"memory\")), \
-         ipe_runtime::system::system_getenv_or(\
+         ipe_runtime::system::env_text_or(\
          ::std::string::String::from({store_path}), ::std::string::String::new()), \
          IPE_WEB_MODEL_SCHEMA_TAG",
         store = rust_str_lit(ipe_runtime_rust::env_registry::web::WEB_STORE.name()),
@@ -4355,10 +4355,9 @@ mod web_store_args_tests {
             "an emitted store read bypasses the runtime env accessor: {args}"
         );
         assert_eq!(
-            args.matches("ipe_runtime::system::system_getenv_or(")
-                .count(),
+            args.matches("ipe_runtime::system::env_text_or(").count(),
             2,
-            "both store reads must use `system::system_getenv_or`: {args}"
+            "both store reads must use `system::env_text_or`: {args}"
         );
     }
 
@@ -4384,10 +4383,10 @@ mod web_store_args_tests {
     }
 
     /// Whether `args` reads variable `name` through the overlay-first
-    /// accessor: `system_getenv_or` is fed exactly the literal of `name`.
+    /// accessor: `env_text_or` is fed exactly the literal of `name`.
     fn reads_var(args: &str, name: &str) -> bool {
         let read = format!(
-            "ipe_runtime::system::system_getenv_or(::std::string::String::from({}),",
+            "ipe_runtime::system::env_text_or(::std::string::String::from({}),",
             ipe_intern::rust_str_lit(name)
         );
         args.matches(read.as_str()).count() == 1

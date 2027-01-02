@@ -4068,7 +4068,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::SystemGetArg => row!(
                 d("System", "getArg", 1, Pure, "system_get_arg", IpeOrder),

@@ -44,7 +44,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 // ── Ipê programs ──────────────────────────────────────────────────────────────
 
-/// A minimal Ipê HTTP server. Reads its port from `IPE_SERVER_PORT`.
+/// A minimal Ipê HTTP server. Listens on 8080, which `IPE_SERVER_PORT` overrides.
 ///
 /// Routes:
 /// * `GET /`             → body `hello server`
@@ -54,13 +54,10 @@ const IPE_SERVER_PROGRAM: &str = r#"module Main exposing (main)
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/" (\req -> Task.succeed (Server.text "hello server"))
         , Server.get "/greet/:name" (\req ->
             let name = Maybe.withDefault "world" (Server.param "name" req)
@@ -266,13 +263,10 @@ import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.Result
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.post "/echo" (\req -> Task.succeed (Server.text (Result.withDefault "?" (Server.body req))))
         ]
 "#;
@@ -287,13 +281,10 @@ const IPE_INTROSPECT_PROGRAM: &str = r#"module Main exposing (main)
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.post "/introspect/:tag" (\req ->
             Task.succeed (Server.text
                 (Server.method req ++ "|" ++ Server.path req
@@ -314,15 +305,12 @@ import Ipe.Http.Server as Server
 import Ipe.Db as Db
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
     Task.andThen
         (\conn ->
-            let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-            in
-            Server.listen port
+            Server.listen 8080
                 [ Server.get "/" (\req -> Task.succeed (Server.text "ok"))
                 ])
         (Db.connect ())
@@ -339,7 +327,6 @@ import Ipe.Http.Server as Server
 import Ipe.Http.Middleware as Middleware
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 handle : Server.Request -> Task Error Server.Response
@@ -347,9 +334,7 @@ handle _req =
     Task.succeed (Server.text "ok")
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/action" (Middleware.withCsrf handle)
         , Server.post "/action" (Middleware.withCsrf handle)
         ]
@@ -1027,7 +1012,6 @@ import Ipe.Tea.Web.Sub
 import Ipe.String
 import Ipe.Http.Server as Server
 import Ipe.Maybe
-import Ipe.System
 import Ipe.Task
 
 
@@ -1063,9 +1047,7 @@ subscriptions _model =
 
 main : Task Error ()
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.mountApp "/app"
             (Web.embed
                 { init = init
@@ -1204,11 +1186,12 @@ import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8000 (String.toInt (System.getenvOr "E2E_SOURCE_PORT" "8000"))
-    in
-    Server.listen port
-        [ Server.get "/" (\req -> Task.succeed (Server.text "source ok"))
-        ]
+    Task.andThen
+        (\raw ->
+            Server.listen (Maybe.withDefault 8000 (String.toInt raw))
+                [ Server.get "/" (\req -> Task.succeed (Server.text "source ok"))
+                ])
+        (System.getenvOr "E2E_SOURCE_PORT" "8000")
 "#;
 
 /// Two distinct free loopback ports.
@@ -1318,13 +1301,10 @@ const IPE_COOKIE_PROGRAM: &str = r#"module Main exposing (main)
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/empty" (\req ->
             case Server.cookie "" "a=b" of
                 Ok c ->

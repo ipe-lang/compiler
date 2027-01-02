@@ -17,10 +17,11 @@ import Ipe.Task as Task
 -- The key is sealed from a runtime `String` (`System.getenvOr` with a
 -- test-default fallback), never a committed literal (IPE-L0150).
 
-signingKey =
-    Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value")
-
 main =
+    System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"
+        |> Task.andThen (\raw -> roundTrip (Secret.fromString raw))
+
+roundTrip signingKey =
     Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600
         |> Task.andThen
             (\token ->

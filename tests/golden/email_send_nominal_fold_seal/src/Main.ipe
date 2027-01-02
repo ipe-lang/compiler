@@ -23,13 +23,18 @@ import Ipe.System as System
 
 
 main =
+    System.getenvOr "RESEND_API_KEY" "test-key"
+        |> Task.andThen (\key -> send (Secret.fromString key))
+
+
+send apiKey =
     case ( Email.parseAddress "noreply@example.com"
          , Email.parseAddress "alice@example.com"
          ) of
         ( Just from, Just to ) ->
             let
                 provider =
-                    Email.Resend (Secret.fromString (System.getenvOr "RESEND_API_KEY" "test-key"))
+                    Email.Resend apiKey
 
                 message =
                     Email.defaultMessage { from = from, to = [ to ], subject = "Hi" }

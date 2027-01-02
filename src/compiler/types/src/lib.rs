@@ -9901,6 +9901,38 @@ mod tests {
         );
     }
 
+    /// `System.getenvOr` is a `Task`, so an environment read never stands for a
+    /// bare `String`. CI job: `test` (nextest `ipe_types`).
+    #[test]
+    fn system_getenv_or_is_a_task_never_a_bare_string() {
+        let program = |result: &str| {
+            [
+                "module Main exposing (greeting)\n\n\
+                 import Ipe.Error exposing (Error)\n\
+                 import Ipe.System as System\n\n\
+                 greeting : ",
+                result,
+                "\ngreeting =\n    System.getenvOr \"GREETING\" \"Hello\"\n",
+            ]
+            .concat()
+        };
+        let (m, mut i) =
+            canon_src(&program("Task Error String")).expect("the task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            solved.is_ok(),
+            "an environment task must type-check: {solved:?}"
+        );
+
+        let refused = program("String");
+        let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            matches!(solved, Err(Diagnostic::Type { .. })),
+            "`System.getenvOr` as a `String` must be a type error: {solved:?}"
+        );
+    }
+
     /// The `ConstructorNotFound` name and suggestion count of `r`, if any.
     fn ctor_not_found(r: &DResult<SolvedTypes>) -> Option<(&str, usize, Span)> {
         match r {

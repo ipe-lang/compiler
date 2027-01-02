@@ -12,11 +12,7 @@ import Ipe.Task as Task
 -- hashed by both writers and verified against each stored hash.
 
 
-password =
-    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern-golden")
-
-
-verified hash =
+verified password hash =
     case Auth.verifyPassword password hash of
         Ok ok ->
             if ok then
@@ -30,10 +26,17 @@ verified hash =
 
 
 main =
+    System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern-golden"
+        |> Task.andThen (\raw -> run (Secret.fromString raw))
+
+
+run password =
     case Auth.checkPassword password of
         Ok _ ->
             Task.map2
-                (\current legacy -> verified current ++ " " ++ verified legacy)
+                (\current legacy ->
+                    verified password current ++ " " ++ verified password legacy
+                )
                 (Auth.hashPassword password)
                 (Auth.hashPasswordBcrypt password 10)
                 |> Task.andThen Io.println

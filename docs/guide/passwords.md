@@ -37,9 +37,10 @@ never handles the plaintext or picks hashing parameters.
 needs no database. The password is sealed as it is read:
 
 ```ipe ipe:excerpt examples/shapes/script/password-hashing/src/Main.ipe
-password : Secret.Secret
-password =
-    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern")
+sealed : String -> String -> Task Error Secret.Secret
+sealed name fallback =
+    System.getenvOr name fallback
+        |> Task.map (\raw -> Secret.fromString raw)
 ```
 
 `checkPassword` applies the policy without hashing, which suits a form that
@@ -63,6 +64,9 @@ so one call serves both kinds of hash:
 ```ipe ipe:excerpt examples/shapes/script/password-hashing/src/Main.ipe
 main =
     do
+        password <- sealed "DEMO_PASSWORD" "quiet-violet-harbor-lantern"
+        shortPassword <- sealed "DEMO_SHORT_PASSWORD" "tulip42"
+        wrongPassword <- sealed "DEMO_WRONG_PASSWORD" "quiet-violet-harbor-lanterns"
         current <- Auth.hashPassword password
         legacy <- Auth.hashPasswordBcrypt password 12
         Io.println ("policy, short password: " ++ policy shortPassword)

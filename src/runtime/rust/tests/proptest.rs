@@ -151,7 +151,7 @@ mod task_tests {
             let got: IpeTask<IpeError, String> = system_getenv::<IpeError>(key.to_string());
             assert!(run(got).is_err(), "{key:?}");
             assert_eq!(
-                system_getenv_or(key.to_string(), "fallback".to_string()),
+                env_text_or(key.to_string(), "fallback".to_string()),
                 "fallback",
                 "{key:?}"
             );

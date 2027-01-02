@@ -245,7 +245,7 @@ pub fn system_getenv(key: String) -> IpeTask<String> {
     ipe_runtime::system::system_getenv(key)
 }
 
-pub fn system_getenv_or(key: String, default: String) -> String {
+pub fn system_getenv_or(key: String, default: String) -> IpeTask<String> {
     ipe_runtime::system::system_getenv_or(key, default)
 }
 

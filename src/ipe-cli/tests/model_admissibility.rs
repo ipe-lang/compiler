@@ -222,12 +222,12 @@ main =
 // SAME mechanism as `LIVE_CMD_MODEL` / `LIVE_HTML_MODEL` above, not a new gate.
 const LIVE_SECRET_MODEL: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Tea.Web as Web
 import Ipe.Ui as Ui
 import Ipe.Tea.Web.Cmd
 import Ipe.Secret
 import Ipe.String
-import Ipe.System as System
 import Ipe.Tea.Web.Sub
 
 type Msg = Tick
@@ -236,7 +236,7 @@ type alias Model = { count : Int, apiKey : Secret }
 
 init : WebReq -> ( Model, Cmd Msg )
 init _req =
-    ( { count = 0, apiKey = Secret.fromString (System.getenvOr "K" "sk_live_x") }, Cmd.none )
+    ( { count = 0, apiKey = App.fromEnvRequired "K" }, Cmd.none )
 
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =

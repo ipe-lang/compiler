@@ -30,22 +30,11 @@ import Ipe.System as System
 import Ipe.Task as Task
 
 
-signingKey =
-    Secret.fromString (System.getenvOr "AUTH_GOLDEN_KEY" "this-is-a-32-byte-or-longer-secret-key-value")
-
-
-otherKey =
-    Secret.fromString (System.getenvOr "AUTH_GOLDEN_OTHER_KEY" "another-32-byte-or-longer-secret-key-value!")
-
-
-shortKey =
-    Secret.fromString (System.getenvOr "AUTH_GOLDEN_SHORT_KEY" "short")
-
-
--- A token for `sub`, valid for `ttl` seconds, carrying `extra` claims too.
-mint : String -> List ( String, String ) -> Int -> Task Error String
-mint sub extra ttl =
-    Auth.signToken signingKey (Dict.fromList (List.append [ ( "sub", sub ) ] extra)) ttl
+-- A token under `key` for `sub`, valid for `ttl` seconds, carrying `extra`
+-- claims too.
+mint : Secret.Secret -> String -> List ( String, String ) -> Int -> Task Error String
+mint key sub extra ttl =
+    Auth.signToken key (Dict.fromList (List.append [ ( "sub", sub ) ] extra)) ttl
 
 
 -- `token`'s header and signature around `donor`'s payload.
@@ -88,8 +77,8 @@ verdict label check =
 
 
 -- One line per check, over the minted tokens.
-report : String -> String -> String -> String -> Task Error String
-report token donor expired early =
+report : Secret.Secret -> Secret.Secret -> Secret.Secret -> String -> String -> String -> String -> Task Error String
+report signingKey otherKey shortKey token donor expired early =
     Task.sequence
         [ verdict "own key" (Auth.verifyToken signingKey token)
         , verdict "other key" (Auth.verifyToken otherKey token)
@@ -106,12 +95,25 @@ report token donor expired early =
             )
 
 
+-- Mint the four tokens under `signingKey`, then check them.
+run : Secret.Secret -> Secret.Secret -> Secret.Secret -> Task Error String
+run signingKey otherKey shortKey =
+    Task.map4 (\token donor expired early -> report signingKey otherKey shortKey token donor expired early)
+        (mint signingKey "alice" [] 3600)
+        (mint signingKey "mallory" [] 3600)
+        (mint signingKey "alice" [] 0)
+        (mint signingKey "alice" [ ( "nbf", "4102444800" ) ] 3600)
+        |> Task.andThen identity
+
+
 main =
-    Task.map4 report
-        (mint "alice" [] 3600)
-        (mint "mallory" [] 3600)
-        (mint "alice" [] 0)
-        (mint "alice" [ ( "nbf", "4102444800" ) ] 3600)
+    Task.map3
+        (\signing other short ->
+            run (Secret.fromString signing) (Secret.fromString other) (Secret.fromString short)
+        )
+        (System.getenvOr "AUTH_GOLDEN_KEY" "this-is-a-32-byte-or-longer-secret-key-value")
+        (System.getenvOr "AUTH_GOLDEN_OTHER_KEY" "another-32-byte-or-longer-secret-key-value!")
+        (System.getenvOr "AUTH_GOLDEN_SHORT_KEY" "short")
         |> Task.andThen identity
         |> Task.andThen Io.println
         |> Task.onError (\_ -> Io.println "sign-failed")

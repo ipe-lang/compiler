@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Task as Task
 import Ipe.Io as Io
 import Ipe.List as List
 import Ipe.Secret
@@ -21,9 +22,11 @@ raws =
     ]
 
 
-sealed =
-    List.map (\s -> Secret.fromString s) raws
+sealed values =
+    List.map (\s -> Secret.fromString s) values
 
 
 main =
-    Io.println (String.join "," (List.map Secret.redacted sealed))
+    Task.sequence raws
+        |> Task.andThen
+            (\values -> Io.println (String.join "," (List.map Secret.redacted (sealed values))))

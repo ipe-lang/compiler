@@ -54,7 +54,7 @@ pub(crate) fn env_entry_is_valid(key: &str, val: &str) -> bool {
 /// reads as unset: the temp root is a base other users can write, resolved only
 /// by the scratch primitive behind its ownership checks, so no Ipê program or
 /// runtime path builds a temporary name from it. `System.getenv "TMPDIR"` is
-/// therefore `Err` and `getenvOr` yields its default, whatever the environ holds.
+/// therefore fails and `getenvOr` yields its default, whatever the environ holds.
 pub(crate) fn read_env_var(key: &str) -> Result<String, std::env::VarError> {
     if super::scratch_core::is_temp_root_key(key) {
         return Err(std::env::VarError::NotPresent);
@@ -4445,8 +4445,8 @@ impl StopSignal {
 /// (never `Ok("")`) so a chained `Task.andThen` short-circuits. The failure
 /// carries its kind: `NotFound` for an absent variable or a temp-root key,
 /// `InvalidInput` for a variable set to a value that is not valid Unicode. The
-/// message names the key, never the value. `getenvOr` stays a bare `String`:
-/// its default answers every failure.
+/// message names the key, never the value. `getenvOr` never fails: its default
+/// answers every failure.
 #[must_use]
 pub fn system_getenv<E: Send + From<IpeError> + 'static>(key: String) -> IpeTask<E, String> {
     Box::pin(async move {
@@ -4457,14 +4457,20 @@ pub fn system_getenv<E: Send + From<IpeError> + 'static>(key: String) -> IpeTask
     })
 }
 
-/// `Ipe.System.getenvOr key default` — the env var, or `default` when it cannot
-/// be read.
+/// The env var `key`, or `default` when it cannot be read.
 ///
 /// A variable set to a value that is not valid Unicode answers `default`, the
-/// same as an absent one: the bare `String` return has no failure channel.
+/// same as an absent one.
 #[must_use]
-pub fn system_getenv_or(key: String, default: String) -> String {
+pub fn env_text_or(key: String, default: String) -> String {
     read_env_var(&key).unwrap_or(default)
+}
+
+/// `Ipe.System.getenvOr key default : Task Error String` — [`env_text_or`] read
+/// each time the task runs, never when it is built.
+#[must_use]
+pub fn system_getenv_or<E: Send + 'static>(key: String, default: String) -> IpeTask<E, String> {
+    Box::pin(async move { ok_res(env_text_or(key, default)) })
 }
 
 /// `System.getenvInt key : String -> Task Error Int`.
@@ -6678,7 +6684,7 @@ mod getenv_kind_tests {
                 IpeErrorKind::InvalidInput
             ));
             assert_eq!(
-                super::system_getenv_or(NOT_UNICODE_PROBE.to_owned(), "fallback".to_owned()),
+                super::env_text_or(NOT_UNICODE_PROBE.to_owned(), "fallback".to_owned()),
                 "fallback",
                 "`getenvOr` answers its default for a non-Unicode value"
             );

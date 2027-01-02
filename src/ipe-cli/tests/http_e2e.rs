@@ -210,7 +210,11 @@ import Ipe.Task
 import Ipe.Url
 
 main =
-    case Url.fromString (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1") of
+    Task.andThen request (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1")
+
+
+request raw =
+    case Url.fromString raw of
         Ok url ->
             Task.andThen
                 (\resp -> Io.println (String.fromInt resp.status ++ "\n" ++ resp.body))
@@ -230,7 +234,11 @@ import Ipe.Task
 import Ipe.Url
 
 main =
-    case Url.fromString (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1") of
+    Task.andThen request (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1")
+
+
+request raw =
+    case Url.fromString raw of
         Ok url ->
             Task.andThen
                 (\resp -> Io.println (String.fromInt resp.status ++ "\n" ++ resp.body))
@@ -259,7 +267,11 @@ import Ipe.Task
 import Ipe.Url
 
 main =
-    case Url.fromString (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1") of
+    Task.andThen request (System.getenvOr "IPE_HTTP_TEST_URL" "http://127.0.0.1:1")
+
+
+request raw =
+    case Url.fromString raw of
         Ok url ->
             Task.onError
                 (\e -> Io.println "DENIED")

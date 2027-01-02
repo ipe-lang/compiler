@@ -10,15 +10,14 @@ module Main exposing (main)
 -- crate fails to build (E0425/E0308/E0433) despite `ipe` exiting 0 — the SEAL
 -- breach class this golden gates.
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Error exposing (Error)
 import Ipe.Http.Server as Server
 import Ipe.Http.Server exposing (Request, Response)
 import Ipe.Io as Io
 import Ipe.Maybe as Maybe
-import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 
 
@@ -46,7 +45,7 @@ handleWhoami _ principal =
 authCfg : Server.AuthConfig
 authCfg =
     Server.authConfig
-        (Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"))
+        (App.fromEnvRequired "SIGNING_KEY")
         Server.bearerToken
 
 

@@ -1468,7 +1468,7 @@ mod lexical {
         },
         Allowed {
             file: "src/runtime/rust/src/system.rs",
-            func: "system_getenv_or",
+            func: "env_text_or",
             reason: PROGRAM_GETENV,
         },
         Allowed {

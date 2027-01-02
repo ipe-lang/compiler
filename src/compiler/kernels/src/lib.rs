@@ -1957,15 +1957,19 @@ pub const fn shape_yields_effect(shape: &TyShape) -> bool {
 
 /// Whether a kernel's declared capability and its result type agree on determinism.
 ///
-/// A kernel declaring [`Capability::Random`] or [`Capability::Clock`] answers
-/// through a `Task` or a `Sub`, so the same arguments never give a pure
-/// expression two values; an unschemed one is refused.
+/// A kernel declaring [`Capability::Random`], [`Capability::Clock`] or
+/// [`Capability::Env`] answers through a `Task` or a `Sub`, so the same
+/// arguments never give a pure expression two values; an unschemed one is
+/// refused.
 #[must_use]
 pub const fn capability_result_agrees(
     capability: Option<Capability>,
     shape: Option<&TyShape>,
 ) -> bool {
-    let nondeterministic = matches!(capability, Some(Capability::Random | Capability::Clock));
+    let nondeterministic = matches!(
+        capability,
+        Some(Capability::Random | Capability::Clock | Capability::Env)
+    );
     let deferred = match shape {
         Some(shape) => shape_yields_effect(shape),
         None => false,
@@ -1974,11 +1978,17 @@ pub const fn capability_result_agrees(
 }
 
 /// Whether every kernel of `kernels` satisfies [`capability_result_agrees`].
+///
+/// [`StdlibKernel::is_deployment_config_source`] admits an environment read with
+/// a plain result, and nothing else.
 #[must_use]
 pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
     let mut rest = kernels;
     while let Some((kernel, tail)) = rest.split_first() {
-        if !capability_result_agrees(kernel.row().capability, kernel.scheme_shape()) {
+        let capability = kernel.row().capability;
+        let config_read =
+            matches!(capability, Some(Capability::Env)) && kernel.is_deployment_config_source();
+        if !config_read && !capability_result_agrees(capability, kernel.scheme_shape()) {
             return false;
         }
         rest = tail;
@@ -1986,11 +1996,11 @@ pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> 
     true
 }
 
-// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel declaring entropy or clock use has a scheme that is not a `Task` or `Sub`, so a pure expression never observes either [ledger #boundary]
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel declaring entropy, clock or environment use has a scheme that is not a `Task` or `Sub`, so a pure expression never observes them, deployment configuration sources aside [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
     nondeterministic_kernels_are_deferred(StdlibKernel::ALL),
-    "a kernel declaring Random or Clock must yield a Task or Sub",
+    "a kernel declaring Random, Clock or Env must yield a Task or Sub",
 );
 
 /// Whether a kernel's result type agrees with its reach into process-global state.
@@ -8162,6 +8172,19 @@ impl StdlibKernel {
         )
     }
 
+    /// `true` when this kernel is a configuration value the deployment supplies.
+    ///
+    /// `App.fromEnv` and `App.fromEnvRequired` build the secret a `Setting`
+    /// carries and `Env.public` reads the public allowlist: each reads the
+    /// environment with a plain result.
+    #[must_use]
+    pub const fn is_deployment_config_source(self) -> bool {
+        matches!(
+            self,
+            Self::AppFromEnv | Self::AppFromEnvRequired | Self::EnvPublic
+        )
+    }
+
     /// `true` when this kernel's use requires the `secret` Cargo feature even
     /// though it is NOT a `Ipe.Secret`-module kernel: `App.fromEnv` mints a
     /// `Secret`, and `Db.url` carries one into a `Setting` (the
@@ -9430,19 +9453,42 @@ mod tests {
         split_settings_cover_setting_kernels,
     };
 
-    /// A kernel drawing entropy or reading the clock is refused a plain result,
-    /// and the exception list is refused where no exception is needed.
+    /// A kernel drawing entropy, reading the clock or reading the environment is
+    /// refused a plain result.
     #[test]
     fn a_nondeterministic_kernel_with_a_plain_result_is_refused() {
         const PLAIN: &TyShape = &super::schemes::STRING_TO_STRING_TO_RESULT_ERR_STRING;
         const DEFERRED: &TyShape = &super::schemes::AUTH_SIGN_TOKEN;
-        for capability in [Capability::Random, Capability::Clock] {
+        for capability in [Capability::Random, Capability::Clock, Capability::Env] {
             let capability = Some(capability);
             assert!(!capability_result_agrees(capability, Some(PLAIN)));
             assert!(!capability_result_agrees(capability, None));
             assert!(capability_result_agrees(capability, Some(DEFERRED)));
         }
         assert!(capability_result_agrees(None, Some(PLAIN)));
+    }
+
+    /// The only plain results the tripwire admits for these capabilities are the
+    /// deployment configuration sources.
+    #[test]
+    fn only_deployment_configuration_reads_the_environment_purely() {
+        let plain: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| !capability_result_agrees(k.capability(), k.scheme_shape()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                StdlibKernel::AppFromEnv,
+                StdlibKernel::AppFromEnvRequired,
+                StdlibKernel::EnvPublic,
+            ]
+        );
+        assert!(
+            plain.iter().all(|k| k.is_deployment_config_source()),
+            "a plain environment read outside the configuration sources: {plain:?}"
+        );
     }
 
     /// A kernel reaching process-global state is refused a plain or missing scheme.

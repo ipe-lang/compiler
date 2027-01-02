@@ -1,10 +1,7 @@
 -- | Ipe.System -- process environment, arguments and termination.
 --
--- Most reads / writes are effectful (`Task Error _`) since they
--- touch process-global state that can change between invocations.
--- `getenvOr` is the exception -- when a default is supplied at the
--- call site, the operation can't fail, so the return is bare
--- `String`.
+-- Every read and write is effectful (`Task Error _`): each touches
+-- process-global state that can change between invocations.
 --
 -- The OS temp-root names (`TMPDIR`, `TMP`, `TEMP`) always read as
 -- unset: temporary files live in the runtime's private scratch space,
@@ -60,16 +57,15 @@ getenv : String -> Task Error String
 getenv = Kernel.kernel "System_getenv"
 
 
--- | `getenvOr key default` -- returns the env value if present,
--- otherwise the supplied default.  Sync (no Task) because the
--- default handles the missing case.
+-- | `getenvOr key default` -- the value of the environment variable
+-- `key`, or `default` when it is not set, read each time the task runs.
+-- The task never fails.
 --
 -- A variable set to a value that is not valid Unicode answers the
--- default too, as an unset one does: the bare `String` return has no
--- failure to report it through.  Do not use `getenvOr` for a security
--- setting whose default is the permissive branch; read it with `getenv`
--- and refuse on `InvalidInput`.
-getenvOr : String -> String -> String
+-- default too, as an unset one does.  Do not use `getenvOr` for a
+-- security setting whose default is the permissive branch; read it with
+-- `getenv` and refuse on `InvalidInput`.
+getenvOr : String -> String -> Task Error String
 getenvOr = Kernel.kernel "System_getenvOr"
 
 

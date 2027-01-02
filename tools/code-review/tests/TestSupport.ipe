@@ -519,15 +519,18 @@ openTempDirLedger =
 
 
 -- The ledger this run opened, or Nothing before `openTempDirLedger` ran.
--- Read at each call, never once for the process.
-openLedger : () -> Maybe Path.Path
-openLedger _ =
-    case System.getenvOr leakLedgerVar "" of
-        "" ->
-            Nothing
+-- Read each time the task runs, never once for the process.
+openLedger : Task.Task Error (Maybe Path.Path)
+openLedger =
+    System.getenvOr leakLedgerVar ""
+        |> Task.map
+            (\raw ->
+                if raw == "" then
+                    Nothing
 
-        raw ->
-            Result.toMaybe (Path.fromString raw)
+                else
+                    Result.toMaybe (Path.fromString raw)
+            )
 
 
 -- Records `path` in the run's ledger. Fails when no ledger is open or the
@@ -535,12 +538,16 @@ openLedger _ =
 -- out.
 logCreatedDir : String -> Task.Task Error ()
 logCreatedDir path =
-    case openLedger () of
-        Nothing ->
-            Task.fail (Error.unexpected "freshDir ran before the suite opened its temp-dir ledger")
+    openLedger
+        |> Task.andThen
+            (\opened ->
+                case opened of
+                    Nothing ->
+                        Task.fail (Error.unexpected "freshDir ran before the suite opened its temp-dir ledger")
 
-        Just ledger ->
-            File.append ledger (path ++ "\n")
+                    Just ledger ->
+                        File.append ledger (path ++ "\n")
+            )
 
 
 -- A ledger line parsed as a directory this run may remove: absolute, already
@@ -610,7 +617,13 @@ type alias Sweep =
 -- naming it. A line that is not an `OwnedDir` is counted, never removed.
 reclaimLeakedDirs : Task.Task Error Sweep
 reclaimLeakedDirs =
-    case openLedger () of
+    openLedger
+        |> Task.andThen sweepLedger
+
+
+sweepLedger : Maybe Path.Path -> Task.Task Error Sweep
+sweepLedger opened =
+    case opened of
         Nothing ->
             Task.succeed { removed = [], refused = 0 }
 

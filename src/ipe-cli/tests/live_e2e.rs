@@ -3176,6 +3176,7 @@ fn post_click(
 /// armed only by the operator env floor, so one binary runs armed and unarmed.
 const IPE_SERVER_REVOCATION_MOUNT: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Auth.Revocation as Revocation
 import Ipe.Dict as Dict
@@ -3186,7 +3187,6 @@ import Ipe.Maybe as Maybe exposing (Maybe(..))
 import Ipe.Result as Result exposing (Result(..))
 import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 import Ipe.Tea.Web as Web
 import Ipe.Tea.Web.Cmd
@@ -3196,7 +3196,7 @@ import Ipe.Ui as Ui
 
 signingKey : Secret.Secret
 signingKey =
-    Secret.fromString (System.getenvOr "LIVE_E2E_SIGNING_KEY" "live-e2e-revocation-signing-key-of-32-bytes-or-more")
+    App.fromEnvRequired "LIVE_E2E_SIGNING_KEY"
 
 
 type Msg
@@ -3272,9 +3272,7 @@ revoke _req principal =
 
 main : Task Error ()
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/token" issueToken
         , Server.postAuthed "/revoke" (Server.authConfig signingKey Server.bearerToken) revoke
         , Server.mountApp "/app"
@@ -3435,6 +3433,10 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
         let armed_env = [
             ("IPE_HTTP_BIND", "127.0.0.1"),
             ("IPE_AUTH_REVOCATION", "store"),
+            (
+                "LIVE_E2E_SIGNING_KEY",
+                "live-e2e-revocation-signing-key-of-32-bytes-or-more",
+            ),
         ];
         let _guard = spawn_ready_with(test_name, &exe, port, &server_launch(&armed_env))?;
         let addr = format!("127.0.0.1:{port}");
@@ -3468,7 +3470,13 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
     // ── Unarmed control: the same binary keeps the session ───────────────────
     {
         let port = pick_ephemeral_port()?;
-        let off_env = [("IPE_HTTP_BIND", "127.0.0.1")];
+        let off_env = [
+            ("IPE_HTTP_BIND", "127.0.0.1"),
+            (
+                "LIVE_E2E_SIGNING_KEY",
+                "live-e2e-revocation-signing-key-of-32-bytes-or-more",
+            ),
+        ];
         let _guard = spawn_ready_with(test_name, &exe, port, &server_launch(&off_env))?;
         let addr = format!("127.0.0.1:{port}");
 
@@ -3489,13 +3497,13 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
 /// credential whose cap the operator sets.
 const IPE_WEB_CAPPED_SESSION: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Dict as Dict
 import Ipe.Maybe as Maybe exposing (Maybe(..))
 import Ipe.Result as Result exposing (Result(..))
 import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Tea.Web as Web
 import Ipe.Tea.Web.Cmd
 import Ipe.Tea.Web.Sub
@@ -3504,7 +3512,7 @@ import Ipe.Ui as Ui
 
 signingKey : Secret.Secret
 signingKey =
-    Secret.fromString (System.getenvOr "LIVE_E2E_SIGNING_KEY" "live-e2e-capped-session-signing-key-of-32-bytes-or-more")
+    App.fromEnvRequired "LIVE_E2E_SIGNING_KEY"
 
 
 type Msg
@@ -3616,6 +3624,10 @@ fn standalone_web_tea_session_ends_at_cap() -> Result<(), BoxError> {
         ("IPE_AUTH_SLIDE_WINDOW", "1"),
         ("IPE_WEB_STORE", "file"),
         ("IPE_WEB_STORE_PATH", store_path),
+        (
+            "LIVE_E2E_SIGNING_KEY",
+            "live-e2e-capped-session-signing-key-of-32-bytes-or-more",
+        ),
     ];
     let launch = Launch {
         extra_env: &env,

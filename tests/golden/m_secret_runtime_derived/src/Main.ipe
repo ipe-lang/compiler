@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Task as Task
 import Ipe.Io as Io
 import Ipe.Secret
 import Ipe.String as String
@@ -16,27 +17,32 @@ import Ipe.System as System
 --      input; `main` seals its cross-function result. The fold is LOCAL — it
 --      never propagates across a function boundary — so this is accepted too.
 --
--- Both plaintexts are runtime env reads (defaulting to markers). `Secret.redacted`
+-- Both plaintexts come from env reads (defaulting to markers). `Secret.redacted`
 -- maps each back to the fixed placeholder, so neither marker ever echoes.
 sealParam raw =
     Secret.fromString raw
 
 
-deriveAtRuntime prefix =
-    String.append prefix (System.getenvOr "SECRET_SUFFIX" "sk_live_DERIVE_MARKER")
+deriveAtRuntime prefix suffix =
+    String.append prefix suffix
+
+
+report param suffix =
+    let
+        fromParam =
+            sealParam param
+
+        fromCross =
+            Secret.fromString (deriveAtRuntime "prefix_" suffix)
+    in
+    String.join ","
+        [ Secret.redacted fromParam
+        , Secret.redacted fromCross
+        ]
 
 
 main =
-    let
-        fromParam =
-            sealParam (System.getenvOr "SECRET_PARAM" "sk_live_PARAM_MARKER")
-
-        fromCross =
-            Secret.fromString (deriveAtRuntime "prefix_")
-    in
-    Io.println
-        (String.join ","
-            [ Secret.redacted fromParam
-            , Secret.redacted fromCross
-            ]
-        )
+    Task.map2 report
+        (System.getenvOr "SECRET_PARAM" "sk_live_PARAM_MARKER")
+        (System.getenvOr "SECRET_SUFFIX" "sk_live_DERIVE_MARKER")
+        |> Task.andThen Io.println
