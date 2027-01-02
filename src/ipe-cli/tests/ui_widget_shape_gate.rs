@@ -6,7 +6,7 @@
 //! The front gate inside `lower_program` therefore refuses every constructor a
 //! program serving no page links (script, terminal app, worker), at the
 //! constructor's span, before emit splices a registration no page serves. Every
-//! consumer of the lowered program (`type-check`, `dev build`, the LSP) reaches
+//! consumer of the lowered program (`check types`, `dev build`, the LSP) reaches
 //! the refusal through that one query.
 //!
 //! These tests are COMPILE-ONLY (they run the `ipe` pipeline and write the
@@ -440,7 +440,7 @@ fn placement_refusal_precedes_the_missing_widget_file() -> Result<(), BoxError> 
     )
 }
 
-/// `ipe type-check` reaches the same refusal through `lower_program`: it exits
+/// `ipe check types` reaches the same refusal through `lower_program`: it exits
 /// non-zero and its JSON diagnostic names IPE-L0147 at the constructor's line.
 #[test]
 fn script_with_unmounted_widget_is_refused_at_type_check() -> Result<(), BoxError> {
@@ -452,7 +452,7 @@ fn script_with_unmounted_widget_is_refused_at_type_check() -> Result<(), BoxErro
     }
     std::fs::write(&js, WIDGET_JS)?;
     let out = std::process::Command::new(e2e_support::cargo_bin!("ipe"))
-        .args(["type-check", "--json", "src/Main.ipe"])
+        .args(["check", "types", "--json", "src/Main.ipe"])
         .current_dir(fixture.path())
         .env("NO_COLOR", "1")
         .output()?;

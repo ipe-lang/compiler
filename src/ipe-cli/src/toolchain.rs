@@ -71,7 +71,7 @@ pub enum ToolIntent {
     Run,
     /// `ipe dev build web client` — compile and bundle the browser artifact.
     BundleWasm,
-    /// `ipe verify` — compile and run the project's test entry.
+    /// `ipe check all` — compile and run the project's test entry.
     Test,
     /// `ipe dev watch` — rebuild and re-run on every source change.
     Watch,
@@ -269,7 +269,7 @@ fn require(tool: Tool, intent: ToolIntent) -> Result<PathBuf, ToolchainMissing> 
 /// The outcome of a diagnostic probe for `cargo`: the resolved path, or why it
 /// is absent.
 ///
-/// This is the read-only sibling of [`require_cargo`]: `ipe health` reports the
+/// This is the read-only sibling of [`require_cargo`]: `ipe check health` reports the
 /// toolchain's presence without an intent (it is not about to invoke `cargo`),
 /// so it needs the resolution outcome, not a fail-closed [`CargoBin`] token.
 #[derive(Debug, Clone)]

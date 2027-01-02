@@ -2,12 +2,12 @@
 //! name, one-line summary, default severity, and whether it can auto-fix.
 //!
 //! The `lint.ipe` unknown-rule check reads this table directly, so a name
-//! accepted there that no rule implements cannot exist. `ipe lint --help`
+//! accepted there that no rule implements cannot exist. `ipe check lint --help`
 //! lists each entry's name and summary too, but as prose copied into
-//! `src/ipe-cli/help/lint.md`; a test in `src/ipe-cli/tests/lint.rs` pins that
+//! `src/ipe-cli/help/check-lint.md`; a test in `src/ipe-cli/tests/lint.rs` pins that
 //! copy equal to this table, so a rule that runs but is undescribed cannot go
 //! unnoticed either. Adding a rule is one entry here, its listing in
-//! `help/lint.md` and `docs/guide/lint.md`, and its implementation in
+//! `help/check-lint.md` and `docs/guide/lint.md`, and its implementation in
 //! [`crate::rules`].
 
 use crate::finding::Severity;
@@ -15,7 +15,7 @@ use crate::finding::Severity;
 /// Whether a rule's findings carry a machine-applicable fix.
 ///
 /// There is no default: every rule in [`RULES`] names one variant explicitly,
-/// so a rule cannot ship without deciding whether `ipe lint --fix` — and the
+/// so a rule cannot ship without deciding whether `ipe check lint --fix` — and the
 /// generic LSP code action it powers — can act on its findings. `NotFixable`
 /// carries the reason, so the decision reads as documentation, not a bare
 /// `false`.
@@ -38,7 +38,7 @@ pub enum Fixability {
 pub struct RuleInfo {
     /// The stable, hyphenated rule name used everywhere (`prim-param`).
     pub name: &'static str,
-    /// A one-line description shown by `ipe lint --help`.
+    /// A one-line description shown by `ipe check lint --help`.
     pub summary: &'static str,
     /// The severity the rule reports at unless `lint.ipe` overrides it.
     pub default_severity: Severity,

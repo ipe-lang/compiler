@@ -1,6 +1,6 @@
 //! Compare the running `ipe` against the latest published release.
 //!
-//! The single source both `ipe upgrade` and `ipe health` read. A fetch or parse
+//! The single source both `ipe upgrade` and `ipe check health` read. A fetch or parse
 //! failure yields `reached_feed = false` — never a panic, never a false "up to
 //! date".
 

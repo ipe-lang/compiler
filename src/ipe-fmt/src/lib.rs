@@ -2,7 +2,7 @@
 //!
 //! Parses a `.ipe` source string into an [`ipe_syntax::Module`] via
 //! [`ipe_parse::parse_module`] and pretty-prints it in canonical (elm-format
-//! style) form. [`format_source`] formats a whole file; the CLI `ipe fmt`
+//! style) form. [`format_source`] formats a whole file; the CLI `ipe check format`
 //! command and the LSP formatting provider both drive it, so one engine —
 //! comment-preserving and semantics-guarded — serves both. LSP range
 //! formatting takes [`format_with_segments`], splices the declarations it
@@ -181,10 +181,16 @@ impl fmt::Display for FmtError {
         match self {
             Self::Parse { src, diag } => f.write_str(&render(diag, "<source>", src)),
             Self::RoundTrip(fault) => {
-                write!(f, "ipe fmt: internal error while formatting: {fault}")
+                write!(
+                    f,
+                    "ipe check format: internal error while formatting: {fault}"
+                )
             }
             Self::Limit(FmtLimit::OutputBytes { cap }) => {
-                write!(f, "ipe fmt: formatted output would exceed {cap} bytes")
+                write!(
+                    f,
+                    "ipe check format: formatted output would exceed {cap} bytes"
+                )
             }
         }
     }
@@ -5474,7 +5480,7 @@ mod tests {
         assert_eq!(refused, "formatted output parsed to a different AST");
     }
 
-    /// `ipe fmt` writes hex uppercase, padded to 2, 4, 8 or 16 digits.
+    /// `ipe check format` writes hex uppercase, padded to 2, 4, 8 or 16 digits.
     #[test]
     fn hex_literals_format_uppercase_padded() {
         let src = "module M exposing (x)\n\n\nx =\n    0xf + 0x663 - 0x1\n";

@@ -273,16 +273,16 @@ fn init_unknown_flag_returns_usage_error() {
     );
 }
 
-/// `ipe lint --json <target>` reports no finding of any severity: a warning
+/// `ipe check lint --json <target>` reports no finding of any severity: a warning
 /// exits 0, so only the empty findings list proves a clean first run.
 #[allow(clippy::expect_used)] // test helper: a binary that cannot run IS the failure
 fn assert_no_lint_findings(label: &str, target: &str) {
     let output = std::process::Command::new(e2e_support::cargo_bin!("ipe").into_path_buf())
-        .args(["lint", "--json", target])
+        .args(["check", "lint", "--json", target])
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("run ipe lint");
+        .expect("run ipe check lint");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("\"findings\":[]"),
@@ -357,10 +357,10 @@ fn the_packages_guide_test_example_type_checks() {
     fs::create_dir_all(target.join("tests")).expect("make tests/");
     fs::write(target.join("tests").join("Main.ipe"), example).expect("write tests/Main.ipe");
 
-    let checked = ipe::run_cli(&["type-check".to_owned(), target_str]);
+    let checked = ipe::run_cli(&["check".to_owned(), "types".to_owned(), target_str]);
     assert!(
         checked.is_ok(),
-        "the guide's test program must type-check, got: {checked:?}"
+        "the guide's test program must pass check types, got: {checked:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -421,9 +421,9 @@ fn assert_scaffold_builds(
 }
 
 /// A library scaffold (`--lib`) has no runnable entry, so the compiler refuses
-/// to *build* it and directs the author to `type-check` (see
+/// to *build* it and directs the author to `check types` (see
 /// `build_pipeline::build_project_with_options`). Its accept-side SEAL is
-/// therefore a clean `ipe type-check` of the public surface — there is no
+/// therefore a clean `ipe check types` of the public surface — there is no
 /// binary to `cargo build`.
 fn assert_library_type_checks(tag: &str, init_args: &[String], entry_rel: &std::path::Path) {
     let dir = fresh_dir(tag);
@@ -441,12 +441,13 @@ fn assert_library_type_checks(tag: &str, init_args: &[String], entry_rel: &std::
         entry.display()
     );
     let checked = ipe::run_cli(&[
-        "type-check".to_owned(),
+        "check".to_owned(),
+        "types".to_owned(),
         target.to_string_lossy().into_owned(),
     ]);
     assert!(
         checked.is_ok(),
-        "[{tag}] ipe type-check on the library scaffold must succeed \
+        "[{tag}] ipe check types on the library scaffold must succeed \
          (SEAL: ipe-accepts the library's public surface): {checked:?}"
     );
 
@@ -481,7 +482,7 @@ fn init_scaffold_builds() {
     }
 
     // The library scaffold: `ipe init <target> --lib`. A library has no runnable
-    // entry — the compiler refuses to build it and directs to `type-check` — so
+    // entry — the compiler refuses to build it and directs to `check types` — so
     // its SEAL is a clean type-check of the public surface. The public module is
     // derived from the project name (`libproj` → `Libproj`), so the entry is
     // `src/Libproj.ipe`.

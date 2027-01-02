@@ -3,7 +3,7 @@ name = "ipe_target_toolchains"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-description = "The static release targets and the host toolchain each one needs: the one table the build, `ipe health`, the docs and CI read"
+description = "The static release targets and the host toolchain each one needs: the one table the build, `ipe check health`, the docs and CI read"
 
 [lints]
 workspace = true

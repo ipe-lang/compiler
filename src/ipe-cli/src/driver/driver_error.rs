@@ -98,7 +98,7 @@ pub enum CliError {
     /// A fetching command did not fetch a locked index dependency tree.
     DependencyFetchRefused(Box<crate::materialize::FetchRefusal>),
     /// A check ran correctly and its verdict on the user's input is "failed"
-    /// (e.g. `ipe fmt --check` found unformatted files). Carries the catalog
+    /// (e.g. `ipe check format` found unformatted files). Carries the catalog
     /// message with the findings. A verdict is not command misuse, so it exits
     /// non-zero with the message alone and never the command's `--help` page.
     CheckFailed(text::Message),
@@ -397,7 +397,7 @@ pub enum CliError {
         package: String,
         refusal: Box<crate::published_version::VersionRefusal>,
     },
-    /// `ipe doc check` found one or more exposed bindings without a doc-comment.
+    /// `ipe check docs` found one or more exposed bindings without a doc-comment.
     /// Carries the ready-to-print coverage report. This is a legitimate gate
     /// result — the check ran correctly and the package is under-documented — not
     /// a command misuse, so it exits non-zero with the report alone and never the
@@ -470,7 +470,7 @@ pub enum CliError {
     ///
     /// [`fmt::Display`] names the reason, then its remedy.
     AgentsGuideRefused(crate::agents_guide::GuideRefusal),
-    /// A stage of `ipe verify` failed. Carries the stage name and the stage's
+    /// A stage of `ipe check all` failed. Carries the stage name and the stage's
     /// own already-rendered report. Like [`Self::DocCoverage`], this is a
     /// legitimate gate result — the `verify` invocation was valid and the
     /// underlying check ran correctly — so it exits non-zero with the report
@@ -518,14 +518,14 @@ pub enum CliError {
     /// (`IPE-E0014`) naming the release found, the one required, where the
     /// compiler comes from, and the fix.
     ToolchainBelowFloor(toolchain::ToolchainFloorRefusal),
-    /// `ipe health` found a critical prerequisite missing (no `rustc`/`cargo`,
+    /// `ipe check health` found a critical prerequisite missing (no `rustc`/`cargo`,
     /// or an unresolvable runtime). This is a legitimate diagnostic verdict —
     /// the command ran correctly and reported the environment fully to stdout —
     /// not a command-line misuse, so it exits non-zero after the report and
     /// never shows the `health` command's `--help` page. Carries nothing: the
     /// report is the message; this variant is only the exit-code signal.
     HealthCritical,
-    /// `ipe lint` found one or more findings at or above the configured gate
+    /// `ipe check lint` found one or more findings at or above the configured gate
     /// severity. This is a legitimate gate verdict — the linter ran correctly and
     /// already printed every finding to stdout — not a command-line misuse, so it
     /// exits non-zero after the report and never shows the `lint` command's
@@ -554,7 +554,7 @@ pub enum CliError {
         /// The ceiling (bytes) that was enforced.
         max: u64,
     },
-    /// `ipe fmt` refused a file whose formatted output would pass its cap.
+    /// `ipe check format` refused a file whose formatted output would pass its cap.
     ///
     /// The file is left unchanged.
     FmtOutputTooLarge {
@@ -721,7 +721,7 @@ pub enum CliError {
         /// The device-named segment (`Aux`, `Con`, `Com1`, ...).
         segment: String,
     },
-    /// `ipe upgrade` (or `ipe health`) could not reach the release feed. This
+    /// `ipe upgrade` (or `ipe check health`) could not reach the release feed. This
     /// is a transient, non-zero operational result — not a command misuse — so
     /// it exits with no `--help` page and renders its own message. Carries
     /// nothing: the human or machine output was already printed; this is only
@@ -1427,6 +1427,7 @@ impl std::fmt::Display for CliError {
             Self::CommandUsage { command, reason } => {
                 writeln!(f, "{}", crate::style::gutter(reason.as_str()))?;
                 let page = help::command(command.as_str(), &std::io::stderr())
+                    .or_else(|| help::group(command.as_str(), &std::io::stderr()))
                     .unwrap_or_else(|| help::top_level(&std::io::stderr()));
                 f.write_str(page.trim_end_matches('\n'))
             }

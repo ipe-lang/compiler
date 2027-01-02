@@ -157,7 +157,7 @@ const _: () = assert!({
 impl ReservedName {
     /// The reserved name a case-folding volume may open `component` as
     /// ([`ipe_fs_open::may_open_as`]).
-    fn of(component: &std::ffi::OsStr) -> Option<Self> {
+    pub(crate) fn of(component: &std::ffi::OsStr) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|reserved| ipe_fs_open::may_open_as(component, reserved.dir_name()))

@@ -46,7 +46,7 @@ fn cli_surface_contains_known_subcommands() {
         "dev watch",
         "release build",
         "release run",
-        "fmt",
+        "check format",
         "init",
         "version",
     ] {

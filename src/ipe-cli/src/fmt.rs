@@ -1,4 +1,4 @@
-//! `ipe fmt` — the Ipê source formatter.
+//! `ipe check format` — the Ipê source formatter.
 //!
 //! A semantics- and comment-preserving pretty-printer for `.ipe` source that
 //! ports the layout decisions of `elm-format` (Ipê's syntax is Elm-derived, so
@@ -36,7 +36,7 @@
 //!   [`OutputCap::for_input`]; a file it would pass is refused and
 //!   left unchanged.
 //! * **Idempotent**: `format_source(format_source(x)) == format_source(x)`. The
-//!   `ipe fmt` fixtures assert this over records / lists / tuples / `case` /
+//!   `ipe check format` fixtures assert this over records / lists / tuples / `case` /
 //!   `let` / `if` / comments, and the scaffolded `ipe init` template is a fixed
 //!   point (it is already elm-format style).
 //!
@@ -68,44 +68,70 @@ use ipe_fs_open::FileId;
 pub use ipe_fmt::{FmtError, FmtLimit, OutputCap, format_source};
 
 use crate::CliError;
+use crate::output_dir::ReservedName;
 use crate::output_dir::held::{HeldDir, RelativeLeaf, Replaced};
 
-/// Run the `fmt` subcommand.
+/// Run `ipe check format`: read unless `--fix` is given.
+///
+/// `--fix` formats every file, then checks what it wrote.
 ///
 /// # Errors
 /// [`CliError::Usage`] on flag misuse; [`CliError::Io`] on a filesystem
 /// failure; [`CliError::Pipeline`] when a file cannot be parsed or the
 /// formatter's round-trip guard trips; [`CliError::FmtOutputTooLarge`] when a
-/// file's formatted output would pass its cap. Under `--check`, an unformatted
-/// file is reported as a non-zero exit via [`CliError::CheckFailed`] carrying
-/// the list.
+/// file's formatted output would pass its cap. An unformatted file left after
+/// the run is reported as a non-zero exit via [`CliError::CheckFailed`]
+/// carrying the list.
 pub fn run_fmt(rest: &[String]) -> Result<(), CliError> {
-    // `--help` / `-h` is a request for output, not an error — honour it before
-    // the typed parse (which treats every dashed token as a flag to validate).
-    // The page is the single source of truth in `help::command`, identical to
-    // what the top-level dispatcher prints for `ipe fmt --help`.
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        if let Some(page) = crate::help::command("fmt", &std::io::stdout()) {
-            crate::screen::Screen::new(crate::screen::Stream::Stdout)
-                .guttered(&page)
-                .emit();
+    use crate::cli_args::{FormatArgs, OutputFormat};
+
+    match crate::cli_args::parse_check_format(rest)? {
+        FormatArgs::StdinReport => run_fmt_stdin(true),
+        FormatArgs::StdinFix => run_fmt_stdin(false),
+        FormatArgs::Report { paths, format } => {
+            let roots = named_or_current(paths.iter().flat_map(|p| p.iter().cloned()));
+            run_fmt_inplace(&roots, InPlace::Report(format))
         }
-        return Ok(());
-    }
-    let mode = crate::cli_args::parse_fmt(rest)?;
-    match mode {
-        crate::cli_args::FmtMode::Stdin => run_fmt_stdin(false),
-        crate::cli_args::FmtMode::StdinCheck => run_fmt_stdin(true),
-        crate::cli_args::FmtMode::InPlace {
-            paths,
-            check,
-            format,
-        } => {
-            let roots: Vec<PathBuf> =
-                paths.map_or_else(|| vec![PathBuf::from(".")], |p| p.iter().cloned().collect());
-            run_fmt_inplace(&roots, check, format)
+        FormatArgs::Fix { paths } => {
+            let roots = named_or_current(paths.iter().flat_map(|p| p.iter().cloned()));
+            run_fmt_inplace(&roots, InPlace::Rewrite)?;
+            run_fmt_inplace(&roots, InPlace::Report(OutputFormat::Human))
         }
     }
+}
+
+/// `check format` without `--fix` over `roots`, as one stage of `check all`.
+///
+/// # Errors
+/// [`CliError::CheckFailed`] listing the unformatted files; every refusal of a run.
+pub(crate) fn check_paths(roots: &[PathBuf]) -> Result<(), CliError> {
+    run_fmt_inplace(roots, InPlace::Report(crate::cli_args::OutputFormat::Human))
+}
+
+/// Format every file `roots` name, in place, all or nothing.
+///
+/// # Errors
+/// Every refusal of a run; no file is written when any is refused.
+pub(crate) fn rewrite_paths(roots: &[PathBuf]) -> Result<(), CliError> {
+    run_fmt_inplace(roots, InPlace::Rewrite)
+}
+
+/// The paths a run covers: the named ones, or `.` when none is.
+fn named_or_current(named: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = named.collect();
+    if roots.is_empty() {
+        roots.push(PathBuf::from("."));
+    }
+    roots
+}
+
+/// What one pass over the files does.
+#[derive(Debug, Clone, Copy)]
+enum InPlace {
+    /// Report the unformatted files in this format, writing nothing.
+    Report(crate::cli_args::OutputFormat),
+    /// Format every unformatted file.
+    Rewrite,
 }
 
 /// The most source and formatted text one in-place run holds before writing.
@@ -115,7 +141,7 @@ pub fn run_fmt(rest: &[String]) -> Result<(), CliError> {
 const HELD_REWRITE_BYTES: u64 = crate::source_snapshot::SOURCE_TREE_READ_CAP;
 
 /// Where an in-place run reports its refusals: the human screen, or the
-/// machine stream a `--check --json` / `--check --plain` scan writes.
+/// machine stream a `--json` / `--plain` scan writes.
 #[derive(Debug, Clone, Copy)]
 enum RefusalSink {
     /// The human error screen on stderr.
@@ -141,7 +167,11 @@ impl RefusalSink {
             Self::Human => crate::screen::report_error(err),
             Self::Machine(format) => {
                 // The returned sentinel is the run's to return, not this one's.
-                let _ = crate::driver::emit_machine_error(format, "fmt", err);
+                let _ = crate::driver::emit_machine_error(
+                    format,
+                    crate::verb::CheckVerb::Format.name(),
+                    err,
+                );
             }
         }
     }
@@ -151,7 +181,11 @@ impl RefusalSink {
     fn finish(self, err: CliError) -> CliError {
         match self {
             Self::Human => err,
-            Self::Machine(format) => crate::driver::emit_machine_error(format, "fmt", &err),
+            Self::Machine(format) => crate::driver::emit_machine_error(
+                format,
+                crate::verb::CheckVerb::Format.name(),
+                &err,
+            ),
         }
     }
 
@@ -167,15 +201,14 @@ impl RefusalSink {
 ///
 /// Every root is resolved and every file formatted before any file is
 /// written: a missing root, an unparsable file or any other refusal leaves
-/// every file as it was. Under `--check`, `format` selects how the unformatted
-/// set and every refusal are reported: the human screen (default), or a
-/// machine `--json` / `--plain` stream.
-fn run_fmt_inplace(
-    roots: &[PathBuf],
-    check: bool,
-    format: crate::cli_args::OutputFormat,
-) -> Result<(), CliError> {
-    let sink = RefusalSink::of(format);
+/// every file as it was. A report pass writes nothing, and its format selects
+/// how the unformatted set and every refusal are reported: the human screen
+/// (default), or a machine `--json` / `--plain` stream.
+fn run_fmt_inplace(roots: &[PathBuf], pass: InPlace) -> Result<(), CliError> {
+    let sink = match pass {
+        InPlace::Report(format) => RefusalSink::of(format),
+        InPlace::Rewrite => RefusalSink::Human,
+    };
     let files = collect_fmt_files(roots, WalkLimits::DEFAULT).map_err(|e| sink.finish(e))?;
     if files.is_empty() {
         let named = roots
@@ -185,7 +218,7 @@ fn run_fmt_inplace(
             .join(" ");
         return Err(sink.finish(CliError::Usage(crate::text::msg::fmt_no_files(&named))));
     }
-    if check {
+    if let InPlace::Report(format) = pass {
         let mut unformatted: Vec<PathBuf> = Vec::new();
         format_each(&files, sink, |file, _, _, _| {
             unformatted.push(file.path.clone());
@@ -351,7 +384,7 @@ fn hold_anchor(anchor: &Path) -> Result<HeldDir, CliError> {
     })
 }
 
-/// Report a `--check` scan's result in the requested [`OutputFormat`].
+/// Report a scan's result in the requested [`OutputFormat`].
 ///
 /// A machine form (`--json` / `--plain`) always emits its list to stdout — empty
 /// on a clean scan (exit 0), or the unformatted paths on a dirty one — then, when
@@ -374,8 +407,8 @@ fn report_check(
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
             let record = MachineOutput::report(
                 MachineStatus::of(unformatted.is_empty()),
-                "ipe.cli.fmt/1",
-                "fmt",
+                "ipe.cli.check-format/1",
+                crate::verb::CheckVerb::Format.name(),
                 json::object(&[("unformatted", json::string_array(&refs))]),
             );
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
@@ -421,7 +454,7 @@ pub struct StdinFormatted {
     pub formatted: String,
 }
 
-/// Read a source from `reader` the way `ipe fmt` reads stdin, and format it.
+/// Read a source from `reader` the way `ipe check format` reads stdin, and format it.
 ///
 /// The read stops at [`crate::io_bounded::SOURCE_READ_CAP`], the same ceiling a
 /// source file is read under.
@@ -441,7 +474,7 @@ pub fn format_stdin_from(reader: impl Read) -> Result<StdinFormatted, CliError> 
     Ok(StdinFormatted { source, formatted })
 }
 
-/// Format stdin to stdout. When `check` is true, print a diff instead.
+/// Format stdin to stdout. When `check` is true, print the diff instead.
 fn run_fmt_stdin(check: bool) -> Result<(), CliError> {
     run_fmt_stdin_from(std::io::stdin().lock(), check)
 }
@@ -512,7 +545,7 @@ fn fmt_err_to_cli(file: &Path, e: FmtError) -> CliError {
             file: file.to_path_buf(),
             src: String::new(),
             diag: Box::new(Diagnostic::CompilerBug {
-                where_: "ipe fmt",
+                where_: "ipe check format",
                 detail: fault.to_string(),
             }),
         },
@@ -523,7 +556,7 @@ fn fmt_err_to_cli(file: &Path, e: FmtError) -> CliError {
     }
 }
 
-/// One file an `ipe fmt` run formats.
+/// One file an `ipe check format` run covers.
 ///
 /// Every read and write opens `anchor` following a link, then steps down to
 /// the leaf without following one: a named file's anchor is its canonical
@@ -568,7 +601,7 @@ impl FmtFile {
     }
 }
 
-/// The ceilings one `ipe fmt` run's file collection is held to, summed over every root.
+/// The ceilings one `ipe check format` run's file collection is held to, summed over every root.
 ///
 /// The module-discovery ceilings a build's walk is held to: a directory past
 /// `depth` below its root, a named path or listed entry past `entries`, or a
@@ -581,7 +614,7 @@ struct WalkLimits {
 }
 
 impl WalkLimits {
-    /// The ceilings every `ipe fmt` run is held to.
+    /// The ceilings every `ipe check format` run is held to.
     const DEFAULT: Self = Self {
         depth: crate::project::MAX_DISCOVERY_DEPTH,
         entries: crate::project::MAX_DISCOVERY_ENTRIES,
@@ -622,7 +655,9 @@ impl FmtWalk {
     }
 
     /// Every file `root` names: itself when it is a file, else every `.ipe`
-    /// under it, never through a symlink and never in a generated build tree.
+    /// under it, never through a symlink, never in a generated build tree and
+    /// never in a [`ReservedName`] directory (version-control metadata, the
+    /// `.ipe/` dependency cache).
     fn root(&mut self, root: &Path) -> Result<Vec<FmtFile>, CliError> {
         self.examine(root)?;
         if root.is_file() {
@@ -662,8 +697,10 @@ impl FmtWalk {
                     source: e,
                 })?;
                 if file_type.is_dir() {
-                    // Skip a generated build tree — never a source directory.
-                    if entry.file_name() == "out" || entry.file_name() == "target" {
+                    // A generated build tree or a reserved directory holds
+                    // no source of this project.
+                    let name = entry.file_name();
+                    if name == "out" || name == "target" || ReservedName::of(&name).is_some() {
                         continue;
                     }
                     stack.push((path, depth.saturating_add(1)));
@@ -719,11 +756,11 @@ mod tests {
 
     const UNFORMATTED: &str = "module M exposing (x)\n\nx =\n  1\n";
 
-    /// The first line of the `ipe fmt` help page.
-    const USAGE_FIRST_LINE: &str = "Format Ipê source files.";
+    /// The first line of the `ipe check format` help page.
+    const USAGE_FIRST_LINE: &str = "Check that Ipê source files are formatted";
 
-    /// The synopsis line of the `ipe fmt` help page.
-    const USAGE_SYNOPSIS: &str = "ipe fmt [<path>...]";
+    /// The synopsis line of the `ipe check format` help page.
+    const USAGE_SYNOPSIS: &str = "ipe check format [<path>...]";
 
     /// The human error screen of `err`, header omitted.
     fn screen_of(err: &CliError) -> String {
@@ -1024,7 +1061,12 @@ mod tests {
     /// A malformed command line still renders the usage page.
     #[test]
     fn a_malformed_fmt_command_line_still_renders_usage() {
-        let err = crate::run_cli(&["fmt".to_owned(), "--no-such-flag".to_owned()]).err();
+        let err = crate::run_cli(&[
+            "check".to_owned(),
+            "format".to_owned(),
+            "--no-such-flag".to_owned(),
+        ])
+        .err();
         assert!(
             matches!(err, Some(CliError::CommandUsage { .. })),
             "{err:?}"

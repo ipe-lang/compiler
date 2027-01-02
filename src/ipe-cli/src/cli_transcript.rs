@@ -41,7 +41,7 @@ pub struct Invocation {
 /// the deterministic command bodies over committed fixtures.
 ///
 /// The per-command `--help` pages are enumerated separately from
-/// [`help::command_names`].
+/// [`help::all_command_specs`].
 pub const INVOCATIONS: &[Invocation] = &[
     Invocation {
         golden: "toplevel_help",
@@ -50,6 +50,10 @@ pub const INVOCATIONS: &[Invocation] = &[
     Invocation {
         golden: "dev_group_help",
         args: |_root| Some(vec!["dev".to_owned(), "--help".to_owned()]),
+    },
+    Invocation {
+        golden: "check_group_help",
+        args: |_root| Some(vec!["check".to_owned(), "--help".to_owned()]),
     },
     Invocation {
         golden: "version",
@@ -72,6 +76,7 @@ pub const INVOCATIONS: &[Invocation] = &[
             let fixture = root.join("src/ipe-cli/tests/fixtures/capabilities/http_project");
             fixture.join("package.ipe").is_file().then(|| {
                 vec![
+                    "check".to_owned(),
                     "capabilities".to_owned(),
                     fixture.to_string_lossy().into_owned(),
                     "--plain".to_owned(),
@@ -81,7 +86,7 @@ pub const INVOCATIONS: &[Invocation] = &[
     },
 ];
 
-/// Whether a `help::COMMANDS` name is hermetic (snapshottable body) or excluded.
+/// Whether an advertised command is hermetic (snapshottable body) or excluded.
 pub enum Hermetic {
     /// The command body is deterministic; snapshot its transcript (in addition
     /// to its help page).
@@ -92,20 +97,22 @@ pub enum Hermetic {
     Excluded(&'static str),
 }
 
-/// Classify every advertised command. A new `help::COMMANDS` entry must be added
-/// here or the completeness test reddens — so a new command cannot escape a
+/// Classify every advertised command, grouped verbs by their full name. A new
+/// [`help::all_command_specs`] entry must be added here or the completeness test
+/// reddens — so a new command cannot escape a
 /// transcript decision.
 #[must_use]
 pub fn classify(name: &str) -> Hermetic {
     match name {
         // Deterministic, self-contained command bodies. `version`,
-        // `capabilities`, and `doc` are each driven by an [`INVOCATIONS`] entry;
+        // `check capabilities`, and `doc` are each driven by an [`INVOCATIONS`] entry;
         // `diff` needs two package trees and is body-driven in diff_cli.rs, but is
         // `Snapshot` here so its `--help` page acquires a golden like the rest.
-        "version" | "capabilities" | "doc" | "diff" => Hermetic::Snapshot,
+        "version" | "check capabilities" | "doc" | "diff" => Hermetic::Snapshot,
 
         // Cargo / build / run / execute — heavy, environment-dependent output.
-        "test" | "verify" => {
+        "test" | "check all" | "dev build" | "dev run" | "dev watch" | "release build"
+        | "release run" | "release eject" => {
             Hermetic::Excluded("runs cargo / builds / executes — flaky transcript")
         }
 
@@ -115,9 +122,10 @@ pub fn classify(name: &str) -> Hermetic {
         }
 
         // Project-tree mutators / environment probes — output depends on a
-        // project or the host toolchain. `type-check` reads and compiles a
+        // project or the host toolchain. `check types` reads and compiles a
         // project tree, so its diagnostics/paths are environment-dependent.
-        "type-check" | "lint" | "fmt" | "clean" | "fix" | "rust" | "health" => {
+        "check types" | "check format" | "check lint" | "check docs" | "check health" | "clean"
+        | "rust" => {
             Hermetic::Excluded("depends on a project tree / host toolchain — flaky transcript")
         }
 
@@ -345,11 +353,11 @@ mod tests {
         assert_eq!(out, "see github.com/ipe-lang (out/, .ipe/).");
     }
 
-    /// The classification must cover exactly the `help::COMMANDS` set — no
-    /// unclassified fallback. This is the relation that forces a new command in.
+    /// The classification must cover every advertised command and grouped verb —
+    /// no unclassified fallback. This is the relation that forces a new one in.
     #[test]
     fn every_command_is_classified() {
-        for name in help::command_names() {
+        for name in help::all_command_specs().iter().map(|s| s.name) {
             if let Hermetic::Excluded(reason) = classify(name) {
                 assert!(
                     !reason.contains(UNCLASSIFIED_SENTINEL),

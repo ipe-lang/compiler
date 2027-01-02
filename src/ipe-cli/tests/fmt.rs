@@ -1,10 +1,10 @@
-//! Integration tests for `ipe fmt` — the source formatter.
+//! Integration tests for `ipe check format` — the source formatter.
 //!
 //! These drive the PUBLIC library surface (`ipe::fmt`) rather than spawning the
 //! binary: `format_source` is the pure formatting function, and `run_fmt` is
-//! the CLI entry point (file discovery, in-place rewrite, `--check`). Every
+//! the CLI entry point (file discovery, the read-only report, `--fix`). Every
 //! assertion is over observable behaviour — the exact formatted bytes, the
-//! idempotency fixed point, comment survival, and the `--check` exit contract —
+//! idempotency fixed point, comment survival, and the read-only exit contract —
 //! never a self-report.
 
 use std::fs;
@@ -106,6 +106,11 @@ fn fixtures() -> Vec<(&'static str, String)> {
             "module M exposing (Msg)\n\n\ntype Msg\n    = NoOp\n    -- navigation\n    | ToggleMenu\n    -- blog\n    | GotPosts\n".to_owned(),
         ),
     ]
+}
+
+/// The flag that lets `check format` write.
+fn fix() -> String {
+    "--fix".to_owned()
 }
 
 #[test]
@@ -217,43 +222,43 @@ fn run_fmt_rewrites_in_place_and_is_idempotent() {
     // Deliberately non-canonical (extra spaces, wrong blank-line count).
     fs::write(&file, "module M exposing (x)\n\nx =\n  1\n").unwrap();
 
-    fmt::run_fmt(&[file.to_string_lossy().into_owned()]).expect("first fmt");
+    fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]).expect("first fmt");
     let after1 = fs::read_to_string(&file).unwrap();
     assert!(after1.contains("x =\n    1"), "not reformatted:\n{after1}");
 
-    fmt::run_fmt(&[file.to_string_lossy().into_owned()]).expect("second fmt");
+    fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]).expect("second fmt");
     let after2 = fs::read_to_string(&file).unwrap();
     assert_eq!(after1, after2, "second fmt changed a formatted file");
 }
 
-/// `--check` exits zero on a formatted file and non-zero on an unformatted one,
-/// and never writes.
+/// Without `--fix` a formatted file exits zero and an unformatted one non-zero,
+/// and neither is written.
 #[test]
-fn check_flag_exit_contract() {
+fn check_format_exit_contract() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fmt_check");
     fs::create_dir_all(&dir).unwrap();
 
-    // Unformatted file: --check must error and leave the file untouched.
+    // Unformatted file: the read-only run must error and leave the file untouched.
     let unf = dir.join("Unf.ipe");
     let unf_src = "module M exposing (x)\n\nx =\n  1\n";
     fs::write(&unf, unf_src).unwrap();
-    let res = fmt::run_fmt(&["--check".to_owned(), unf.to_string_lossy().into_owned()]);
-    assert!(res.is_err(), "--check passed an unformatted file");
+    let res = fmt::run_fmt(&[unf.to_string_lossy().into_owned()]);
+    assert!(res.is_err(), "check format passed an unformatted file");
     assert_eq!(
         fs::read_to_string(&unf).unwrap(),
         unf_src,
-        "--check must not modify the file"
+        "check format without --fix must not modify the file"
     );
 
-    // Formatted file: --check must succeed.
+    // Formatted file: the read-only run must succeed.
     let ok = dir.join("Ok.ipe");
     let canon = format_source(unf_src).unwrap();
     fs::write(&ok, &canon).unwrap();
-    let res = fmt::run_fmt(&["--check".to_owned(), ok.to_string_lossy().into_owned()]);
-    assert!(res.is_ok(), "--check failed a formatted file: {res:?}");
+    let res = fmt::run_fmt(&[ok.to_string_lossy().into_owned()]);
+    assert!(res.is_ok(), "check format failed a formatted file: {res:?}");
 }
 
-/// A dirty `fmt --check` through the command dispatcher is a verdict: it lists
+/// A dirty `check format` through the command dispatcher is a verdict: it lists
 /// the unformatted file and never renders the command's usage page.
 #[test]
 fn dirty_check_through_the_dispatcher_lists_files_without_usage() {
@@ -263,8 +268,8 @@ fn dirty_check_through_the_dispatcher_lists_files_without_usage() {
     fs::write(&unf, "module M exposing (x)\n\nx =\n  1\n").unwrap();
 
     let res = ipe::run_cli(&[
-        "fmt".to_owned(),
-        "--check".to_owned(),
+        "check".to_owned(),
+        "format".to_owned(),
         dir.to_string_lossy().into_owned(),
     ]);
     assert!(
@@ -276,11 +281,14 @@ fn dirty_check_through_the_dispatcher_lists_files_without_usage() {
         .map(|s| s.render(ipe::screen::Header::Omitted))
         .unwrap_or_default();
     assert!(screen.contains("Dirty.ipe"), "{screen}");
-    assert!(!screen.contains("Format Ipê source files."), "{screen}");
+    assert!(
+        !screen.contains("Check that Ipê source files are formatted"),
+        "{screen}"
+    );
     assert!(!screen.contains("Options"), "{screen}");
 
     // The same input with a mistyped flag is misuse and still shows usage.
-    let res = ipe::run_cli(&["fmt".to_owned(), "--chek".to_owned()]);
+    let res = ipe::run_cli(&["check".to_owned(), "format".to_owned(), "--chek".to_owned()]);
     assert!(
         matches!(res, Err(CliError::CommandUsage { .. })),
         "a malformed command line renders usage: {res:?}"
@@ -298,7 +306,7 @@ fn directory_formats_all_ipe_files() {
     fs::write(&a, "module A exposing (x)\n\nx =\n  1\n").unwrap();
     fs::write(&b, "module Nested.B exposing (y)\n\ny =\n  2\n").unwrap();
 
-    fmt::run_fmt(&[dir.to_string_lossy().into_owned()]).expect("dir fmt");
+    fmt::run_fmt(&[fix(), dir.to_string_lossy().into_owned()]).expect("dir fmt");
     assert!(fs::read_to_string(&a).unwrap().contains("x =\n    1"));
     assert!(fs::read_to_string(&b).unwrap().contains("y =\n    2"));
 }
@@ -315,7 +323,7 @@ fn invalid_source_is_refused() {
 
 /// `format_source` is the same pure function used by the stdin path — the
 /// stdin dispatch only differs in I/O wiring, which is tested via the
-/// `FmtMode` parsing and the `run_fmt` dispatch table.
+/// `FormatArgs` parsing and the `run_fmt` dispatch table.
 #[test]
 fn stdin_mode_uses_same_format_source() {
     let unformatted = "module M exposing (x)\n\nx =\n  1\n";
@@ -401,7 +409,7 @@ fn int_literal_out_of_range_is_refused_unwritten() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("M.ipe");
     fs::write(&file, src).unwrap();
-    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    let res = fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]);
     assert!(res.is_err(), "fmt accepted an out-of-range literal");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
@@ -410,7 +418,7 @@ fn int_literal_out_of_range_is_refused_unwritten() {
     );
 }
 
-/// `ipe fmt` writes hex uppercase, padded to 2, 4, 8 or 16 digits, and a
+/// `ipe check format --fix` writes hex uppercase, padded to 2, 4, 8 or 16 digits, and a
 /// second pass is a fixed point.
 #[test]
 fn hex_literal_formats_canonically() {
@@ -423,7 +431,7 @@ fn hex_literal_formats_canonically() {
     assert_eq!(format_source(&once).unwrap(), once, "fmt(fmt(x)) != fmt(x)");
 }
 
-/// Hex patterns and both Int ends keep their radix through `ipe fmt`, a
+/// Hex patterns and both Int ends keep their radix through `ipe check format`, a
 /// decimal literal stays decimal, and a second pass is a fixed point.
 #[test]
 fn hex_literal_patterns_and_extremes_format_canonically() {
@@ -457,7 +465,7 @@ fn hex_literal_out_of_range_is_refused_unwritten() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("M.ipe");
     fs::write(&file, src).unwrap();
-    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    let res = fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]);
     assert!(res.is_err(), "fmt accepted an out-of-range hex literal");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
@@ -480,7 +488,7 @@ fn hex_literal_malformed_is_refused_unwritten() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("M.ipe");
     fs::write(&file, src).unwrap();
-    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    let res = fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]);
     assert!(res.is_err(), "fmt accepted a malformed hex literal");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
@@ -517,7 +525,7 @@ fn fmt_output_too_large_screen() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("M.ipe");
     fs::write(&file, &src).unwrap();
-    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    let res = fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]);
     let screen = res
         .as_ref()
         .err()
@@ -569,7 +577,7 @@ fn fmt_output_too_large_screen_sanitizes_the_path() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("M.ipe");
     fs::write(&file, &src).unwrap();
-    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    let res = fmt::run_fmt(&[fix(), file.to_string_lossy().into_owned()]);
     assert!(
         matches!(&res, Err(CliError::FmtOutputTooLarge { .. })),
         "{res:?}"
@@ -663,7 +671,7 @@ fn several_paths_are_all_formatted() {
     fs::write(&b, dirty_module("B")).unwrap();
     fs::write(&c, dirty_module("C")).unwrap();
 
-    fmt::run_fmt(&[arg(&a), arg(&b), arg(&sub)]).expect("several paths format");
+    fmt::run_fmt(&[fix(), arg(&a), arg(&b), arg(&sub)]).expect("several paths format");
     for f in [&a, &b, &c] {
         assert!(
             fs::read_to_string(f).unwrap().contains("x =\n    1"),
@@ -686,14 +694,14 @@ fn one_unparsable_file_leaves_every_file_unchanged() {
     fs::write(&bad, bad_src).unwrap();
     fs::write(&z, dirty_module("Z")).unwrap();
 
-    let res = fmt::run_fmt(&[arg(&a), arg(&bad), arg(&z)]);
+    let res = fmt::run_fmt(&[fix(), arg(&a), arg(&bad), arg(&z)]);
     assert!(res.is_err(), "an unparsable file must refuse the run");
     assert_eq!(fs::read_to_string(&a).unwrap(), dirty_module("A"));
     assert_eq!(fs::read_to_string(&bad).unwrap(), bad_src);
     assert_eq!(fs::read_to_string(&z).unwrap(), dirty_module("Z"));
 
     // The same set reached through the directory walk is equally all or nothing.
-    let res = fmt::run_fmt(&[arg(&dir)]);
+    let res = fmt::run_fmt(&[fix(), arg(&dir)]);
     assert!(
         res.is_err(),
         "an unparsable walked file must refuse the run"
@@ -711,7 +719,10 @@ fn a_missing_path_writes_nothing() {
     fs::write(&a, dirty_module("A")).unwrap();
     let missing = dir.join("NoSuch.ipe");
 
-    for args in [vec![arg(&a), arg(&missing)], vec![arg(&missing), arg(&a)]] {
+    for args in [
+        vec![fix(), arg(&a), arg(&missing)],
+        vec![fix(), arg(&missing), arg(&a)],
+    ] {
         let res = fmt::run_fmt(&args);
         assert!(
             matches!(res, Err(CliError::Usage(ref m)) if m.contains("NoSuch.ipe")),
@@ -730,8 +741,8 @@ fn a_file_reached_twice_is_handled_once() {
     fs::write(&a, dirty_module("Twice")).unwrap();
 
     let res = ipe::run_cli(&[
-        "fmt".to_owned(),
-        "--check".to_owned(),
+        "check".to_owned(),
+        "format".to_owned(),
         arg(&a),
         arg(&a),
         arg(&dir),
@@ -744,13 +755,13 @@ fn a_file_reached_twice_is_handled_once() {
         "a duplicate must be listed once:\n{screen}"
     );
 
-    fmt::run_fmt(&[arg(&a), arg(&dir), arg(&a)]).expect("duplicates format");
+    fmt::run_fmt(&[fix(), arg(&a), arg(&dir), arg(&a)]).expect("duplicates format");
     let once = fs::read_to_string(&a).unwrap();
     assert_eq!(format_source(&once).unwrap(), once);
     assert!(once.contains("x =\n    1"), "{once}");
 }
 
-/// `--check` over mixed files fails, names only the dirty one, and writes
+/// A read-only run over mixed files fails, names only the dirty one, and writes
 /// nothing; over clean files it passes.
 #[test]
 fn check_over_mixed_files_names_only_the_dirty_ones() {
@@ -764,8 +775,8 @@ fn check_over_mixed_files_names_only_the_dirty_ones() {
     fs::write(&dirty, dirty_module("Dirty")).unwrap();
 
     let res = ipe::run_cli(&[
-        "fmt".to_owned(),
-        "--check".to_owned(),
+        "check".to_owned(),
+        "format".to_owned(),
         arg(&c1),
         arg(&dirty),
         arg(&c2),
@@ -777,8 +788,8 @@ fn check_over_mixed_files_names_only_the_dirty_ones() {
     assert!(!screen.contains("Clean2.ipe"), "{screen}");
     assert_eq!(fs::read_to_string(&dirty).unwrap(), dirty_module("Dirty"));
 
-    let res = fmt::run_fmt(&["--check".to_owned(), arg(&c1), arg(&c2)]);
-    assert!(res.is_ok(), "clean files pass --check: {res:?}");
+    let res = fmt::run_fmt(&[arg(&c1), arg(&c2)]);
+    assert!(res.is_ok(), "clean files pass the check: {res:?}");
 }
 
 /// `--stdin` with any path is a typed usage refusal.
@@ -788,7 +799,7 @@ fn stdin_with_paths_is_refused() {
     assert!(matches!(res, Err(CliError::Usage(_))), "{res:?}");
 }
 
-/// Under `--check --json` / `--check --plain` every refusal, a parse refusal
+/// Under `--json` / `--plain` every refusal, a parse refusal
 /// and a missing path alike, is a machine envelope: the run returns the
 /// already-emitted sentinel, never a human screen.
 #[test]
@@ -800,7 +811,7 @@ fn check_in_a_machine_form_refuses_through_the_machine_stream() {
 
     for form in ["--json", "--plain"] {
         for target in [&bad, &missing] {
-            let res = fmt::run_fmt(&["--check".to_owned(), form.to_owned(), arg(target)]);
+            let res = fmt::run_fmt(&[form.to_owned(), arg(target)]);
             assert!(
                 matches!(res, Err(CliError::DiagnosticJsonEmitted)),
                 "{form} {}: {res:?}",
@@ -809,6 +820,42 @@ fn check_in_a_machine_form_refuses_through_the_machine_stream() {
         }
     }
     // The human form keeps the framed refusal.
-    let res = fmt::run_fmt(&["--check".to_owned(), arg(&bad)]);
+    let res = fmt::run_fmt(&[arg(&bad)]);
     assert!(matches!(res, Err(CliError::Pipeline { .. })), "{res:?}");
+}
+
+/// `--check` is not a flag: reading is the default.
+#[test]
+fn the_check_flag_is_unknown() {
+    let dir = scratch("fmt_check_flag");
+    let file = dir.join("A.ipe");
+    fs::write(&file, dirty_module("A")).unwrap();
+
+    let res = fmt::run_fmt(&["--check".to_owned(), arg(&file)]);
+    assert!(
+        matches!(res, Err(CliError::Usage(ref m)) if m.contains("unknown flag `--check`")),
+        "{res:?}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), dirty_module("A"));
+}
+
+/// A walk never enters the dependency cache: an unformatted module under
+/// `.ipe/packages` is neither reported nor rewritten.
+#[test]
+fn the_dependency_cache_is_never_reported_or_rewritten() {
+    let dir = scratch("fmt_dependency_cache");
+    let cached = dir.join(".ipe").join("packages").join("dep").join("src");
+    fs::create_dir_all(&cached).unwrap();
+    let dependency = cached.join("Dep.ipe");
+    fs::write(&dependency, dirty_module("Dep")).unwrap();
+    let own = dir.join("Own.ipe");
+    fs::write(&own, format_source(&dirty_module("Own")).unwrap()).unwrap();
+
+    let res = fmt::run_fmt(&[arg(&dir)]);
+    assert!(res.is_ok(), "a cached module was reported: {res:?}");
+    fmt::run_fmt(&[fix(), arg(&dir)]).expect("fix over the project");
+    assert_eq!(
+        fs::read_to_string(&dependency).unwrap(),
+        dirty_module("Dep")
+    );
 }

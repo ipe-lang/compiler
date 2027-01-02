@@ -561,7 +561,7 @@ pub const RUSTC_QUERY_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
     wall: LocalWall::of_secs::<60>(),
 });
 
-/// The ceilings of the `ipe health` link probe, which compiles and links an empty program.
+/// The ceilings of the `ipe check health` link probe, which compiles and links an empty program.
 ///
 /// Its stdout is held to 64 KiB and its run to two minutes.
 pub const LINK_PROBE_LIMITS: LocalCeiling = LocalCeiling(LocalLimits {
@@ -1416,7 +1416,7 @@ pub enum LocalSource {
     RustcQuery,
     /// A `rustc --print sysroot` query of the active toolchain.
     RustcSysroot,
-    /// The `ipe health` probe that links an empty program.
+    /// The `ipe check health` probe that links an empty program.
     LinkProbe,
     /// The FFI inspector run without the jail.
     FfiInspect,

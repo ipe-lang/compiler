@@ -1,11 +1,11 @@
 //! Integration tests for the machine-readable (`--json`) diagnostic output on
-//! `ipe dev build`, `ipe dev run`, and `ipe type-check`.
+//! `ipe dev build`, `ipe dev run`, and `ipe check types`.
 //!
 //! Verifies:
 //! - A failing compile under `--json` emits valid, schema-conforming JSON on
 //!   stderr and exits non-zero (fail-closed; SEAL unchanged).
 //! - A successful type-check under `--json` emits the shared machine envelope
-//!   (`ipe.cli.type-check/1`, `status:ok`, empty payload) on stdout and exits zero.
+//!   (`ipe.cli.check-types/1`, `status:ok`, empty payload) on stdout and exits zero.
 //! - Two successive runs of the same failing compile are byte-identical
 //!   (determinism).
 //! - Without `--json`, the human layout is still rendered (not broken).
@@ -54,7 +54,7 @@ fn run_ipe(args: &[&str]) -> Run {
 
 /// A fresh project directory whose `src/Main.ipe` is the `type_check` fixture file `name`.
 ///
-/// `ipe type-check <dir>` names that project: a file argument must lie in the
+/// `ipe check types <dir>` names that project: a file argument must lie in the
 /// project of the current directory.
 fn fixture(name: &str) -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -133,12 +133,12 @@ fn assert_diagnostic_schema(line: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// ipe type-check --json
+// ipe check types --json
 // ---------------------------------------------------------------------------
 
 #[test]
 fn type_check_json_on_error_exits_nonzero_with_schema_conforming_json() {
-    let r = run_ipe(&["type-check", "--json", &fixture("type_error.ipe")]);
+    let r = run_ipe(&["check", "types", "--json", &fixture("type_error.ipe")]);
     assert!(!r.ok, "a type-error program must exit non-zero");
 
     let stderr = r.stderr.trim();
@@ -163,7 +163,7 @@ fn type_check_json_on_error_exits_nonzero_with_schema_conforming_json() {
 
 #[test]
 fn type_check_json_on_success_exits_zero_with_ok_object() {
-    let r = run_ipe(&["type-check", "--json", &fixture("well_typed.ipe")]);
+    let r = run_ipe(&["check", "types", "--json", &fixture("well_typed.ipe")]);
     assert!(
         r.ok,
         "a well-typed program must exit 0; stderr: {}",
@@ -172,8 +172,8 @@ fn type_check_json_on_success_exits_zero_with_ok_object() {
 
     assert_eq!(
         r.stdout.trim(),
-        "{\"schema\":\"ipe.cli.type-check/1\",\"status\":\"ok\",\
-         \"command\":\"type-check\",\"payload\":{}}",
+        "{\"schema\":\"ipe.cli.check-types/1\",\"status\":\"ok\",\
+         \"command\":\"check types\",\"payload\":{}}",
         "--json success must emit the shared machine envelope, got: {:?}",
         r.stdout
     );
@@ -188,8 +188,8 @@ fn type_check_json_on_success_exits_zero_with_ok_object() {
 #[test]
 fn type_check_json_diagnostic_is_deterministic() {
     let project = fixture("type_error.ipe");
-    let r1 = run_ipe(&["type-check", "--json", &project]);
-    let r2 = run_ipe(&["type-check", "--json", &project]);
+    let r1 = run_ipe(&["check", "types", "--json", &project]);
+    let r2 = run_ipe(&["check", "types", "--json", &project]);
     assert_eq!(
         r1.stderr, r2.stderr,
         "--json diagnostic output must be byte-identical across runs"
@@ -198,7 +198,7 @@ fn type_check_json_diagnostic_is_deterministic() {
 
 #[test]
 fn type_check_json_contains_required_span_and_code_fields() {
-    let r = run_ipe(&["type-check", "--json", &fixture("type_error.ipe")]);
+    let r = run_ipe(&["check", "types", "--json", &fixture("type_error.ipe")]);
     let stderr = r.stderr.trim();
 
     // type_error.ipe triggers IPE-T0001 (type mismatch).
@@ -239,7 +239,8 @@ fn type_check_json_contains_required_span_and_code_fields() {
 #[test]
 fn field_mismatch_beside_stdlib_frames_user_file() {
     let r = run_ipe(&[
-        "type-check",
+        "check",
+        "types",
         "--json",
         &fixture("field_mismatch_beside_stdlib/src/Main.ipe"),
     ]);
@@ -276,7 +277,7 @@ fn field_mismatch_beside_stdlib_frames_user_file() {
 
 #[test]
 fn type_check_human_output_unchanged_without_json_flag() {
-    let r = run_ipe(&["type-check", &fixture("type_error.ipe")]);
+    let r = run_ipe(&["check", "types", &fixture("type_error.ipe")]);
     assert!(!r.ok, "type-error must exit non-zero without --json");
     // Human layout renders the code and title on stderr.
     assert!(
@@ -294,7 +295,8 @@ fn type_check_human_output_unchanged_without_json_flag() {
 #[test]
 fn type_check_plain_and_json_together_are_a_usage_error() {
     let r = run_ipe(&[
-        "type-check",
+        "check",
+        "types",
         "--plain",
         "--json",
         &fixture("well_typed.ipe"),

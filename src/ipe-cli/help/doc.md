@@ -1,7 +1,7 @@
-Look up documentation, generate API docs (docs.json + Markdown + HTML), query the stdlib, list modules, preview, or check coverage.
+Look up documentation, generate API docs (docs.json + Markdown + HTML), query the stdlib, list modules, or preview.
 
 ```
-ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
+ipe doc [list | serve | <key> | <Module.Name>] [<path>]
 ```
 
 ## Arguments
@@ -14,14 +14,14 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 - `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias); without `--plain` or `--json` it also names every guide, topic, idiom and language construct page
 - `serve` — build the HTML site and preview it on loopback
-- `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 
 ## Notes
 
 - `ipe doc learn`, `ipe doc tutorial` and the quoted two-word key `"getting started"` open the first guide, `guide:getting-started`.
+- `ipe check docs` verifies doc-comment coverage for a project's modules.
 - Without a subcommand: generate docs.json + renderings for the project, its dependencies and the stdlib.
 - `<key>`, `<Module.Name>` and `list` without a `<path>` read project and dependency modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
-- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe type-check`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe verify` does too, through its steps).
+- A package's documentation reads the sources its build compiles: its own modules and each locked dependency's exposed modules, listed under the package that owns them (`--json` carries them in `dependencyModules`). `doc` fetches nothing; `ipe check types`, `ipe test`, `ipe dev build`, `ipe dev run`, `ipe dev watch`, `ipe release build` and `ipe release run` fetch a locked package that is missing (`ipe check all` does too, through its stages).
 
 ## Options
 

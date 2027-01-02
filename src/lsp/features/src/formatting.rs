@@ -2,7 +2,7 @@
 //! `textDocument/rangeFormatting`.
 //!
 //! Both route through the shared `ipe_fmt` engine — the same
-//! comment-preserving, semantics-guarded formatter `ipe fmt` runs — so there
+//! comment-preserving, semantics-guarded formatter `ipe check format` runs — so there
 //! is one printer and one set of output guards.
 //!
 //! `documentFormatting` returns a single whole-document `TextEdit` (nothing
@@ -21,7 +21,7 @@
 //! `\r`. A buffer holding one gets no edit here either, checked at this sink
 //! independently of the lexer and the mapper.
 //!
-//! Whole-document formatting writes the canonical `\n` breaks `ipe fmt`
+//! Whole-document formatting writes the canonical `\n` breaks `ipe check format`
 //! writes. A range edit lands among lines it does not touch, so in a buffer
 //! whose every break is `\r\n` its text breaks with `\r\n` too, and the
 //! buffer keeps one line ending; any other buffer gets `\n`. The rewritten

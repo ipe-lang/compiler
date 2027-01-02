@@ -1356,7 +1356,7 @@ fn scaffold(root: &HeldDir, files: &[ManagedFile], force: bool) -> Result<(), Cl
     Ok(())
 }
 
-/// Whether to offer the interactive `ipe health` check after scaffolding.
+/// Whether to offer the interactive `ipe check health` check after scaffolding.
 const fn should_offer_health_check(is_tty: bool, force: bool) -> bool {
     is_tty && !force
 }
@@ -1378,7 +1378,7 @@ fn next_steps_body(
     let health_tip = if interactive {
         String::new()
     } else {
-        "\nTip: run  ipe health  to tune your toolchain for faster builds.".to_owned()
+        "\nTip: run  ipe check health  to tune your toolchain for faster builds.".to_owned()
     };
     let open_hint = shape.open_hint(runtime);
     let guide = guide_pointer();
@@ -1454,11 +1454,11 @@ fn print_next_steps_lib(target_arg: &str, project_name: &str) {
 
 /// The next-steps message for a freshly scaffolded library.
 fn next_steps_lib_body(target_arg: &str, project_name: &str) -> String {
-    // `ipe verify`, never `ipe dev build`: a library has no program to build.
+    // `ipe check all`, never `ipe dev build`: a library has no program to build.
     let verify_cmd = if target_arg == "." {
-        "    ipe verify".to_owned()
+        "    ipe check all".to_owned()
     } else {
-        format!("    cd {target_arg} && ipe verify")
+        format!("    cd {target_arg} && ipe check all")
     };
     format!(
         "Created Ipê library `{project_name}`.\n\
@@ -1490,8 +1490,8 @@ mod tests {
         .expect("write Main.ipe");
     }
 
-    // Every `.ipe` file `ipe init` writes is an `ipe fmt` fixed point:
-    // `ipe verify` opens with `ipe fmt --check`, so a scaffold the formatter
+    // Every `.ipe` file `ipe init` writes is an `ipe check format` fixed point:
+    // `ipe check all` opens with `ipe check format`, so a scaffold the formatter
     // would rewrite fails verification before its author touches it. Each shape,
     // runtime and the library scaffold renders through the same file builders
     // `init` writes from, and each `.ipe` file is compared with the formatter's
@@ -1509,7 +1509,7 @@ mod tests {
         "café",
     ];
 
-    /// Whether `file` is one `ipe fmt` reads.
+    /// Whether `file` is one `ipe check format` reads.
     fn is_ipe(file: &ManagedFile) -> bool {
         file.rel().extension().is_some_and(|ext| ext == "ipe")
     }
@@ -1526,9 +1526,11 @@ mod tests {
                 match crate::fmt::format_source(&file.content) {
                     Ok(formatted) if formatted == file.content => None,
                     Ok(formatted) => Some(format!(
-                        "{context} {rel}: `ipe fmt` rewrites it to:\n{formatted}"
+                        "{context} {rel}: `ipe check format --fix` rewrites it to:\n{formatted}"
                     )),
-                    Err(e) => Some(format!("{context} {rel}: `ipe fmt` refuses it: {e:?}")),
+                    Err(e) => Some(format!(
+                        "{context} {rel}: `ipe check format` refuses it: {e:?}"
+                    )),
                 }
             })
             .collect()
@@ -1569,7 +1571,7 @@ mod tests {
         }
         assert!(
             failures.is_empty(),
-            "scaffolded files `ipe fmt --check` rejects:\n\n{}",
+            "scaffolded files `ipe check format` rejects:\n\n{}",
             failures.join("\n\n")
         );
     }
@@ -3170,10 +3172,10 @@ mod tests {
     fn library_scaffold_names_no_build_command() {
         for target in [".", "demo"] {
             let body = next_steps_lib_body(target, "demo");
-            assert!(body.contains("ipe verify"), "{body}");
+            assert!(body.contains("ipe check all"), "{body}");
             assert!(!body.contains("ipe dev"), "{body}");
         }
-        assert!(README_LIB_MD.contains("ipe verify"), "{README_LIB_MD}");
+        assert!(README_LIB_MD.contains("ipe check all"), "{README_LIB_MD}");
         assert!(!README_LIB_MD.contains("ipe dev"), "{README_LIB_MD}");
     }
 }

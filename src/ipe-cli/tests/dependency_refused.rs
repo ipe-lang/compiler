@@ -2,7 +2,7 @@
 //! compiling command, a `depPath` library is compiled under its package
 //! boundary, and a project-state refusal never prints a command's help page.
 //!
-//! Git dependencies are not compiled yet, so `type-check`, `dev build`,
+//! Git dependencies are not compiled yet, so `check types`, `dev build`,
 //! `test` and `lint` each refuse a manifest that declares one, naming the
 //! dependency and its kind, rather than fail later on a module the dependency
 //! would have supplied. An index dependency compiles from the tree `ipe.lock`
@@ -110,12 +110,12 @@ const UNCOMPILED: [(&str, &str); 1] = [(
 
 /// Every compiling command, as the arguments before the project directory.
 const COMPILING: [&[&str]; 6] = [
-    &["type-check"],
+    &["check", "types"],
     &["dev", "build"],
     &["dev", "run"],
     &["release", "build"],
     &["test"],
-    &["lint"],
+    &["check", "lint"],
 ];
 
 /// Whether `stderr` holds a command's help page (its `Arguments:` section).
@@ -220,12 +220,12 @@ const SLIB_INNER: &str = "module SLib.Inner exposing (one)\n\n\none : Int\none =
 /// An entry that uses the exposed library module.
 const USING_MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String as String\nimport SLib\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.value)\n";
 
-/// `type-check` of a project with the library `s-lib` holding `modules`, its stderr and status.
+/// `check types` of a project with the library `s-lib` holding `modules`, its stderr and status.
 fn check_with_library(tag: &str, extra: &str, modules: &[(&str, &str)], main: &str) -> Run {
     let base = fresh_dir(tag);
     library(&base, extra, modules);
     let dir = project(&base, PATH_FIELD, main);
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     r
 }
@@ -275,7 +275,7 @@ fn a_library_importing_its_consumer_is_refused() {
         "module Helper exposing (one)\n\n\none : Int\none =\n    1\n",
     )
     .expect("write src/Helper.ipe");
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "a library must not import its consumer");
     assert!(r.stderr.contains("IPE-N0061"), "{}", r.stderr);
@@ -303,7 +303,7 @@ fn a_library_module_on_a_project_module_path_is_refused() {
     );
     let dir = project(&base, PATH_FIELD, USING_MAIN);
     std::fs::write(dir.join("src").join("Helper.ipe"), HELPER).expect("write src/Helper.ipe");
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "two packages must not share a module path");
     assert!(
@@ -333,14 +333,20 @@ fn a_library_with_dependencies_is_refused() {
     );
 }
 
-/// `fmt` formats a package that declares a dependency: it compiles nothing.
+/// `check format --fix` formats a package that declares a dependency: it
+/// compiles nothing.
 #[test]
-fn fmt_still_formats_a_package_with_a_dependency() {
+fn check_format_still_formats_a_package_with_a_dependency() {
     let base = fresh_dir("fmt");
     let dir = project(&base, PATH_FIELD, PLAIN_MAIN);
-    let r = run(&["fmt", &dir.join("src").to_string_lossy()]);
+    let r = run(&[
+        "check",
+        "format",
+        "--fix",
+        &dir.join("src").to_string_lossy(),
+    ]);
     let _ = std::fs::remove_dir_all(&base);
-    assert!(r.ok, "fmt must keep working:\n{}", r.stderr);
+    assert!(r.ok, "formatting must keep working:\n{}", r.stderr);
 }
 
 /// A package with no dependency is not refused by the dependency gate.
@@ -348,7 +354,7 @@ fn fmt_still_formats_a_package_with_a_dependency() {
 fn a_package_without_dependencies_type_checks() {
     let base = fresh_dir("none");
     let dir = project(&base, "", PLAIN_MAIN);
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(
         r.ok,
@@ -385,7 +391,7 @@ fn a_project_state_refusal_prints_no_help() {
         if tag == "source-root" {
             std::fs::create_dir_all(dir.join("app")).expect("create the moved root");
         }
-        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let r = run(&["check", "types", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(!r.ok, "{tag}: the manifest must be refused");
         assert!(r.stderr.contains(needle), "{tag}: {}", r.stderr);
@@ -468,7 +474,7 @@ fn a_path_argument_that_is_not_a_package_prints_help() {
 
 #[test]
 fn argument_misuse_still_prints_help() {
-    let r = run(&["type-check", "--no-such-flag"]);
+    let r = run(&["check", "types", "--no-such-flag"]);
     assert!(!r.ok, "an unknown flag must be refused");
     assert!(
         shows_help(&r.stderr),
@@ -567,8 +573,8 @@ fn refused_early(stderr: &str) -> bool {
 #[test]
 fn a_locked_cached_index_library_type_checks() {
     let (base, dir) = locked_index_project("index-ok", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
-    let r = run(&["type-check", &dir.to_string_lossy()]);
-    let lint = run(&["lint", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
+    let lint = run(&["check", "lint", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(
         r.ok,
@@ -624,7 +630,7 @@ fn a_stale_or_mismatched_lock_is_refused() {
         let sha = ipe::resolve::hash_source_tree(&dir.join(CACHE_ENTRY));
         let sha = sha.map(|s| s.as_str().to_owned()).unwrap_or_default();
         write_lock(&dir, version, kind, &sha);
-        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let r = run(&["check", "types", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(!r.ok, "{tag}: the lock must be refused");
         assert!(
@@ -637,20 +643,20 @@ fn a_stale_or_mismatched_lock_is_refused() {
 }
 
 /// A command that does not fetch refuses a locked tree absent from the
-/// cache, naming its version and `ipe type-check`, and creates nothing.
+/// cache, naming its version and `ipe check types`, and creates nothing.
 #[test]
 #[allow(clippy::expect_used)] // a failed fixture edit is the test failure
 fn lint_refuses_an_absent_cached_tree_without_fetching() {
     let (base, dir) = locked_index_project("absent", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
     std::fs::remove_dir_all(dir.join(CACHE_ENTRY)).expect("empty the cache");
-    let r = run(&["lint", &dir.to_string_lossy()]);
+    let r = run(&["check", "lint", &dir.to_string_lossy()]);
     let created = dir.join(CACHE_ENTRY).exists();
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "a missing locked tree must be refused");
     assert!(
         r.stderr
             .contains("dependency `s-lib` 1.0.0 is locked but not in `.ipe/packages`")
-            && r.stderr.contains("`ipe type-check`"),
+            && r.stderr.contains("`ipe check types`"),
         "{}",
         r.stderr
     );
@@ -731,7 +737,7 @@ fn a_tampered_cached_tree_is_refused() {
     for (tag, edit) in edits {
         let (base, dir) = locked_index_project(tag, LIB_FIELDS, &LIB_MODULES, USING_MAIN);
         edit(&dir.join(CACHE_ENTRY));
-        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let r = run(&["check", "types", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(!r.ok, "{tag}: a tampered tree must be refused");
         assert!(
@@ -756,7 +762,7 @@ fn a_linked_cache_entry_is_refused() {
         let real = base.join("moved");
         std::fs::rename(dir.join(linked), &real).expect("move the tree aside");
         std::os::unix::fs::symlink(&real, dir.join(linked)).expect("link it back");
-        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let r = run(&["check", "types", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(
             !r.ok,
@@ -784,7 +790,7 @@ fn a_hidden_cached_module_is_not_compiled() {
     lock_cached(&dir);
     let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Secret\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt Secret.one)\n";
     std::fs::write(dir.join("src").join("Main.ipe"), main).expect("write src/Main.ipe");
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "a hidden cached module must not be importable");
     assert!(r.stderr.contains("IPE-N0020"), "{}", r.stderr);
@@ -827,7 +833,7 @@ fn a_cached_tree_that_is_not_the_locked_library_is_refused() {
         ),
     ] {
         let (base, dir) = locked_index_project(tag, fields, modules, USING_MAIN);
-        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let r = run(&["check", "types", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(!r.ok, "{tag}: the cached tree must be refused");
         assert!(r.stderr.contains(needle), "{tag}:\n{}", r.stderr);
@@ -840,7 +846,7 @@ fn a_cached_tree_that_is_not_the_locked_library_is_refused() {
 fn an_import_of_an_internal_index_module_is_refused() {
     let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib.Inner\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.Inner.one)\n";
     let (base, dir) = locked_index_project("index-internal", LIB_FIELDS, &LIB_MODULES, main);
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "an internal index module must not be importable");
     assert!(r.stderr.contains("IPE-N0060"), "{}", r.stderr);
@@ -856,7 +862,7 @@ fn a_manifest_past_the_dependency_ceiling_is_refused() {
         .collect();
     let field = format!(", dependencies = [ {} ]", deps.join(", "));
     let dir = project(&base, &field, PLAIN_MAIN);
-    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let r = run(&["check", "types", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "65 dependencies must be refused");
     assert!(

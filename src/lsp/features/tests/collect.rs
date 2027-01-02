@@ -72,7 +72,7 @@ fn clean_project_yields_empty_lists_for_every_module() {
 const ENTRY_MAIN_LESS: &str =
     "module Main exposing (..)\n\nimport A exposing (visible)\n\nx : Int\nx = visible\n";
 
-/// A program root with no `main` carries the `IPE-L0136` `ipe type-check` and
+/// A program root with no `main` carries the `IPE-L0136` `ipe check types` and
 /// the build give it, on the entry module; the same module judged as a module
 /// no program enters at is clean.
 #[test]
@@ -170,7 +170,7 @@ const ENTRY_NESTED_DECODER: &str = "module Main exposing (main)\n\n\
     System.setenv \"KEY\" \"x\"\n";
 
 /// The editor refuses a hand-nested decoder pipeline with IPE-N0040, the code
-/// `ipe type-check` and `ipe dev build` refuse it with.
+/// `ipe check types` and `ipe dev build` refuse it with.
 #[test]
 fn nested_decoder_pipeline_publishes_n0040() {
     let db = IpeDatabase::new();

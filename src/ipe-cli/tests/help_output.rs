@@ -45,7 +45,7 @@ fn run(args: &[&str]) -> Run {
 /// Top-level command names shown directly on the overview screen, for coverage
 /// assertions. The dev-loop verbs (`build`/`run`/`watch`) are NOT here — they
 /// are advertised under the `dev` group node, exercised separately.
-const COMMANDS: &[&str] = &["init", "fix", "fmt", "rust", "doc", "lsp", "version"];
+const COMMANDS: &[&str] = &["init", "check", "rust", "doc", "lsp", "version"];
 /// The `dev` group's verbs — advertised via `ipe dev`, not as top-level lines.
 const DEV_VERBS: &[&str] = &["build", "run", "watch"];
 const SECTIONS: &[&str] = &[
@@ -174,7 +174,7 @@ fn command_misuse_shows_that_commands_help_on_stderr() {
 fn command_help_page_is_indented_by_the_gutter() {
     // Every non-blank line of a command's `--help` page sits in the two-space
     // gutter (this page IS a command's misuse output).
-    let r = run(&["fix", "--help"]);
+    let r = run(&["check", "types", "--fix", "--help"]);
     assert!(r.ok);
     for line in r.stdout.lines().filter(|l| !l.trim().is_empty()) {
         assert!(
@@ -227,15 +227,15 @@ fn unknown_command_shows_help_on_stderr_and_fails() {
 
 #[test]
 fn mistyped_command_suggests_the_nearest_match() {
-    let r = run(&["verfy"]);
+    let r = run(&["verson"]);
     assert!(!r.ok, "a mistyped command must exit non-zero");
     assert!(
-        r.stderr.contains("unknown command `verfy`"),
+        r.stderr.contains("unknown command `verson`"),
         "the typed token must be echoed, got:\n{}",
         r.stderr
     );
     assert!(
-        r.stderr.contains("maybe `ipe verify`?"),
+        r.stderr.contains("maybe `ipe version`?"),
         "a near-miss must suggest the closest command, got:\n{}",
         r.stderr
     );
@@ -493,11 +493,11 @@ fn help_json_is_never_framed() {
     assert!(!r.stdout.contains("Ipê language - v"), "no frame header");
 }
 
-/// `type-check --help` says what the check leaves out, and `init --help` says
+/// `check types --help` says what the check leaves out, and `init --help` says
 /// what tells a served web app from a client one.
 #[test]
 fn help_explains_check_coverage_and_the_web_runtimes() {
-    let check = run(&["type-check", "--help"]);
+    let check = run(&["check", "types", "--help"]);
     assert!(check.ok, "{}", check.stderr);
     assert!(
         check.stdout.contains("It does not run tests"),

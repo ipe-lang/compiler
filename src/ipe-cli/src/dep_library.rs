@@ -228,7 +228,7 @@ pub enum EdgeFault {
 }
 
 /// The fetching command a [`DepRefusalKind::NotFetched`] refusal names.
-const FETCH_REMEDY: &str = "ipe type-check";
+const FETCH_REMEDY: &str = "ipe check types";
 
 impl DepRefusal {
     /// The refusal of dependency `name` for `kind`.

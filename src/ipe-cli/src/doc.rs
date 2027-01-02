@@ -53,7 +53,7 @@
 //! * `ipe doc serve [PATH] [--port N]` — build the HTML site and preview it
 //!   read-only on `http://127.0.0.1:<port>` (loopback only; the port defaults to
 //!   an auto-selected free one).
-//! * `ipe doc check [PATH]` — a coverage gate that writes nothing and exits
+//! * `ipe check docs [PATH]` — a coverage gate that writes nothing and exits
 //!   non-zero when an exposed binding lacks a doc-comment. Stdlib modules are exempt.
 //! * `ipe doc --check-examples` — judge every code block the standard library's
 //!   doc pages serve, from `{-| … -}` and `-- |` doc comments alike: an ` ```ipe `
@@ -103,7 +103,7 @@
 //!   [`ipe_types::KernelSchemeTable`], comments from `ipe_stdlib::KERNEL_DOC_SOURCES`
 //!   and the kernel veneers in `ipe_stdlib::MODULES`.
 //!
-//! `ipe doc check` exempts stdlib modules from the coverage gate — signatures are
+//! `ipe check docs` exempts stdlib modules from the coverage gate — signatures are
 //! sufficient; prose is optional for compiler-internal stdlib.
 //!
 //! Still out of scope (tracked separately): inter-*package* linking (needs the
@@ -178,9 +178,9 @@ impl WriteFormat {
 ///
 /// No code past the parser can hold an invalid mix
 /// (make-invalid-states-unrepresentable). `Generate` carries only its own flags
-/// (`--out`, `--write-format`); `Serve` carries only `--port`; `Check` carries
-/// none; `List` and `Query` carry only `--plain`/`--json` — so mixing flags
-/// across subcommands has no representation to construct.
+/// (`--out`, `--write-format`); `Serve` carries only `--port`; `List` and
+/// `Query` carry only `--plain`/`--json` — so mixing flags across subcommands
+/// has no representation to construct.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocMode {
     /// Write `docs.json` and the selected renderings to `out`.
@@ -200,11 +200,6 @@ pub enum DocMode {
         /// `127.0.0.1:0`, let the OS assign); `Some(n)` pins it and errors if it
         /// is taken.
         port: Option<u16>,
-    },
-    /// Verify every exposed binding is documented; write nothing.
-    Check {
-        /// The package to check (only project modules, never stdlib).
-        path: PathBuf,
     },
     /// List all stdlib + project module names.
     List {
@@ -281,7 +276,6 @@ const DEFAULT_PATH: &str = ".";
 enum Sub {
     Generate,
     Serve,
-    Check,
     List,
     Query(DocQuery),
     CheckExamples,
@@ -407,10 +401,9 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
                 it.next();
                 Sub::Serve
             }
-            Some("check") => {
-                it.next();
-                Sub::Check
-            }
+            // Coverage is `ipe check docs`; `check` is refused rather than
+            // read as a term.
+            Some("check") => return Err(CliError::Usage(text::msg::doc_check_moved())),
             Some("list") => {
                 it.next();
                 Sub::List
@@ -452,7 +445,6 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
             path,
             port: flags.port,
         },
-        Sub::Check => DocMode::Check { path },
         Sub::List => DocMode::List {
             target: flags.path.as_deref().map_or(ListTarget::Cwd, |named| {
                 ListTarget::Named(PathBuf::from(named))
@@ -634,7 +626,7 @@ const fn sub_term(sub: &Sub) -> Option<&DocQuery> {
     match sub {
         Sub::Query(term)
         | Sub::Lookup(LookupTerm::Bare(term) | LookupTerm::Qualified { term, .. }) => Some(term),
-        Sub::Generate | Sub::Serve | Sub::Check | Sub::List | Sub::CheckExamples => None,
+        Sub::Generate | Sub::Serve | Sub::List | Sub::CheckExamples => None,
     }
 }
 
@@ -669,14 +661,7 @@ fn extra_word_refusal<'r>(
         Ok(Sub::Lookup(LookupTerm::Bare(query) | LookupTerm::Qualified { term: query, .. })) => {
             Some(query)
         }
-        Ok(
-            Sub::Query(_)
-            | Sub::Generate
-            | Sub::Serve
-            | Sub::Check
-            | Sub::List
-            | Sub::CheckExamples,
-        ) => None,
+        Ok(Sub::Query(_) | Sub::Generate | Sub::Serve | Sub::List | Sub::CheckExamples) => None,
         Err(refusal) => return refusal,
     };
     CliError::Usage(
@@ -711,7 +696,6 @@ fn quote_fix_reparses(query: &str) -> bool {
         Ok(
             DocMode::Generate { .. }
             | DocMode::Serve { .. }
-            | DocMode::Check { .. }
             | DocMode::List { .. }
             | DocMode::Query { .. }
             | DocMode::CheckExamples
@@ -729,7 +713,6 @@ const fn sub_name<'a>(sub: &Sub, flag: &'a str) -> &'a str {
     match sub {
         Sub::Generate => flag,
         Sub::Serve => "serve",
-        Sub::Check => "check",
         Sub::List => "list",
         Sub::Query(_) => "<module>",
         Sub::CheckExamples => "--check-examples",
@@ -2192,10 +2175,7 @@ const fn output_format(mode: &DocMode) -> Option<OutputFormat> {
         | DocMode::Query { format, .. }
         | DocMode::TypeSearch { format, .. }
         | DocMode::Lookup { format, .. } => Some(*format),
-        DocMode::Generate { .. }
-        | DocMode::Serve { .. }
-        | DocMode::Check { .. }
-        | DocMode::CheckExamples => None,
+        DocMode::Generate { .. } | DocMode::Serve { .. } | DocMode::CheckExamples => None,
     }
 }
 
@@ -2231,7 +2211,6 @@ const fn reads_project_as(mode: &DocMode) -> Option<OutputFormat> {
         } => Some(*format),
         DocMode::Generate { .. }
         | DocMode::Serve { .. }
-        | DocMode::Check { .. }
         | DocMode::CheckExamples
         | DocMode::Lookup {
             key: LookupTerm::Qualified { .. },
@@ -2281,7 +2260,6 @@ fn dispatch(mode: DocMode, scope: &ProjectScope) -> Result<(), CliError> {
             write_format,
         } => generate(&path, &out, write_format),
         DocMode::Serve { path, port } => serve(&path, port),
-        DocMode::Check { path } => check(&path),
         DocMode::List { target, format } => list_modules(&target, scope, format),
         DocMode::Query { module, format } => query_module(&module, scope, format),
         DocMode::CheckExamples => check_examples(),
@@ -2733,13 +2711,13 @@ fn package_disclosure(path: &Path) -> Result<Option<PackageDisclosure>, CliError
 
 /// Build the in-memory [`DocsJson`] for the package at `path`, project modules only.
 ///
-/// Used by `check` — stdlib modules are exempt from the coverage gate.
+/// Used by [`coverage`] — stdlib modules are exempt from the coverage gate.
 fn build_project_docs(path: &Path) -> Result<DocsJson, CliError> {
     let tree = DocTree::read(path).map_err(CliError::from)?;
     let mut modules = project_module_docs(&tree)?;
     // A dependency's coverage is its own package's gate.
     modules.retain(|m| m.kind == ModuleKind::Local);
-    // The coverage gate (`ipe doc --check`) reasons over documentation coverage
+    // The coverage gate (`ipe check docs`) reasons over documentation coverage
     // only; the package disclosure is a `generate`/`query` surface, not part of
     // the coverage contract.
     Ok(DocsJson {
@@ -5411,17 +5389,33 @@ fn build_stdlib_only_docs() -> Result<DocsJson, CliError> {
     })
 }
 
-/// Verify every exposed binding in the package at `path` carries a doc-comment.
+/// `ipe check docs [<path>]` — the doc-comment coverage gate; writes nothing.
 ///
-/// Writes nothing; exits non-zero (a [`CliError::DocCoverage`] carrying the
-/// report) when any exposed value or union type lacks a doc-comment.
+/// # Errors
+/// [`CliError::Usage`] on any flag or a second path; every refusal of
+/// [`coverage`].
+pub(crate) fn run_check_docs(rest: &[String]) -> Result<(), CliError> {
+    let named = crate::cli_args::parse_check_docs(rest)?;
+    let exposed = coverage(Path::new(named.unwrap_or(DEFAULT_PATH)))?;
+    crate::screen::Screen::new(crate::screen::Stream::Stdout)
+        .line(
+            crate::screen::Tone::Text,
+            &format!("all {exposed} exposed binding(s) are documented"),
+        )
+        .emit();
+    Ok(())
+}
+
+/// The number of bindings the package at `path` exposes, every one carrying a
+/// doc-comment. Prints nothing.
+///
 /// Stdlib modules are exempt — their signatures are the contract, doc-comments
 /// are optional.
 ///
 /// # Errors
 /// As [`build_project_docs`], plus [`CliError::DocCoverage`] listing every
 /// undocumented binding when coverage is incomplete.
-fn check(path: &Path) -> Result<(), CliError> {
+pub(crate) fn coverage(path: &Path) -> Result<usize, CliError> {
     let docs = build_project_docs(path)?;
 
     let mut gaps: Vec<Undocumented> = Vec::new();
@@ -5448,19 +5442,13 @@ fn check(path: &Path) -> Result<(), CliError> {
     }
 
     if gaps.is_empty() {
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!("all {exposed} exposed binding(s) are documented"),
-            )
-            .emit();
-        return Ok(());
+        return Ok(exposed);
     }
 
     Err(CliError::DocCoverage(coverage_report(&gaps, exposed)))
 }
 
-/// The `--check` coverage report: one terminal-inert `Module.name` line per gap, since a module
+/// The `check docs` coverage report: one terminal-inert `Module.name` line per gap, since a module
 /// name comes from a file name.
 fn coverage_report(gaps: &[Undocumented], exposed: usize) -> crate::style::TerminalSafe {
     let mut report = format!(
@@ -5938,7 +5926,7 @@ fn import_alias(import: &str) -> Option<&str> {
 ///
 /// With [`ExampleEntry::Runnable`] the module also gets the `main` a build
 /// needs (see [`push_example_main`]); with [`ExampleEntry::None`] it has none,
-/// as `ipe type-check` needs none.
+/// as `ipe check types` needs none.
 fn synthesize_module(
     body: &str,
     source_module: &str,
@@ -10426,36 +10414,18 @@ mod tests {
         assert!(parse_doc(&s(&["serve", "--port", "0"])).is_err());
     }
 
+    /// The retired coverage spelling is refused by name, never read as a term or a path.
     #[test]
-    fn parse_check_takes_path() {
-        let m = parse_doc(&s(&["check", "pkg"])).expect("check");
-        assert_eq!(
-            m,
-            DocMode::Check {
-                path: PathBuf::from("pkg"),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_check_defaults_path_to_cwd() {
-        let m = parse_doc(&s(&["check"])).expect("check default");
-        assert_eq!(
-            m,
-            DocMode::Check {
-                path: PathBuf::from(".")
-            }
-        );
-    }
-
-    #[test]
-    fn check_rejects_out_flag() {
-        // `--out` is meaningless under check — and unrepresentable in `DocMode`,
-        // so it is rejected at the boundary, not silently ignored.
-        assert!(matches!(
-            parse_doc(&s(&["check", "--out", "x"])),
-            Err(CliError::Usage(_))
-        ));
+    fn doc_check_is_refused() {
+        for argv in [&["check"][..], &["check", "pkg"], &["check", "--out", "x"]] {
+            assert!(
+                matches!(
+                    parse_doc(&s(argv)),
+                    Err(CliError::Usage(ref m)) if *m == text::msg::doc_check_moved()
+                ),
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]
@@ -14190,7 +14160,7 @@ mod terminal_tests {
         );
     }
 
-    /// The `--check` coverage report is one inert line per gap, whatever a module name holds.
+    /// The `check docs` coverage report is one inert line per gap, whatever a module name holds.
     #[test]
     fn coverage_report_is_one_inert_line_per_gap() {
         let gaps = [

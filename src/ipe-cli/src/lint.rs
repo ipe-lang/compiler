@@ -1,5 +1,5 @@
-//! `ipe lint [<path>]` (+ `--fix`) — extensible static analysis over `.ipe`
-//! source.
+//! `ipe check lint [<path>]` (+ `--fix`) — extensible static analysis over
+//! `.ipe` source.
 //!
 //! The command runs over the project rooted at the current directory (or the
 //! directory its argument names): it reads the project's own modules from the
@@ -11,16 +11,17 @@
 //! module of the project ([`ProjectRoot::target`](crate::project_root::ProjectRoot::target)): every module is still read
 //! for context, but only that module's findings are reported, and `--fix`
 //! rewrites only its file. With `--fix` every machine-applicable
-//! (semantics-preserving) rewrite is applied and reported; otherwise a
-//! surviving finding at or above the configured gate severity exits non-zero
-//! for CI.
+//! (semantics-preserving) rewrite is applied and reported first. Either way the
+//! run then reports what the project holds, and a finding at or above the
+//! configured gate severity exits non-zero.
 //!
-//! `--json` emits one `ipe.cli.lint/2` envelope whose payload is
+//! `--json` emits one `ipe.cli.check-lint/1` envelope whose payload is
 //! `{"findings":[…],"gate_tripped":…}`; its status is `error` when the gate
 //! trips.
 //! `--plain` prints one line per finding: `<severity>:<file>:<line>:<col>: <message>`.
 //! Both forms are mutually exclusive with each other and fail closed against
-//! `--fix` (a data form must not trigger mutations — the same rule `health` uses).
+//! `--fix` (a data form must not trigger mutations — the same rule every
+//! `check` verb keeps).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -33,49 +34,49 @@ use ipe_lint::{LINT_CONFIG_FILE as LINT_IPE, LintConfig, Resolution, ResolvedNam
 
 use crate::api_surface::ModulePath;
 use crate::driver::{
-    SnapshotRoot, analysis_root, analysis_target, module_missing, snapshot_root, working_dir,
+    SnapshotRoot, StageOutput, analysis_root, analysis_target, module_missing, snapshot_root,
+    working_dir,
 };
 use crate::io_bounded::SOURCE_CAP;
 use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, Level, RelativeLeaf};
-use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir, WholeProject};
+use crate::project_root::{AnalysisTarget, FileArg, ProjectRoot, SourceDir, WholeProject};
 use crate::screen::{self, Screen, Stream, Tone};
 use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot};
+use crate::verb::CheckVerb;
 use crate::{CliError, cli_args, text};
 
-/// Parsed `ipe lint` arguments.
+/// Parsed `ipe check lint` arguments.
 pub(crate) struct LintArgs {
     /// The path to lint: a module file of the project or a project directory.
     /// Defaults to the current directory's project.
     pub(crate) entry: Option<String>,
-    /// Apply every machine-applicable fix instead of only reporting.
-    pub(crate) fix: bool,
-    /// The output format for the findings report.
-    pub(crate) format: cli_args::OutputFormat,
+    /// Report, or apply every machine-applicable fix first.
+    pub(crate) mode: cli_args::CheckMode,
 }
 
-/// Parse `ipe lint` arguments: an optional positional path, `--fix`, and the
-/// shared `--json`/`--plain` output-format flags.
+/// Parse `ipe check lint` arguments: an optional positional path, `--fix`, and
+/// the shared `--json`/`--plain` output-format flags.
 ///
 /// `--fix` and a data form (`--json`/`--plain`) are mutually exclusive: a data
-/// form is a read-only observation; `--fix` mutates sources. The two must not
-/// be combined (same rule as `health --yes --json`).
+/// form is a read-only observation; `--fix` mutates sources.
 ///
 /// # Errors
 /// [`CliError::Usage`] on an unknown flag, a second positional, or
 /// `--fix` combined with `--json`/`--plain`.
 pub(crate) fn parse_lint_args(rest: &[String]) -> Result<LintArgs, CliError> {
+    let command = CheckVerb::Lint.name();
     let mut entry: Option<String> = None;
     let mut fix = false;
     let mut format: Option<cli_args::OutputFormat> = None;
     for arg in rest {
-        if cli_args::consume_format_flag(&mut format, arg, "lint")? {
+        if cli_args::consume_format_flag(&mut format, arg, command)? {
             continue;
         }
         match arg.as_str() {
             "--fix" => fix = true,
             flag if flag.starts_with('-') => {
-                return Err(crate::cli_args::usage_unknown_flag("lint", flag));
+                return Err(crate::cli_args::usage_unknown_flag(command, flag));
             }
             positional => {
                 if entry.is_some() {
@@ -85,14 +86,12 @@ pub(crate) fn parse_lint_args(rest: &[String]) -> Result<LintArgs, CliError> {
             }
         }
     }
-    let format = format.unwrap_or_default();
-    if fix && format != cli_args::OutputFormat::Human {
-        return Err(CliError::Usage(text::msg::lint_fix_with_format()));
-    }
-    Ok(LintArgs { entry, fix, format })
+    let mode = cli_args::CheckMode::from_flags(fix, format, command)?;
+    Ok(LintArgs { entry, mode })
 }
 
-/// `ipe lint [<path>]` — run the linter, printing findings (or applying fixes).
+/// `ipe check lint [<path>]` — run the linter, applying fixes first under
+/// `--fix`, and print the findings.
 ///
 /// # Errors
 /// Every refusal of [`run_lint_in`] over the current directory.
@@ -108,17 +107,63 @@ pub(crate) fn run_lint(rest: &[String]) -> Result<(), CliError> {
 /// [`analysis_root`] and [`ProjectRoot::target`](crate::project_root::ProjectRoot::target) ([`CliError::NoManifest`],
 /// [`CliError::FileOutsideRoot`], …) and of [`SourceSnapshot::read`];
 /// [`CliError::LintGateFailed`] when a surviving finding is at or above the
-/// gate severity (report path only).
+/// gate severity.
 pub(crate) fn run_lint_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = parse_lint_args(rest)?;
     let (root, file) = analysis_root(cwd, args.entry.as_deref().map(Path::new))?;
+    let format = match args.mode {
+        cli_args::CheckMode::Report(format) => format,
+        cli_args::CheckMode::Fix => {
+            lint_fix(&root, file.as_ref())?;
+            cli_args::OutputFormat::Human
+        }
+    };
+    // Read after any rewrite, so the verdict is the one the files now earn.
+    let (config, scopes) = lint_inputs(&root, file.as_ref())?;
+    report_findings(&scopes, &config, format)
+}
+
+/// The project's `lint.ipe` and the universes linted for what `file` names in `root`.
+fn lint_inputs(
+    root: &ProjectRoot,
+    file: Option<&FileArg>,
+) -> Result<(LintConfig, Vec<LintScope>), CliError> {
     let config = load_config(root.path())?;
-    let target = analysis_target(&root, file.as_ref(), WholeProject::ProgramsAndTests)?;
-    let scopes = LintScope::of(&target)?;
-    if args.fix {
-        return apply_and_report(&scopes, &config, &SourceRoots::of(&root));
+    let target = analysis_target(root, file, WholeProject::ProgramsAndTests)?;
+    Ok((config, LintScope::of(&target)?))
+}
+
+/// `check lint` without `--fix`, as one stage of `check all`: a screen gets the
+/// findings printed, a machine reader only the outcome.
+///
+/// # Errors
+/// [`CliError::LintGateFailed`] when a finding is at or above the gate
+/// severity; every refusal of reading the project and its `lint.ipe`.
+pub(crate) fn lint_gate(
+    root: &ProjectRoot,
+    file: Option<&FileArg>,
+    output: StageOutput,
+) -> Result<(), CliError> {
+    let (config, scopes) = lint_inputs(root, file)?;
+    match output {
+        StageOutput::Screen => report_findings(&scopes, &config, cli_args::OutputFormat::Human),
+        StageOutput::Machine => {
+            if scopes.iter().any(|scope| scope.findings(&config).1) {
+                return Err(CliError::LintGateFailed);
+            }
+            Ok(())
+        }
     }
-    report_findings(&scopes, &config, args.format)
+}
+
+/// Apply every machine-applicable lint fix to what `file` names in `root`.
+///
+/// # Errors
+/// Every refusal of reading the project and its `lint.ipe`, and of writing a
+/// fixed module.
+pub(crate) fn lint_fix(root: &ProjectRoot, file: Option<&FileArg>) -> Result<(), CliError> {
+    let (config, scopes) = lint_inputs(root, file)?;
+    apply_and_report(&scopes, &config, &SourceRoots::of(root))
 }
 
 /// The project modules one lint universe reads, and the ones whose findings it reports.
@@ -484,8 +529,8 @@ fn report_findings(
             ]);
             let record = MachineOutput::report(
                 MachineStatus::of(!gate_tripped),
-                "ipe.cli.lint/2",
-                "lint",
+                "ipe.cli.check-lint/1",
+                CheckVerb::Lint.name(),
                 payload,
             );
             screen::emit_machine(Stream::Stdout, &record.render_json());
@@ -523,7 +568,7 @@ fn report_findings(
         Human => {
             let mut out = Screen::new(Stream::Stdout);
             if shown.is_empty() {
-                out.line(Tone::Success, "lint: no findings");
+                out.line(Tone::Success, "check lint: no findings");
                 out.emit();
                 return Ok(());
             }
@@ -552,7 +597,10 @@ fn report_findings(
                 } else {
                     Tone::Text
                 },
-                &format!("lint: {count} finding{}", if count == 1 { "" } else { "s" }),
+                &format!(
+                    "check lint: {count} finding{}",
+                    if count == 1 { "" } else { "s" }
+                ),
             );
             out.emit();
 
@@ -697,7 +745,7 @@ fn universe_fixes<'s>(scope: &'s LintScope, config: &LintConfig) -> UniverseFixe
     UniverseFixes { scope, local }
 }
 
-/// The held source directories `lint --fix` writes through: the very handles the snapshot read.
+/// The held source directories `check lint --fix` writes through: the very handles the snapshot read.
 struct SourceRoots<'r> {
     /// The held `src/` directory.
     src: &'r HeldDir,
@@ -723,7 +771,7 @@ impl<'r> SourceRoots<'r> {
     }
 }
 
-/// Why `lint --fix` left a file as it is and wrote no file after it.
+/// Why `check lint --fix` left a file as it is and wrote no file after it.
 #[derive(Debug, PartialEq, Eq)]
 enum FixRefusal {
     /// A rewritten module has no project file this run read.
@@ -752,7 +800,7 @@ impl FixRefusal {
     }
 }
 
-/// Why a `lint --fix` batch stopped.
+/// Why a `check lint --fix` batch stopped.
 #[derive(Debug)]
 enum FixStop {
     /// A file was refused; it and every file not yet written are left as they are.
@@ -906,10 +954,10 @@ mod tests {
     use crate::output_dir::held::{Synced, set_sync_hook};
     use crate::project_root::SourceTree;
 
-    /// Every `lint --fix` report is a catalog message: no literal report text is spelled outside these tests.
+    /// Every `check lint --fix` report is a catalog message: no literal report text is spelled outside these tests.
     #[test]
     fn lint_fix_reports_come_from_the_catalog() {
-        let needle = ["\"lint", " --fix:"].concat();
+        let needle = ["\"check lint", " --fix:"].concat();
         let source = include_str!("lint.rs");
         let tests_at = ["#[cfg(test)]", "\nmod tests {"].concat();
         let production = source.split(tests_at.as_str()).next().unwrap_or(source);
@@ -920,11 +968,11 @@ mod tests {
         assert!(spelled.is_empty(), "{spelled:#?}");
         assert_eq!(
             crate::text::msg::lint_fix_applied(&2).as_str(),
-            "lint --fix: applied 2 fixes"
+            "check lint --fix: applied 2 fixes"
         );
         assert_eq!(
             crate::text::lint_fix_applied_one(),
-            "lint --fix: applied 1 fix"
+            "check lint --fix: applied 1 fix"
         );
     }
 

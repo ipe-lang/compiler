@@ -116,7 +116,7 @@ impl ProgramEntry {
 
     /// The one entry of a program root: a program the build emits a `fn main` for.
     ///
-    /// The single rule both `ipe type-check` and emit refuse a program root
+    /// The single rule both `ipe check types` and emit refuse a program root
     /// by: [`ProgramEntry::of`], each refusal read as
     /// [`EntryRefusal::diagnostic`].
     ///

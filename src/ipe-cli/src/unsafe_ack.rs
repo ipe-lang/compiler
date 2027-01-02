@@ -2,7 +2,7 @@
 //!
 //! Ipê already *discloses* the `unsafe` capability (a program that imports an
 //! `Ipe.<M>.Unsafe` submodule flips [`Capability::Unsafe`], visible in
-//! `ipe capabilities`). Disclosure serves the auditor of a dependency; this gate
+//! `ipe check capabilities`). Disclosure serves the auditor of a dependency; this gate
 //! serves the author exposing *their own* program. When user code reaches for a
 //! disclosed hatch, `ipe release` surfaces the risk (which module, what risk)
 //! and requires consent before proceeding.

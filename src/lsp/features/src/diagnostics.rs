@@ -44,7 +44,7 @@ pub struct ModuleDiagnostics {
 ///
 /// `role` is what the entry is to the project's builds: a
 /// [`ipe_db::EntryRole::ProgramRoot`] with no `main` carries the `IPE-L0136`
-/// `ipe type-check` and the build give it.
+/// `ipe check types` and the build give it.
 #[must_use]
 pub fn collect(
     db: &IpeDatabase,

@@ -1490,7 +1490,7 @@ mod tests {
             assert!(semver::Version::parse(version).is_ok(), "{version}");
             assert_eq!(version, stamp_version(stamp, bundle.digest()));
             // The bundle a build links declares the version `resolve` admits and
-            // `ipe health` reports, so a build and its health check never name
+            // `ipe check health` reports, so a build and its health check never name
             // two runtimes.
             assert_eq!(
                 version.split_once('+').map(|(core, _)| core),

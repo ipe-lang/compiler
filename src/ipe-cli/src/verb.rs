@@ -1,12 +1,13 @@
-//! The typed identity of every build-producing CLI verb.
+//! The typed identity of every grouped CLI verb.
 //!
-//! A verb lives under exactly one umbrella group (`dev` or `release`), and the
-//! umbrella alone fixes its build intent: [`Umbrella::Dev`] builds with
-//! [`BuildIntent::Development`], [`Umbrella::Release`] with
-//! [`BuildIntent::Release`]. A verb's
-//! [`fmt::Display`] (`dev build`) is the one spelling of its name for help
-//! pages, usage refusals, machine-output command fields, verb labels, and the
-//! argv of a self-reinvocation.
+//! A build-producing [`Verb`] lives under exactly one umbrella group (`dev` or
+//! `release`), and the umbrella alone fixes its build intent: [`Umbrella::Dev`]
+//! builds with [`BuildIntent::Development`], [`Umbrella::Release`] with
+//! [`BuildIntent::Release`]. A [`CheckVerb`] lives under `check`, which keeps no
+//! build and so has no intent. A verb's [`fmt::Display`] (`dev build`,
+//! `check types`) is the one spelling of its name for help pages, usage
+//! refusals, machine-output command fields, verb labels, and the argv of a
+//! self-reinvocation.
 
 use core::fmt;
 
@@ -188,16 +189,210 @@ impl fmt::Display for Verb {
     }
 }
 
+/// A verb of the `check` group: a verification that only reads unless `--fix`
+/// is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckVerb {
+    /// `ipe check types`.
+    Types,
+    /// `ipe check format`.
+    Format,
+    /// `ipe check lint`.
+    Lint,
+    /// `ipe check docs`.
+    Docs,
+    /// `ipe check health`.
+    Health,
+    /// `ipe check capabilities`.
+    Capabilities,
+    /// `ipe check all`.
+    All,
+}
+
+impl CheckVerb {
+    /// The group word typed after `ipe`.
+    pub const GROUP: &'static str = "check";
+
+    /// Every check verb, in help order.
+    pub const ALL: [Self; 7] = [
+        Self::Types,
+        Self::Format,
+        Self::Lint,
+        Self::Docs,
+        Self::Health,
+        Self::Capabilities,
+        Self::All,
+    ];
+
+    /// The verb word typed after `check`.
+    #[must_use]
+    pub const fn sub(self) -> &'static str {
+        match self {
+            Self::Types => "types",
+            Self::Format => "format",
+            Self::Lint => "lint",
+            Self::Docs => "docs",
+            Self::Health => "health",
+            Self::Capabilities => "capabilities",
+            Self::All => "all",
+        }
+    }
+
+    /// The argv that invokes this verb: `["check", "types"]`.
+    #[must_use]
+    pub const fn argv(self) -> [&'static str; 2] {
+        [Self::GROUP, self.sub()]
+    }
+
+    /// The verb's display name: `check types`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Types => "check types",
+            Self::Format => "check format",
+            Self::Lint => "check lint",
+            Self::Docs => "check docs",
+            Self::Health => "check health",
+            Self::Capabilities => "check capabilities",
+            Self::All => "check all",
+        }
+    }
+
+    /// The verb's help-page key: `check-types`.
+    #[must_use]
+    pub const fn help_key(self) -> &'static str {
+        match self {
+            Self::Types => "check-types",
+            Self::Format => "check-format",
+            Self::Lint => "check-lint",
+            Self::Docs => "check-docs",
+            Self::Health => "check-health",
+            Self::Capabilities => "check-capabilities",
+            Self::All => "check-all",
+        }
+    }
+
+    /// The verb `sub` under `check`, if the group has one.
+    #[must_use]
+    pub fn member(sub: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.sub() == sub)
+    }
+
+    /// The verb whose display name or help key is `name`, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.name() == name || v.help_key() == name)
+    }
+}
+
+impl fmt::Display for CheckVerb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A command group: the word before a grouped verb.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GroupId {
+    /// A build umbrella (`dev`, `release`).
+    Build(Umbrella),
+    /// `check`.
+    Check,
+}
+
+impl GroupId {
+    /// Every group, in help order.
+    pub const ALL: [Self; 3] = [
+        Self::Build(Umbrella::Dev),
+        Self::Build(Umbrella::Release),
+        Self::Check,
+    ];
+
+    /// The group word typed after `ipe`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Build(umbrella) => umbrella.name(),
+            Self::Check => CheckVerb::GROUP,
+        }
+    }
+
+    /// The group named by the word `name`, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|g| g.name() == name)
+    }
+}
+
+/// A verb that lives under a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GroupedVerb {
+    /// A build-producing verb of `dev` or `release`.
+    Build(Verb),
+    /// A verb of `check`.
+    Check(CheckVerb),
+}
+
+impl GroupedVerb {
+    /// The group this verb lives under.
+    #[must_use]
+    pub const fn group(self) -> GroupId {
+        match self {
+            Self::Build(verb) => GroupId::Build(verb.umbrella()),
+            Self::Check(_) => GroupId::Check,
+        }
+    }
+
+    /// The verb word typed after the group word.
+    #[must_use]
+    pub const fn sub(self) -> &'static str {
+        match self {
+            Self::Build(verb) => verb.sub(),
+            Self::Check(verb) => verb.sub(),
+        }
+    }
+
+    /// The verb's display name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Build(verb) => verb.name(),
+            Self::Check(verb) => verb.name(),
+        }
+    }
+
+    /// The verb's help-page key.
+    #[must_use]
+    pub const fn help_key(self) -> &'static str {
+        match self {
+            Self::Build(verb) => verb.help_key(),
+            Self::Check(verb) => verb.help_key(),
+        }
+    }
+
+    /// The grouped verb whose display name or help key is `name`, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Verb::from_name(name)
+            .map(Self::Build)
+            .or_else(|| CheckVerb::from_name(name).map(Self::Check))
+    }
+}
+
 /// The command a usage refusal or machine-output record names.
 ///
 /// A top-level command keeps its single word; a grouped verb is its typed
-/// [`Verb`], so its spelling comes from [`Verb::name`].
+/// [`Verb`] or [`CheckVerb`], so its spelling comes from that type's `name`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandName {
-    /// A top-level command (`fmt`, `doc`, …).
+    /// A top-level command (`doc`, `test`, …).
     Command(&'static str),
     /// A grouped build-producing verb.
     Verb(Verb),
+    /// A `check` verb.
+    Check(CheckVerb),
 }
 
 impl CommandName {
@@ -207,6 +402,7 @@ impl CommandName {
         match self {
             Self::Command(name) => name,
             Self::Verb(verb) => verb.name(),
+            Self::Check(verb) => verb.name(),
         }
     }
 }
@@ -220,6 +416,12 @@ impl From<&'static str> for CommandName {
 impl From<Verb> for CommandName {
     fn from(verb: Verb) -> Self {
         Self::Verb(verb)
+    }
+}
+
+impl From<CheckVerb> for CommandName {
+    fn from(verb: CheckVerb) -> Self {
+        Self::Check(verb)
     }
 }
 
@@ -246,23 +448,29 @@ const fn joined_eq(whole: &[u8], head: &[u8], sep: u8, tail: &[u8]) -> bool {
     }
 }
 
-/// Whether every verb's name and help key are its argv joined by a space and a hyphen.
+/// Whether `name` and `help_key` are `argv` joined by a space and a hyphen.
+const fn spellings_agree(name: &str, help_key: &str, argv: [&str; 2]) -> bool {
+    let [group, sub] = argv;
+    joined_eq(name.as_bytes(), group.as_bytes(), b' ', sub.as_bytes())
+        && joined_eq(help_key.as_bytes(), group.as_bytes(), b'-', sub.as_bytes())
+}
+
+/// Whether every verb's name and help key agree with its argv.
 const fn verb_tables_agree(verbs: &[Verb]) -> bool {
     match verbs {
         [] => true,
         [verb, rest @ ..] => {
-            let [group, sub] = verb.argv();
-            joined_eq(
-                verb.name().as_bytes(),
-                group.as_bytes(),
-                b' ',
-                sub.as_bytes(),
-            ) && joined_eq(
-                verb.help_key().as_bytes(),
-                group.as_bytes(),
-                b'-',
-                sub.as_bytes(),
-            ) && verb_tables_agree(rest)
+            spellings_agree(verb.name(), verb.help_key(), verb.argv()) && verb_tables_agree(rest)
+        }
+    }
+}
+
+/// Whether every check verb's name and help key agree with its argv.
+const fn check_tables_agree(verbs: &[CheckVerb]) -> bool {
+    match verbs {
+        [] => true,
+        [verb, rest @ ..] => {
+            spellings_agree(verb.name(), verb.help_key(), verb.argv()) && check_tables_agree(rest)
         }
     }
 }
@@ -270,7 +478,7 @@ const fn verb_tables_agree(verbs: &[Verb]) -> bool {
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a verb's display name or help key drifts from its argv [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
-    verb_tables_agree(&Verb::ALL),
+    verb_tables_agree(&Verb::ALL) && check_tables_agree(&CheckVerb::ALL),
     "every verb's name and help key must be its argv joined by ' ' and '-'"
 );
 
@@ -309,5 +517,13 @@ mod tests {
         assert_eq!(Verb::member(Umbrella::Dev, "eject"), None);
         assert_eq!(Verb::member(Umbrella::Release, "watch"), None);
         assert_eq!(Verb::from_name("build"), None);
+        for verb in CheckVerb::ALL {
+            assert_eq!(CheckVerb::from_name(verb.name()), Some(verb));
+            assert_eq!(CheckVerb::from_name(verb.help_key()), Some(verb));
+            assert_eq!(CheckVerb::member(verb.sub()), Some(verb));
+            assert_eq!(verb.to_string(), verb.argv().join(" "));
+        }
+        assert_eq!(CheckVerb::member("fix"), None);
+        assert_eq!(CheckVerb::from_name("types"), None);
     }
 }

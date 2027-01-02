@@ -141,14 +141,14 @@ const MACHINE_CONFORMANCE: &[MachineConformance] = &[
         success: MachineSuccess::Drive(|| Some(vec![])),
     },
     MachineConformance {
-        command: "capabilities",
+        command: "check capabilities",
         success: MachineSuccess::Drive(|| {
             let dir = capabilities_project().expect("the capabilities fixture project is written");
             Some(vec![dir.to_string_lossy().into_owned()])
         }),
     },
     MachineConformance {
-        command: "type-check",
+        command: "check types",
         success: MachineSuccess::Drive(|| Some(vec![hello_world().to_string_lossy().into_owned()])),
     },
     MachineConformance {
@@ -158,15 +158,15 @@ const MACHINE_CONFORMANCE: &[MachineConformance] = &[
         ),
     },
     MachineConformance {
-        command: "lint",
+        command: "check lint",
         success: MachineSuccess::ExemptWithReason(
-            "lint runs against a project tree; machine quadrants covered in lint.rs",
+            "check lint runs against a project tree; machine quadrants covered in lint.rs",
         ),
     },
     MachineConformance {
-        command: "fmt",
+        command: "check format",
         success: MachineSuccess::ExemptWithReason(
-            "fmt --check needs a project/file context; machine quadrants covered in fmt.rs",
+            "check format needs a project/file context; machine quadrants covered in fmt.rs",
         ),
     },
     MachineConformance {
@@ -194,9 +194,9 @@ const MACHINE_CONFORMANCE: &[MachineConformance] = &[
         ),
     },
     MachineConformance {
-        command: "health",
+        command: "check health",
         success: MachineSuccess::ExemptWithReason(
-            "health probes the host toolchain; output varies with the environment",
+            "check health probes the host toolchain; output varies with the environment",
         ),
     },
     MachineConformance {
@@ -224,9 +224,9 @@ const MACHINE_CONFORMANCE: &[MachineConformance] = &[
         ),
     },
     MachineConformance {
-        command: "verify",
+        command: "check all",
         success: MachineSuccess::ExemptWithReason(
-            "verify runs the full gate (fmt/build/test); heavy, covered by verify.rs",
+            "check all runs every stage, build and test included; heavy, covered by check_all.rs",
         ),
     },
 ];
@@ -393,7 +393,7 @@ fn machine_success_quadrants_route_through_the_ssot() {
         };
 
         for format in ["--plain", "--json"] {
-            let mut args: Vec<&str> = vec![cmd];
+            let mut args: Vec<&str> = cmd.split(' ').collect();
             for a in &extra {
                 args.push(a);
             }
@@ -447,7 +447,7 @@ fn machine_success_json_carries_the_envelope_schema_per_command() {
             continue; // sparse checkout without the fixture — skip, never a false red
         };
 
-        let mut args: Vec<&str> = vec![cmd];
+        let mut args: Vec<&str> = cmd.split(' ').collect();
         for a in &extra {
             args.push(a);
         }
@@ -484,7 +484,7 @@ fn machine_success_json_carries_the_envelope_schema_per_command() {
 }
 
 /// A machine-mode operational failure that is NOT a compile diagnostic (here an
-/// I/O error: `type-check --json` on a path that does not exist) must render the
+/// I/O error: `check types --json` on a path that does not exist) must render the
 /// shared machine-error envelope on stderr — never the human `Ipê lang` banner
 /// leaking into a `--json` invocation. This is the disclosure boundary the
 /// machine-output SSOT closes: before it, any non-`Pipeline` error under a
@@ -495,7 +495,7 @@ fn machine_success_json_carries_the_envelope_schema_per_command() {
 fn machine_mode_operational_error_routes_through_the_error_envelope() {
     let r = run_in(
         &hello_world(),
-        &["type-check", "--json", "src/DoesNotExist.ipe"],
+        &["check", "types", "--json", "src/DoesNotExist.ipe"],
     );
     assert!(!r.ok, "a missing file under --json must exit non-zero");
     assert!(
@@ -522,21 +522,21 @@ fn machine_mode_operational_error_routes_through_the_error_envelope() {
     assert!(
         line.contains("\"schema\":\"ipe.cli.error/1\"")
             && line.contains("\"status\":\"error\"")
-            && line.contains("\"command\":\"type-check\""),
+            && line.contains("\"command\":\"check types\""),
         "the machine error must be the shared envelope with schema/status/command: {line:?}"
     );
 }
 
-/// The human-success quadrant for a self-contained command (`type-check` on a
+/// The human-success quadrant for a self-contained command (`check types` on a
 /// well-typed program): the default (no machine flag) output is framed (opens
 /// with a blank line) and guttered (every non-blank line indented two spaces) —
 /// the human vocabulary from the style SSOT, never flush-left machine text.
 #[test]
 fn human_success_quadrant_is_framed_and_guttered() {
-    let r = run_in(&hello_world(), &["type-check"]);
+    let r = run_in(&hello_world(), &["check", "types"]);
     assert!(
         r.ok,
-        "type-check on a well-typed program must exit 0; stderr: {}",
+        "check types on a well-typed program must exit 0; stderr: {}",
         r.stderr
     );
     assert!(
@@ -579,11 +579,11 @@ fn human_failure_quadrant_shows_the_guttered_help_surface() {
 /// envelope on stderr — never the human `--help` banner. The stdout stream stays
 /// clean, the output carries no ANSI, and the JSON is well-formed. This is the
 /// exact leak issue #2591 closed: a parse error must not fall to the human banner
-/// when the caller asked for a machine surface. `dev build` and `type-check` are two
+/// when the caller asked for a machine surface. `dev build` and `check types` are two
 /// independent machine-mode command bodies, both proven.
 #[test]
 fn parse_error_under_json_renders_the_machine_envelope() {
-    for cmd in ["dev build", "type-check"] {
+    for cmd in ["dev build", "check types"] {
         // The unknown flag makes the parse fail; `--json` was resolved first.
         let args: Vec<&str> = cmd.split(' ').chain(["--bad-flag", "--json"]).collect();
         let r = run(&args);
@@ -628,7 +628,7 @@ fn parse_error_under_json_renders_the_machine_envelope() {
 /// surface. Proven for the same two command bodies.
 #[test]
 fn parse_error_under_plain_renders_a_flush_left_reason() {
-    for cmd in ["dev build", "type-check"] {
+    for cmd in ["dev build", "check types"] {
         let args: Vec<&str> = cmd.split(' ').chain(["--bad-flag", "--plain"]).collect();
         let r = run(&args);
         assert!(

@@ -811,12 +811,17 @@ mod tests {
 
     #[test]
     fn a_misused_flag_cannot_inject_escapes_into_the_help_screen() {
-        let err = crate::run_cli(&["verify".to_owned(), format!("--bogus{HOSTILE}")]).err();
+        let err = crate::run_cli(&[
+            "check".to_owned(),
+            "all".to_owned(),
+            format!("--bogus{HOSTILE}"),
+        ])
+        .err();
         assert!(
             matches!(
                 err,
                 Some(CliError::CommandUsage {
-                    command: crate::verb::CommandName::Command("verify"),
+                    command: crate::verb::CommandName::Check(crate::verb::CheckVerb::All),
                     ..
                 })
             ),

@@ -96,17 +96,9 @@ ipe {command}: --port 0 is not a real port; omit --port to auto-select a free on
 
 ipe {command}: --port `{value}` is not a port number (1-65535)
 
-## fix-usage
-
-usage: ipe fix <path> [--yes]
-
-## fix-unfixed
-
-ipe fix: {path} does not check yet; `ipe type-check {path}` shows the error
-
 ## fix-backups-full
 
-no free backup name for {file} in `{dir}/` ({slots} taken); file left unchanged; remove old backups there and run `ipe fix` again
+no free backup name for {file} in `{dir}/` ({slots} taken); file left unchanged; remove old backups there and run `ipe check types --fix` again
 
 ## fix-entry-failed
 
@@ -114,7 +106,7 @@ fix: {error}
 
 ## fix-entries-failed
 
-ipe fix: {count} entries were left unfixed (each reported above); the other entries were fixed as reported
+ipe check types: {count} entries were left unfixed (each reported above); the other entries were fixed as reported
 
 ## lsp-takes-no-arguments
 
@@ -122,7 +114,7 @@ ipe lsp takes no arguments
 
 ## lint-single-path
 
-ipe lint takes at most one path
+ipe check lint takes at most one path
 
 ## audit-advisory-db-exclusive
 
@@ -238,7 +230,7 @@ internal: module in topo order not in source map
 
 ## library-package-no-entry
 
-this is a library package (it declares `exposedModules` and no runnable program) — there is no entry to build. Use `ipe type-check` to verify its public surface, or add a `Package.programs [ … ]` stage to declare a runnable entry
+this is a library package (it declares `exposedModules` and no runnable program) — there is no entry to build. Use `ipe check types` to verify its public surface, or add a `Package.programs [ … ]` stage to declare a runnable entry
 
 ## capabilities-not-an-entry
 
@@ -329,21 +321,33 @@ ipe init: `--shape` requires a value: script, tui, cli, worker, server, web
 usage: ipe diff <old-path> <new-path>
    or: ipe diff check <old-path> <new-path> <old-version> <new-version>
 
-## health-yes-with-format
+## format-stdin-and-path
 
-ipe health: --yes does not compose with --plain / --json (a data form never mutates)
+ipe check format: --stdin and a <path> argument are mutually exclusive
 
-## fmt-stdin-and-path
+## format-data-form-with-stdin
 
-fmt: --stdin and a <path> argument are mutually exclusive
+ipe check format: --plain / --json do not compose with --stdin (it already writes to stdout)
 
-## fmt-format-with-stdin
+## fix-with-format
 
-fmt: --plain / --json do not compose with --stdin (it already writes to stdout)
+ipe {command}: --fix and a data form (--json/--plain) are mutually exclusive — a data form reports without mutating
 
-## fmt-format-needs-check
+## yes-needs-fix
 
-fmt: --plain / --json report the unformatted files of a --check scan; pass --check
+ipe {command}: --yes only applies with --fix — without --fix nothing is written
+
+## capabilities-fix-refused
+
+ipe check capabilities: there is no --fix — a capability is a permission you grant by writing it in package.ipe
+
+## docs-fix-refused
+
+ipe check docs: there is no --fix — a doc comment is written by a person
+
+## check-needs-subcommand
+
+ipe check: a subcommand is required
 
 ## delivery-word-shadows-path
 
@@ -840,7 +844,7 @@ unknown `ipe {group}` verb `{attempted}`
 
 ## cli-verify-failed
 
-verify: the {stage} stage failed
+check all: the {stage} stage failed
 
 ## cli-test-failed-suffix
 
@@ -855,7 +859,7 @@ one or more tests failed (runner exited {code})
 
 ## cli-health-critical
 
-health: a required prerequisite is missing (see the report above)
+check health: a required prerequisite is missing (see the report above)
 
 ## cli-eject-unsupported
 
@@ -863,7 +867,7 @@ eject: {reason}
 
 ## cli-lint-gate-failed
 
-lint: findings remain at or above the gate severity (see above)
+check lint: findings remain at or above the gate severity (see above)
 
 ## cli-file-too-large
 
@@ -1158,7 +1162,7 @@ ipe's cache entry `{path}` disappeared — run the command again; ipe rebuilds i
 
 ## cli-io-not-found-tool
 
-the program `{path}` could not be started: it is not installed or not on PATH — `ipe health` shows what is missing and how to install it
+the program `{path}` could not be started: it is not installed or not on PATH — `ipe check health` shows what is missing and how to install it
 
 ## cli-io-not-found-named-input
 
@@ -1725,29 +1729,29 @@ diff: {refusal}
 
 ## fmt-no-files
 
-fmt: no .ipe files found at {root}
+check format: no .ipe files found at {root}
 
 ## fmt-unformatted-files
 
-the following files are not formatted (run `ipe fmt` to fix):
+the following files are not formatted (run `ipe check format --fix` to fix):
 {list}
 
 ## fmt-stdin-unformatted
 
-stdin is not formatted (run `ipe fmt --stdin` to fix)
+stdin is not formatted (run `ipe check format --stdin --fix` to fix)
 
 ## fmt-no-such-path
 
-fmt: no such file or directory: {root}; nothing was formatted
+check format: no such file or directory: {root}; nothing was formatted
 
 ## fmt-changed-while-formatting
 
-these files changed while `ipe fmt` ran and were left as they are (run `ipe fmt` again):
+these files changed while `ipe check format --fix` ran and were left as they are (run `ipe check format --fix` again):
 {list}
 
 ## fmt-held-bytes-limit
 
-fmt: the files to rewrite hold more than {cap} bytes of source and formatted text at `{file}`; nothing was written. Format fewer paths at a time.
+check format: the files to rewrite hold more than {cap} bytes of source and formatted text at `{file}`; nothing was written. Format fewer paths at a time.
 
 ## fmt-formatted
 
@@ -1769,85 +1773,85 @@ the paths to format hold more than {cap} `.ipe` files at `{dir}`; nothing was fo
 
 formatted output of `{file}` would exceed {cap} bytes; the file is left unchanged. Split it into smaller modules.
 
+## health-fix-needs-terminal
+
+check health: nothing was applied; `--fix` asks before each change and there is no terminal to ask on. Run it in a terminal, or add `--yes` to apply every fix.
+
 ## health-home-unknown
 
-health: cannot locate your home directory (neither CARGO_HOME nor HOME is an absolute path)
+check health: cannot locate your home directory (neither CARGO_HOME nor HOME is an absolute path)
 
 ## health-install-command-empty
 
-health: an install command was empty
+check health: an install command was empty
 
 ## health-install-launch-failed
 
-health: could not launch `{program}`: {detail}
+check health: could not launch `{program}`: {detail}
 
 ## health-install-failed
 
-health: `{program}` exited non-zero — nothing was changed
+check health: `{program}` exited non-zero — nothing was changed
 
 ## health-config-not-toml
 
-health: {path} is not valid TOML (line {line}); refusing to overwrite it
+check health: {path} is not valid TOML (line {line}); refusing to overwrite it
 
 ## health-config-not-toml-unplaced
 
-health: {path} is not valid TOML; refusing to overwrite it
+check health: {path} is not valid TOML; refusing to overwrite it
 
 ## health-config-edit-unparsable
 
-health: the edited config for {path} did not re-parse; no change was made
+check health: the edited config for {path} did not re-parse; no change was made
 
 ## health-config-changed
 
-health: {path} changed while it was being edited; nothing was written — run `ipe health` again
+check health: {path} changed while it was being edited; nothing was written — run `ipe check health --fix` again
 
 ## health-config-backups-full
 
-health: no free backup name for {path} in `{dir}/` ({slots} taken); nothing was written; remove old backups there and run `ipe health` again
+check health: no free backup name for {path} in `{dir}/` ({slots} taken); nothing was written; remove old backups there and run `ipe check health --fix` again
 
 ## health-config-original-kept
 
 original kept at {path}
 
-## lint-fix-with-format
-
-ipe lint: --fix and a data form (--json/--plain) are mutually exclusive — a data form reports without mutating
-
 ## lint-fix-no-file
 
-lint --fix: module `{module}` has no project file this run read; no file was rewritten
+check lint --fix: module `{module}` has no project file this run read; no file was rewritten
 
 ## lint-fix-changed
 
-lint --fix: {path} changed while it was being fixed — it and every file not reported as rewritten were left unchanged; run lint --fix again
+check lint --fix: {path} changed while it was being fixed — it and every file not reported as rewritten were left unchanged; run `ipe check lint --fix` again
 
 ## lint-fix-withheld
 
-lint --fix: fixes for module `{module}` withheld: the rewritten source does not parse ({code}); the file was left unchanged
+check lint --fix: fixes for module `{module}` withheld: the rewritten source does not parse ({code}); the file was left unchanged
 
 ## lint-fix-none
 
-lint --fix: no machine-applicable fixes
+check lint --fix: no machine-applicable fixes
 
 ## lint-fix-applied-one
 
-lint --fix: applied 1 fix
+check lint --fix: applied 1 fix
 
 ## lint-fix-applied
 
-lint --fix: applied {count} fixes
+check lint --fix: applied {count} fixes
 
 ## lint-fix-rewrote
 
-lint --fix: rewrote {path}
+check lint --fix: rewrote {path}
 
 ## lint-fix-kept
 
-lint --fix: original kept at {backup}
+check lint --fix: original kept at {backup}
 
 ## lint-fix-backups-full
 
-lint --fix: no free backup name for {path} in `{dir}/` ({slots} taken); it and every file not reported as rewritten were left unchanged; remove old backups there and run lint --fix again
+check lint --fix: no free backup name for {path} in `{dir}/` ({slots} taken); it and every file not reported as rewritten were left unchanged; remove old backups there and run `ipe check lint --fix` again
 
 ## lsp-failed
 
@@ -3146,7 +3150,7 @@ the emitted source carries a capability floor block other than the one ipe write
 
 ## build-entry-not-main
 
-program entry module `{module}` is not yet buildable — a declared `programs` entry outside module `Main` type-checks (`ipe type-check`) but native emission still assumes a `Main` entry. Name the entry file `Main.ipe`, or track the multi-program emit follow-up
+program entry module `{module}` is not yet buildable — a declared `programs` entry outside module `Main` type-checks (`ipe check types`) but native emission still assumes a `Main` entry. Name the entry file `Main.ipe`, or track the multi-program emit follow-up
 
 ## pack-retired
 
@@ -3377,6 +3381,10 @@ the lock's `{field}` holds a value of the wrong shape
 
 {name} {version} records no checksum
 
+## doc-check-moved
+
+coverage checking moved to `ipe check docs`
+
 ## explain-moved
 
 `ipe explain` has moved: use `ipe doc <key>` instead
@@ -3508,7 +3516,7 @@ Run `{hint}` in each project to refresh its {file}
 
 ## upgrade-guide-see-health
 
-{file}: {phrase}; `ipe health` shows how to refresh it
+{file}: {phrase}; `ipe check health` shows how to refresh it
 
 ## agents-guide-no-manifest
 
@@ -4506,8 +4514,8 @@ Silence one site with `-- ipe-lint: allow {rule}` on its line, or in the comment
 
 ## doc-lint-rule-fixable
 
-`ipe lint --fix` rewrites what this rule reports, where it can prove the edit stays inside the flagged code.
+`ipe check lint --fix` rewrites what this rule reports, where it can prove the edit stays inside the flagged code.
 
 ## doc-lint-rule-not-fixable
 
-`ipe lint --fix` does not rewrite this: {reason}.
+`ipe check lint --fix` does not rewrite this: {reason}.

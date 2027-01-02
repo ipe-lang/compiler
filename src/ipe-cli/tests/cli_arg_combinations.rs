@@ -11,12 +11,13 @@
 //!
 //! The parse-only assertions use the `pub` `cli_args` functions so a full build
 //! is never spawned; the dispatch assertions use `run_cli` for the commands
-//! whose parsing lives in their own module (diff / rust / add / remove / fix /
+//! whose parsing lives in their own module (diff / rust / add / remove /
 //! init), asserting the usage-error contract without needing a project on disk.
 
 use ipe::CliError;
 use ipe::cli_args::{
-    BuildMode, SessionMode, parse_build, parse_fix, parse_fmt, parse_run, parse_watch,
+    BuildMode, ConsentMode, FormatArgs, OutputFormat, SessionMode, parse_build, parse_check_format,
+    parse_check_types, parse_run, parse_watch,
 };
 
 /// `&[&str]` → `Vec<String>`, the shape every parse/dispatch entry point takes.
@@ -182,53 +183,74 @@ fn watch_invalid_combinations_rejected() {
 }
 
 // ===========================================================================
-// fix
+// check types
 // ===========================================================================
 
 #[test]
-fn fix_valid_combinations_parse() {
-    assert!(parse_fix(&v(&["Main.ipe"])).is_ok());
-    let a = parse_fix(&v(&["Main.ipe", "--yes"])).expect("yes");
-    assert!(a.auto);
+fn check_types_valid_combinations_parse() {
+    assert!(parse_check_types(&v(&[])).is_ok());
+    assert!(parse_check_types(&v(&["Main.ipe"])).is_ok());
+    assert!(parse_check_types(&v(&["Main.ipe", "--fix"])).is_ok());
+    let a = parse_check_types(&v(&["--fix", "--yes"])).expect("yes");
+    assert_eq!(a.mode, ConsentMode::Fix { assume_yes: true });
 }
 
 #[test]
-fn fix_invalid_combinations_rejected() {
-    // Missing required path.
-    assert!(matches!(parse_fix(&v(&[])), Err(CliError::Usage(_))));
-    assert!(matches!(parse_fix(&v(&["--yes"])), Err(CliError::Usage(_))));
+fn check_types_invalid_combinations_rejected() {
+    // `--yes` answers only a fix.
+    assert!(matches!(
+        parse_check_types(&v(&["--yes"])),
+        Err(CliError::Usage(_))
+    ));
+    // A data form never mutates.
+    assert!(parse_check_types(&v(&["--fix", "--json"])).is_err());
     // Second positional / unknown flag.
-    assert!(parse_fix(&v(&["a.ipe", "b.ipe"])).is_err());
-    assert!(parse_fix(&v(&["Main.ipe", "--bogus"])).is_err());
+    assert!(parse_check_types(&v(&["a.ipe", "b.ipe"])).is_err());
+    assert!(parse_check_types(&v(&["Main.ipe", "--bogus"])).is_err());
 }
 
 // ===========================================================================
-// fmt
+// check format
 // ===========================================================================
 
 #[test]
-fn fmt_valid_combinations_parse() {
-    use ipe::cli_args::FmtMode;
-
-    assert!(parse_fmt(&v(&[])).is_ok());
-    assert!(parse_fmt(&v(&["src"])).is_ok());
-    assert!(parse_fmt(&v(&["--check"])).is_ok());
-    assert!(parse_fmt(&v(&["src", "--check"])).is_ok());
-    assert!(parse_fmt(&v(&["a.ipe", "b.ipe", "src"])).is_ok());
+fn check_format_valid_combinations_parse() {
+    for args in [
+        &[][..],
+        &["src"],
+        &["--fix"],
+        &["src", "--fix"],
+        &["a.ipe", "b.ipe", "src"],
+    ] {
+        assert!(parse_check_format(&v(args)).is_ok(), "{args:?}");
+    }
 
     // --stdin
-    let m = parse_fmt(&v(&["--stdin"])).expect("stdin");
-    assert!(matches!(m, FmtMode::Stdin));
-    let m = parse_fmt(&v(&["--stdin", "--check"])).expect("stdin check");
-    assert!(matches!(m, FmtMode::StdinCheck));
+    assert!(matches!(
+        parse_check_format(&v(&["--stdin"])),
+        Ok(FormatArgs::StdinReport)
+    ));
+    assert!(matches!(
+        parse_check_format(&v(&["--stdin", "--fix"])),
+        Ok(FormatArgs::StdinFix)
+    ));
+    assert!(matches!(
+        parse_check_format(&v(&["--json"])),
+        Ok(FormatArgs::Report {
+            format: OutputFormat::Json,
+            ..
+        })
+    ));
 }
 
 #[test]
-fn fmt_invalid_combinations_rejected() {
-    assert!(parse_fmt(&v(&["--bogus"])).is_err());
+fn check_format_invalid_combinations_rejected() {
+    assert!(parse_check_format(&v(&["--bogus"])).is_err());
+    assert!(parse_check_format(&v(&["--check"])).is_err());
     // --stdin + any path is mutually exclusive
-    assert!(parse_fmt(&v(&["--stdin", "src"])).is_err());
-    assert!(parse_fmt(&v(&["a.ipe", "b.ipe", "--stdin"])).is_err());
+    assert!(parse_check_format(&v(&["--stdin", "src"])).is_err());
+    assert!(parse_check_format(&v(&["a.ipe", "b.ipe", "--stdin"])).is_err());
+    assert!(parse_check_format(&v(&["--fix", "--plain"])).is_err());
 }
 
 // ===========================================================================

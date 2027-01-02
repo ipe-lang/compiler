@@ -26,7 +26,7 @@ mod once_check;
 mod or_split;
 
 /// Whole-program capability inference: the exact security-capability set a
-/// lowered program exercises. Consumed by `ipe capabilities` (SP1) and, ahead,
+/// lowered program exercises. Consumed by `ipe check capabilities` (SP1) and, ahead,
 /// by manifest generation (SP2) and sandbox configuration (SP4).
 pub use capabilities::{program_capabilities, program_served_listener, program_serves_page};
 

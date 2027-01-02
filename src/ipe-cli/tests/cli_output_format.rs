@@ -214,7 +214,7 @@ fn version_json_carries_the_version_field() {
 
 #[test]
 fn capabilities_default_is_human_labelled() {
-    let r = run(&["capabilities", &sample_entry()]);
+    let r = run(&["check", "capabilities", &sample_entry()]);
     assert!(r.ok, "stderr: {}", r.stderr);
     // Human form is a guttered, labelled report, not the bare list.
     assert!(
@@ -232,7 +232,7 @@ fn capabilities_default_is_human_labelled() {
 
 #[test]
 fn capabilities_plain_is_the_bare_scriptable_list() {
-    let r = run(&["capabilities", "--plain", &sample_entry()]);
+    let r = run(&["check", "capabilities", "--plain", &sample_entry()]);
     assert!(r.ok, "stderr: {}", r.stderr);
     // The historical scriptable output: bare names, one per line, flush-left.
     // This is the migration guarantee — pipelines adopt `--plain` unchanged.
@@ -241,21 +241,21 @@ fn capabilities_plain_is_the_bare_scriptable_list() {
 
 #[test]
 fn capabilities_json_is_a_stable_object() {
-    let r = run(&["capabilities", "--json", &sample_entry()]);
+    let r = run(&["check", "capabilities", "--json", &sample_entry()]);
     assert!(r.ok, "stderr: {}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "{\"schema\":\"ipe.cli.capabilities/1\",\"status\":\"ok\",\
-         \"command\":\"capabilities\",\"payload\":{\"capabilities\":[\"network\",\"clock\"],\"serves\":null}}"
+        "{\"schema\":\"ipe.cli.check-capabilities/1\",\"status\":\"ok\",\
+         \"command\":\"check capabilities\",\"payload\":{\"capabilities\":[\"network\",\"clock\"],\"serves\":null}}"
     );
 }
 
-/// Regression: `ipe capabilities` with no positional, run inside a project
+/// Regression: `ipe check capabilities` with no positional, run inside a project
 /// directory (a `package.ipe` present), must resolve the project's entry `.ipe`
 /// rather than trying to read the directory itself. The prior bug surfaced as a
 /// raw `io error at .: Is a directory` because the bare `.` default was passed
 /// straight to the source reader instead of through the same directory→entry
-/// resolution `ipe type-check` uses.
+/// resolution `ipe check types` uses.
 #[test]
 fn capabilities_in_a_project_dir_resolves_the_entry() {
     // A known-valid example project (a `package.ipe` + `src/Main.ipe`). Run
@@ -267,7 +267,7 @@ fn capabilities_in_a_project_dir_resolves_the_entry() {
         "the hello-world example must exist"
     );
     let r = match Command::new(support::ipe_bin())
-        .arg("capabilities")
+        .args(["check", "capabilities"])
         .current_dir(&proj)
         .env("NO_COLOR", "1")
         .output()
@@ -444,7 +444,7 @@ fn doc_lookup_command_renders() {
 fn plain_and_json_together_is_a_usage_error_showing_help() {
     for cmd in [
         vec!["version", "--plain", "--json"],
-        vec!["capabilities", "--plain", "--json"],
+        vec!["check", "capabilities", "--plain", "--json"],
         vec!["doc", "IPE-L0131", "--plain", "--json"],
     ] {
         let r = run(&cmd);
@@ -639,7 +639,7 @@ fn upgrade_bad_flag_shows_help() {
 
 // ---- type-check success output ---------------------------------------------
 
-/// `ipe type-check` on a well-typed program exits 0 and prints a guttered, framed
+/// `ipe check types` on a well-typed program exits 0 and prints a guttered, framed
 /// success confirmation — the human success line must not be flush-left.
 #[test]
 fn check_success_output_is_guttered_and_framed() {
@@ -649,10 +649,10 @@ fn check_success_output_is_guttered_and_framed() {
         project.join("src/Main.ipe").is_file(),
         "the hello-world example must exist"
     );
-    let r = run_in(&project, &["type-check"]);
+    let r = run_in(&project, &["check", "types"]);
     assert!(
         r.ok,
-        "type-check on a well-typed program must exit 0; stderr: {}",
+        "check types on a well-typed program must exit 0; stderr: {}",
         r.stderr
     );
     // The success `ok` must be framed (leading newline) and guttered.
@@ -810,8 +810,10 @@ fn upgrade_no_prebuilt_renders_message_without_help() {
 /// and show that command's `--help` page — never swallow the flag and exit 0.
 #[test]
 fn unknown_flag_shows_help_and_exits_nonzero() {
-    for name in ["capabilities", "diff", "doc"] {
-        let r = run(&[name, "--nope"]);
+    for name in ["check capabilities", "diff", "doc"] {
+        let mut argv: Vec<&str> = name.split(' ').collect();
+        argv.push("--nope");
+        let r = run(&argv);
         assert!(
             !r.ok,
             "`ipe {name} --nope` must exit non-zero, not swallow the flag"
@@ -869,7 +871,7 @@ fn unknown_command_screen_is_fully_guttered() {
 #[test]
 fn missing_file_error_is_styled_without_errno() {
     let project = hello_world();
-    let r = run_in(&project, &["type-check", "src/NoSuchFile.ipe"]);
+    let r = run_in(&project, &["check", "types", "src/NoSuchFile.ipe"]);
     assert!(!r.ok, "a missing entry must exit non-zero");
     assert!(
         r.stderr.contains("no such file `") && r.stderr.contains("src/NoSuchFile.ipe`"),
@@ -907,7 +909,7 @@ fn doc_list_json_is_compact() {
 
 // ---- machine-flag breadth --------------------------------------------------
 
-/// `ipe fmt --check --json` emits one compact `ipe.cli.fmt/1` envelope. A
+/// `ipe check format --json` emits one compact `ipe.cli.check-format/1` envelope. A
 /// freshly-formatted file is a clean empty array (exit 0); an unformatted file
 /// is listed (exit non-zero). Both are byte-compact.
 #[test]
@@ -916,31 +918,31 @@ fn fmt_check_json_emits_compact_verdict() {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let file = dir.join("Main.ipe");
 
-    // Format a copy in place first, so the subsequent --check is a clean scan.
+    // Format a copy in place first, so the subsequent `check format` is a clean scan.
     std::fs::copy(sample_source(), &file).expect("seed the fixture");
-    let fmt = run(&["fmt", file.to_str().expect("utf8")]);
+    let fmt = run(&["check", "format", "--fix", file.to_str().expect("utf8")]);
     assert!(fmt.ok, "seeding format must succeed, got:\n{}", fmt.stderr);
 
-    let clean = run(&["fmt", "--check", "--json", file.to_str().expect("utf8")]);
+    let clean = run(&["check", "format", "--json", file.to_str().expect("utf8")]);
     assert!(
         clean.ok,
-        "a formatted file passes --check, got:\n{}",
+        "a formatted file passes `check format`, got:\n{}",
         clean.stderr
     );
     assert_eq!(
         clean.stdout.trim(),
-        "{\"schema\":\"ipe.cli.fmt/1\",\"status\":\"ok\",\"command\":\"fmt\",\"payload\":{\"unformatted\":[]}}"
+        "{\"schema\":\"ipe.cli.check-format/1\",\"status\":\"ok\",\"command\":\"check format\",\"payload\":{\"unformatted\":[]}}"
     );
 
     // Now restore the raw (unformatted) fixture and confirm the verdict lists
     // the file, compact, exit non-zero.
     std::fs::copy(sample_source(), &file).expect("restore the unformatted fixture");
-    let dirty = run(&["fmt", "--check", "--json", file.to_str().expect("utf8")]);
-    assert!(!dirty.ok, "an unformatted file fails --check");
+    let dirty = run(&["check", "format", "--json", file.to_str().expect("utf8")]);
+    assert!(!dirty.ok, "an unformatted file fails `check format`");
     let line = dirty.stdout.trim();
     assert!(
         line.starts_with(
-            "{\"schema\":\"ipe.cli.fmt/1\",\"status\":\"error\",\"command\":\"fmt\",\"payload\":{\"unformatted\":[\""
+            "{\"schema\":\"ipe.cli.check-format/1\",\"status\":\"error\",\"command\":\"check format\",\"payload\":{\"unformatted\":[\""
         ) && !line.contains(", "),
         "dirty verdict lists the file, compact, got:\n{line}"
     );
@@ -956,8 +958,8 @@ fn fmt_check_json_emits_compact_verdict() {
 
 /// `--plain --json` together is still rejected on a machine-flag command.
 #[test]
-fn fmt_check_rejects_plain_and_json_together() {
-    let r = run(&["fmt", "--check", "--plain", "--json"]);
+fn check_format_rejects_plain_and_json_together() {
+    let r = run(&["check", "format", "--plain", "--json"]);
     assert!(!r.ok, "`--plain --json` together must be a usage error");
 }
 
@@ -1234,7 +1236,10 @@ fn a_refused_invocation_under_json_is_one_error_record() {
     let cases: [(&[&str], &str); 3] = [
         (&["no-such-command", "--json"], "ipe"),
         (&["clean", "--json", "--no-such-flag"], "clean"),
-        (&["fmt", "--json", "--no-such-flag"], "fmt"),
+        (
+            &["check", "format", "--json", "--no-such-flag"],
+            "check format",
+        ),
     ];
     for (args, command) in cases {
         let r = run(args);

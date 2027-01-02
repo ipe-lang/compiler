@@ -709,19 +709,15 @@ messages! {
     port_zero(command) = "port-zero";
     /// A non-numeric `--port`.
     port_invalid(command, value) = "port-invalid";
-    /// `ipe fix` without its path.
-    fix_usage = "fix-usage";
-    /// The file `ipe fix` was given still has an error.
-    fix_unfixed(path) = "fix-unfixed";
-    /// `ipe fix` found every backup slot taken.
+    /// `ipe check types --fix` found every backup slot taken.
     fix_backups_full(file, dir, slots) = "fix-backups-full";
-    /// One entry `ipe fix` could not fix, among several.
+    /// One entry `ipe check types --fix` could not fix, among several.
     fix_entry_failed(error) = "fix-entry-failed";
-    /// `ipe fix` left more than one entry unfixed.
+    /// `ipe check types --fix` left more than one entry unfixed.
     fix_entries_failed(count) = "fix-entries-failed";
     /// `ipe lsp` given any arguments.
     lsp_takes_no_arguments = "lsp-takes-no-arguments";
-    /// `ipe lint` given more than one path.
+    /// `ipe check lint` given more than one path.
     lint_single_path = "lint-single-path";
     /// `ipe package audit --advisory-db` with `--no-advisory-db`.
     audit_advisory_db_exclusive = "audit-advisory-db-exclusive";
@@ -786,11 +782,11 @@ messages! {
     internal_module_not_in_source_map = "internal-module-not-in-source-map";
     /// A library package (only `exposedModules`) has no runnable entry.
     library_package_no_entry = "library-package-no-entry";
-    /// `ipe capabilities` named a file that is not one of the project's entries.
+    /// `ipe check capabilities` named a file that is not one of the project's entries.
     capabilities_not_an_entry(arg, entries) = "capabilities-not-an-entry";
-    /// `ipe capabilities` names the built program a frame list applies to.
+    /// `ipe check capabilities` names the built program a frame list applies to.
     capabilities_frame_program(name, file) = "capabilities-frame-program";
-    /// `ipe capabilities` names an analysed program a frame list does not apply to.
+    /// `ipe check capabilities` names an analysed program a frame list does not apply to.
     capabilities_frame_not_applicable(name, file) = "capabilities-frame-not-applicable";
     /// A `--debugger` build under the vendored emit model.
     debugger_needs_runtime_dep = "debugger-needs-runtime-dep";
@@ -826,14 +822,20 @@ messages! {
     package_manifest_deps_brace_out_of_range = "package-manifest-deps-brace-out-of-range";
     /// `ipe add`/`ipe remove` found `package.ipe` changed after reading it.
     package_manifest_changed = "package-manifest-changed";
-    /// `ipe health --yes` with a data form.
-    health_yes_with_format = "health-yes-with-format";
-    /// `ipe fmt --stdin` with a path.
-    fmt_stdin_and_path = "fmt-stdin-and-path";
-    /// `ipe fmt --stdin` with a data form.
-    fmt_format_with_stdin = "fmt-format-with-stdin";
-    /// `ipe fmt` with a data form but no `--check`.
-    fmt_format_needs_check = "fmt-format-needs-check";
+    /// `ipe check format --stdin` with a path.
+    format_stdin_and_path = "format-stdin-and-path";
+    /// `ipe check format --stdin` with a data form.
+    format_data_form_with_stdin = "format-data-form-with-stdin";
+    /// A `check` verb given `--fix` and a data form.
+    fix_with_format(command) = "fix-with-format";
+    /// A `check` verb given `--yes` without `--fix`.
+    yes_needs_fix(command) = "yes-needs-fix";
+    /// `ipe check capabilities --fix`.
+    capabilities_fix_refused = "capabilities-fix-refused";
+    /// `ipe check docs --fix`.
+    docs_fix_refused = "docs-fix-refused";
+    /// Bare `ipe check`.
+    check_needs_subcommand = "check-needs-subcommand";
     /// A bare delivery word that also names a path on disk.
     delivery_word_shadows_path(word) = "delivery-word-shadows-path";
     /// The label over a command group's verb list.
@@ -1063,17 +1065,17 @@ messages! {
     cli_subcommand_required(group) = "cli-subcommand-required";
     /// One grouped form offered for a group-required refusal.
     cli_group_required_form(form) = "cli-group-required-form";
-    /// A stage of `ipe verify` failed.
+    /// A stage of `ipe check all` failed.
     cli_verify_failed(stage) = "cli-verify-failed";
     /// The project's test runner exited non-zero.
     cli_test_failed_suffix(code) = "cli-test-failed-suffix";
     /// `ipe upgrade` could not find a prebuilt binary for the requested version.
     cli_upgrade_no_prebuilt(glyph, version, platform) = "cli-upgrade-no-prebuilt";
-    /// `ipe health` found a critical prerequisite missing.
+    /// `ipe check health` found a critical prerequisite missing.
     cli_health_critical = "cli-health-critical";
     /// `ipe release eject` was asked to eject a program it cannot make self-contained.
     cli_eject_unsupported(reason) = "cli-eject-unsupported";
-    /// `ipe lint` found one or more findings at or above the gate severity.
+    /// `ipe check lint` found one or more findings at or above the gate severity.
     cli_lint_gate_failed = "cli-lint-gate-failed";
     /// A file exceeded the per-surface read ceiling.
     cli_file_too_large(path, max) = "cli-file-too-large";
@@ -1378,7 +1380,7 @@ messages! {
     site_reference_fallback = "site-reference-fallback";
     /// The diagnostics page's key to the code letters (HTML).
     site_code_families_intro = "site-code-families-intro";
-    /// `ipe type-check` found no type errors.
+    /// `ipe check types` found no type errors.
     type_check_ok = "type-check-ok";
     /// `ipe upgrade` found the running version current.
     upgrade_up_to_date(version) = "upgrade-up-to-date";
@@ -1406,7 +1408,7 @@ messages! {
     upgrade_agents_each_project(hint, file) = "upgrade-agents-each-project";
     /// `ipe upgrade` found this project's guide stale; `--agents` refreshes it.
     upgrade_guide_refresh(file, phrase, hint) = "upgrade-guide-refresh";
-    /// `ipe upgrade` found this project's guide stale; `ipe health` says how to refresh it.
+    /// `ipe upgrade` found this project's guide stale; `ipe check health` says how to refresh it.
     upgrade_guide_see_health(file, phrase) = "upgrade-guide-see-health";
     /// `ipe upgrade --agents` outside a project.
     agents_guide_no_manifest(hint) = "agents-guide-no-manifest";
@@ -1422,11 +1424,11 @@ messages! {
     agents_guide_changed(file, hint) = "agents-guide-changed";
     /// `ipe upgrade --agents` found every backup slot taken.
     agents_guide_backups_full(file, dir, slots, hint) = "agents-guide-backups-full";
-    /// `ipe health`'s remedy for a missing or older guide.
+    /// `ipe check health`'s remedy for a missing or older guide.
     health_guide_refresh(hint) = "health-guide-refresh";
-    /// `ipe health`'s remedy for a guide a newer ipe wrote.
+    /// `ipe check health`'s remedy for a guide a newer ipe wrote.
     health_guide_upgrade_first(hint) = "health-guide-upgrade-first";
-    /// `ipe health`'s remedy for a hand-edited guide.
+    /// `ipe check health`'s remedy for a hand-edited guide.
     health_guide_hand_edited(term, hint) = "health-guide-hand-edited";
     /// The note under a single self-jailing binary: how to audit it.
     release_embedded = "release-embedded";
@@ -1492,67 +1494,67 @@ messages! {
     /// `ipe clean` ran outside a project root.
     /// `ipe diff` was given a version the package index would refuse.
     diff_invalid_version(refusal) = "diff-invalid-version";
-    /// `ipe fmt` found no `.ipe` files.
+    /// `ipe check format` found no `.ipe` files.
     fmt_no_files(root) = "fmt-no-files";
-    /// `ipe fmt --check` found unformatted files.
+    /// `ipe check format` found unformatted files.
     fmt_unformatted_files(list: &crate::text::TerminalBlock) = "fmt-unformatted-files";
-    /// `ipe fmt --stdin --check` found the input unformatted.
+    /// `ipe check format --stdin` found the input unformatted.
     fmt_stdin_unformatted = "fmt-stdin-unformatted";
-    /// `ipe fmt` was given a missing path.
+    /// `ipe check format` was given a missing path.
     fmt_no_such_path(root) = "fmt-no-such-path";
-    /// `ipe fmt` left files that changed after they were read.
+    /// `ipe check format` left files that changed after they were read.
     fmt_changed_while_formatting(list: &crate::text::TerminalBlock) = "fmt-changed-while-formatting";
-    /// `ipe fmt` would hold more rewrite text than its ceiling.
+    /// `ipe check format` would hold more rewrite text than its ceiling.
     fmt_held_bytes_limit(cap, file) = "fmt-held-bytes-limit";
-    /// `ipe fmt` rewrote one file.
+    /// `ipe check format` rewrote one file.
     fmt_formatted(file) = "fmt-formatted";
-    /// `ipe fmt` reached a directory past its walk's depth ceiling.
+    /// `ipe check format` reached a directory past its walk's depth ceiling.
     fmt_walk_too_deep(cap, dir) = "fmt-walk-too-deep";
-    /// `ipe fmt` examined more named paths and entries than its walk's ceiling.
+    /// `ipe check format` examined more named paths and entries than its walk's ceiling.
     fmt_walk_too_many_entries(cap, dir) = "fmt-walk-too-many-entries";
-    /// `ipe fmt` found more files than its walk's ceiling.
+    /// `ipe check format` found more files than its walk's ceiling.
     fmt_walk_too_many_files(cap, dir) = "fmt-walk-too-many-files";
-    /// `ipe fmt` refused a file whose formatted output would pass its cap.
+    /// `ipe check format` refused a file whose formatted output would pass its cap.
     fmt_output_too_large(file, cap) = "fmt-output-too-large";
-    /// `ipe health` could not locate the home directory.
+    /// `ipe check health --fix` had no terminal to ask on and no `--yes`.
+    health_fix_needs_terminal = "health-fix-needs-terminal";
+    /// `ipe check health` could not locate the home directory.
     health_home_unknown = "health-home-unknown";
-    /// An `ipe health` install command was empty (an internal invariant).
+    /// An `ipe check health` install command was empty (an internal invariant).
     health_install_command_empty = "health-install-command-empty";
-    /// An `ipe health` install command could not be launched.
+    /// An `ipe check health` install command could not be launched.
     health_install_launch_failed(program, detail) = "health-install-launch-failed";
-    /// An `ipe health` install command exited non-zero.
+    /// An `ipe check health` install command exited non-zero.
     health_install_failed(program) = "health-install-failed";
-    /// `ipe health` refused to overwrite a malformed config.
+    /// `ipe check health` refused to overwrite a malformed config.
     health_config_not_toml(path, line) = "health-config-not-toml";
-    /// `ipe health` refused to overwrite a malformed config the parser named no line of.
+    /// `ipe check health` refused to overwrite a malformed config the parser named no line of.
     health_config_not_toml_unplaced(path) = "health-config-not-toml-unplaced";
-    /// `ipe health`'s edited config did not re-parse.
+    /// `ipe check health`'s edited config did not re-parse.
     health_config_edit_unparsable(path) = "health-config-edit-unparsable";
-    /// `ipe health`'s config changed between its read and the replace.
+    /// `ipe check health`'s config changed between its read and the replace.
     health_config_changed(path) = "health-config-changed";
-    /// `ipe health` found every backup slot of a config taken.
+    /// `ipe check health` found every backup slot of a config taken.
     health_config_backups_full(path, dir, slots) = "health-config-backups-full";
-    /// Where `ipe health` kept a replaced config's original.
+    /// Where `ipe check health` kept a replaced config's original.
     health_config_original_kept(path) = "health-config-original-kept";
-    /// `ipe lint --fix` with a data form.
-    lint_fix_with_format = "lint-fix-with-format";
-    /// `ipe lint --fix` rewrote a module with no project file.
+    /// `ipe check lint --fix` rewrote a module with no project file.
     lint_fix_no_file(module) = "lint-fix-no-file";
-    /// `ipe lint --fix` found a file changed since the lint read it.
+    /// `ipe check lint --fix` found a file changed since the lint read it.
     lint_fix_changed(path) = "lint-fix-changed";
-    /// `ipe lint --fix` found every backup slot of a file taken.
+    /// `ipe check lint --fix` found every backup slot of a file taken.
     lint_fix_backups_full(path, dir, slots) = "lint-fix-backups-full";
-    /// `lint --fix` withheld a module's fixes because its rewrite does not parse.
+    /// `check lint --fix` withheld a module's fixes because its rewrite does not parse.
     lint_fix_withheld(module, code) = "lint-fix-withheld";
-    /// `lint --fix` found nothing to apply.
+    /// `check lint --fix` found nothing to apply.
     lint_fix_none = "lint-fix-none";
-    /// `lint --fix` applied exactly one fix.
+    /// `check lint --fix` applied exactly one fix.
     lint_fix_applied_one = "lint-fix-applied-one";
-    /// `lint --fix` applied several fixes.
+    /// `check lint --fix` applied several fixes.
     lint_fix_applied(count) = "lint-fix-applied";
-    /// A file `lint --fix` rewrote.
+    /// A file `check lint --fix` rewrote.
     lint_fix_rewrote(path) = "lint-fix-rewrote";
-    /// Where `lint --fix` kept the rewritten file's original.
+    /// Where `check lint --fix` kept the rewritten file's original.
     lint_fix_kept(backup) = "lint-fix-kept";
     /// The language server failed.
     lsp_failed(detail) = "lsp-failed";
@@ -2522,6 +2524,8 @@ messages! {
     pinned_set_missing_checksum(name, version) = "pinned-set-missing-checksum";
     /// `ipe explain` moved to `ipe doc`.
     explain_moved = "explain-moved";
+    /// The retired coverage spelling, answered with the command that checks coverage.
+    doc_check_moved = "doc-check-moved";
     /// No app binary after a successful `cargo build`.
     app_binary_missing(path) = "app-binary-missing";
     /// The `ipe` binary could not be located to build wasm.
@@ -3457,7 +3461,7 @@ mod tests {
     #[test]
     fn the_detector_passes_catalog_calls_comments_strings_and_tests() {
         let clean = [
-            "CliError::Usage(text::msg::fix_usage())",
+            "CliError::Usage(text::msg::lint_single_path())",
             r#"CliError::Usage(format!("{e}"))"#,
             r#"CliError::Usage(format!("{}\n{}", a, b))"#,
             "CliError::Usage(text::msg::command_refusal(&a, &b))",

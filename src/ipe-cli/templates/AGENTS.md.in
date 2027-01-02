@@ -5,7 +5,7 @@
 > discover the rest. It is a companion to `ipe doc`, not a replacement.
 >
 > **Precedence:** compiler > `ipe doc` > this file. If anything here disagrees
-> with `ipe type-check` or `ipe doc`, the compiler wins.
+> with `ipe check types` or `ipe doc`, the compiler wins.
 
 ## 0. First five minutes
 
@@ -15,7 +15,7 @@ ipe doc list --plain         # every module
 ipe doc list                 # modules, then every guide, topic and construct
 ipe doc Ipe.List --plain     # signatures
 ipe doc List.map             # semantics + examples
-ipe type-check                # fastest truth
+ipe check types               # fastest truth
 ipe dev run                   # build + run
 ```
 
@@ -159,7 +159,7 @@ report xs =
 ```
 
 - `x |> f` is `f x`; `f <| x` is `f x` in the other direction.
-- `ipe lint` flags "N nested paren levels read outside-in; a pipe chain removes them". Run `ipe lint --fix`.
+- `ipe check lint` flags "N nested paren levels read outside-in; a pipe chain removes them". Run `ipe check lint --fix`.
 - Parentheses are still correct for grouping, tuples, and a single call argument. The rule is about chains, not about banning `(`.
 
 ## 6. Errors: type them
@@ -238,14 +238,14 @@ ipe dev run web client         # bundle served on 127.0.0.1 (IPE_WEB_PORT, else 
 ipe dev watch                  # rebuild + restart on change
 ipe release build              # production: optimised, Debug.* rejected, jailed
 ipe release run                # run the production artifact, jailed
-ipe type-check                 # types only (fastest)
-ipe fmt                        # formatter (idempotent)
-ipe lint --fix                 # static analysis + safe fixes
+ipe check types                # types only (fastest)
+ipe check format --fix         # formatter (idempotent); without --fix it only reports
+ipe check lint --fix           # static analysis + safe fixes
 ipe test                       # tests/Main.ipe
-ipe verify                     # fmt + type-check + build + test (a library skips build)
+ipe check all                  # format + types + lint + docs + build + test (a library skips build)
 ipe doc ...                    # discovery (see section 10)
-ipe capabilities               # inferred security capabilities
-ipe health                     # toolchain diagnosis
+ipe check capabilities         # inferred security capabilities
+ipe check health               # toolchain diagnosis
 ```
 
 `ipe dev` and `ipe release` are different postures. Do not run untrusted external packages through `ipe dev`; use `ipe release`.
@@ -271,7 +271,7 @@ ipe health                     # toolchain diagnosis
 | a compiler diagnostic | `ipe doc IPE-N0001` |
 | a deep guide | `ipe doc guide:db-store` |
 | a project module | `ipe doc Main` |
-| doc coverage | `ipe doc check` |
+| doc coverage | `ipe check docs` |
 | generate docs | `ipe doc --out doc/ --write-format all` |
 
 - `--plain`: one entry per line (grep-friendly).
@@ -288,7 +288,7 @@ ipe health                     # toolchain diagnosis
 - No custom operators, no `where`, no higher-kinded types.
 - `Ipe.Debug` is dev-only; `ipe release` rejects it (IPE-L0140).
 - Non-tail-recursive list operations are O(N) on the call stack. For 200k+ elements, use a tail-recursive accumulator (`foldl`).
-- `ipe capabilities` needs a project; `ipe doc list` works outside one.
+- `ipe check capabilities` needs a project; `ipe doc list` works outside one.
 - `Ui.button` with `onPress = Nothing` renders disabled.
 - `Ui.form` + `Ui.onSubmit` without a submit control inside is likely dead code.
 - `ipe doc` with only `--json` is an error; pair it with a key, module, or `list`.
@@ -296,14 +296,14 @@ ipe health                     # toolchain diagnosis
 
 ## 12. Done means verified
 
-1. `ipe fmt`
-2. `ipe type-check`
-3. `ipe lint --fix`
+1. `ipe check format --fix`
+2. `ipe check types`
+3. `ipe check lint --fix`
 4. `ipe dev build` (and `ipe dev run` for scripts). A library (`exposedModules`, no program) has nothing to build: skip this step.
 5. Web: run it and smoke-test the page (`curl` the route, confirm the form/inputs/submit, then stop the server).
-6. `ipe test` / `ipe verify`
+6. `ipe test` / `ipe check all`
    A test is a `Test.test` value; for a rule that holds over many inputs, write a property with `Test.fuzz` and a fuzzer from `Ipe.Test.Fuzz` — a failure prints the shrunk counterexample and its seed.
-7. `ipe doc check` for exposed bindings.
+7. `ipe check docs` for exposed bindings.
 
 Type-check alone is not "done". A build that compiles but renders a disabled button is not "done".
 

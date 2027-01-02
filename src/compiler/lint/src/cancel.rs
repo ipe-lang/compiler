@@ -21,7 +21,7 @@ pub trait CancelProbe {
     fn poll(&self) -> Result<(), Self::Cancelled>;
 }
 
-/// The probe of a run nothing can supersede, such as `ipe lint`.
+/// The probe of a run nothing can supersede, such as `ipe check lint`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NeverCancel;
 

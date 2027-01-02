@@ -209,7 +209,7 @@ pub enum DocKind {
     Guide,
     /// A CLI subcommand (e.g. `build`).
     Cli,
-    /// A shipped `ipe lint` rule (e.g. `prefer-pipeline`).
+    /// A shipped `ipe check lint` rule (e.g. `prefer-pipeline`).
     Lint,
 }
 

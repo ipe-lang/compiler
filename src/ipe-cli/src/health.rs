@@ -1,5 +1,5 @@
-//! `ipe health` — environment diagnostics and consent-gated build-optimization
-//! setup.
+//! `ipe check health` — environment diagnostics and consent-gated
+//! build-optimization setup.
 //!
 //! In the tradition of `flutter doctor` / `rustup check`, but precise because
 //! the compiler knows what its own emit-and-Cargo pipeline needs. The command
@@ -16,17 +16,20 @@
 //!    `$IPE_HOME`. Each is previewed before it runs.
 //!
 //! # Who decides, and how
-//! Human-vs-machine is TTY-driven, not flag-driven (the same rule the rest of
-//! the CLI follows via [`crate::style`]):
-//! - On a terminal with no format flag: print the report, then prompt per
-//!   fixable item `[Y/n]` (default yes), each previewing exactly what it will do
-//!   — a diff for a config edit, the exact command for an install.
-//! - `--plain` / `--json`: pure data, and they NEVER mutate — the machine forms
-//!   a script or `jq` consumes.
-//! - Piped with no flag: report plus an exit code, no prompt (a prompt into a
-//!   pipe would hang); a hint points at the interactive or `--yes` path.
-//! - `--yes` / `-y`: apply every fixable item non-interactively (provisioning
-//!   and CI).
+//! Without `--fix` the run only reports: nothing is asked and nothing is
+//! written, on a terminal or not. A hint names the `--fix` forms.
+//! - `--plain` / `--json`: pure data — the machine forms a script or `jq`
+//!   consumes. They do not compose with `--fix`.
+//! - `--fix` on a terminal: prompt per fixable item `[Y/n]` (default yes), each
+//!   previewing exactly what it will do — a diff for a config edit, the exact
+//!   command for an install.
+//! - `--fix --yes` / `-y`: apply every fixable item non-interactively
+//!   (provisioning and CI).
+//! - `--fix` with no terminal and no `--yes`: nothing is applied and the run
+//!   fails (a prompt into a pipe would hang).
+//!
+//! After fixes are applied the checks run again, and the exit status is read
+//! from that second report.
 //!
 //! # What it is allowed to touch
 //! A config edit's destination is a [`ConfigTarget`], a closed set of exactly
@@ -48,7 +51,7 @@ use ipe_path_core::Regime;
 use zeroize::Zeroizing;
 
 use crate::agents_guide::GuideStatus;
-use crate::cli_args::OutputFormat;
+use crate::cli_args::{ConsentMode, OutputFormat};
 use crate::io_bounded::SMALL_FILE_CAP;
 use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::OutputRefusal;
@@ -58,6 +61,7 @@ use crate::remote_ingest::{
     run_local_fed,
 };
 use crate::style::TerminalSafe;
+use crate::verb::CheckVerb;
 use crate::{
     CliError, runtime_embed,
     scratch::{LeafName, ScratchDir},
@@ -417,68 +421,87 @@ impl Report {
     }
 }
 
-/// `ipe health` entry point.
+/// `ipe check health` entry point.
 ///
-/// Parses the shared output-format flags plus `--yes`/`-y`, runs the read-only
-/// detectors, prints the report in the requested mode, and — on a terminal (or
-/// under `--yes`) — offers to apply each fixable item. `--plain` / `--json`
-/// never prompt and never mutate.
+/// Runs the read-only detectors and prints the report; only `--fix` goes on to
+/// apply fixes, each under consent ([`apply_plan`]).
 ///
 /// # Errors
-/// [`CliError::Usage`] on an unknown flag or a combination the parse
-/// rejects (`--yes` with `--plain` / `--json`, which never mutate); a filesystem
-/// error from an accepted fix.
+/// [`CliError::Usage`] on an unknown flag, `--yes` without `--fix`, or `--fix`
+/// with `--plain` / `--json`; [`CliError::CheckFailed`] for `--fix` with no
+/// terminal and no `--yes`; [`CliError::HealthCritical`] when the last report
+/// holds a missing critical check.
 pub fn run_health(rest: &[String]) -> Result<(), CliError> {
-    let args = crate::cli_args::parse_health(rest)?;
+    let mode = crate::cli_args::parse_health(rest)?;
     let report = detect();
 
     let stdout = std::io::stdout();
-    match args.format {
-        OutputFormat::Plain => {
+    match mode {
+        ConsentMode::Report(OutputFormat::Plain) => {
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &render_plain(&report));
             return finish(&report);
         }
-        OutputFormat::Json => {
+        ConsentMode::Report(OutputFormat::Json) => {
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &render_json(&report));
             // The record is the verdict; nothing more is written.
             return finish(&report).map_err(|_| CliError::DiagnosticJsonEmitted);
         }
-        OutputFormat::Human => {
+        ConsentMode::Report(OutputFormat::Human) | ConsentMode::Fix { .. } => {
             crate::screen::Screen::new(crate::screen::Stream::Stdout)
                 .guttered(&render_human(&report, &stdout))
                 .emit();
         }
     }
 
-    // The apply half runs only when the user can consent: `--yes` is
-    // consent-by-flag; otherwise a real terminal on stdin is required so a
-    // per-item prompt has somewhere to read from. A no-flag pipe reports and
-    // stops (a prompt into a pipe would hang).
-    let consent = if args.assume_yes {
-        Consent::All
-    } else if std::io::stdin().is_terminal() && stdout.is_terminal() {
-        Consent::Interactive
-    } else {
-        // Reported already; a non-interactive run without `--yes` mutates
-        // nothing. Point the user at the two ways to apply.
-        if report.fixable().next().is_some() {
-            crate::screen::chatter(
-                crate::screen::Stream::Stdout,
-                crate::screen::Tone::Text,
-                "Run `ipe health` in a terminal to apply these interactively, or \
-                     `ipe health --yes` to apply them all.\n",
-            );
+    let terminal = std::io::stdin().is_terminal() && stdout.is_terminal();
+    match apply_plan(mode, terminal) {
+        ApplyPlan::ReportOnly => {
+            if report.fixable().next().is_some() {
+                crate::screen::chatter(
+                    crate::screen::Stream::Stdout,
+                    crate::screen::Tone::Text,
+                    "Run `ipe check health --fix` to apply these one at a time, or \
+                         `ipe check health --fix --yes` to apply them all.\n",
+                );
+            }
+            finish(&report)
         }
-        return finish(&report);
-    };
+        ApplyPlan::NoConsent => Err(CliError::CheckFailed(
+            crate::text::msg::health_fix_needs_terminal(),
+        )),
+        ApplyPlan::Apply(consent) => {
+            apply_fixes(&report, consent, &stdout);
+            finish(&detect())
+        }
+    }
+}
 
-    apply_fixes(&report, consent, &stdout);
-    finish(&report)
+/// What a `check health` run does after its first report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyPlan {
+    /// Nothing asks and nothing is written.
+    ReportOnly,
+    /// Apply fixes under this consent.
+    Apply(Consent),
+    /// `--fix` with nobody to ask: refuse, applying nothing.
+    NoConsent,
+}
+
+/// The plan for `mode`; `terminal` is whether a prompt can be shown and read.
+const fn apply_plan(mode: ConsentMode, terminal: bool) -> ApplyPlan {
+    match mode {
+        ConsentMode::Report(_) => ApplyPlan::ReportOnly,
+        ConsentMode::Fix { assume_yes: true } => ApplyPlan::Apply(Consent::All),
+        ConsentMode::Fix { assume_yes: false } if terminal => {
+            ApplyPlan::Apply(Consent::Interactive)
+        }
+        ConsentMode::Fix { assume_yes: false } => ApplyPlan::NoConsent,
+    }
 }
 
 /// Run the diagnostic checks and print the human report, then offer per-item
-/// fixes interactively — the same behaviour as `ipe health` on a terminal, but
-/// driven from another command rather than the CLI entry point.
+/// fixes interactively — the same behaviour as `ipe check health --fix` on a
+/// terminal, but driven from another command rather than the CLI entry point.
 ///
 /// Called by `ipe init` after scaffolding to let the user tune the toolchain in
 /// the same session. The caller is responsible for gating on TTY; this function
@@ -487,8 +510,8 @@ pub fn run_health(rest: &[String]) -> Result<(), CliError> {
 /// # Errors
 /// Propagates any filesystem error from an accepted fix. A critical missing
 /// check returns [`CliError::HealthCritical`] so the caller can decide whether
-/// to treat it as fatal (the init wizard ignores it, matching `ipe health`'s
-/// non-zero exit only when invoked as a standalone command).
+/// to treat it as fatal (the init wizard ignores it: the non-zero exit belongs
+/// to `ipe check health` run as a command).
 pub(crate) fn run_health_inline() -> Result<(), CliError> {
     let report = detect_machine();
     let stdout = std::io::stdout();
@@ -513,7 +536,7 @@ fn finish(report: &Report) -> Result<(), CliError> {
 enum Consent {
     /// Prompt per item on the terminal.
     Interactive,
-    /// Apply every item (consent-by-flag, `--yes`).
+    /// Apply every item (consent-by-flag, `--fix --yes`).
     All,
 }
 
@@ -601,7 +624,7 @@ fn detect_machine() -> Report {
 
 /// The host C toolchain a native build links with, as a health [`Check`].
 ///
-/// The remedy is shown as a suggestion only: `ipe health` never runs a system
+/// The remedy is shown as a suggestion only: `ipe check health` never runs a system
 /// package manager.
 fn c_toolchain_check(verdict: &crate::host_toolchain::Verdict) -> Check {
     use crate::host_toolchain::{HostPlatform, Verdict};
@@ -1147,7 +1170,7 @@ enum LinkerProbeResult {
 /// linking a trivial program in a temporary directory.
 ///
 /// The probe result is cached under `$IPE_HOME/linker-probe.toml` keyed on the
-/// linker name and the `rustc -vV` release string, so repeated `ipe health`
+/// linker name and the `rustc -vV` release string, so repeated `ipe check health`
 /// runs cost nothing after the first.
 fn probe_linker(name: &str) -> LinkerProbeResult {
     let cache_key = rustc_version_string();
@@ -1296,7 +1319,7 @@ fn read_probe_cache(name: &str, toolchain_key: Option<&str>) -> Option<LinkerPro
 /// Write a probe result to the cache under `$IPE_HOME`.
 ///
 /// Failures are silently ignored: a missing cache only costs a re-probe on the
-/// next run; a caching error must not fail `ipe health`.
+/// next run; a caching error must not fail `ipe check health`.
 fn write_probe_cache(name: &str, toolchain_key: Option<&str>, result: &LinkerProbeResult) {
     if let Ok(home) = runtime_embed::ipe_home() {
         write_probe_cache_in(&home, name, toolchain_key, result);
@@ -1983,7 +2006,7 @@ fn render_plain(report: &Report) -> String {
     out
 }
 
-/// The `--json` report: one `ipe.cli.health/1` envelope with payload
+/// The `--json` report: one `ipe.cli.check-health/1` envelope with payload
 /// `{"checks":[{"id","group","status","detail",...}],"critical_failure":…}`,
 /// its status `error` on a critical failure. Never framed, never coloured.
 fn render_json(report: &Report) -> String {
@@ -2007,8 +2030,8 @@ fn render_json(report: &Report) -> String {
     });
     MachineOutput::report(
         MachineStatus::of(!report.has_critical_failure()),
-        "ipe.cli.health/1",
-        "health",
+        "ipe.cli.check-health/1",
+        CheckVerb::Health.name(),
         payload.to_string(),
     )
     .render_json()
@@ -2731,13 +2754,46 @@ mod tests {
         assert_eq!(out.lines().count(), 3);
     }
 
+    /// Without `--fix` nothing asks, on a terminal or not.
+    #[test]
+    fn a_report_run_never_asks_for_consent() {
+        for format in [OutputFormat::Human, OutputFormat::Plain, OutputFormat::Json] {
+            for terminal in [false, true] {
+                assert_eq!(
+                    apply_plan(ConsentMode::Report(format), terminal),
+                    ApplyPlan::ReportOnly
+                );
+            }
+        }
+    }
+
+    /// `--fix` with no terminal and no `--yes` applies nothing and refuses.
+    #[test]
+    fn fix_needs_a_terminal_or_yes() {
+        let fix = |assume_yes| ConsentMode::Fix { assume_yes };
+        assert_eq!(apply_plan(fix(false), false), ApplyPlan::NoConsent);
+        assert_eq!(
+            apply_plan(fix(false), true),
+            ApplyPlan::Apply(Consent::Interactive)
+        );
+        for terminal in [false, true] {
+            assert_eq!(
+                apply_plan(fix(true), terminal),
+                ApplyPlan::Apply(Consent::All)
+            );
+        }
+    }
+
     #[test]
     fn json_is_a_stable_object_with_every_check() {
         let out = render_json(&sample_report());
         let record: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
         // A critical failure is an `error` verdict, matching the exit code.
         assert_eq!(record.get("status"), Some(&serde_json::json!("error")));
-        assert_eq!(record.get("command"), Some(&serde_json::json!("health")));
+        assert_eq!(
+            record.get("command"),
+            Some(&serde_json::json!("check health"))
+        );
         let parsed = record.get("payload").expect("an enveloped record");
         let checks = parsed
             .get("checks")
@@ -3522,7 +3578,7 @@ mod tests {
         ]
     }
 
-    /// The guide row never carries a fix, so `--yes` never writes the guide.
+    /// The guide row never carries a fix, so `--fix` never writes the guide.
     #[test]
     fn guide_row_has_no_fix_and_yes_never_writes() {
         for status in every_guide_status() {

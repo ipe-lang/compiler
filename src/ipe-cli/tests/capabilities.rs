@@ -1,4 +1,4 @@
-//! `ipe capabilities` — the read-only capability report and the
+//! `ipe check capabilities` — the read-only capability report and the
 //! declared-set verification primitive.
 
 use std::collections::BTreeSet;
@@ -140,7 +140,7 @@ fn run_ipe(args: &[&str]) -> Result<(bool, String), Box<dyn Error>> {
 #[test]
 fn reports_network_for_an_http_program() -> TestResult {
     let project = fixture_project("http_project/src/Main.ipe")?;
-    let (ok, stdout) = run_ipe_in(project.root().path(), &["capabilities", "--plain"])?;
+    let (ok, stdout) = run_ipe_in(project.root().path(), &["check", "capabilities", "--plain"])?;
     assert!(ok, "capabilities must exit 0");
     assert_eq!(stdout.trim(), "network");
     Ok(())
@@ -149,7 +149,7 @@ fn reports_network_for_an_http_program() -> TestResult {
 #[test]
 fn reports_none_for_a_pure_program() -> TestResult {
     let project = fixture_project("pure_string.ipe")?;
-    let (ok, stdout) = run_ipe_in(project.root().path(), &["capabilities", "--plain"])?;
+    let (ok, stdout) = run_ipe_in(project.root().path(), &["check", "capabilities", "--plain"])?;
     assert!(ok, "capabilities must exit 0");
     // Under `--plain`, a pure program emits zero records (empty) — the "no
     // capabilities" wording lives only in the human default and `--json`'s `[]`.
@@ -164,9 +164,9 @@ fn reports_none_for_a_pure_program() -> TestResult {
 fn reports_unsafe_for_an_html_unsafe_script_program() -> TestResult {
     // Importing `Ipe.Html.Unsafe` (the inline-`<script>` / raw-HTML escape-hatch
     // home) discloses the `unsafe` capability — the import itself is the signal,
-    // so a raw HTML/script sink cannot hide from `ipe capabilities`.
+    // so a raw HTML/script sink cannot hide from `ipe check capabilities`.
     let project = fixture_project("uses_html_unsafe_script.ipe")?;
-    let (ok, stdout) = run_ipe_in(project.root().path(), &["capabilities", "--plain"])?;
+    let (ok, stdout) = run_ipe_in(project.root().path(), &["check", "capabilities", "--plain"])?;
     assert!(ok, "capabilities must exit 0");
     assert_eq!(stdout.trim(), "unsafe");
     Ok(())
@@ -174,7 +174,7 @@ fn reports_unsafe_for_an_html_unsafe_script_program() -> TestResult {
 
 #[test]
 fn capabilities_help_page_lists_the_command() -> TestResult {
-    let (ok, stdout) = run_ipe(&["capabilities", "--help"])?;
+    let (ok, stdout) = run_ipe(&["check", "capabilities", "--help"])?;
     assert!(ok, "--help exits 0");
     assert!(
         stdout.contains("capabilities"),
@@ -253,7 +253,7 @@ main =
 #[test]
 fn acceptance_http_and_clock_example_infers_network_and_clock() -> TestResult {
     let example = fixture_project("uses_http_and_clock.ipe")?;
-    let (ok, stdout) = run_ipe_in(example.root().path(), &["capabilities", "--plain"])?;
+    let (ok, stdout) = run_ipe_in(example.root().path(), &["check", "capabilities", "--plain"])?;
     assert!(ok, "capabilities must exit 0 on the example");
     let reported: BTreeSet<&str> = stdout.split_whitespace().collect();
     assert_eq!(
@@ -349,7 +349,7 @@ fn server_mount_project(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
 #[test]
 fn a_web_app_mounts_into_a_server() -> TestResult {
     let dir = server_mount_project("typecheck")?;
-    let (ok, stdout) = run_ipe_in(&dir, &["type-check", "src/Main.ipe"])?;
+    let (ok, stdout) = run_ipe_in(&dir, &["check", "types", "src/Main.ipe"])?;
     assert!(
         ok,
         "a Web app mounted via Server.mountApp (Web.embed …) inside Server.listen \
@@ -363,7 +363,7 @@ fn a_web_app_mounts_into_a_server() -> TestResult {
 
 /// A program that mounts a `CustomElement.node` ships browser JS, so its inferred
 /// capability set must contain `custom-element`. Proven through the same
-/// `verify_capabilities` inference `ipe capabilities` reports, over a real
+/// `verify_capabilities` inference `ipe check capabilities` reports, over a real
 /// Web-shape widget app.
 #[test]
 fn a_widget_program_discloses_custom_element() -> TestResult {
@@ -555,7 +555,7 @@ fn a_handle_constructed_in_an_imported_module_discloses_custom_element() -> Test
 ///
 /// [`ipe::run_sandbox::resolve_for_run`] infers over the package source set
 /// the build compiles, through the served-widget-aware inference, so it agrees
-/// with `ipe capabilities` / `package audit`; the declared set is the
+/// with `ipe check capabilities` / `package audit`; the declared set is the
 /// manifest's own `[capabilities]`.
 #[test]
 fn the_run_resolver_discloses_an_unmounted_handle() -> TestResult {
@@ -1991,7 +1991,7 @@ fn frame_project(tag: &str, delivery: &str, source: &str) -> Result<PathBuf, Box
 /// The manifest field listing one trusted frame origin.
 const LISTED: &str = ", delivery = { frameOrigins = [ \"https://player.example\" ] }";
 
-/// R31: `ipe capabilities` reads the manifest's `delivery.frameOrigins`.
+/// R31: `ipe check capabilities` reads the manifest's `delivery.frameOrigins`.
 ///
 /// A `Web.tea` page listing a trusted frame origin is reported with the frame
 /// notice and the origin; without the list the report names no frame.
@@ -1999,14 +1999,14 @@ const LISTED: &str = ", delivery = { frameOrigins = [ \"https://player.example\"
 fn capabilities_command_reads_frame_origins() -> TestResult {
     for (tag, delivery) in [("listed", LISTED), ("absent", "")] {
         let dir = frame_project(tag, delivery, WEB_TEA_PAGE)?;
-        let human = run_ipe_in(&dir, &["capabilities"]);
-        let plain = run_ipe_in(&dir, &["capabilities", "--plain"]);
+        let human = run_ipe_in(&dir, &["check", "capabilities"]);
+        let plain = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
         let _ = std::fs::remove_dir_all(&dir);
         let (ok, human) = human?;
         let (plain_ok, plain) = plain?;
         assert!(
             ok && plain_ok,
-            "{tag}: `ipe capabilities` succeeds:\n{human}"
+            "{tag}: `ipe check capabilities` succeeds:\n{human}"
         );
         if delivery.is_empty() {
             assert!(!human.contains("frame"), "{tag}: {human}");
@@ -2028,7 +2028,7 @@ fn capabilities_command_reads_frame_origins() -> TestResult {
     Ok(())
 }
 
-/// T16: `ipe capabilities` refuses a listed frame origin on a program that
+/// T16: `ipe check capabilities` refuses a listed frame origin on a program that
 /// serves no page, as its build does, and so never reports trust for it.
 /// Without the list the same pure program is reported pure.
 #[test]
@@ -2036,21 +2036,21 @@ fn capabilities_command_refuses_a_frame_list_without_a_web_leaf() -> TestResult 
     let source = std::fs::read_to_string(fixture("pure_string.ipe"))?;
     for (tag, delivery) in [("noleaf-listed", LISTED), ("noleaf-absent", "")] {
         let dir = frame_project(tag, delivery, &source)?;
-        let human = run_ipe_in(&dir, &["capabilities"]);
-        let plain = run_ipe_in(&dir, &["capabilities", "--plain"]);
+        let human = run_ipe_in(&dir, &["check", "capabilities"]);
+        let plain = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
         let _ = std::fs::remove_dir_all(&dir);
         let (ok, human) = human?;
         let (plain_ok, plain) = plain?;
         if delivery.is_empty() {
             assert!(
                 ok && plain_ok,
-                "{tag}: `ipe capabilities` succeeds:\n{human}"
+                "{tag}: `ipe check capabilities` succeeds:\n{human}"
             );
             assert!(human.contains("pure"), "{tag}: {human}");
         } else {
             assert!(
                 !ok && !plain_ok,
-                "{tag}: `ipe capabilities` must refuse:\n{human}"
+                "{tag}: `ipe check capabilities` must refuse:\n{human}"
             );
             assert!(!human.contains("trusted frame origins"), "{tag}: {human}");
         }
@@ -2083,20 +2083,20 @@ fn web_and_cli_project(tag: &str, cli_first: bool) -> Result<PathBuf, Box<dyn Er
 
 /// DP-12: a frame list applies to the program a build compiles (the first
 /// of `programs`), never to the others. A web page first and a CLI program
-/// second pass `ipe capabilities`: the report names `web` as the program the
+/// second pass `ipe check capabilities`: the report names `web` as the program the
 /// list applies to and marks `cli` not applicable. Naming the CLI entry alone
 /// reports no reach and calls it pure; naming the web entry reports the reach.
 #[test]
 fn capabilities_command_reports_an_unbuilt_program_not_applicable() -> TestResult {
     let dir = web_and_cli_project("web-first", false)?;
-    let human = run_ipe_in(&dir, &["capabilities"]);
-    let plain = run_ipe_in(&dir, &["capabilities", "--plain"]);
-    let cli_plain = run_ipe_in(&dir, &["capabilities", "--plain", "src/Cli.ipe"]);
-    let cli_human = run_ipe_in(&dir, &["capabilities", "src/Cli.ipe"]);
-    let web_plain = run_ipe_in(&dir, &["capabilities", "--plain", "src/Main.ipe"]);
+    let human = run_ipe_in(&dir, &["check", "capabilities"]);
+    let plain = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
+    let cli_plain = run_ipe_in(&dir, &["check", "capabilities", "--plain", "src/Cli.ipe"]);
+    let cli_human = run_ipe_in(&dir, &["check", "capabilities", "src/Cli.ipe"]);
+    let web_plain = run_ipe_in(&dir, &["check", "capabilities", "--plain", "src/Main.ipe"]);
     let _ = std::fs::remove_dir_all(&dir);
     let (ok, human) = human?;
-    assert!(ok, "web first: `ipe capabilities` succeeds:\n{human}");
+    assert!(ok, "web first: `ipe check capabilities` succeeds:\n{human}");
     assert!(human.contains("trusted frame origins"), "{human}");
     assert!(
         human.contains("apply to program `web` (src/Main.ipe), the one a build compiles"),
@@ -2152,20 +2152,20 @@ fn capabilities_command_reports_an_unbuilt_program_not_applicable() -> TestResul
 }
 
 /// DP-12: with the CLI program first, the build compiles a program with no
-/// web leaf and refuses the list, so `ipe capabilities` refuses it too, with
+/// web leaf and refuses the list, so `ipe check capabilities` refuses it too, with
 /// or without a file argument naming the web entry.
 #[test]
 fn capabilities_command_refuses_a_frame_list_when_the_built_program_has_no_web_leaf() -> TestResult
 {
     let dir = web_and_cli_project("cli-first", true)?;
-    let whole = run_ipe_in(&dir, &["capabilities", "--plain"]);
-    let web = run_ipe_in(&dir, &["capabilities", "--plain", "src/Main.ipe"]);
+    let whole = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
+    let web = run_ipe_in(&dir, &["check", "capabilities", "--plain", "src/Main.ipe"]);
     let _ = std::fs::remove_dir_all(&dir);
     for (what, run) in [("whole project", whole), ("web entry", web)] {
         let (ok, plain) = run?;
         assert!(
             !ok,
-            "cli first, {what}: `ipe capabilities` must refuse:\n{plain}"
+            "cli first, {what}: `ipe check capabilities` must refuse:\n{plain}"
         );
         assert!(!plain.contains("frame"), "{what}: {plain}");
     }
@@ -2174,7 +2174,7 @@ fn capabilities_command_refuses_a_frame_list_when_the_built_program_has_no_web_l
 
 /// A one-program CLI project with a stray `Web.tea` module in `src/` that
 /// its entry never imports registers no frame list: the leaf is linked but
-/// never runs, so `ipe capabilities`, `ipe dev build` and `ipe release
+/// never runs, so `ipe check capabilities`, `ipe dev build` and `ipe release
 /// eject` all refuse the listed origin and never report it trusted.
 #[test]
 fn a_stray_unimported_web_module_registers_no_frame_list() -> TestResult {
@@ -2184,7 +2184,7 @@ fn a_stray_unimported_web_module_registers_no_frame_list() -> TestResult {
         dir.join("src/Page.ipe"),
         WEB_TEA_PAGE.replacen("module Main exposing", "module Page exposing", 1),
     )?;
-    let capabilities = run_ipe_in(&dir, &["capabilities", "--plain"]);
+    let capabilities = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
     let built = [["dev", "build"], ["release", "eject"]]
         .iter()
         .map(|verb| {
@@ -2200,7 +2200,7 @@ fn a_stray_unimported_web_module_registers_no_frame_list() -> TestResult {
         .collect::<Result<Vec<_>, _>>();
     let _ = std::fs::remove_dir_all(&dir);
     let (ok, plain) = capabilities?;
-    assert!(!ok, "`ipe capabilities` must refuse:\n{plain}");
+    assert!(!ok, "`ipe check capabilities` must refuse:\n{plain}");
     assert!(!plain.contains("frame"), "{plain}");
     for (verb, output) in built? {
         let said = format!(
@@ -2219,7 +2219,7 @@ fn a_stray_unimported_web_module_registers_no_frame_list() -> TestResult {
 }
 
 /// A library project (only `exposedModules`) compiles no program, so no page
-/// trusts its frame list: `ipe capabilities` refuses the list, and reports
+/// trusts its frame list: `ipe check capabilities` refuses the list, and reports
 /// the same library without it.
 #[test]
 fn capabilities_command_refuses_a_frame_list_on_a_library() -> TestResult {
@@ -2232,7 +2232,7 @@ fn capabilities_command_refuses_a_frame_list_on_a_library() -> TestResult {
         )?;
         std::fs::remove_file(dir.join("src/Main.ipe"))?;
         std::fs::write(dir.join("src/Lib.ipe"), lib)?;
-        let run = run_ipe_in(&dir, &["capabilities", "--plain"]);
+        let run = run_ipe_in(&dir, &["check", "capabilities", "--plain"]);
         let _ = std::fs::remove_dir_all(&dir);
         let (ok, plain) = run?;
         assert_eq!(ok, delivery.is_empty(), "{tag}: {plain}");

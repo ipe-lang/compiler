@@ -1,13 +1,13 @@
-//! `ipe verify` — the one-command project gate.
+//! `ipe check all` — the one-command project gate.
 //!
-//! Runs the project's checks in order — format, type-check, build, test —
-//! stopping at the first failure. Each stage composes the same code path its
-//! standalone command uses, so these tests assert the *composition and
-//! reporting*: an unformatted project stops at the format stage, a
-//! type-erroring but well-formatted project passes format then stops at the
-//! type-check stage, and a clean project clears every stage (the full pass,
-//! which builds and runs tests, is gated on `IPE_E2E=1` so the default
-//! `cargo nextest` stays fast and offline).
+//! Runs the stages — format, types, lint, docs, build, test — stopping at the
+//! first failure. Each stage composes the code path its own command uses, so
+//! these tests assert the *composition and reporting*: an unformatted project
+//! stops at the format stage, a type-erroring but well-formatted project passes
+//! format then stops at the types stage, and a clean project clears every stage
+//! (the full pass, which builds and runs tests, is gated on `IPE_E2E=1` so the
+//! default `cargo nextest` stays fast and offline). Without `--fix` no stage
+//! writes a project file.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -51,11 +51,11 @@ fn run_ipe(args: &[&str]) -> Result<(bool, String, String), Box<dyn Error>> {
 #[test]
 fn outside_a_project_no_stage_is_narrated() -> TestResult {
     let dir =
-        crate::support::scratch_root().join(format!("ipe_verify_empty_{}", std::process::id()));
+        crate::support::scratch_root().join(format!("ipe_check_all_empty_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(&dir)?;
     for args in [
-        &["verify"] as &[&str],
+        &["check", "all"] as &[&str],
         &["test"],
         &["clean"],
         &["add", "example"],
@@ -71,7 +71,7 @@ fn outside_a_project_no_stage_is_narrated() -> TestResult {
         assert!(!out.status.success(), "`ipe {command}` must fail");
         assert!(stderr.contains("IPE-E0004"), "`ipe {command}`: {stderr}");
         assert!(
-            !stdout.contains("stage 1/4") && !stdout.contains("Running tests"),
+            !stdout.contains("stage 1/6") && !stdout.contains("Running tests"),
             "`ipe {command}` narrated a stage: {stdout}"
         );
     }
@@ -79,11 +79,22 @@ fn outside_a_project_no_stage_is_narrated() -> TestResult {
     Ok(())
 }
 
-/// An unformatted project stops at the very first stage: `verify` reports the
-/// format failure and exits non-zero, and never reaches the type-check stage.
+/// An unformatted project stops at the very first stage: `check all` reports the
+/// format failure and exits non-zero, never reaches the types stage, and leaves
+/// the file as it was.
 #[test]
 fn unformatted_project_stops_at_the_format_stage() -> TestResult {
-    let (ok, stdout, stderr) = run_ipe(&["verify", &fixture("unformatted.ipe").to_string_lossy()])?;
+    let before = std::fs::read(fixture("unformatted.ipe"))?;
+    let (ok, stdout, stderr) = run_ipe(&[
+        "check",
+        "all",
+        &fixture("unformatted.ipe").to_string_lossy(),
+    ])?;
+    assert_eq!(
+        std::fs::read(fixture("unformatted.ipe"))?,
+        before,
+        "`check all` without `--fix` must not write"
+    );
     assert!(!ok, "an unformatted project must exit non-zero");
     assert!(
         stdout.contains("format failed"),
@@ -94,70 +105,74 @@ fn unformatted_project_stops_at_the_format_stage() -> TestResult {
         "the format stage's own report must be shown, got stderr:\n{stderr}"
     );
     assert!(
-        !stdout.contains("type-check"),
-        "verify must stop before the type-check stage, got stdout:\n{stdout}"
+        !stdout.contains("stage 2/6"),
+        "check all must stop before the types stage, got stdout:\n{stdout}"
     );
     Ok(())
 }
 
 /// A well-formatted but type-erroring project passes the format stage, then
-/// stops at the type-check stage, exiting non-zero with the type diagnostic —
+/// stops at the types stage, exiting non-zero with the type diagnostic —
 /// and never reaches the build stage.
 #[test]
-fn type_error_project_stops_at_the_type_check_stage() -> TestResult {
+fn type_error_project_stops_at_the_types_stage() -> TestResult {
     let dir = crate::support::scratch_root()
-        .join(format!("ipe_verify_type_error_{}", std::process::id()));
+        .join(format!("ipe_check_all_type_error_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::write(dir.join("package.ipe"), PACKAGE_IPE)?;
     std::fs::copy(fixture("type_error.ipe"), dir.join("src").join("Main.ipe"))?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!ok, "a type-erroring project must exit non-zero");
     assert!(
-        stdout.contains("format passed") && stdout.contains("type-check failed"),
-        "format must pass and type-check must fail, got stdout:\n{stdout}"
+        stdout.contains("format passed") && stdout.contains("types failed"),
+        "format must pass and types must fail, got stdout:\n{stdout}"
     );
     assert!(
-        stderr.contains("the type-check stage failed")
+        stderr.contains("the types stage failed")
             && stderr.contains("IPE-T0001")
             && stderr.contains("TYPE MISMATCH"),
         "the type diagnostic must be shown, got stderr:\n{stderr}"
     );
     assert!(
-        !stdout.contains("stage 3/4"),
-        "verify must stop before the build stage, got stdout:\n{stdout}"
+        !stdout.contains("stage 3/6"),
+        "check all must stop before the lint stage, got stdout:\n{stdout}"
     );
     Ok(())
 }
 
-/// A stage failure is a gate result, not a misuse of `verify`: the failing
-/// stage's report is shown alone, never the `verify --help` page a raw usage
+/// A stage failure is a gate result, not a misuse of `check all`: the failing
+/// stage's report is shown alone, never the `check all --help` page a raw usage
 /// error would trigger.
 #[test]
-fn stage_failure_does_not_print_the_verify_help_page() -> TestResult {
-    let (_, _, stderr) = run_ipe(&["verify", &fixture("unformatted.ipe").to_string_lossy()])?;
+fn stage_failure_does_not_print_the_help_page() -> TestResult {
+    let (_, _, stderr) = run_ipe(&[
+        "check",
+        "all",
+        &fixture("unformatted.ipe").to_string_lossy(),
+    ])?;
     assert!(
-        !stderr.contains("ipe verify [<path>]"),
-        "a stage failure must not print the verify help synopsis, got stderr:\n{stderr}"
+        !stderr.contains("ipe check all [<path>]"),
+        "a stage failure must not print the help synopsis, got stderr:\n{stderr}"
     );
     Ok(())
 }
 
-/// An unknown flag IS a misuse of `verify`: it exits non-zero and shows the
-/// `verify` help page (the uniform "misuse shows help" behaviour).
+/// An unknown flag IS a misuse of `check all`: it exits non-zero and shows the
+/// `check all` help page (the uniform "misuse shows help" behaviour).
 #[test]
 fn unknown_flag_is_misuse_and_shows_help() {
-    let args: Vec<String> = vec!["verify".to_owned(), "--bogus".to_owned()];
+    let args: Vec<String> = vec!["check".to_owned(), "all".to_owned(), "--bogus".to_owned()];
     let result = ipe::run_cli(&args);
     assert!(
         matches!(
             &result,
             Err(ipe::CliError::CommandUsage { command, reason })
-                if *command == "verify" && reason.as_str().contains("--bogus")
+                if *command == "check all" && reason.as_str().contains("--bogus")
         ),
-        "expected a `verify` command-usage error naming the offending flag, got: {result:?}"
+        "expected a `check all` command-usage error naming the offending flag, got: {result:?}"
     );
 }
 
@@ -167,15 +182,15 @@ fn unknown_flag_is_misuse_and_shows_help() {
 #[test]
 fn clean_project_passes_every_stage() -> TestResult {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        eprintln!("skipping: set IPE_E2E=1 to run the building verify E2E");
+        eprintln!("skipping: set IPE_E2E=1 to run the building check all E2E");
         return Ok(());
     }
     let dir =
-        crate::support::scratch_root().join(format!("ipe_verify_clean_{}", std::process::id()));
+        crate::support::scratch_root().join(format!("ipe_check_all_clean_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     write_project(&dir)?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         ok,
@@ -183,10 +198,12 @@ fn clean_project_passes_every_stage() -> TestResult {
     );
     assert!(
         stdout.contains("format passed")
-            && stdout.contains("type-check passed")
+            && stdout.contains("types passed")
+            && stdout.contains("lint passed")
+            && stdout.contains("docs skipped")
             && stdout.contains("build passed")
             && stdout.contains("test passed")
-            && stdout.contains("all 4 stages passed"),
+            && stdout.contains("5 of 6 stages passed, docs skipped"),
         "every stage must be reported as passed, got stdout:\n{stdout}"
     );
     Ok(())
@@ -202,7 +219,7 @@ fn project_with_passing_tests_clears_the_test_stage() -> TestResult {
     }
     // A project with src/Main.ipe + tests/Main.ipe (all tests pass).
     let dir = crate::support::scratch_root()
-        .join(format!("ipe_verify_tests_pass_{}", std::process::id()));
+        .join(format!("ipe_check_all_tests_pass_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     write_project(&dir)?;
     std::fs::create_dir_all(dir.join("tests"))?;
@@ -211,7 +228,7 @@ fn project_with_passing_tests_clears_the_test_stage() -> TestResult {
         dir.join("tests").join("Main.ipe"),
     )?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         ok,
@@ -235,8 +252,8 @@ fn test_stage_resolves_src_modules_from_a_sibling_tests_dir() -> TestResult {
         eprintln!("skipping: set IPE_E2E=1 to run the cross-directory test-stage E2E");
         return Ok(());
     }
-    let dir =
-        crate::support::scratch_root().join(format!("ipe_verify_src_tests_{}", std::process::id()));
+    let dir = crate::support::scratch_root()
+        .join(format!("ipe_check_all_src_tests_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     std::fs::create_dir_all(dir.join("src").join("Lib"))?;
     std::fs::create_dir_all(dir.join("tests"))?;
@@ -258,7 +275,7 @@ fn test_stage_resolves_src_modules_from_a_sibling_tests_dir() -> TestResult {
         "module Main exposing (main)\n\nimport Ipe.Test as Test exposing (Test)\nimport Lib.Foo as Foo\n\n\ntests : List Test\ntests =\n    [ Test.test \"library answer\" (\\_ -> Test.equal 42 Foo.answer)\n    ]\n\n\nmain =\n    Test.runMain tests\n",
     )?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !stderr.contains("IPE-N0020"),
@@ -285,7 +302,7 @@ fn project_with_failing_tests_fails_the_test_stage() -> TestResult {
         return Ok(());
     }
     let dir = crate::support::scratch_root()
-        .join(format!("ipe_verify_tests_fail_{}", std::process::id()));
+        .join(format!("ipe_check_all_tests_fail_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     write_project(&dir)?;
     std::fs::create_dir_all(dir.join("tests"))?;
@@ -294,7 +311,7 @@ fn project_with_failing_tests_fails_the_test_stage() -> TestResult {
         dir.join("tests").join("Main.ipe"),
     )?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !ok,
@@ -324,56 +341,105 @@ fn write_library(dir: &Path, lib_source: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A library clears `verify`: the build stage is skipped with its reason and
+/// A library clears `check all`: the build stage is skipped with its reason and
 /// every other stage runs. With no tests it needs no toolchain, so this runs in
 /// the default tier.
 #[test]
 fn library_passes_with_the_build_stage_skipped() -> TestResult {
-    let dir =
-        crate::support::scratch_root().join(format!("ipe_verify_library_{}", std::process::id()));
+    let dir = crate::support::scratch_root()
+        .join(format!("ipe_check_all_library_{}", std::process::id()));
     e2e_support::scratch::fresh(&dir);
     write_library(
         &dir,
-        "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
+        "module Lib exposing (double)\n\n\n{-| Twice `n`. -}\ndouble : Int -> Int\ndouble n =\n    n + n\n",
     )?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
-    let (json_ok, json_out, json_err) = run_ipe(&["verify", "--json", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
+    let (json_ok, json_out, json_err) =
+        run_ipe(&["check", "all", "--json", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(ok, "a clean library must verify, got stderr:\n{stderr}");
+    assert!(ok, "a clean library must pass, got stderr:\n{stderr}");
     assert!(
-        stdout.contains("type-check passed")
+        stdout.contains("types passed")
+            && stdout.contains("docs passed")
             && stdout.contains("build skipped (a library builds no program)")
             && stdout.contains("test passed")
-            && stdout.contains("3 of 4 stages passed, build skipped"),
+            && stdout.contains("5 of 6 stages passed, build skipped"),
         "the skipped stage and its reason must be reported, got stdout:\n{stdout}"
     );
     assert!(json_ok, "got stderr:\n{json_err}");
     assert_eq!(
         json_out.trim(),
-        r#"{"schema":"ipe.cli.verify/1","status":"ok","command":"verify","payload":{"result":"passed","stages":3,"skipped":[{"stage":"build","reason":"a library builds no program"}]}}"#
+        r#"{"schema":"ipe.cli.check-all/1","status":"ok","command":"check all","payload":{"result":"passed","stages":5,"skipped":[{"stage":"build","reason":"a library builds no program"}]}}"#
     );
     Ok(())
 }
 
 /// Skipping the build never skips type-checking: an ill-typed library module
-/// fails `verify` at its type-check stage.
+/// fails `check all` at its types stage.
 #[test]
-fn ill_typed_library_stops_at_the_type_check_stage() -> TestResult {
-    let dir = crate::support::scratch_root()
-        .join(format!("ipe_verify_library_error_{}", std::process::id()));
+fn ill_typed_library_stops_at_the_types_stage() -> TestResult {
+    let dir = crate::support::scratch_root().join(format!(
+        "ipe_check_all_library_error_{}",
+        std::process::id()
+    ));
     e2e_support::scratch::fresh(&dir);
     write_library(
         &dir,
         "module Lib exposing (broken)\n\n\nbroken : Int -> Int\nbroken n =\n    \"not an int\"\n",
     )?;
 
-    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!ok, "an ill-typed library must exit non-zero");
     assert!(
-        stdout.contains("type-check failed") && stderr.contains("IPE-T0001"),
+        stdout.contains("types failed") && stderr.contains("IPE-T0001"),
         "got stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    Ok(())
+}
+
+/// A library whose exposed binding has no doc-comment fails at the docs stage.
+#[test]
+fn undocumented_library_export_fails_the_docs_stage() -> TestResult {
+    let dir = crate::support::scratch_root()
+        .join(format!("ipe_check_all_undocumented_{}", std::process::id()));
+    e2e_support::scratch::fresh(&dir);
+    write_library(
+        &dir,
+        "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
+    )?;
+
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "an undocumented export must exit non-zero");
+    assert!(
+        stdout.contains("docs failed") && stderr.contains("the docs stage failed"),
+        "got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("stage 5/6"), "got stdout:\n{stdout}");
+    Ok(())
+}
+
+/// `check all --fix` on an error no fix answers still fails at the types stage
+/// and never edits `package.ipe`.
+#[test]
+fn fix_leaves_an_unfixable_error_failing_the_types_stage() -> TestResult {
+    let dir = crate::support::scratch_root()
+        .join(format!("ipe_check_all_unfixable_{}", std::process::id()));
+    e2e_support::scratch::fresh(&dir);
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("package.ipe"), PACKAGE_IPE)?;
+    std::fs::copy(fixture("type_error.ipe"), dir.join("src").join("Main.ipe"))?;
+
+    let (ok, stdout, stderr) = run_ipe(&["check", "all", "--fix", &dir.to_string_lossy()])?;
+    let manifest = std::fs::read_to_string(dir.join("package.ipe"))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "an unfixed error must exit non-zero");
+    assert!(
+        stdout.contains("types failed") && stderr.contains("IPE-T0001"),
+        "got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(manifest, PACKAGE_IPE, "`--fix` must not edit `package.ipe`");
     Ok(())
 }

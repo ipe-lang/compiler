@@ -325,8 +325,8 @@ type alias Program =
 -- exactly one of index / git / path, never a bag of optional keys.
 --
 -- Index and path dependencies are compiled. A git dependency is refused by
--- every compiling command (`ipe type-check`, `ipe dev build`, `ipe test`,
--- `ipe lint`), with an error naming the dependency and its kind; `ipe fmt` and
+-- every compiling command (`ipe check types`, `ipe dev build`, `ipe test`,
+-- `ipe check lint`), with an error naming the dependency and its kind; `ipe check format` and
 -- `ipe add` keep working. Each name appears once in `dependencies`.
 type alias Dependency =
     { name : String

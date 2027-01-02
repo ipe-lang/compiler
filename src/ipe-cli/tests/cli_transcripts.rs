@@ -74,11 +74,11 @@ fn assert_matches_golden(basename: &str, exit_code: Option<i32>, stdout: &str) {
     );
 }
 
-/// The classification must cover exactly the `help::COMMANDS` set — no
-/// unclassified fallback — so a new command is forced into a transcript decision.
+/// The classification must cover every advertised command and grouped verb — no
+/// unclassified fallback — so a new one is forced into a transcript decision.
 #[test]
 fn every_command_is_classified() {
-    for name in ipe::help::command_names() {
+    for name in ipe::help::all_command_specs().iter().map(|s| s.name) {
         if let Hermetic::Excluded(reason) = cli_transcript::classify(name) {
             assert!(
                 !reason.contains(cli_transcript::UNCLASSIFIED_SENTINEL),

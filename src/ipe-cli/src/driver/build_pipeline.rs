@@ -1407,7 +1407,7 @@ fn frame_definition(
 /// error with a non-empty `home` resolves DIRECTLY via `home_to_source`; only
 /// one with an empty home falls back to the byte-offset heuristic over the
 /// linked program. This is the single attribution rule every post-link
-/// pipeline error shares, so `ipe dev build` and `ipe type-check` frame the
+/// pipeline error shares, so `ipe dev build` and `ipe check types` frame the
 /// identical diagnostic against the identical source.
 pub fn attribute_post_link_error(
     linked: &ipe_canon::ast::Module,
@@ -1511,7 +1511,7 @@ pub fn render_homed_warnings(
 /// `required` / `optional` / `requiredAt` / `custom` decoder combinators, which
 /// silently swaps two same-typed fields with no type error. It runs on the
 /// LINKED module so a decoder split across modules is still seen whole. Both
-/// [`compile_prepared`] (the build/lower/emit path) and the `ipe type-check`
+/// [`compile_prepared`] (the build/lower/emit path) and the `ipe check types`
 /// flow call THIS one helper, so the two surfaces cannot drift on whether the
 /// footgun is caught. The returned `home` is empty: the diagnostic's own span
 /// carries the offending source location, resolved by the byte-offset heuristic
@@ -1951,7 +1951,7 @@ pub fn compile_prepared(
     // `required`/`optional`/`requiredAt`/`custom` spelling that silently
     // reverses field→constructor binding. Runs on the linked module, framed
     // against the owning source like every other post-link diagnostic. The
-    // IDENTICAL gate runs on the `ipe type-check` path (both call
+    // IDENTICAL gate runs on the `ipe check types` path (both call
     // `gate_decoder_pipelines`), so the footgun is caught on every pre-ship
     // surface, not just the build.
     gate_decoder_pipelines(linked).map_err(span_attributed_err)?;
@@ -4133,7 +4133,7 @@ fn build_from_sources_for(
 ) -> Result<EmittedCrate, CliError> {
     // A library package (declares `exposedModules`, has no runnable entry —
     // neither a `programs` stage nor a `src/Main.ipe`) has nothing to emit. Refuse
-    // with a clean, honest message directing the author to `ipe type-check`
+    // with a clean, honest message directing the author to `ipe check types`
     // (which analyses the public surface) rather than the internal
     // missing-entry error a bogus `["Main"]` entry would raise downstream.
     let entry_path = manifest.resolved_entry()?;

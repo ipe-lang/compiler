@@ -516,7 +516,7 @@ fn generated_docs_json_is_local_first_and_tags_each_module_kind() -> io::Result<
 #[test]
 fn check_passes_when_every_binding_is_documented() -> io::Result<()> {
     let pkg = documented_package("check_pass")?;
-    let (ok, stdout, stderr) = run(&["doc", "check", as_str(&pkg)]);
+    let (ok, stdout, stderr) = run(&["check", "docs", as_str(&pkg)]);
     assert!(
         ok,
         "check must exit 0 for a fully-documented package:\n{stdout}\n{stderr}"
@@ -540,7 +540,7 @@ fn check_fails_and_names_the_undocumented_binding() -> io::Result<()> {
          shout name =\n    name\n",
     )?;
 
-    let (ok, _stdout, stderr) = run(&["doc", "check", as_str(&dir)]);
+    let (ok, _stdout, stderr) = run(&["check", "docs", as_str(&dir)]);
     assert!(!ok, "check must exit non-zero on a missing doc-comment");
     assert!(
         stderr.contains("Bare.shout"),
@@ -557,14 +557,41 @@ fn check_fails_and_names_the_undocumented_binding() -> io::Result<()> {
 
 #[test]
 fn check_rejects_the_out_flag() {
-    // `--out` is a generate-only flag; under `check` it is unrepresentable in
-    // `DocMode` and rejected at the boundary.
-    let (ok, _stdout, stderr) = run(&["doc", "check", "--out", "x"]);
-    assert!(!ok, "`ipe doc check --out` must be rejected");
+    // `--out` is a generate-only flag; `check docs` takes a directory only.
+    let (ok, _stdout, stderr) = run(&["check", "docs", "--out", "x"]);
+    assert!(!ok, "`ipe check docs --out` must be rejected");
     assert!(
         stderr.contains("--out"),
         "the error must mention the offending flag, got:\n{stderr}"
     );
+}
+
+#[test]
+fn check_docs_has_no_fix() -> io::Result<()> {
+    let pkg = documented_package("check_docs_fix")?;
+    let (ok, stdout, stderr) = run(&["check", "docs", as_str(&pkg), "--fix"]);
+    assert!(!ok, "`--fix` must be refused:\n{stdout}\n{stderr}");
+    assert!(stderr.contains("--fix"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn the_retired_coverage_spelling_is_refused_by_name() -> io::Result<()> {
+    let argv: Vec<&str> = ipe::help::RETIRED_SPELLINGS
+        .iter()
+        .filter(|(old, _)| old.starts_with("doc "))
+        .flat_map(|(old, _)| old.split(' '))
+        .collect();
+    assert_eq!(argv.len(), 2, "{argv:?}");
+    let pkg = documented_package("check_retired")?;
+    for rest in [&[][..], &[as_str(&pkg)]] {
+        let full: Vec<&str> = argv.iter().chain(rest).copied().collect();
+        let (ok, stdout, stderr) = run(&full);
+        assert!(!ok, "{full:?} must be refused:\n{stdout}\n{stderr}");
+        assert!(stderr.contains("`ipe check docs`"), "{full:?}:\n{stderr}");
+        assert!(stdout.is_empty(), "{full:?} opened a page:\n{stdout}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1955,25 +1982,25 @@ fn flags_package(tag: &str, directive: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// One leading block serves `ipe lint` and `ipe doc` alike: a directive above
+/// One leading block serves `ipe check lint` and `ipe doc` alike: a directive above
 /// a doc or between a doc and its signature suppresses the finding there, and
 /// the doc stays attached either way.
 #[test]
 fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
     let unsuppressed = flags_package("block-control", "")?;
-    let (_ok, stdout, stderr) = run_in(&unsuppressed, &["lint", "src/Main.ipe"]);
+    let (_ok, stdout, stderr) = run_in(&unsuppressed, &["check", "lint", "src/Main.ipe"]);
     assert!(
         stdout.contains("lint/adjacent-bools"),
         "the unsuppressed package reports adjacent-bools:\n{stdout}\n{stderr}"
     );
 
     let pkg = flags_package("block-shared", "-- ipe-lint: allow adjacent-bools\n")?;
-    let (_ok, stdout, stderr) = run_in(&pkg, &["lint", "src/Main.ipe"]);
+    let (_ok, stdout, stderr) = run_in(&pkg, &["check", "lint", "src/Main.ipe"]);
     assert!(
         stdout.contains("no findings"),
         "each directive suppresses its declaration's finding:\n{stdout}\n{stderr}"
     );
-    let (ok, stdout, stderr) = run(&["doc", "check", as_str(&pkg)]);
+    let (ok, stdout, stderr) = run(&["check", "docs", as_str(&pkg)]);
     assert!(
         ok,
         "both docs stay attached past the directive:\n{stdout}\n{stderr}"

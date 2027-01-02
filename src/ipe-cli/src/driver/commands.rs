@@ -3,7 +3,8 @@ use super::{
     PackageFrontEnd, Packaged, RuntimeContext, RuntimeEmit, apply_fixes_cmd,
     attribute_canon_errors, attribute_post_link_error, bluegreen_enabled, build_held_into,
     build_root_into, bundle_delivery, compile_prepared, create_source_root, emit_machine_error,
-    emit_permissions, frame_infer_error, gate_decoder_pipelines, home_to_source_map, run_version,
+    emit_permissions, frame_infer_error, gate_decoder_pipelines, home_to_source_map, run_check_all,
+    run_check_capabilities, run_check_types, run_version,
 };
 use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use std::num::NonZeroU8;
@@ -26,7 +27,9 @@ use crate::project_root::{
 use crate::remote_ingest::{IngestLimit, LocalRefusal, LocalSource};
 use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::style::TerminalSafe;
-use crate::verb::{CommandName, DevVerb, ReleaseVerb, Umbrella, Verb};
+use crate::verb::{
+    CheckVerb, CommandName, DevVerb, GroupId, GroupedVerb, ReleaseVerb, Umbrella, Verb,
+};
 use crate::{
     ALL_CODES, BTreeMap, Interner, Path, PathBuf, build_plan, cli_args, delivery, explain_page,
     ffi, fs, help, io_bounded, native_ffi_consent, package_manifest, project, run_sandbox,
@@ -74,7 +77,7 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
     }
 
     // `ipe <group> <verb> --help`: the grouped verb's own page, keyed by its
-    // typed `Verb`. Checked BEFORE the group branch so a member verb's `--help`
+    // typed `GroupedVerb`. Checked BEFORE the group branch so a member verb's `--help`
     // resolves to the verb, not the group subpage.
     if let Some((group, tail)) = args.split_first()
         && let Some((sub, rest)) = tail.split_first()
@@ -127,7 +130,7 @@ pub fn intercept_help(args: &[String]) -> Option<HelpRequest> {
 /// verb, else `first`. `None` for a group followed by a non-member.
 fn help_key<'a>(first: &'a str, rest: &[&str]) -> Option<&'a str> {
     match rest.first() {
-        Some(sub) if help::is_group(first) => help::group_member(first, sub).map(Verb::name),
+        Some(sub) if help::is_group(first) => help::group_member(first, sub).map(GroupedVerb::name),
         _ => Some(first),
     }
 }
@@ -235,6 +238,20 @@ fn dispatch_argv(args: &[String]) -> Result<(), CliError> {
     {
         return Err(group_required(cmd, forms, rest));
     }
+    // `ipe check <verb> …` resolves its member to a typed `CheckVerb`; a token
+    // that names none is an unknown verb of the group.
+    if cmd == CheckVerb::GROUP {
+        let Some((sub, tail)) = rest.split_first() else {
+            return answer_bare_group(GroupId::Check);
+        };
+        return match CheckVerb::member(sub) {
+            Some(verb) => dispatch_check(verb, tail),
+            None => Err(CliError::UnknownGroupSub {
+                group: CheckVerb::GROUP,
+                attempted: TerminalSafe::sanitize(sub),
+            }),
+        };
+    }
     // An umbrella group (`ipe dev <verb> …`) resolves its member to a typed
     // `Verb`, and `dispatch` runs it with the umbrella's posture. A bare group
     // answers per [`bare_group`]; a `release` followed by a non-member token
@@ -242,10 +259,7 @@ fn dispatch_argv(args: &[String]) -> Result<(), CliError> {
     // a `dev` followed by a non-member token is an unknown verb of the group.
     if let Some(umbrella) = Umbrella::from_name(cmd) {
         let Some((sub, tail)) = rest.split_first() else {
-            return match bare_group(umbrella) {
-                BareGroup::Page => show_group_page(cmd),
-                BareGroup::Refuse(forms) => Err(group_required(cmd, forms, &[])),
-            };
+            return answer_bare_group(GroupId::Build(umbrella));
         };
         return match (Verb::member(umbrella, sub), umbrella) {
             (Some(verb), _) => dispatch(verb, tail),
@@ -316,6 +330,12 @@ fn command_of(args: &[String]) -> &'static str {
             .and_then(|sub| Verb::member(umbrella, sub))
             .map_or_else(|| umbrella.name(), Verb::name);
     }
+    if cmd == CheckVerb::GROUP {
+        return rest
+            .first()
+            .and_then(|sub| CheckVerb::member(sub))
+            .map_or(CheckVerb::GROUP, CheckVerb::name);
+    }
     GROUP_REQUIRED
         .iter()
         .map(|&(name, _)| name)
@@ -336,22 +356,62 @@ pub const GROUP_REQUIRED: &[(&str, &[Verb])] = &[
     ("eject", &[Verb::RELEASE_EJECT]),
 ];
 
-/// How a bare umbrella group (`ipe dev`, no member verb) is answered.
+/// How a bare group (`ipe dev`, no member verb) is answered.
 enum BareGroup {
     /// The group's own help page, exit 0.
     Page,
     /// A [`CliError::GroupRequired`] refusal naming these grouped forms.
     Refuse(&'static [Verb]),
+    /// A misuse of `ipe check`: the reason above the group's page, non-zero,
+    /// so a script that meant to check something cannot pass by checking
+    /// nothing.
+    NeedsCheckVerb,
 }
 
-/// The answer to a bare `ipe <umbrella>`.
-const fn bare_group(umbrella: Umbrella) -> BareGroup {
-    match umbrella {
-        Umbrella::Dev => BareGroup::Page,
-        Umbrella::Release => {
+/// The answer to a bare `ipe <group>`.
+const fn bare_group(group: GroupId) -> BareGroup {
+    match group {
+        GroupId::Build(Umbrella::Dev) => BareGroup::Page,
+        GroupId::Build(Umbrella::Release) => {
             BareGroup::Refuse(&[Verb::RELEASE_BUILD, Verb::RELEASE_RUN, Verb::RELEASE_EJECT])
         }
+        GroupId::Check => BareGroup::NeedsCheckVerb,
     }
+}
+
+/// Answer a group typed with no member verb, per [`bare_group`].
+fn answer_bare_group(group: GroupId) -> Result<(), CliError> {
+    match bare_group(group) {
+        BareGroup::Page => show_group_page(group.name()),
+        BareGroup::Refuse(forms) => Err(group_required(group.name(), forms, &[])),
+        BareGroup::NeedsCheckVerb => Err(CliError::CommandUsage {
+            command: CommandName::Command(group.name()),
+            reason: TerminalSafe::sanitize(&text::msg::check_needs_subcommand()),
+        }),
+    }
+}
+
+/// Run the `check` verb `verb` on its argument tail.
+///
+/// The match is exhaustive over [`CheckVerb`], so a verb added to the type has
+/// no representation until it is given a handler here. A usage error renders
+/// the verb's own help page.
+///
+/// # Errors
+///
+/// Whatever the verb's handler returns, with usage errors mapped to
+/// [`CliError::CommandUsage`].
+fn dispatch_check(verb: CheckVerb, args: &[String]) -> Result<(), CliError> {
+    let result = match verb {
+        CheckVerb::Types => run_check_types(args),
+        CheckVerb::Format => crate::fmt::run_fmt(args),
+        CheckVerb::Lint => crate::lint::run_lint(args),
+        CheckVerb::Docs => crate::doc::run_check_docs(args),
+        CheckVerb::Health => crate::health::run_health(args),
+        CheckVerb::Capabilities => run_check_capabilities(args),
+        CheckVerb::All => run_check_all(args),
+    };
+    with_help_on_misuse(verb, result)
 }
 
 /// Print the help page of the group `name`, the page `ipe <name> --help` shows.
@@ -4409,39 +4469,6 @@ pub const fn run_explain(_rest: &[String]) -> Result<(), CliError> {
     Err(CliError::Usage(text::msg::explain_moved()))
 }
 
-/// `ipe fix <path>` — apply machine-applicable fixes to the source file.
-/// Default is interactive per-edit confirmation;
-/// `--yes` is durable authorization to apply every machine-applicable edit.
-///
-/// # Errors
-/// Every refusal of [`run_fix_in`] over the current directory.
-pub fn run_fix(rest: &[String]) -> Result<(), CliError> {
-    run_fix_in(&working_dir()?, rest)
-}
-
-/// [`run_fix`] with `cwd` as the current directory.
-///
-/// # Errors
-/// [`CliError::CheckFailed`] while the named file still has an error; every
-/// refusal of argument parsing, [`analysis_root`] and [`apply_fixes_cmd`].
-pub(super) fn run_fix_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
-    let args = cli_args::parse_fix(rest)?;
-    let (root, file) = analysis_root(cwd, Some(Path::new(&args.entry)))?;
-    let verdict = apply_fixes_cmd(
-        &root,
-        file.as_ref(),
-        args.auto,
-        crate::screen::Stream::Stdout,
-        &mut crate::progress::Door::Stdout,
-    )?;
-    match verdict {
-        FixVerdict::Clean => Ok(()),
-        FixVerdict::Unfixed => Err(CliError::CheckFailed(crate::text::msg::fix_unfixed(
-            &args.entry,
-        ))),
-    }
-}
-
 // ===========================================================================
 // `explain` — code index, lookup, and did-you-mean
 // ===========================================================================
@@ -4534,11 +4561,18 @@ fn ranked_targets(
 /// The invocation (the words after `ipe`) nearest `attempted` — the "maybe
 /// ...?" hint for a mistyped command, grouped verbs included (`dev build`).
 /// `None` when nothing is close enough, so a wildly different token gets only
-/// the help screen, not a misleading guess.
+/// the help screen, not a misleading guess. A former command name
+/// ([`help::RETIRED_SPELLINGS`]) is answered with its replacement exactly.
 pub fn nearest_command(attempted: &str) -> Option<&'static str> {
-    ranked_targets(attempted, help::command_spellings(), NonZeroU8::MIN)
-        .into_iter()
-        .next()
+    help::RETIRED_SPELLINGS
+        .iter()
+        .find(|(old, _)| *old == attempted)
+        .map(|&(_, new)| new)
+        .or_else(|| {
+            ranked_targets(attempted, help::command_spellings(), NonZeroU8::MIN)
+                .into_iter()
+                .next()
+        })
 }
 
 /// The verb of `group` nearest `attempted` — the "maybe `ipe dev run`?" hint
@@ -4651,7 +4685,7 @@ impl SourceGraph {
     /// Run the per-module canonicalisation blame loop, then map a rejecting
     /// query's [`ipe_db::PipelineError`] to the source file that OWNS it — the SAME
     /// attribution the build path uses (`attribute_canon_errors` +
-    /// `attribute_post_link_error`), so `ipe type-check` and every other analysis
+    /// `attribute_post_link_error`), so `ipe check types` and every other analysis
     /// surface frame a given diagnostic against the identical source as
     /// `ipe dev build`.
     ///
@@ -5039,7 +5073,7 @@ pub fn lowering_check_query(
 /// for a native development build of the served host. A library's exposed
 /// module is no program and no build emits it: it runs through
 /// [`ipe_db::admit_entry`], every stage short of the entry rule and emit, as
-/// `ipe type-check` judges it. A refusal from any stage surfaces as the first
+/// `ipe check types` judges it. A refusal from any stage surfaces as the first
 /// diagnostic, so a caller comparing its code sees the stage that actually
 /// refused the program. No project is written and cargo never runs.
 ///
@@ -5485,7 +5519,7 @@ mod capability_resolution_once_tests {
     #[test]
     fn capability_resolution_has_one_consent_site() {
         // `consent_on` (release) is the one resolution site;
-        // `ipe capabilities` is the inspection form.
+        // `ipe check capabilities` is the inspection form.
         assert_eq!(SOURCE.matches(RESOLVE_CALL).count(), 1);
         assert_eq!(SOURCE.matches(INFER_CALL).count(), 0);
         let site = "consent_on";

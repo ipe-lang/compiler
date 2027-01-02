@@ -34,7 +34,7 @@ pub struct LoadedProject {
     /// The entry module's path segments (e.g. `["Main"]`).
     pub entry_module: Vec<String>,
     /// What the entry is to the project's builds: a program root must name its
-    /// `main` (`IPE-L0136`), as `ipe type-check` and the build refuse it.
+    /// `main` (`IPE-L0136`), as `ipe check types` and the build refuse it.
     pub entry_role: ipe_db::EntryRole,
     /// The user modules this universe is the one the compiler checks them in.
     ///
@@ -45,7 +45,7 @@ pub struct LoadedProject {
     pub anchors: Anchors,
     /// The directory `lint.ipe` is read from.
     ///
-    /// The driver names it exactly as `ipe lint` does for the same project,
+    /// The driver names it exactly as `ipe check lint` does for the same project,
     /// so the editor and the batch linter configure one set of rules.
     pub lint_config_dir: PathBuf,
     /// The dependency module of each library module in `files`, the scopes

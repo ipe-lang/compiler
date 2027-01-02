@@ -3498,7 +3498,7 @@ pub enum Hint {
 }
 
 /// How confidently a [`Suggestion`] can be applied to source, mirroring rustc's
-/// model. Governs whether `ipe fix` may auto-apply the edit.
+/// model. Governs whether `ipe check types --fix` may auto-apply the edit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Applicability {
     /// The replacement is correct and self-contained; eligible for auto-patch.
@@ -3645,7 +3645,7 @@ pub enum HelpLine {
     SecondarySpan { span: Span, role: SpanRole },
     /// Name a constructor missing from an exhaustive match.
     MissingConstructor(Box<str>),
-    /// A concrete, span-scoped fix the reader can apply (and `ipe fix` may
+    /// A concrete, span-scoped fix the reader can apply (and `ipe check types --fix` may
     /// auto-apply when [`Applicability::MachineApplicable`]).
     Suggest(Suggestion),
     /// Nudge toward an `ipe doc <topic>` teaching page.
@@ -5405,7 +5405,7 @@ fn missing_entry_main_help() -> Vec<HelpLine> {
         HelpLine::Note(
             "a program runs its entry module's `main`, and this one defines none. \
              Add one — `main = Io.println \"hello\"` prints a line, `main = someTask` runs \
-             any task you built. `ipe type-check` refuses it as the build does; only a \
+             any task you built. `ipe check types` refuses it as the build does; only a \
              module no program enters at, like a library's, needs no `main`."
                 .into(),
         ),

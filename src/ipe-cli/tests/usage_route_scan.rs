@@ -94,8 +94,9 @@ const ADMITTED: &[(&str, &str, usize, &str)] = &[
     (
         "doc.rs",
         "parse_doc_with",
-        5,
-        "a flag or positional of `ipe doc --type` that is unknown or exclusive of another",
+        6,
+        "a flag or positional of `ipe doc --type` that is unknown or exclusive of another, \
+         and the retired coverage spelling",
     ),
     (
         "doc.rs",
@@ -160,8 +161,8 @@ const ADMITTED: &[(&str, &str, usize, &str)] = &[
     (
         "lint.rs",
         "parse_lint_args",
-        2,
-        "more than one path argument, or `--fix` with a format flag",
+        1,
+        "more than one path argument",
     ),
     (
         "pkg.rs",

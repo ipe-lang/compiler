@@ -30,8 +30,8 @@ pub enum FetchingCommand {
     ReleaseRun,
     /// `ipe test`.
     Test,
-    /// `ipe type-check`.
-    TypeCheck,
+    /// `ipe check types`.
+    CheckTypes,
 }
 
 /// Proof that the caller is one of the [`FetchingCommand`]s.
@@ -99,8 +99,8 @@ mod tests {
             C::DevWatch => ("ipe dev watch", Some(C::ReleaseBuild)),
             C::ReleaseBuild => ("ipe release build", Some(C::ReleaseRun)),
             C::ReleaseRun => ("ipe release run", Some(C::Test)),
-            C::Test => ("ipe test", Some(C::TypeCheck)),
-            C::TypeCheck => ("ipe type-check", None),
+            C::Test => ("ipe test", Some(C::CheckTypes)),
+            C::CheckTypes => ("ipe check types", None),
         }
     }
 
@@ -165,7 +165,7 @@ mod tests {
         "run_release_body",
         "release_pipeline",
         "run_run_with_args",
-        "run_type_check_in",
+        "run_check_types_in",
         "run_test",
     ];
 
@@ -181,7 +181,7 @@ mod tests {
         "FetchingCommand::ReleaseBuild",
         "FetchingCommand::ReleaseRun",
         "FetchingCommand::Test",
-        "FetchingCommand::TypeCheck",
+        "FetchingCommand::CheckTypes",
     ];
 
     /// A `fn`, `const` or `static` item of the driver or the watch.
@@ -627,7 +627,7 @@ mod tests {
         files.retain(|(path, _)| path != "driver/commands_pkg.rs");
         assert!(
             !breaches(files.as_slice()).is_empty(),
-            "dropping the type-check and test entry points must be a breach"
+            "dropping the `check types` and test entry points must be a breach"
         );
     }
 
@@ -642,11 +642,11 @@ mod tests {
             "fn planted() { let _ = crate::driver::run_release_body(&[]); }",
             "fn planted() { let _ = crate::driver::release_pipeline(args, purpose); }",
             "fn planted() { let _ = crate::driver::run_run_with_args(args); }",
-            "fn planted() { let _ = crate::driver::run_type_check_in(cwd, &[]); }",
+            "fn planted() { let _ = crate::driver::run_check_types_in(cwd, &[]); }",
             "fn planted() { let _ = crate::run_cli(&[]); }",
-            "fn planted() { let _ = crate::run_verify(&[]); }",
-            "use crate::run_type_check as check;",
-            "fn planted() { let _ = crate::driver::VERIFY_STAGES; }",
+            "fn planted() { let _ = crate::run_check_all(&[]); }",
+            "use crate::run_check_types as check;",
+            "fn planted() { let _ = crate::driver::CHECK_STAGES; }",
             "fn planted() { let _ = crate::help::handler(name); }",
             "fn planted() { let _ = crate::run_watch(&[]); }",
             "fn planted() { let _ = crate::watch::run(&opts); }",
@@ -676,7 +676,7 @@ mod tests {
             &planted(
                 &files,
                 "driver/commands_pkg.rs",
-                "pub fn warm_cache() { let _ = run_verify(&[]); }",
+                "pub fn warm_cache() { let _ = run_check_all(&[]); }",
             ),
             "lsp.rs",
             "fn planted() { crate::driver::warm_cache(); }",

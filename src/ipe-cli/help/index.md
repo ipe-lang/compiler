@@ -6,10 +6,8 @@
 
 ## Quality
 
-- type-check
-- lint
+- check
 - test
-- verify
 
 ## Dependencies
 
@@ -28,12 +26,8 @@
 ## Tools
 
 - doc
-- fmt
 - lsp
 - clean
-- health
-- capabilities
 - diff
-- fix
 - upgrade
 - version

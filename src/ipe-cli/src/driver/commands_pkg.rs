@@ -3,10 +3,12 @@ use super::{
     SourceGraph, analysis_graphs, analysis_root, analysis_target, attribute_canon_errors,
     attribute_post_link_error, backend_invariant_err, build_root_into, build_test_into,
     capabilities_including_served_widgets, create_source_root, emit_machine_error,
-    emitted_bin_filename, entry_graphs, entry_modules, frame_infer_error, home_to_source_map,
-    lowering_check_query, lowering_check_target, program_constructs_a_widget, run_build,
-    runtime_context_for_message, working_dir, write_emitted_project,
+    emitted_bin_filename, entry_graphs, entry_modules, frame_infer_error, graph_over,
+    home_to_source_map, lowering_check_query, lowering_check_target, module_missing,
+    program_constructs_a_widget, run_build, runtime_context_for_message, working_dir,
+    write_emitted_project,
 };
+use crate::api_surface::ModulePath;
 use crate::cargo_step::{CargoOutput, CargoTarget, TestRunKey, Verbosity};
 use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, RelativeLeaf};
@@ -20,10 +22,11 @@ use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
 use crate::screen::{Screen, Stream, Tone};
 use crate::source_snapshot::{
-    BuildRole, ClosureModules, Limits, SourceOrigin, SourceSnapshot, TestView, is_test_entry_module,
+    BuildRole, ClosureModules, Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView,
+    is_test_entry_module,
 };
 use crate::style::{GUTTER, TerminalSafe};
-use crate::verb::Verb;
+use crate::verb::{CheckVerb, Verb};
 use crate::{
     Applicability, BTreeMap, Diagnostic, HelpLine, Interner, Path, PathBuf, Suggestion, Write,
     audit, cli_args, delivery, ffi, fmt, fs, index, pack, progress, project, publish, resolve,
@@ -1265,7 +1268,7 @@ pub fn emit_permissions(
     Ok(())
 }
 
-/// `ipe capabilities <entry.ipe>` — print the program's inferred security
+/// `ipe check capabilities <entry.ipe>` — print the program's inferred security
 /// capabilities, one per line in sorted order, or `none` when the program is
 /// pure. Read-only analysis: nothing is emitted or written.
 /// `ipe package <subcommand>` — package-authoring commands: `audit` (the SP4
@@ -1611,62 +1614,66 @@ pub fn parse_audit_entry_args(rest: &[String]) -> Result<AuditEntryArgs, CliErro
     })
 }
 
-/// `ipe type-check [<path>]` — check a program and stop short of emitting it.
+/// `ipe check types [<path>] [--fix [--yes]]` — check a program and stop short
+/// of emitting it.
 ///
 /// Runs the same injection-aware source graph `ipe dev build` uses through
 /// type inference, the decoder-direction gate and IR lowering: no Rust
-/// emission, nothing written. Exits 0 with a friendly framed success line when
-/// the program passes, or non-zero carrying the first rendered diagnostic when
-/// it does not.
+/// emission. Exits 0 with a friendly framed success line when the program
+/// passes, or non-zero carrying the first rendered diagnostic when it does
+/// not. Only `--fix` writes: it applies the compiler's machine-applicable
+/// edits ([`apply_fixes_cmd`]) and then runs the same check.
 ///
 /// With `--json`, each diagnostic is a JSON object on stderr, and success is the
-/// shared machine envelope (`ipe.cli.type-check/1`, `status:ok`, empty payload)
+/// shared machine envelope (`ipe.cli.check-types/1`, `status:ok`, empty payload)
 /// on stdout — both machine-parseable.
-pub fn run_type_check(rest: &[String]) -> Result<(), CliError> {
+///
+/// # Errors
+/// Every refusal of [`run_check_types_in`].
+pub fn run_check_types(rest: &[String]) -> Result<(), CliError> {
     // First, infallible format pass before the body's fallible parse, so a parse
     // error (an unknown flag, a second positional) still renders through the
     // requested machine surface rather than the human banner (see `run_build`).
     let format = cli_args::peek_output_format(rest);
-    run_type_check_body(rest).map_err(|e| {
-        if format == cli_args::OutputFormat::Human {
-            e
-        } else {
-            emit_machine_error(format, "type-check", &e)
-        }
-    })
+    working_dir()
+        .and_then(|cwd| run_check_types_in(&cwd, rest))
+        .map_err(|e| {
+            if format == cli_args::OutputFormat::Human {
+                e
+            } else {
+                emit_machine_error(format, CheckVerb::Types.name(), &e)
+            }
+        })
 }
 
-/// Inner implementation of [`run_type_check`], unaware of how a failure is
-/// rendered; the caller routes any error through the resolved output format.
-pub fn run_type_check_body(rest: &[String]) -> Result<(), CliError> {
-    run_type_check_in(&working_dir()?, rest)
-}
-
-/// [`run_type_check_body`] with `cwd` as the current directory.
+/// [`run_check_types`] with `cwd` as the current directory, unaware of how a
+/// failure is rendered.
 ///
 /// # Errors
-/// Every refusal of [`analysis_root`], [`analysis_target`] and
-/// [`lowering_check_target`].
-pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
-    let args = cli_args::parse_type_check(rest)?;
-    super::fetch_locked_at(
-        cwd,
-        args.entry.as_deref(),
-        super::FetchingCommand::TypeCheck,
-    )?;
-    // Propagate any diagnostic raw; `run_type_check` routes it through the
+/// [`CliError::Usage`] on misuse; every refusal of [`fix_types`] under `--fix`,
+/// and of [`judge_types`].
+pub fn run_check_types_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
+    let args = cli_args::parse_check_types(rest)?;
+    let format = match args.mode {
+        cli_args::ConsentMode::Report(format) => format,
+        cli_args::ConsentMode::Fix { assume_yes } => {
+            fix_types(cwd, args.entry.as_deref(), assume_yes)?;
+            cli_args::OutputFormat::Human
+        }
+    };
+    // Propagate any diagnostic raw; `run_check_types` routes it through the
     // resolved output format (the single machine-error boundary).
-    typecheck_in(cwd, args.entry.as_deref())?;
-    match args.format {
+    judge_types(cwd, args.entry.as_deref())?;
+    match format {
         cli_args::OutputFormat::Json => {
-            // The shared machine envelope; a clean type-check carries an empty
+            // The shared machine envelope; a clean check carries an empty
             // payload (the outcome is the `status`, there is no result data).
             let payload = cli_args::json::object(&[]);
             crate::screen::emit_machine(
                 crate::screen::Stream::Stdout,
                 &crate::machine_output::MachineOutput::ok(
-                    "ipe.cli.type-check/1",
-                    "type-check",
+                    "ipe.cli.check-types/1",
+                    CheckVerb::Types.name(),
                     payload,
                 )
                 .render_json(),
@@ -1690,12 +1697,64 @@ pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// A single `ipe verify` stage: run the underlying check over an optional
-/// `<path>` (the current project when `None`), returning its own error on
-/// failure.
-pub type VerifyStage = fn(Option<&str>) -> Result<StageVerdict, CliError>;
+/// The read-only type check `check types` and `check all` share: the locked
+/// dependencies fetched, then [`typecheck_in`].
+///
+/// # Errors
+/// Every refusal of the fetch and of [`typecheck_in`].
+fn judge_types(cwd: &Path, arg: Option<&str>) -> Result<(), CliError> {
+    super::fetch_locked_at(cwd, arg, super::FetchingCommand::CheckTypes)?;
+    typecheck_in(cwd, arg)
+}
 
-/// How one `ipe verify` stage ended without failing.
+/// Apply the compiler's fixes to what `arg` names in the project at `cwd`,
+/// each under consent unless `assume_yes`. The verdict is left to the check
+/// that follows.
+///
+/// # Errors
+/// Every refusal of the fetch, of [`analysis_root`] and of [`apply_fixes_cmd`].
+fn fix_types(cwd: &Path, arg: Option<&str>, assume_yes: bool) -> Result<(), CliError> {
+    super::fetch_locked_at(cwd, arg, super::FetchingCommand::CheckTypes)?;
+    let (root, file) = analysis_root(cwd, arg.map(Path::new))?;
+    apply_fixes_cmd(
+        &root,
+        file.as_ref(),
+        assume_yes,
+        Stream::Stdout,
+        &mut progress::Door::Stdout,
+    )
+    .map(|_| ())
+}
+
+/// One `ipe check all` stage over an already resolved project.
+pub type CheckStage = fn(&CheckTarget<'_>) -> Result<StageVerdict, CliError>;
+
+/// What every stage of one `ipe check all` run judges.
+pub struct CheckTarget<'a> {
+    /// The current directory.
+    cwd: &'a Path,
+    /// The path argument as given.
+    arg: Option<&'a str>,
+    /// The project, resolved once.
+    root: &'a ProjectRoot,
+    /// The file the argument names, when it is not a directory.
+    file: Option<&'a FileArg>,
+    /// What formatting covers: the named module's file, else the project.
+    format_path: PathBuf,
+    /// Where the run's report goes.
+    output: StageOutput,
+}
+
+/// Who reads a `check all` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageOutput {
+    /// A person: stages may print their findings.
+    Screen,
+    /// A program: stdout carries the one verdict record and nothing else.
+    Machine,
+}
+
+/// How one `ipe check all` stage ended without failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageVerdict {
     /// The stage ran its check and the check held.
@@ -1704,12 +1763,14 @@ pub enum StageVerdict {
     Skipped(SkipReason),
 }
 
-/// Why `ipe verify` skipped a stage.
+/// Why `ipe check all` skipped a stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     /// The project is a library ([`EntrySet::Library`]), so there is no program
-    /// to build. The type-check stage still checks and lowers its modules.
+    /// to build. The types stage still checks and lowers its modules.
     LibraryBuildsNoProgram,
+    /// The project is an application, which publishes no API to document.
+    ApplicationPublishesNoApi,
 }
 
 impl SkipReason {
@@ -1718,58 +1779,80 @@ impl SkipReason {
     pub const fn explain(self) -> &'static str {
         match self {
             Self::LibraryBuildsNoProgram => "a library builds no program",
+            Self::ApplicationPublishesNoApi => "documentation coverage is a library's gate",
         }
     }
 }
 
-/// The ordered stages `ipe verify` runs, each composing the same code path its
-/// standalone command uses. The order is the cheapest, most localised check
-/// first: a formatting scan reads source only; a type-check parses and infers
-/// but emits nothing; a build compiles all the way to an artifact (skipped for a
-/// library, which has none); a test run exercises the project's
-/// `tests/Main.ipe` entry (when one exists).
-pub const VERIFY_STAGES: &[(&str, VerifyStage)] = &[
-    ("format", verify_fmt),
-    ("type-check", verify_check),
-    ("build", verify_build),
-    ("test", verify_test),
+/// The ordered stages of `ipe check all`, each running the code its own
+/// command runs. Cheapest and most local first: formatting reads source only;
+/// types parses and infers but emits nothing; lint reads source; docs covers a
+/// library's exposed API; build compiles an application to an artifact; test
+/// runs the project's `tests/Main.ipe` entry, when one exists.
+pub const CHECK_STAGES: &[(&str, CheckStage)] = &[
+    ("format", stage_format),
+    ("types", stage_types),
+    ("lint", stage_lint),
+    ("docs", stage_docs),
+    ("build", stage_build),
+    ("test", stage_test),
 ];
 
-/// Stage 1: the formatting scan — `ipe fmt --check` over `<path>` (the current
-/// directory when none is given), reporting unformatted files without rewriting.
-pub fn verify_fmt(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    let mut rest: Vec<String> = Vec::new();
-    if let Some(p) = path {
-        rest.push(p.to_owned());
+/// `check format` without `--fix`.
+fn stage_format(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    fmt::check_paths(std::slice::from_ref(&target.format_path))?;
+    Ok(StageVerdict::Passed)
+}
+
+/// `check types` without `--fix`.
+fn stage_types(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    judge_types(target.cwd, target.arg)?;
+    Ok(StageVerdict::Passed)
+}
+
+/// `check lint` without `--fix`.
+fn stage_lint(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    crate::lint::lint_gate(target.root, target.file, target.output)?;
+    Ok(StageVerdict::Passed)
+}
+
+/// `check docs`, for a library.
+fn stage_docs(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    match target.root.entries() {
+        EntrySet::Library(_) => {
+            crate::doc::coverage(target.root.path())?;
+            Ok(StageVerdict::Passed)
+        }
+        EntrySet::Programs(_) => Ok(StageVerdict::Skipped(SkipReason::ApplicationPublishesNoApi)),
     }
-    rest.push("--check".to_owned());
-    fmt::run_fmt(&rest)?;
-    Ok(StageVerdict::Passed)
 }
 
-/// Stage 2: the type-check — the same source-graph pipeline as `ipe type-check`.
-pub fn verify_check(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    run_type_check(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
-    Ok(StageVerdict::Passed)
-}
-
-/// Stage 3: the build — the same compilation as `ipe dev build`.
-///
-/// A library builds no program, so the stage is skipped for one. Only the
-/// project's resolved [`EntrySet`] decides that: a project with a program
-/// always builds.
-///
-/// # Errors
-/// Every refusal of [`analysis_root`] and [`run_build`].
-pub fn verify_build(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    let (root, _) = analysis_root(&working_dir()?, path.map(Path::new))?;
-    match root.entries() {
+/// The compilation `ipe dev build` runs, for an application. Only the
+/// project's resolved [`EntrySet`] decides: a project with a program always
+/// builds.
+fn stage_build(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    match target.root.entries() {
         EntrySet::Library(_) => Ok(StageVerdict::Skipped(SkipReason::LibraryBuildsNoProgram)),
         EntrySet::Programs(_) => {
-            run_build(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
+            run_build(
+                &target
+                    .arg
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )?;
             Ok(StageVerdict::Passed)
         }
     }
+}
+
+/// `ipe test`. A project with no test entry passes.
+fn stage_test(target: &CheckTarget<'_>) -> Result<StageVerdict, CliError> {
+    let stdio = match target.output {
+        StageOutput::Screen => TestStdio::Inherit,
+        StageOutput::Machine => TestStdio::Quiet,
+    };
+    run_project_tests_with(target.cwd, target.arg, stdio).map(|_| StageVerdict::Passed)
 }
 
 /// The outcome of running a project's `tests/Main.ipe` entry.
@@ -1806,7 +1889,7 @@ pub enum TestStdio {
 }
 
 /// Build and run a project's `tests/Main.ipe`, the single test runner shared by
-/// `ipe test` and `ipe verify`'s final stage.
+/// `ipe test` and `ipe check all`'s final stage.
 ///
 /// The test entry is the module `tests/Main.ipe` of the project `path` names:
 /// a project directory, its `package.ipe`, or a module under its `src/` or
@@ -2209,17 +2292,6 @@ const fn test_binary_stdin(stdio: TestStdio) -> InheritedInput {
     }
 }
 
-/// Stage 4 of `ipe verify`: run the project's tests via the shared
-/// [`run_project_tests`] runner, discarding the pass/no-entry distinction the
-/// stage does not need (both are a passing stage).
-///
-/// # Errors
-/// [`CliError::TestFailed`] when a test case fails; otherwise any build or
-/// toolchain error from compiling the runner.
-pub fn verify_test(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    run_project_tests(path).map(|_| StageVerdict::Passed)
-}
-
 /// `ipe test [<path>]` — build and run the project's tests, with human-friendly
 /// output and a machine-readable exit code.
 ///
@@ -2265,20 +2337,6 @@ pub fn run_test(rest: &[String]) -> Result<(), CliError> {
             Err(err)
         }
     }
-}
-
-/// Refuse a command run outside a project before it narrates any stage, so the
-/// missing `package.ipe` is not reported as a stage's failure. A file argument
-/// is left to the stages to judge.
-///
-/// # Errors
-/// Every refusal of [`ProjectRoot::resolve`], [`CliError::NoManifest`] first.
-fn require_project(path: Option<&str>) -> Result<(), CliError> {
-    let (root, file) = RootArg::of(&working_dir()?, path.map(Path::new));
-    if file.is_none() {
-        ProjectRoot::resolve(root)?;
-    }
-    Ok(())
 }
 
 /// The settled line of a test stage that ended in `err`.
@@ -2333,34 +2391,88 @@ pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
     }
 }
 
-/// `ipe verify [<path>]` — the one-command project gate.
+/// `ipe check all [<path>] [--fix]` — the one-command project gate.
 ///
-/// Runs the project's checks in order — format, type-check, build, test —
-/// stopping at the first failure. A stage with nothing to check in this project
-/// is reported as skipped, with its reason ([`SkipReason`]). Each stage composes the same code path its
-/// standalone command uses, so `verify` is a faithful union of them, never a
-/// second implementation. `<path>` defaults to the current project.
-///
-/// The test stage builds and runs `tests/Main.ipe` when that file exists in the
-/// project root. A project with no `tests/Main.ipe` passes the test stage
-/// immediately — no test entry means no tests to run.
+/// Runs [`CHECK_STAGES`] in order, stopping at the first failure. A stage with
+/// nothing to check in this project is reported as skipped, with its reason
+/// ([`SkipReason`]). `--fix` first applies every automatic fix ([`fix_all`]),
+/// then runs the same read-only gate. `<path>` defaults to the current project.
 ///
 /// # Errors
-/// [`CliError::Usage`] on an unexpected option or extra argument. Otherwise
-/// the first failing stage's own error, which carries its diagnostic and drives
-/// the non-zero exit; a clean run exits 0.
-pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
-    let (path, format) = cli_args::single_positional_with_format(rest, "verify")?;
-    require_project(path)?;
-
-    if format == cli_args::OutputFormat::Json {
-        return run_verify_json(path);
+/// [`CliError::Usage`] on misuse; every refusal of [`analysis_root`] and
+/// [`analysis_target`] and of the fix phase. Otherwise
+/// [`CliError::VerifyFailed`] carrying the first failing stage's report, or,
+/// under `--json`, the already-emitted sentinel; a clean run exits 0.
+pub fn run_check_all(rest: &[String]) -> Result<(), CliError> {
+    let args = cli_args::parse_check_all(rest)?;
+    let cwd = working_dir()?;
+    let arg = args.path.as_deref();
+    // The project and the file argument are judged before any stage narrates,
+    // so a missing `package.ipe` is not reported as a stage's failure.
+    let (root, file) = analysis_root(&cwd, arg.map(Path::new))?;
+    let format_path = match (
+        analysis_target(&root, file.as_ref(), WholeProject::ProgramsAndTests)?,
+        file.as_ref(),
+    ) {
+        (AnalysisTarget::Module { .. }, Some(file)) => file.path().to_path_buf(),
+        (AnalysisTarget::Module { .. }, None) | (AnalysisTarget::Project { .. }, _) => {
+            root.path().to_path_buf()
+        }
+    };
+    let output = match args.mode {
+        cli_args::CheckMode::Report(cli_args::OutputFormat::Json) => StageOutput::Machine,
+        cli_args::CheckMode::Report(_) | cli_args::CheckMode::Fix => StageOutput::Screen,
+    };
+    let target = CheckTarget {
+        cwd: &cwd,
+        arg,
+        root: &root,
+        file: file.as_ref(),
+        format_path,
+        output,
+    };
+    if args.mode == cli_args::CheckMode::Fix {
+        fix_all(&target)?;
     }
+    match output {
+        StageOutput::Screen => narrate_stages(&target),
+        StageOutput::Machine => record_stages(&target),
+    }
+}
 
-    let total = VERIFY_STAGES.len();
+/// The fix half of `check all --fix`: type fixes, lint fixes, then formatting,
+/// last so the edits of both end formatted.
+///
+/// A finding no fix answers is left for the stages to report; every other
+/// refusal stops the run.
+///
+/// # Errors
+/// The first refusal that is not a source diagnostic.
+fn fix_all(target: &CheckTarget<'_>) -> Result<(), CliError> {
+    left_to_the_stages(fix_types(target.cwd, target.arg, false))?;
+    left_to_the_stages(crate::lint::lint_fix(target.root, target.file))?;
+    left_to_the_stages(fmt::rewrite_paths(std::slice::from_ref(
+        &target.format_path,
+    )))
+}
+
+/// A source diagnostic is the stages' to report; anything else stops the fix phase.
+fn left_to_the_stages(fixed: Result<(), CliError>) -> Result<(), CliError> {
+    match fixed {
+        Err(CliError::Pipeline { .. }) => Ok(()),
+        other => other,
+    }
+}
+
+/// Run the stages, one progress line each, then a summary line.
+///
+/// # Errors
+/// [`CliError::VerifyFailed`] for the first failing stage.
+fn narrate_stages(target: &CheckTarget<'_>) -> Result<(), CliError> {
+    let total = CHECK_STAGES.len();
     let mut skipped: Vec<&str> = Vec::new();
 
-    for (index, (name, stage)) in VERIFY_STAGES.iter().enumerate() {
+    for (index, (name, stage)) in CHECK_STAGES.iter().enumerate() {
         let step = index + 1;
         // Each stage is one progress line: a soft-yellow running line that
         // settles to a green ✓ or an orange/light-red ✗ (by blame) — the
@@ -2368,7 +2480,7 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
         // colour print.
         let line =
             progress::Stage::start(std::io::stdout(), format!("stage {step}/{total}: {name}"));
-        match stage(path) {
+        match stage(target) {
             Ok(StageVerdict::Passed) => {
                 line.success(format!("stage {step}/{total}: {name} passed"));
             }
@@ -2382,10 +2494,10 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
             Err(err) => {
                 line.failure(err.fault(), format!("stage {step}/{total}: {name} failed"));
                 // The stage ran correctly and reported a real failure — a gate
-                // result, not a misuse of `verify`. Rewrap it as
+                // result, not a misuse of `check all`. Rewrap it as
                 // [`VerifyFailed`] so the stage's own rendered report is shown
-                // alone, never the `verify` `--help` page a raw usage error
-                // would trigger.
+                // alone, never the `--help` page a raw usage error would
+                // trigger.
                 return Err(CliError::VerifyFailed {
                     stage: name,
                     report: crate::style::TerminalSafe::sanitize(&err.to_string()),
@@ -2407,32 +2519,29 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `ipe verify --json`: run the gate and emit one `ipe.cli.verify/1` envelope to
-/// stdout. Its payload is `{"result":"passed","stages":N}` on a clean run (`N`
-/// the stages that passed, plus `"skipped":[{"stage":…,"reason":…}]` when any
-/// was), or `{"result":"failed","stage":"<name>"}` under status `error` at the
-/// first failing stage (then a non-zero exit via the already-emitted sentinel).
+/// Run the stages and emit one `ipe.cli.check-all/1` envelope to stdout. Its
+/// payload is `{"result":"passed","stages":N}` on a clean run (`N` the stages
+/// that passed, plus `"skipped":[{"stage":…,"reason":…}]` when any was), or
+/// `{"result":"failed","stage":"<name>"}` under status `error` at the first
+/// failing stage (then a non-zero exit via the already-emitted sentinel).
 ///
-/// Each stage runs in a machine-quiet form so stdout carries EXACTLY the verdict
-/// line: the type-check core prints nothing, the build banner and any stage
-/// diagnostic go to stderr, and the test binary's summary is captured to stderr.
-pub fn run_verify_json(path: Option<&str>) -> Result<(), CliError> {
+/// # Errors
+/// [`CliError::DiagnosticJsonEmitted`] once a failing verdict is written.
+fn record_stages(target: &CheckTarget<'_>) -> Result<(), CliError> {
     use cli_args::json;
 
-    let stages: &[(&str, VerifyStage)] = &[
-        ("format", verify_fmt),
-        ("type-check", verify_check_quiet),
-        ("build", verify_build),
-        ("test", verify_test_quiet),
-    ];
-
     let record = |status: MachineStatus, payload: &[(&str, String)]| {
-        emit_record(status, "ipe.cli.verify/1", "verify", json::object(payload));
+        emit_record(
+            status,
+            "ipe.cli.check-all/1",
+            CheckVerb::All.name(),
+            json::object(payload),
+        );
     };
     let mut passed = 0_usize;
     let mut skipped: Vec<String> = Vec::new();
-    for (name, stage) in stages {
-        match stage(path) {
+    for (name, stage) in CHECK_STAGES {
+        match stage(target) {
             Ok(StageVerdict::Passed) => passed = passed.saturating_add(1),
             Ok(StageVerdict::Skipped(reason)) => skipped.push(json::object(&[
                 ("stage", json::string(name)),
@@ -2467,14 +2576,6 @@ fn emit_record(status: MachineStatus, schema: &str, command: &str, payload: Stri
     crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
 }
 
-/// The type-check stage in machine-quiet form: the same source-graph type-check
-/// as [`verify_check`], but through the non-printing core so stdout stays clean
-/// for the JSON verdict (a diagnostic still renders through the error channel).
-pub fn verify_check_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    typecheck_in(&working_dir()?, path)?;
-    Ok(StageVerdict::Passed)
-}
-
 /// Judge what `arg` names in the project at `cwd`: when there is none, every
 /// program the project builds, then its test program over the test view.
 ///
@@ -2494,15 +2595,15 @@ pub fn typecheck_in(cwd: &Path, arg: Option<&str>) -> Result<(), CliError> {
     )?)
 }
 
-/// The test stage in machine-quiet form: the shared runner with the test
-/// binary's own summary routed to stderr, so stdout stays the JSON verdict alone.
-pub fn verify_test_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
-    run_project_tests_with(&working_dir()?, path, TestStdio::Quiet).map(|_| StageVerdict::Passed)
-}
-
-pub fn run_capabilities(rest: &[String]) -> Result<(), CliError> {
-    let (format, positional) = cli_args::split_format(rest, "capabilities")?;
-    let (caps, served, frames) = capabilities_in(&working_dir()?, positional.first().copied())?;
+/// `ipe check capabilities [<path>]` — report the capabilities a program
+/// exercises. Read-only: granting them is the author's edit to `package.ipe`.
+///
+/// # Errors
+/// [`CliError::Usage`] on misuse; every refusal of [`capabilities_in`].
+pub fn run_check_capabilities(rest: &[String]) -> Result<(), CliError> {
+    let args = cli_args::parse_capabilities(rest)?;
+    let format = args.format;
+    let (caps, served, frames) = capabilities_in(&working_dir()?, args.entry.as_deref())?;
     let names: Vec<&'static str> = caps.iter().map(|c| c.as_str()).collect();
     crate::screen::emit_report(
         format,
@@ -2740,7 +2841,7 @@ fn target_inference(
 ///   a served program adds one `serves:<web|server>:<port|dynamic>` line
 ///   (`serves:several` when it reaches two listener hosts).
 /// - `--json`: the shared `{schema, status, command, payload}` machine envelope
-///   (`ipe.cli.capabilities/1`), with the sorted capability name array under
+///   (`ipe.cli.check-capabilities/1`), with the sorted capability name array under
 ///   `payload.capabilities` (empty for a pure program) and the served
 ///   listener's `<web|server>:<port|dynamic>` token under `payload.serves`
 ///   (`null` when the program serves nothing); with a `frames`
@@ -2794,8 +2895,8 @@ pub fn render_capabilities(
             }
             let payload = cli_args::json::object(&fields);
             crate::machine_output::MachineOutput::ok(
-                "ipe.cli.capabilities/1",
-                "capabilities",
+                "ipe.cli.check-capabilities/1",
+                CheckVerb::Capabilities.name(),
                 payload,
             )
             .render_json()
@@ -3307,7 +3408,7 @@ const fn upgrade_consent(yes: bool, stdout_is_tty: bool) -> UpgradeConsent {
 /// After an up-to-date `ipe upgrade` in a project, one line when its `AGENTS.md` is not this ipe's guide.
 ///
 /// Read-only and silent outside a held project root, for a current guide, and
-/// for an unread one (`ipe health` reports that).
+/// for an unread one (`ipe check health` reports that).
 fn suggest_guide_refresh() {
     let Ok(cwd) = std::env::current_dir() else {
         return;
@@ -4921,7 +5022,7 @@ fn attribute_entry_lowering_error(
 }
 
 // ===========================================================================
-// `fix` / `--fix` — apply machine-applicable suggestions
+// `--fix` — apply machine-applicable suggestions
 // ===========================================================================
 
 /// What one build-identical check of the fix target raised.
@@ -5116,7 +5217,7 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
-/// Whether the files `ipe fix` was pointed at still hold an error.
+/// Whether the files `--fix` was pointed at still hold an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixVerdict {
     /// Every one passes the check.
@@ -5125,7 +5226,7 @@ pub enum FixVerdict {
     Unfixed,
 }
 
-/// Report one `ipe fix` line about `entry` to `w`, framed for `stream`.
+/// Report one `--fix` line about `entry` to `w`, framed for `stream`.
 fn fix_line<W: Write>(
     w: &mut W,
     stream: Stream,
@@ -5139,17 +5240,24 @@ fn fix_line<W: Write>(
         .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))
 }
 
-/// The fix command/flow: diagnose what `file` names in `root` with the build's
-/// own resolution and apply the machine-applicable suggestions of its first
-/// diagnostic.
+/// The fix flow behind `ipe check types --fix` and `dev build --fix`: diagnose
+/// what `file` names in `root` with the build's own resolution and apply the
+/// machine-applicable suggestions of its first diagnostic.
 ///
-/// The named module is analysed as `ipe type-check` analyses it, over the one
-/// [`SourceSnapshot`](crate::source_snapshot::SourceSnapshot) of `root` —
-/// never by a reduced single-module resolution, so a name the build binds
-/// through an import is never "corrected". No file names every entry of the
-/// project, each fixed in turn: an entry's refusal never stops the next, and
-/// the refusals are returned once every entry was tried. A diagnostic another
-/// module owns is reported, never patched.
+/// Every module is analysed as `ipe check types` analyses it, over a
+/// [`SourceSnapshot`](crate::source_snapshot::SourceSnapshot) of `root` read
+/// for that module alone — never by a reduced single-module resolution, so a
+/// name the build binds through an import is never "corrected", and no module
+/// is diagnosed from bytes an earlier fix rewrote.
+///
+/// A module file names that one module; a diagnostic another module owns is
+/// reported, with the command that fixes that module when it is the project's
+/// own. No file (or `package.ipe`) names the whole project: a worklist of every
+/// program entry and the test entry, to which the project module under `src/`
+/// or `tests/` owning a first diagnostic is added. A dependency, stdlib or FFI
+/// interface module is never added. Each module is listed at most once, so the
+/// run is bounded by the project's module count. An item's refusal never stops
+/// the next, and the refusals are returned once every item was tried.
 ///
 /// `auto` (set by `--yes` / `--fix`) is durable authorization to apply every
 /// edit without prompting; otherwise each edit is confirmed interactively on
@@ -5165,8 +5273,8 @@ fn fix_line<W: Write>(
 /// The refusal of a project context that cannot be built (an unreadable or
 /// malformed manifest, a module that cannot be read); [`CliError::Io`] on a
 /// filesystem failure; [`CliError::ThreadRefused`] when the OS refuses the
-/// compile thread; past the entries, the one entry's refusal, or
-/// [`CliError::ProjectRefused`] when several entries were left unfixed.
+/// compile thread; past the items, the one item's refusal, or
+/// [`CliError::ProjectRefused`] when several were left unfixed.
 pub fn apply_fixes_cmd<W: Write + Send>(
     root: &ProjectRoot,
     file: Option<&FileArg>,
@@ -5174,21 +5282,110 @@ pub fn apply_fixes_cmd<W: Write + Send>(
     stream: Stream,
     w: &mut W,
 ) -> Result<FixVerdict, CliError> {
-    // A second graph over the same `src/` modules would re-diagnose bytes the
-    // first graph already rewrote, so the fix judges the programs alone.
-    let target = analysis_target(root, file, WholeProject::Programs)?;
-    crate::threads::run_compile(|| {
-        let mut verdict = FixVerdict::Clean;
-        let mut failed: Vec<CliError> = Vec::new();
-        for graph in analysis_graphs(&target)? {
-            match fix_entry(graph, auto, stream, w) {
-                Ok(FixVerdict::Clean) => {}
-                Ok(FixVerdict::Unfixed) => verdict = FixVerdict::Unfixed,
-                Err(error) => failed.push(error),
+    let target = analysis_target(root, file, WholeProject::ProgramsAndTests)?;
+    crate::threads::run_compile(|| match target {
+        AnalysisTarget::Module { dir, module, .. } => {
+            let fixed = fix_module(root, dir, &module, auto, stream, w)?;
+            if let Some((owner_dir, owner)) = fixed.owner {
+                let shown = PathBuf::from(owner_dir.name())
+                    .join(ipe_diagnostics::ModuleFile::of(&owner).as_str());
+                let hint = format!(
+                    "fix: run `ipe check types {} --fix` to fix that file",
+                    shown.display()
+                );
+                fix_line(w, stream, Tone::Aux, &shown, &hint)?;
             }
+            Ok(fixed.verdict)
         }
-        entries_outcome(failed, stream, w).map(|()| verdict)
+        AnalysisTarget::Project { .. } => fix_worklist(root, auto, stream, w),
     })?
+}
+
+/// How fixing one module ended.
+struct FixedModule {
+    /// Whether the module passes the check after the fix.
+    verdict: FixVerdict,
+    /// The project module owning the first diagnostic, when it is another one.
+    owner: Option<(SourceDir, ModulePath)>,
+}
+
+/// Fix the `dir` module `module` over a snapshot of `root` read now.
+fn fix_module<W: Write>(
+    root: &ProjectRoot,
+    dir: SourceDir,
+    module: &[String],
+    auto: bool,
+    stream: Stream,
+    w: &mut W,
+) -> Result<FixedModule, CliError> {
+    let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
+    let Some(view) = snapshot.view(dir, module)? else {
+        return Err(module_missing(root, dir, module));
+    };
+    let graph = graph_over(root, view.modules(), dir, view.entry())?;
+    let (verdict, elsewhere) = fix_entry(graph, auto, stream, w)?;
+    let owner = elsewhere.and_then(|file| project_module_of(view.modules(), &file));
+    Ok(FixedModule { verdict, owner })
+}
+
+/// The project's own module read from `file`, when one is: never a dependency,
+/// stdlib or FFI interface module.
+fn project_module_of(
+    modules: &BTreeMap<ModulePath, SnapshotModule>,
+    file: &Path,
+) -> Option<(SourceDir, ModulePath)> {
+    let real = fs::canonicalize(file).ok()?;
+    modules
+        .iter()
+        .find_map(|(module, held)| match held.origin() {
+            SourceOrigin::Own(dir) => fs::canonicalize(held.path())
+                .is_ok_and(|path| path == real)
+                .then(|| (dir, module.clone())),
+            SourceOrigin::Dependency | SourceOrigin::Stdlib | SourceOrigin::FfiInterface => None,
+        })
+}
+
+/// Fix the whole project: every program entry and the test entry, plus each
+/// project module found owning a first diagnostic, each at most once.
+fn fix_worklist<W: Write>(
+    root: &ProjectRoot,
+    auto: bool,
+    stream: Stream,
+    w: &mut W,
+) -> Result<FixVerdict, CliError> {
+    let mut queued: Vec<(SourceDir, ModulePath)> = Vec::new();
+    for module in entry_modules(root.entries()) {
+        let item = (SourceDir::Src, module.to_vec());
+        if !queued.contains(&item) {
+            queued.push(item);
+        }
+    }
+    let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
+    if let Some(entry) = snapshot.project_test_entry() {
+        queued.push((TestView::DIR, entry.module().clone()));
+    }
+    drop(snapshot);
+
+    let mut verdict = FixVerdict::Clean;
+    let mut failed: Vec<CliError> = Vec::new();
+    let mut next = 0_usize;
+    while let Some((dir, module)) = queued.get(next).cloned() {
+        next = next.saturating_add(1);
+        match fix_module(root, dir, &module, auto, stream, w) {
+            Ok(fixed) => {
+                if fixed.verdict == FixVerdict::Unfixed {
+                    verdict = FixVerdict::Unfixed;
+                }
+                if let Some(owner) = fixed.owner
+                    && !queued.contains(&owner)
+                {
+                    queued.push(owner);
+                }
+            }
+            Err(error) => failed.push(error),
+        }
+    }
+    entries_outcome(failed, stream, w).map(|()| verdict)
 }
 
 /// The outcome of fixing every entry, each tried whatever another's fate: the one refusal as it is, several reported on `w` and refused together.
@@ -5224,12 +5421,15 @@ pub(super) fn entries_outcome<W: Write>(
 }
 
 /// Fix the entry of one source graph; every report names the entry's file.
+///
+/// The second value is the file owning the first diagnostic left, when it is
+/// not the entry's.
 fn fix_entry<W: Write>(
     mut graph: SourceGraph,
     auto: bool,
     stream: Stream,
     w: &mut W,
-) -> Result<FixVerdict, CliError> {
+) -> Result<(FixVerdict, Option<PathBuf>), CliError> {
     let blame_path = graph.entry_path().to_path_buf();
     let entry = blame_path.as_path();
     let entry_real = fs::canonicalize(&blame_path)
@@ -5238,7 +5438,7 @@ fn fix_entry<W: Write>(
     let first = run_fix_check(&graph, &blame_path, &entry_real)?;
     let diag = match answerable_diagnostic(first, &source, entry, stream, w)? {
         Ok(diag) => diag,
-        Err(verdict) => return Ok(verdict),
+        Err(answered) => return Ok(answered),
     };
 
     let candidates = machine_applicable_suggestions(&diag);
@@ -5250,25 +5450,25 @@ fn fix_entry<W: Write>(
             diag.code().as_str()
         );
         fix_line(w, stream, Tone::UserError, entry, &text)?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     }
     let chosen = choose_edits(&source, &selected, entry, auto, stream, w)?;
     if chosen.is_empty() {
         fix_line(w, stream, Tone::UserError, entry, "fix: no edits applied")?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     }
 
     let Some(patched) = apply_fixes(&source, &chosen) else {
         let text = "fix: internal span mismatch — file left unchanged (please report)";
         fix_line(w, stream, Tone::InternalError, entry, text)?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     };
 
     // Re-parse guard: refuse to keep a patch whose result no longer parses.
     let mut guard_interner = Interner::new();
     if ipe_parse::parse_module(&patched, &mut guard_interner).is_err() {
         fix_line(w, stream, Tone::UserError, entry, PATCH_NO_LONGER_PARSES)?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     }
 
     // Second gate: the patched text, re-checked in memory by the same
@@ -5277,7 +5477,7 @@ fn fix_entry<W: Write>(
     let after = run_fix_check(&graph, &blame_path, &entry_real)?;
     if let Some(refusal) = patch_refusal(&diag, &chosen, &after) {
         fix_line(w, stream, Tone::UserError, entry, &refusal)?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     }
 
     let FixWrite::Applied(backup) = write_fix(entry, &entry_real, &source, &patched)? else {
@@ -5286,7 +5486,7 @@ fn fix_entry<W: Write>(
             entry.display()
         );
         fix_line(w, stream, Tone::UserError, entry, &text)?;
-        return Ok(FixVerdict::Unfixed);
+        return Ok((FixVerdict::Unfixed, None));
     };
     let applied = format!(
         "fix: applied {} edit(s) to {}",
@@ -5297,8 +5497,9 @@ fn fix_entry<W: Write>(
     let kept = format!("fix: original kept at {}", backup.display());
     fix_line(w, stream, Tone::Aux, entry, &kept)?;
     Ok(match after {
-        FixCheck::Clean => FixVerdict::Clean,
-        FixCheck::InEntry { .. } | FixCheck::Elsewhere { .. } => FixVerdict::Unfixed,
+        FixCheck::Clean => (FixVerdict::Clean, None),
+        FixCheck::InEntry { .. } => (FixVerdict::Unfixed, None),
+        FixCheck::Elsewhere { file, .. } => (FixVerdict::Unfixed, Some(file)),
     })
 }
 
@@ -5360,7 +5561,7 @@ fn write_fix(shown: &Path, real: &Path, source: &str, patched: &str) -> Result<F
     }
 }
 
-/// The diagnostic `ipe fix` may answer from `check`, or the verdict once it has said why there is none.
+/// The diagnostic `--fix` may answer from `check`, or the verdict once it has said why there is none.
 ///
 /// Only a diagnostic the fix target owns, framed against exactly the `source`
 /// that was diagnosed, is answerable.
@@ -5370,7 +5571,8 @@ fn answerable_diagnostic<W: Write>(
     entry: &Path,
     stream: Stream,
     w: &mut W,
-) -> Result<Result<Box<Diagnostic>, FixVerdict>, CliError> {
+) -> Result<Result<Box<Diagnostic>, (FixVerdict, Option<PathBuf>)>, CliError> {
+    let mut owner = None;
     let (verdict, tone, text) = match check {
         FixCheck::InEntry { src, diag } if src == source => return Ok(Ok(diag)),
         FixCheck::Clean => (
@@ -5386,19 +5588,19 @@ fn answerable_diagnostic<W: Write>(
                 entry.display()
             ),
         ),
-        FixCheck::Elsewhere { file, diag } => (
-            FixVerdict::Unfixed,
-            Tone::UserError,
-            format!(
+        FixCheck::Elsewhere { file, diag } => {
+            let text = format!(
                 "fix: the first diagnostic [{}] is in {}, not {} — no edits applied",
                 diag.code().as_str(),
                 file.display(),
                 entry.display()
-            ),
-        ),
+            );
+            owner = Some(file);
+            (FixVerdict::Unfixed, Tone::UserError, text)
+        }
     };
     fix_line(w, stream, tone, entry, &text)?;
-    Ok(Err(verdict))
+    Ok(Err((verdict, owner)))
 }
 
 /// The `selected` edits to apply: all of them under `auto`, else each one the user confirms.
@@ -7577,7 +7779,7 @@ mod upgrade_agents_tests {
             let line = guide_suggestion(&status);
             assert!(
                 line.as_ref()
-                    .is_some_and(|line| line.as_str().contains("ipe health")),
+                    .is_some_and(|line| line.as_str().contains("ipe check health")),
                 "{status:?} points at health, got {line:?}"
             );
         }

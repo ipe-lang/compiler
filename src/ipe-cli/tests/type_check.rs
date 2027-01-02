@@ -1,4 +1,4 @@
-//! `ipe type-check` — type-check a program with no build, no run, no emit.
+//! `ipe check types` — type-check a program with no build, no run, no emit.
 //!
 //! Exit 0 with a friendly framed success line when the program type-checks;
 //! non-zero with the rendered diagnostic on any parse/canon/type error. A
@@ -63,10 +63,10 @@ fn project_dir(project: &ScratchRoot) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(project.root().path())
 }
 
-/// Run `ipe type-check` with no argument in the project at `dir`, capturing `(success, stdout, stderr)`.
+/// Run `ipe check types` with no argument in the project at `dir`, capturing `(success, stdout, stderr)`.
 fn type_check_in(dir: &Path) -> Result<(bool, String, String), Box<dyn Error>> {
     let out = Command::new(support::ipe_bin())
-        .arg("type-check")
+        .args(["check", "types"])
         .current_dir(dir)
         .output()?;
     Ok((
@@ -76,7 +76,7 @@ fn type_check_in(dir: &Path) -> Result<(bool, String, String), Box<dyn Error>> {
     ))
 }
 
-/// Run `ipe type-check` over a project holding the fixture `name`, capturing `(success, stdout, stderr)`.
+/// Run `ipe check types` over a project holding the fixture `name`, capturing `(success, stdout, stderr)`.
 fn check_fixture(name: &str) -> Result<(bool, String, String), Box<dyn Error>> {
     let project = fixture_project(name)?;
     type_check_in(&project_dir(&project)?)
@@ -405,7 +405,7 @@ fn string_from_bool_type_checks() -> TestResult {
 }
 
 /// A signature wildcard the body solves to a structure that still leaves part
-/// of the type open has no sound lowering, so `type-check` refuses it with
+/// of the type open has no sound lowering, so `check types` refuses it with
 /// IPE-T0021: a bare `any` passed to `List.length`, a `List any` passed to
 /// `List.concat`, a tuple `any` holding a field-read record, and a bare record
 /// `any` whose field-read `List` element is left open.
@@ -467,7 +467,7 @@ fn check_writes_no_emitted_project() -> TestResult {
 }
 
 /// A clean `src/` beside a test program naming an unimported module fails
-/// `ipe type-check` where `ipe test` would, and writes no build output.
+/// `ipe check types` where `ipe test` would, and writes no build output.
 #[test]
 fn type_check_fails_where_ipe_test_would() -> TestResult {
     let project = SourceTree::main(
@@ -525,7 +525,7 @@ fn build_stderr(project: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-/// `ipe type-check` must frame an unresolved-import diagnostic against the DEPENDENCY
+/// `ipe check types` must frame an unresolved-import diagnostic against the DEPENDENCY
 /// module that owns it, with the caret under the real import token — identical
 /// to `ipe dev build`. The fixture's error lives in `src/Lib/Helper.ipe`, one line
 /// below a comment; a report framed against the entry file (the caret bug) would
@@ -563,7 +563,7 @@ fn check_caret_matches_build_for_unresolved_import_in_dependency() -> TestResult
     Ok(())
 }
 
-/// `ipe type-check` must frame a stdlib-qualifier-without-import diagnostic against
+/// `ipe check types` must frame a stdlib-qualifier-without-import diagnostic against
 /// the dependency module that owns it, caret under the qualifier — identical to
 /// `ipe dev build`. The fixture uses `Crypto.sha256` in `src/Lib/Calc.ipe` without
 /// importing `Ipe.Crypto`.
@@ -602,7 +602,7 @@ fn check_caret_matches_build_for_missing_qualifier_in_dependency() -> TestResult
 
 /// FAIL-CLOSED at the compile boundary: a `case` over a closed union with a
 /// top-level catch-all (`_ ->`) that absorbs a named constructor must make
-/// `ipe type-check` exit NON-ZERO with the rendered IPE-T0018 error. A mere printed
+/// `ipe check types` exit NON-ZERO with the rendered IPE-T0018 error. A mere printed
 /// warning that still exits 0 would be fail-open — the exact silent-accept this
 /// diagnostic exists to prevent.
 #[test]
@@ -668,9 +668,9 @@ fn closed_union_catch_all_build_emits_no_crate() -> TestResult {
     Ok(())
 }
 
-/// FAIL-CLOSED on `type-check`: the reverse-associated hand-nested decoder
+/// FAIL-CLOSED on `check types`: the reverse-associated hand-nested decoder
 /// pipeline (`required "a" da (required "b" db (succeed ctor))`) silently swaps
-/// same-typed fields with no type error. `ipe type-check` — the earliest
+/// same-typed fields with no type error. `ipe check types` — the earliest
 /// feedback surface, and the one that previously missed this — must reject it
 /// with IPE-N0040, not print "No type errors".
 #[test]
@@ -689,7 +689,7 @@ fn decoder_nested_direct_fails_check_with_n0040() -> TestResult {
 
 /// The binder-indirected reverse nesting — the accumulator reached through a
 /// `let` binder rather than a syntactically-nested call — must ALSO be rejected
-/// by `type-check` with IPE-N0040 (the binder-resolution gap).
+/// by `check types` with IPE-N0040 (the binder-resolution gap).
 #[test]
 fn decoder_nested_through_binder_fails_check_with_n0040() -> TestResult {
     let (ok, stdout, stderr) = check_fixture("decoder_nested_binder.ipe")?;
@@ -723,9 +723,9 @@ fn decoder_idiomatic_pipe_form_checks_clean() -> TestResult {
 
 #[test]
 fn check_help_page_names_the_command() -> TestResult {
-    let (ok, stdout, _) = run_ipe(&["type-check", "--help"])?;
+    let (ok, stdout, _) = run_ipe(&["check", "types", "--help"])?;
     assert!(ok, "--help exits 0");
-    let summary = include_str!("../help/type-check.md")
+    let summary = include_str!("../help/check-types.md")
         .lines()
         .next()
         .unwrap_or_default();
@@ -734,7 +734,7 @@ fn check_help_page_names_the_command() -> TestResult {
         "help page renders the command's summary {summary:?}, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("ipe type-check [<path>]"),
+        stdout.contains("ipe check types [<path>]"),
         "help page names the command in its usage line, got:\n{stdout}"
     );
     Ok(())
@@ -743,7 +743,7 @@ fn check_help_page_names_the_command() -> TestResult {
 #[test]
 fn check_rejects_an_unexpected_option() -> TestResult {
     // `--json` is now a valid flag; use a genuinely unknown flag here.
-    let (ok, _, stderr) = run_ipe(&["type-check", "--definitely-unknown-flag-xyz"])?;
+    let (ok, _, stderr) = run_ipe(&["check", "types", "--definitely-unknown-flag-xyz"])?;
     assert!(!ok, "an unknown flag is misuse");
     assert!(
         stderr.contains("unknown flag"),
@@ -775,10 +775,10 @@ fn nested_import_project(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(root)
 }
 
-/// Run `ipe type-check <arg>` from `cwd`, capturing `(success, stderr)`.
+/// Run `ipe check types <arg>` from `cwd`, capturing `(success, stderr)`.
 fn type_check_from(cwd: &Path, arg: &str) -> Result<(bool, String), Box<dyn Error>> {
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", arg])
+        .args(["check", "types", arg])
         .current_dir(cwd)
         .output()?;
     Ok((
@@ -881,7 +881,7 @@ fn http_response_alias_exposing_builds() -> TestResult {
 }
 
 /// FAIL-CLOSED: a type the kernel module does not export is IPE-N0005 on both
-/// `type-check` and `dev build`, never an empty-home head the lowerer trips on.
+/// `check types` and `dev build`, never an empty-home head the lowerer trips on.
 #[test]
 fn unknown_type_under_kernel_qualifier_is_no_such_member() -> TestResult {
     let (ok, _, stderr) = check_fixture("http_response_alias_unknown_member.ipe")?;
@@ -935,7 +935,7 @@ fn first_code(report: &str) -> Option<&str> {
     })
 }
 
-/// `ipe type-check` refuses a program lowering refuses, under lowering's own
+/// `ipe check types` refuses a program lowering refuses, under lowering's own
 /// code, so it never reports a program `ipe dev build` refuses as clean.
 #[test]
 fn type_check_refuses_a_lowering_refusal() -> TestResult {
@@ -994,7 +994,7 @@ fn type_check_library_runs_lowering() -> TestResult {
 /// A well-typed entry whose `main` is an `Int`: a value, not a runnable entry.
 const NON_RUNNABLE_MAIN: &str = "module Main exposing (main)\n\n\nmain : Int\nmain =\n    1\n";
 
-/// `ipe type-check` refuses a `src/` entry whose `main` is not runnable with
+/// `ipe check types` refuses a `src/` entry whose `main` is not runnable with
 /// IPE-L0136, the entry rule `ipe dev build` refuses it under.
 #[test]
 fn type_check_refuses_a_non_runnable_entry_main() -> TestResult {
@@ -1022,7 +1022,7 @@ const MAIN_LESS_MODULE: &str = "module Util exposing (..)\n\nimport Ipe.String a
 const RUNNABLE_MAIN: &str =
     "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n";
 
-/// `ipe type-check` refuses a program root that defines no `main` with
+/// `ipe check types` refuses a program root that defines no `main` with
 /// IPE-L0136, the entry rule the build refuses it under.
 #[test]
 fn type_check_refuses_a_main_less_program_root() -> TestResult {
@@ -1044,7 +1044,7 @@ fn type_check_refuses_a_main_less_program_root() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check tests/Main.ipe` refuses a test program root that defines no
+/// `ipe check types tests/Main.ipe` refuses a test program root that defines no
 /// `main`: `ipe test` builds it under the same entry rule.
 #[test]
 fn type_check_refuses_a_main_less_test_entry() -> TestResult {
@@ -1052,7 +1052,7 @@ fn type_check_refuses_a_main_less_test_entry() -> TestResult {
         .test_module("Main", MAIN_LESS_ROOT)
         .resolve()?;
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", "tests/Main.ipe"])
+        .args(["check", "types", "tests/Main.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1089,14 +1089,14 @@ fn type_check_accepts_a_main_less_library_module() -> TestResult {
 }
 
 /// A module file no program enters at is judged on its own: with no `main` it
-/// passes `ipe type-check <file>`, inside a program project as well.
+/// passes `ipe check types <file>`, inside a program project as well.
 #[test]
 fn type_check_accepts_a_main_less_module_file() -> TestResult {
     let project = SourceTree::main(RUNNABLE_MAIN)
         .module("Util", MAIN_LESS_MODULE)
         .resolve()?;
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", "src/Util.ipe"])
+        .args(["check", "types", "src/Util.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     assert!(
@@ -1108,7 +1108,7 @@ fn type_check_accepts_a_main_less_module_file() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check tests/Main.ipe` refuses a test entry whose `main` is not
+/// `ipe check types tests/Main.ipe` refuses a test entry whose `main` is not
 /// runnable with IPE-L0136: `ipe test` builds `tests/Main.ipe` as the test
 /// program's entry, under the same entry rule.
 #[test]
@@ -1119,7 +1119,7 @@ fn type_check_refuses_a_non_runnable_test_entry_main() -> TestResult {
     .test_module("Main", NON_RUNNABLE_MAIN)
     .resolve()?;
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", "tests/Main.ipe"])
+        .args(["check", "types", "tests/Main.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1160,7 +1160,7 @@ fn names_the_shadowed_pair(stderr: &str) -> bool {
         && stderr.contains(&Path::new("src").join("Util.ipe").display().to_string())
 }
 
-/// `ipe type-check` of a project refuses a `tests/` module at a `src/` module's
+/// `ipe check types` of a project refuses a `tests/` module at a `src/` module's
 /// path with IPE-E0015, naming both files, rather than check one and skip the other.
 #[test]
 fn type_check_refuses_a_tests_module_shadowed_by_src() -> TestResult {
@@ -1174,12 +1174,12 @@ fn type_check_refuses_a_tests_module_shadowed_by_src() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check tests/Util.ipe` refuses the shadowed file itself with IPE-E0015.
+/// `ipe check types tests/Util.ipe` refuses the shadowed file itself with IPE-E0015.
 #[test]
 fn type_check_of_a_shadowed_tests_file_is_refused() -> TestResult {
     let project = shadowed_tests_project()?;
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", "tests/Util.ipe"])
+        .args(["check", "types", "tests/Util.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1192,12 +1192,12 @@ fn type_check_of_a_shadowed_tests_file_is_refused() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check src/Main.ipe` checks the build's universe, which never reads `tests/`, so the pair never refuses it.
+/// `ipe check types src/Main.ipe` checks the build's universe, which never reads `tests/`, so the pair never refuses it.
 #[test]
 fn a_shadowed_tests_module_never_refuses_the_build_check() -> TestResult {
     let project = shadowed_tests_project()?;
     let out = Command::new(support::ipe_bin())
-        .args(["type-check", "src/Main.ipe"])
+        .args(["check", "types", "src/Main.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1209,7 +1209,7 @@ fn a_shadowed_tests_module_never_refuses_the_build_check() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check` refuses a `tests/` module on a dependency's reserved
+/// `ipe check types` refuses a `tests/` module on a dependency's reserved
 /// path — a stdlib module (`Ipe.*`) or the FFI namespace (`Rust.*`) — with
 /// IPE-N0025: the test program keeps it as the project's own module, never
 /// the dependency's, so its reserved namespace is refused.
@@ -1300,9 +1300,9 @@ fn build_import_miss_names_only_the_src_file() -> TestResult {
     Ok(())
 }
 
-/// `ipe type-check` and the build front end give one verdict.
+/// `ipe check types` and the build front end give one verdict.
 ///
-/// For each program, the first code `ipe type-check` reports equals the one
+/// For each program, the first code `ipe check types` reports equals the one
 /// [`ipe::front_check`] (the `ipe dev build` pipeline short of cargo) reports,
 /// and both accept the same programs.
 #[test]
@@ -1341,29 +1341,29 @@ fn type_check_and_build_agree() -> TestResult {
         };
         assert_eq!(
             checked, built,
-            "{label}: `ipe type-check` and the build front end disagree, type-check stderr:\n{stderr}"
+            "{label}: `ipe check types` and the build front end disagree, check types stderr:\n{stderr}"
         );
     }
     Ok(())
 }
 
-/// `ipe verify` stops at its type-check stage on a program lowering refuses,
+/// `ipe check all` stops at its type-check stage on a program lowering refuses,
 /// never reaching the build stage.
 #[test]
 fn verify_fails_at_type_check_on_a_lowering_refusal() -> TestResult {
     let project = SourceTree::main(LOWERING_REFUSAL).resolve()?;
     let out = Command::new(support::ipe_bin())
-        .args(["verify", "--json", "src/Main.ipe"])
+        .args(["check", "all", "--json", "src/Main.ipe"])
         .current_dir(project_dir(&project)?)
         .output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         !out.status.success(),
-        "verify must fail on a program lowering refuses, got:\n{stdout}"
+        "check all must fail on a program lowering refuses, got:\n{stdout}"
     );
     assert!(
-        stdout.contains(r#""stage":"type-check""#),
-        "verify must fail at the type-check stage, got:\n{stdout}\nstderr:\n{}",
+        stdout.contains(r#""stage":"types""#),
+        "check all must fail at the types stage, got:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
@@ -1404,7 +1404,7 @@ fn qualified_reimported_type_is_refused_at_type_check() -> TestResult {
     Ok(())
 }
 
-/// The `src`/`tests` directory refusal's remedy clears it: `ipe type-check
+/// The `src`/`tests` directory refusal's remedy clears it: `ipe check types
 /// tests` names the project to run ipe from and a module file to name, and
 /// running exactly that reaches the type checker.
 #[test]
@@ -1423,18 +1423,18 @@ fn the_source_dir_remedy_clears() -> TestResult {
             && refused.contains(&format!("run ipe from {}", dir.display()))
             && refused.contains(&advised_file)
             && !refused.contains("ipe init"),
-        "`ipe type-check tests` must name the project and a module file, got:\n{refused}"
+        "`ipe check types tests` must name the project and a module file, got:\n{refused}"
     );
     let (ok, stderr) = type_check_from(&dir, &advised_file)?;
     assert!(
         ok,
-        "the advised `ipe type-check {advised_file}` from {} must pass, got:\n{stderr}",
+        "the advised `ipe check types {advised_file}` from {} must pass, got:\n{stderr}",
         dir.display()
     );
     let (ok, stderr) = type_check_from(&dir, "tests/Main.ipe")?;
     assert!(
         ok,
-        "`ipe type-check tests/Main.ipe` must pass, got:\n{stderr}"
+        "`ipe check types tests/Main.ipe` must pass, got:\n{stderr}"
     );
     Ok(())
 }

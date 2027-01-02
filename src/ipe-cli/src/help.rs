@@ -23,7 +23,7 @@ use crate::help_page::{self, CommandText, SectionText};
 use crate::machine_output::MachineOutput;
 use crate::style::{Palette, gutter};
 use crate::text;
-use crate::verb::{Umbrella, Verb};
+use crate::verb::{CheckVerb, GroupId, GroupedVerb, Umbrella, Verb};
 
 /// A command's dispatch handler: it receives the arguments after the command
 /// name and runs the command.
@@ -49,29 +49,30 @@ pub(crate) struct Command {
     hidden: bool,
 }
 
-/// A grouped verb's help entry: the typed [`Verb`] and its `.md` page.
+/// A grouped verb's help entry: the typed [`GroupedVerb`] and its `.md` page.
 ///
-/// A member carries no handler: [`crate::driver::dispatch`] matches the typed
-/// [`Verb`] exhaustively, so a grouped verb is described here and dispatched
-/// there from the one [`Verb::ALL`] set.
+/// A member carries no handler: the dispatcher matches the typed [`Verb`] or
+/// [`CheckVerb`] exhaustively, so a grouped verb is described here and
+/// dispatched there from the one [`Verb::ALL`] / [`CheckVerb::ALL`] sets.
 pub(crate) struct Member {
     /// The verb this entry describes.
-    verb: Verb,
+    verb: GroupedVerb,
     /// The verb's `.md` help page (`help/<group>-<verb>.md`).
     page: &'static str,
 }
 
-/// A command group: an umbrella (`dev`, `release`) owning its member verbs.
+/// A command group (`dev`, `release`, `check`) owning its member verbs.
 ///
-/// A group is invoked as `ipe <group> <verb>`. The umbrella fixes the build
+/// A group is invoked as `ipe <group> <verb>`. A build umbrella fixes the build
 /// posture of every member ([`Umbrella::intent`]), so a posture is a namespace
 /// rather than a flag: `watch` is a member of `dev` only, so hot-reloading a
 /// shipping build cannot be expressed. A group carries no handler of its own:
 /// `ipe <group> --help` renders its subpage; a bare `ipe dev` renders the same
-/// page, and a bare `ipe release` is refused with [`CliError::GroupRequired`].
+/// page, a bare `ipe release` is refused with [`CliError::GroupRequired`], and
+/// a bare `ipe check` is refused as a usage error showing the same page.
 pub(crate) struct Group {
-    /// The umbrella this group is.
-    umbrella: Umbrella,
+    /// The group this is.
+    id: GroupId,
     /// The group's `.md` page (`help/<name>.md`), holding its one-line summary
     /// and optional one-line note.
     page: &'static str,
@@ -79,41 +80,75 @@ pub(crate) struct Group {
     members: &'static [Member],
 }
 
-/// Every `ipe` command group: one per [`Umbrella`].
+/// Every `ipe` command group: one per [`GroupId`].
 const GROUPS: &[Group] = &[
     Group {
-        umbrella: Umbrella::Dev,
+        id: GroupId::Build(Umbrella::Dev),
         page: include_str!("../help/dev.md"),
         members: &[
             Member {
-                verb: Verb::DEV_BUILD,
+                verb: GroupedVerb::Build(Verb::DEV_BUILD),
                 page: include_str!("../help/dev-build.md"),
             },
             Member {
-                verb: Verb::DEV_RUN,
+                verb: GroupedVerb::Build(Verb::DEV_RUN),
                 page: include_str!("../help/dev-run.md"),
             },
             Member {
-                verb: Verb::DEV_WATCH,
+                verb: GroupedVerb::Build(Verb::DEV_WATCH),
                 page: include_str!("../help/dev-watch.md"),
             },
         ],
     },
     Group {
-        umbrella: Umbrella::Release,
+        id: GroupId::Build(Umbrella::Release),
         page: include_str!("../help/release.md"),
         members: &[
             Member {
-                verb: Verb::RELEASE_BUILD,
+                verb: GroupedVerb::Build(Verb::RELEASE_BUILD),
                 page: include_str!("../help/release-build.md"),
             },
             Member {
-                verb: Verb::RELEASE_RUN,
+                verb: GroupedVerb::Build(Verb::RELEASE_RUN),
                 page: include_str!("../help/release-run.md"),
             },
             Member {
-                verb: Verb::RELEASE_EJECT,
+                verb: GroupedVerb::Build(Verb::RELEASE_EJECT),
                 page: include_str!("../help/release-eject.md"),
+            },
+        ],
+    },
+    Group {
+        id: GroupId::Check,
+        page: include_str!("../help/check.md"),
+        members: &[
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Types),
+                page: include_str!("../help/check-types.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Format),
+                page: include_str!("../help/check-format.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Lint),
+                page: include_str!("../help/check-lint.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Docs),
+                page: include_str!("../help/check-docs.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Health),
+                page: include_str!("../help/check-health.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::Capabilities),
+                page: include_str!("../help/check-capabilities.md"),
+            },
+            Member {
+                verb: GroupedVerb::Check(CheckVerb::All),
+                page: include_str!("../help/check-all.md"),
             },
         ],
     },
@@ -138,7 +173,7 @@ pub fn is_group(name: &str) -> bool {
 
 /// The verb `sub` of the group `group`, or `None` when either is unknown.
 #[must_use]
-pub fn group_member(group: &str, sub: &str) -> Option<Verb> {
+pub fn group_member(group: &str, sub: &str) -> Option<GroupedVerb> {
     find_group(group)?
         .members
         .iter()
@@ -345,8 +380,9 @@ pub fn all_group_specs() -> Vec<GroupSpec> {
 /// Every top-level `ipe` command, each bound to its handler and its `.md` help
 /// page.
 ///
-/// A build-producing verb is not here: it lives under its umbrella in
-/// [`GROUPS`], and its bare legacy name is refused by the dispatcher.
+/// A grouped verb is not here: it lives under its group in [`GROUPS`], and a
+/// bare legacy build name or a [`RETIRED_SPELLINGS`] name is refused by the
+/// dispatcher.
 const COMMANDS: &[Command] = &[
     Command {
         name: "init",
@@ -355,39 +391,9 @@ const COMMANDS: &[Command] = &[
         hidden: false,
     },
     Command {
-        name: "type-check",
-        run: crate::run_type_check,
-        page: include_str!("../help/type-check.md"),
-        hidden: false,
-    },
-    Command {
         name: "test",
         run: crate::run_test,
         page: include_str!("../help/test.md"),
-        hidden: false,
-    },
-    Command {
-        name: "verify",
-        run: crate::run_verify,
-        page: include_str!("../help/verify.md"),
-        hidden: false,
-    },
-    Command {
-        name: "fix",
-        run: crate::run_fix,
-        page: include_str!("../help/fix.md"),
-        hidden: false,
-    },
-    Command {
-        name: "fmt",
-        run: crate::fmt::run_fmt,
-        page: include_str!("../help/fmt.md"),
-        hidden: false,
-    },
-    Command {
-        name: "lint",
-        run: crate::lint::run_lint,
-        page: include_str!("../help/lint.md"),
         hidden: false,
     },
     Command {
@@ -427,12 +433,6 @@ const COMMANDS: &[Command] = &[
         hidden: false,
     },
     Command {
-        name: "capabilities",
-        run: crate::run_capabilities,
-        page: include_str!("../help/capabilities.md"),
-        hidden: false,
-    },
-    Command {
         name: "diff",
         run: crate::diff::run_diff,
         page: include_str!("../help/diff.md"),
@@ -457,12 +457,6 @@ const COMMANDS: &[Command] = &[
         hidden: false,
     },
     Command {
-        name: "health",
-        run: crate::health::run_health,
-        page: include_str!("../help/health.md"),
-        hidden: false,
-    },
-    Command {
         name: "version",
         run: crate::run_version,
         page: include_str!("../help/version.md"),
@@ -471,9 +465,9 @@ const COMMANDS: &[Command] = &[
 ];
 
 impl Group {
-    /// The group word (`dev`, `release`).
+    /// The group word (`dev`, `release`, `check`).
     const fn name(&self) -> &'static str {
-        self.umbrella.name()
+        self.id.name()
     }
 
     /// The group's one-line summary.
@@ -497,7 +491,7 @@ enum Entry {
 }
 
 impl Entry {
-    /// The name the page's synopsis spells after `ipe` (`fmt`, `dev build`).
+    /// The name the page's synopsis spells after `ipe` (`doc`, `dev build`).
     const fn name(self) -> &'static str {
         match self {
             Self::Command(c) => c.name,
@@ -539,7 +533,7 @@ fn entries() -> impl Iterator<Item = Entry> {
 /// name (`dev build`) or help key (`dev-build`).
 fn find_entry(name: &str) -> Option<Entry> {
     find(name).map(Entry::Command).or_else(|| {
-        Verb::from_name(name)
+        GroupedVerb::from_name(name)
             .and_then(|verb| members().find(|m| m.verb == verb))
             .map(Entry::Member)
     })
@@ -573,15 +567,33 @@ pub fn command_names() -> Vec<&'static str> {
 /// it stands for.
 const FOREIGN_SPELLINGS: [(&str, &str); 5] = [
     ("new", "init"),
-    ("format", "fmt"),
+    ("format", "check format"),
     ("install", "add"),
     ("uninstall", "remove"),
     ("publish", "package publish"),
 ];
 
+/// Former command names, each with the grouped invocation that replaces it.
+///
+/// None of them dispatches. The table feeds the unknown-command suggestion, the
+/// retired coverage spelling's refusal, and the guard that keeps tracked files free of the
+/// old forms.
+pub const RETIRED_SPELLINGS: [(&str, &str); 8] = [
+    ("type-check", CheckVerb::Types.name()),
+    ("fix", CheckVerb::Types.name()),
+    ("fmt", CheckVerb::Format.name()),
+    ("lint", CheckVerb::Lint.name()),
+    ("health", CheckVerb::Health.name()),
+    ("capabilities", CheckVerb::Capabilities.name()),
+    ("verify", CheckVerb::All.name()),
+    ("doc check", CheckVerb::Docs.name()),
+];
+
 /// Every way a command may be meant, each paired with the invocation (the words
 /// after `ipe`) it stands for: a command or group name, a word of a hyphenated
-/// name, a grouped verb's word or help key, and a [`FOREIGN_SPELLINGS`] word.
+/// name, a build verb's word or help key, a check verb's help key, and a
+/// [`FOREIGN_SPELLINGS`] word. A check verb's bare word is absent, so a typo
+/// like `ipe docs` still suggests `doc`.
 ///
 /// The spelling universe of the unknown-command suggestion. A spelling is a
 /// hint only: none of them dispatches.
@@ -595,7 +607,12 @@ pub(crate) fn command_spellings() -> impl Iterator<Item = (&'static str, &'stati
         .flat_map(|name| name.split('-').map(move |word| (word, name)));
     let verbs = members().flat_map(|m| {
         let invocation = m.verb.name();
-        [(m.verb.sub(), invocation), (m.verb.help_key(), invocation)]
+        let sub = match m.verb {
+            GroupedVerb::Build(verb) => Some((verb.sub(), invocation)),
+            GroupedVerb::Check(_) => None,
+        };
+        sub.into_iter()
+            .chain(std::iter::once((m.verb.help_key(), invocation)))
     });
     names
         .map(|name| (name, name))
@@ -1278,28 +1295,55 @@ mod tests {
         }
     }
 
-    /// Every [`Verb`] is described exactly once, under its own umbrella's
-    /// group, and no group lists a verb of another umbrella.
+    /// Every grouped verb is described exactly once, under its own group, and
+    /// no group lists another group's verb.
     #[test]
-    fn every_verb_belongs_to_exactly_its_umbrella_group() {
-        for verb in Verb::ALL {
+    fn every_verb_belongs_to_exactly_its_group() {
+        let all = Verb::ALL
+            .into_iter()
+            .map(GroupedVerb::Build)
+            .chain(CheckVerb::ALL.into_iter().map(GroupedVerb::Check));
+        let mut listed = 0;
+        for verb in all {
             let owners: Vec<&Group> = GROUPS
                 .iter()
                 .filter(|g| g.members.iter().any(|m| m.verb == verb))
                 .collect();
             assert!(
-                matches!(owners.as_slice(), [g] if g.umbrella == verb.umbrella()),
-                "verb {verb} must be in exactly its umbrella's group"
+                matches!(owners.as_slice(), [g] if g.id == verb.group()),
+                "verb {} must be in exactly its own group",
+                verb.name()
             );
-            assert_eq!(group_member(verb.umbrella().name(), verb.sub()), Some(verb));
+            assert_eq!(group_member(verb.group().name(), verb.sub()), Some(verb));
+            listed += 1;
         }
-        assert_eq!(members().count(), Verb::ALL.len());
-        for umbrella in Umbrella::ALL {
+        assert_eq!(members().count(), listed);
+        for id in GroupId::ALL {
             assert_eq!(
-                GROUPS.iter().filter(|g| g.umbrella == umbrella).count(),
+                GROUPS.iter().filter(|g| g.id == id).count(),
                 1,
-                "umbrella {} must have exactly one group",
-                umbrella.name()
+                "group {} must have exactly one entry",
+                id.name()
+            );
+        }
+    }
+
+    /// A retired name is no command and no documentation key, its replacement
+    /// has a page, and no check verb's bare word joins the suggestion universe.
+    #[test]
+    fn retired_names_are_unrepresented_and_replacements_exist() {
+        for (old, new) in RETIRED_SPELLINGS {
+            assert!(!is_command(old), "`{old}` must not be a command");
+            assert!(handler(old).is_none(), "`{old}` must not dispatch");
+            assert!(!documented_command_keys().contains(&old));
+            assert!(command_json(new).is_some(), "`{new}` must have a page");
+        }
+        for verb in CheckVerb::ALL {
+            assert!(
+                command_spellings()
+                    .all(|(spelt, target)| target != verb.name() || spelt != verb.sub()),
+                "`{}` must not be suggested by its bare word",
+                verb.name()
             );
         }
     }
@@ -1311,10 +1355,10 @@ mod tests {
             assert!(page.contains(&format!("ipe {} <verb>", g.name())));
             for m in g.members {
                 assert!(
-                    page.contains(&format!("ipe {}", m.verb)),
+                    page.contains(&format!("ipe {}", m.verb.name())),
                     "group {} subpage omits verb {}",
                     g.name(),
-                    m.verb
+                    m.verb.name()
                 );
             }
             assert!(!page.contains('\x1b'), "plain subpage must carry no ANSI");
@@ -1476,13 +1520,24 @@ mod tests {
         assert_help_flags_are_accepted(Verb::RELEASE_EJECT.name(), |a| {
             crate::cli_args::parse_eject(a).map(|_| ())
         });
-        assert_help_flags_are_accepted("fix", |a| crate::cli_args::parse_fix(a).map(|_| ()));
-        assert_help_flags_are_accepted("type-check", |a| {
-            crate::cli_args::parse_type_check(a).map(|_| ())
+        assert_help_flags_are_accepted(CheckVerb::Types.name(), |a| {
+            crate::cli_args::parse_check_types(a).map(|_| ())
         });
-        assert_help_flags_are_accepted("health", |a| crate::cli_args::parse_health(a).map(|_| ()));
-        assert_help_flags_are_accepted("fmt", |a| crate::cli_args::parse_fmt(a).map(|_| ()));
-        assert_help_flags_are_accepted("lint", |a| crate::lint::parse_lint_args(a).map(|_| ()));
+        assert_help_flags_are_accepted(CheckVerb::Format.name(), |a| {
+            crate::cli_args::parse_check_format(a).map(|_| ())
+        });
+        assert_help_flags_are_accepted(CheckVerb::Lint.name(), |a| {
+            crate::lint::parse_lint_args(a).map(|_| ())
+        });
+        assert_help_flags_are_accepted(CheckVerb::Health.name(), |a| {
+            crate::cli_args::parse_health(a).map(|_| ())
+        });
+        assert_help_flags_are_accepted(CheckVerb::Capabilities.name(), |a| {
+            crate::cli_args::parse_capabilities(a).map(|_| ())
+        });
+        assert_help_flags_are_accepted(CheckVerb::All.name(), |a| {
+            crate::cli_args::parse_check_all(a).map(|_| ())
+        });
         assert_help_flags_are_accepted("clean", |a| crate::clean::parse_clean_args(a).map(|_| ()));
     }
 

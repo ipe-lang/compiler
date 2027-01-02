@@ -1,4 +1,4 @@
-//! `ipe fmt` keeps every doc `ipe doc` reads: the module doc and each
+//! `ipe check format` keeps every doc `ipe doc` reads: the module doc and each
 //! declaration's doc are the same before and after formatting.
 
 use ipe_docs::stdlib_docs::extract_module_doc;

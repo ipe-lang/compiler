@@ -178,7 +178,7 @@ fn every_command_runs_on_the_compile_thread() {
     );
 }
 
-/// `ipe fmt` lays out every at-ceiling shape from a caller whose own stack the
+/// `ipe check format --fix` lays out every at-ceiling shape from a caller whose own stack the
 /// parse alone would overflow.
 #[test]
 fn fmt_runs_on_its_own_stack() {
@@ -190,7 +190,12 @@ fn fmt_runs_on_its_own_stack() {
         let written = std::fs::write(scratch.join(format!("{name}.ipe")), shape(deepest).src);
         assert!(written.is_ok(), "{name}: {written:?}");
     }
-    let args = ["fmt".to_owned(), scratch.to_string_lossy().into_owned()];
+    let args = [
+        "check".to_owned(),
+        "format".to_owned(),
+        "--fix".to_owned(),
+        scratch.to_string_lossy().into_owned(),
+    ];
     let formatted = std::thread::Builder::new()
         .stack_size(64 << 10)
         .spawn(move || crate::run_cli(&args))

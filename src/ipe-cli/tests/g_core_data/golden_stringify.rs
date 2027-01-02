@@ -45,7 +45,7 @@ fn tostring_scalars_run() {
     assert_eq!(out.stdout.trim(), "42 true 3");
 }
 
-/// Interpolating a RECORD and a custom type is refused at ipe type-check with
+/// Interpolating a RECORD and a custom type is refused at ipe check types with
 /// IPE-T0014 — never an ipe-accept followed by a `cargo` E0277, and never a
 /// `Debug` rendering of the composite. A pure compile — no `IPE_E2E` needed.
 #[test]

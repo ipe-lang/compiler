@@ -125,6 +125,9 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn a_non_utf8_program_name_does_not_refuse_the_run() {
-        assert_eq!(decode([non_utf8(), os("fmt")]), Ok(vec!["fmt".to_owned()]));
+        assert_eq!(
+            decode([non_utf8(), os("check")]),
+            Ok(vec!["check".to_owned()])
+        );
     }
 }

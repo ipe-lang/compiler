@@ -649,9 +649,9 @@ fn loaded_files(
 /// modules that program is the check of; `None` for any other file.
 ///
 /// A `tests/` file the project's test program reaches is served in that
-/// program's universe, the one `ipe test` builds and `ipe type-check` checks;
+/// program's universe, the one `ipe test` builds and `ipe check types` checks;
 /// every `tests/` module it reaches is an anchor of it. A `tests/` file it
-/// does not reach is served as its own entry, as `ipe type-check
+/// does not reach is served as its own entry, as `ipe check types
 /// tests/<File>.ipe` checks it, and is that universe's only anchor. The
 /// build's universe never holds a `tests/` module.
 ///
@@ -1312,7 +1312,7 @@ mod tests {
 
     /// The loader names each entry's role as the build does: a program's
     /// `src/` entry and the test program `tests/Main.ipe` are program roots,
-    /// so a missing `main` is refused in the editor as `ipe type-check`
+    /// so a missing `main` is refused in the editor as `ipe check types`
     /// refuses it; a library's module is no program root.
     #[test]
     #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
@@ -1598,7 +1598,7 @@ mod tests {
         assert_eq!(loaded.anchors, only(&["Deep", "Helper", "Main"]));
     }
 
-    /// A `tests/` module the test program never imports is its own entry, as `ipe type-check` checks it.
+    /// A `tests/` module the test program never imports is its own entry, as `ipe check types` checks it.
     #[test]
     #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
     fn an_unreached_tests_module_is_its_own_entry() {

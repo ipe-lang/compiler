@@ -419,7 +419,7 @@ code! {
     IPE_N0034 = "IPE-N0034", "module used without importing it", "IPE-N0034";
     /// a TEA app imports another shape's `Cmd` / `Sub` re-export module
     IPE_N0035 = "IPE-N0035", "Cmd / Sub imported from a different shape than the app's", "IPE-N0035";
-    /// a removed surface binding is used; `ipe fix` can migrate the call site
+    /// a removed surface binding is used; `ipe check types --fix` can migrate the call site
     IPE_N0036 = "IPE-N0036", "a removed standard-library surface is still being called", "IPE-N0036";
     /// an asserted foreign call (`Rust.fn`, `Rust.const`, `Rust.Ffi.call`) is malformed at its use site
     IPE_N0038 = "IPE-N0038", "an asserted foreign call is malformed", "IPE-N0038";

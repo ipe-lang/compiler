@@ -406,7 +406,7 @@ const TESTS_MAIN_IMPORTS_UTIL: &str = "module Main exposing (main)\n\n\
 /// An open `tests/Main.ipe` is checked as the test program `ipe test` builds.
 /// The `src/Util.ipe` that program imports, opened after it, is checked in
 /// the build, which holds no `tests/` module: its import of the
-/// `tests/`-only `Helper` is refused as `ipe type-check` refuses it.
+/// `tests/`-only `Helper` is refused as `ipe check types` refuses it.
 #[test]
 #[allow(clippy::too_many_lines)] // one linear protocol script, deliberately unsplit
 #[allow(clippy::expect_used)] // a missing fixture or pipe IS the failure

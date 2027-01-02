@@ -7,9 +7,9 @@
 //! unrepresentable" discipline the language deliberately keeps out of its small,
 //! refinement-free core. A rule is a pure function from a parsed module to a
 //! list of [`Finding`]s; a finding optionally carries a semantics-preserving
-//! [`Fix`] that `ipe lint --fix` applies, local to one expression of one
+//! [`Fix`] that `ipe check lint --fix` applies, local to one expression of one
 //! module. A remedy that changes a signature stays advisory. The same
-//! rules flow three ways — `ipe lint` (CLI), the LSP (as diagnostics), and CI
+//! rules flow three ways — `ipe check lint` (CLI), the LSP (as diagnostics), and CI
 //! (a non-zero exit on a surviving denied finding).
 //!
 //! The front-end is reused, never re-implemented: each module is parsed with
@@ -76,7 +76,7 @@ pub struct LintReport {
 
 impl LintReport {
     /// True when a surviving finding is at or above `config`'s gate severity —
-    /// the signal `ipe lint` turns into a non-zero exit for CI.
+    /// the signal `ipe check lint` turns into a non-zero exit for CI.
     #[must_use]
     pub fn gate_tripped(&self, config: &LintConfig) -> bool {
         let gate = config.gate();

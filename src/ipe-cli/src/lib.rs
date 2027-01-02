@@ -404,7 +404,6 @@ pub use project_root::golden::build_golden_dir;
 // (`watch`, `pkg`, …). Kept `pub(crate)` so no originally-private helper widens
 // to public API; the block above re-exports the genuine public surface as `pub`.
 pub(crate) use driver::{
-    DevMarkedCrate, read_progress_chunk, read_yes_no, read_yes_no_default, run_capabilities,
-    run_fix, run_installer, run_package, run_test, run_type_check, run_verify, run_version,
-    write_emitted_project,
+    DevMarkedCrate, read_progress_chunk, read_yes_no, read_yes_no_default, run_installer,
+    run_package, run_test, run_version, write_emitted_project,
 };

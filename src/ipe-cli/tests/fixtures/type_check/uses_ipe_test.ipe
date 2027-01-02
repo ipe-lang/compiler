@@ -1,7 +1,7 @@
 module Main exposing (main, tests)
 
 -- Imports `Ipe.Test`, a compiled-source stdlib module that declares its own
--- `Test` type. `ipe type-check` must inject that module's source (the injection-aware
+-- `Test` type. `ipe check types` must inject that module's source (the injection-aware
 -- graph) and type-check it — a bare single-module path fails name resolution.
 import Ipe.Io as Io
 import Ipe.Test as Test exposing (Test)

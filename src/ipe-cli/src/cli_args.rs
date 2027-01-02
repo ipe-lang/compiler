@@ -9,16 +9,15 @@
 //!
 //! The parse returns `Ok(TypedArgs)` or a precise [`CliError::Usage`] /
 //! [`CliError::Usage`] naming exactly what is wrong — never a panic, never a
-//! silently-ignored flag. `run_build` / `run_run` / `run_watch` / `run_fix` /
-//! `run_fmt` consume the typed value; the scattered ad-hoc checks they used to
-//! carry are folded into these parses.
+//! silently-ignored flag. The build verbs and the `check` verbs consume the
+//! typed value, and no run re-checks a combination.
 
 use std::path::PathBuf;
 
 use crate::build_plan::{AllocatorChoice, StaticRequestLayer};
 use crate::delivery::{DeliveryError, DeliveryTokens, Shape, TargetSource, TargetTriple};
 use crate::project_root::NonEmpty;
-use crate::verb::Verb;
+use crate::verb::{CheckVerb, Verb};
 use crate::{CliError, text};
 pub use ipe_backend_rust::static_build::StaticTriple;
 
@@ -217,7 +216,7 @@ pub mod json {
 /// flag the default is [`OutputFormat::Human`].
 ///
 /// This is the SSOT the machine-mode command bodies (`build` / `run` /
-/// `type-check`) use to resolve their format up front; it must agree with the
+/// `check types`) use to resolve their format up front; it must agree with the
 /// per-command parsers' own [`consume_format_flag`] result on any tail those
 /// parsers accept, so a successful parse and this peek never disagree about the
 /// chosen format.
@@ -1430,196 +1429,273 @@ pub fn parse_port(value: &str, command: &str) -> Result<u16, CliError> {
     }
 }
 
-/// Fully-parsed `ipe fix` arguments.
-pub struct FixArgs {
-    /// The positional source file (required).
-    pub entry: String,
-    /// `--yes`/`-y` — durable authorization to apply every fix without prompting.
-    pub auto: bool,
+/// Whether a `check` verb only reads, or applies its fixes first.
+///
+/// A data form reports without mutating, so a fixing run carries no format:
+/// `--fix` with `--plain` / `--json` has no representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckMode {
+    /// Read and report; write nothing in the user's tree.
+    Report(OutputFormat),
+    /// `--fix`: apply the fixes, then report in the human form.
+    Fix,
 }
 
-/// Parse `ipe fix`'s argument tail. The `<path>` positional is required; a
-/// second positional, or a flag other than `--yes`/`-y`, is rejected.
-///
-/// Any leading-dash token is treated as a flag (never bound as the path),
-/// matching the sibling parsers.
-///
-/// # Errors
-/// [`CliError::Usage`] / [`CliError::Usage`] naming the exact problem.
-pub fn parse_fix(rest: &[String]) -> Result<FixArgs, CliError> {
-    let mut entry: Option<String> = None;
-    let mut auto = false;
-    for arg in rest {
-        match arg.as_str() {
-            "--yes" | "-y" => auto = true,
-            flag if flag.starts_with('-') => {
-                return Err(usage_unknown_flag("fix", flag));
-            }
-            positional => set_once(&mut entry, positional.to_owned(), "<path>", "fix")?,
+impl CheckMode {
+    /// The mode the `--fix` flag and the requested data form select.
+    ///
+    /// # Errors
+    /// [`CliError::Usage`] when both were given.
+    pub fn from_flags(
+        fix: bool,
+        format: Option<OutputFormat>,
+        command: &str,
+    ) -> Result<Self, CliError> {
+        match (fix, format) {
+            (true, Some(_)) => Err(CliError::Usage(text::msg::fix_with_format(&command))),
+            (true, None) => Ok(Self::Fix),
+            (false, format) => Ok(Self::Report(format.unwrap_or_default())),
         }
     }
-    let entry = entry.ok_or_else(|| CliError::Usage(text::msg::fix_usage()))?;
-    Ok(FixArgs { entry, auto })
 }
 
-/// Fully-parsed `ipe type-check` arguments.
-pub struct TypeCheckArgs {
+/// What an `ipe check` verb that asks for consent does: `--yes` exists only on a
+/// fixing run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentMode {
+    /// Read and report; write nothing in the user's tree.
+    Report(OutputFormat),
+    /// `--fix`: apply the fixes.
+    Fix {
+        /// `--yes`/`-y` — apply every fix without prompting.
+        assume_yes: bool,
+    },
+}
+
+impl ConsentMode {
+    /// The mode `--fix`, `--yes`, and the requested data form select.
+    ///
+    /// # Errors
+    /// [`CliError::Usage`] when `--fix` met a data form, or `--yes` came
+    /// without `--fix`.
+    fn from_flags(
+        fix: bool,
+        assume_yes: bool,
+        format: Option<OutputFormat>,
+        command: &str,
+    ) -> Result<Self, CliError> {
+        match CheckMode::from_flags(fix, format, command)? {
+            CheckMode::Fix => Ok(Self::Fix { assume_yes }),
+            CheckMode::Report(_) if assume_yes => {
+                Err(CliError::Usage(text::msg::yes_needs_fix(&command)))
+            }
+            CheckMode::Report(format) => Ok(Self::Report(format)),
+        }
+    }
+}
+
+/// Fully-parsed `ipe check types` arguments.
+pub struct CheckTypesArgs {
     /// The positional entry (`None` → project-aware default).
     pub entry: Option<String>,
-    /// `--json` / `--plain` — machine output format (default: human).
-    pub format: OutputFormat,
+    /// Report, or apply the compiler's fixes first.
+    pub mode: ConsentMode,
 }
 
-/// Parse `ipe type-check`'s argument tail: an optional single positional path,
-/// plus the shared `--plain` / `--json` format flags.
+/// Parse `ipe check types`' argument tail: an optional single positional path,
+/// `--fix` with its `--yes`/`-y`, and the shared `--plain` / `--json` forms.
 ///
 /// # Errors
-/// [`CliError::Usage`] on an unknown flag or a second positional argument.
-pub fn parse_type_check(rest: &[String]) -> Result<TypeCheckArgs, CliError> {
+/// [`CliError::Usage`] on an unknown flag, a second positional argument,
+/// `--fix` with a data form, or `--yes` without `--fix`.
+pub fn parse_check_types(rest: &[String]) -> Result<CheckTypesArgs, CliError> {
+    let command = CheckVerb::Types.name();
     let mut entry: Option<String> = None;
     let mut format: Option<OutputFormat> = None;
-    for arg in rest {
-        if consume_format_flag(&mut format, arg, "type-check")? {
-            continue;
-        }
-        if arg.starts_with('-') {
-            return Err(usage_unknown_flag("type-check", arg));
-        }
-        set_once(&mut entry, arg.clone(), "<path>", "type-check")?;
-    }
-    Ok(TypeCheckArgs {
-        entry,
-        format: format.unwrap_or_default(),
-    })
-}
-
-/// Fully-parsed `ipe health` arguments.
-///
-/// `--yes` is consent-by-flag: apply every fixable item non-interactively. It is
-/// meaningless with `--plain` / `--json`, which are pure data forms that NEVER
-/// mutate — pairing them is a usage error rather than a silently ignored flag, so
-/// a machine consumer can never accidentally ask a data form to change the
-/// system.
-pub struct HealthArgs {
-    /// How to render the report.
-    pub format: OutputFormat,
-    /// `--yes`/`-y` — apply every fixable item without prompting.
-    pub assume_yes: bool,
-}
-
-/// Parse `ipe health`'s argument tail: the shared `--plain` / `--json` forms,
-/// plus `--yes`/`-y`. Takes no positional argument.
-///
-/// # Errors
-/// [`CliError::Usage`] on an unknown flag, a positional argument, or
-/// `--yes` combined with `--plain` / `--json` (a data form never mutates).
-pub fn parse_health(rest: &[String]) -> Result<HealthArgs, CliError> {
-    let mut format: Option<OutputFormat> = None;
+    let mut fix = false;
     let mut assume_yes = false;
     for arg in rest {
-        if consume_format_flag(&mut format, arg, "health")? {
+        if consume_format_flag(&mut format, arg, command)? {
             continue;
         }
         match arg.as_str() {
+            "--fix" => fix = true,
             "--yes" | "-y" => assume_yes = true,
             flag if flag.starts_with('-') => {
-                return Err(usage_unknown_flag("health", flag));
+                return Err(usage_unknown_flag(command, flag));
+            }
+            positional => set_once(&mut entry, positional.to_owned(), "<path>", command)?,
+        }
+    }
+    let mode = ConsentMode::from_flags(fix, assume_yes, format, command)?;
+    Ok(CheckTypesArgs { entry, mode })
+}
+
+/// Parse `ipe check health`'s argument tail: the shared `--plain` / `--json`
+/// forms, or `--fix` with its `--yes`/`-y`. Takes no positional argument.
+///
+/// # Errors
+/// [`CliError::Usage`] on an unknown flag, a positional argument, `--fix` with a
+/// data form, or `--yes` without `--fix`.
+pub fn parse_health(rest: &[String]) -> Result<ConsentMode, CliError> {
+    let command = CheckVerb::Health.name();
+    let mut format: Option<OutputFormat> = None;
+    let mut fix = false;
+    let mut assume_yes = false;
+    for arg in rest {
+        if consume_format_flag(&mut format, arg, command)? {
+            continue;
+        }
+        match arg.as_str() {
+            "--fix" => fix = true,
+            "--yes" | "-y" => assume_yes = true,
+            flag if flag.starts_with('-') => {
+                return Err(usage_unknown_flag(command, flag));
             }
             other => {
-                return Err(usage_unexpected_argument("health", other));
+                return Err(usage_unexpected_argument(command, other));
             }
         }
     }
-    let format = format.unwrap_or_default();
-    if assume_yes && format != OutputFormat::Human {
-        return Err(CliError::Usage(text::msg::health_yes_with_format()));
-    }
-    Ok(HealthArgs { format, assume_yes })
+    ConsentMode::from_flags(fix, assume_yes, format, command)
 }
 
-/// Fully-parsed `ipe fmt` mode — three dispatch paths, no ambiguous states.
+/// Fully-parsed `ipe check format` mode: where the source comes from, and
+/// whether it is rewritten.
 ///
-/// Constructed exclusively by [`parse_fmt`], which rejects invalid combinations
-/// at the boundary (parse, don't validate).
-pub enum FmtMode {
-    /// Format (or check) every `.ipe` file each of `paths` names, in place.
+/// Constructed by [`parse_check_format`], which rejects invalid combinations at
+/// the boundary (parse, don't validate).
+#[derive(Debug)]
+pub enum FormatArgs {
+    /// Report the unformatted `.ipe` files each of `paths` names; write
+    /// nothing.
     ///
     /// A file path names that file; a directory path names every `.ipe` under
-    /// it. `None` means the current directory `.`. `format` selects how a
-    /// `--check` run reports the unformatted set (human list, or a machine
-    /// `--json`/`--plain` file list); it is [`OutputFormat::Human`] for a plain
-    /// in-place format.
-    InPlace {
+    /// it. `None` means the current directory `.`.
+    Report {
         paths: Option<NonEmpty<PathBuf>>,
-        check: bool,
         format: OutputFormat,
     },
-    /// Read from stdin, write formatted result to stdout.
-    Stdin,
-    /// Read from stdin, print diff to stdout without writing.
-    StdinCheck,
+    /// Rewrite the unformatted files each of `paths` names.
+    Fix { paths: Option<NonEmpty<PathBuf>> },
+    /// Read stdin and show what formatting would change.
+    StdinReport,
+    /// Read stdin and write the formatted text to stdout.
+    StdinFix,
 }
 
-/// Parse `ipe fmt`'s argument tail into a [`FmtMode`].
-///
-/// * No flags, no path → `InPlace { paths: None, check: false }`
-/// * One or more paths → `InPlace { paths: Some(…), check: false }`, in the
-///   order given (the run dedupes them by the file each reaches)
-/// * `--check` → `InPlace { …, check: true }`
-/// * `--check --json` / `--check --plain` → machine list of unformatted files
-/// * `--stdin` → `Stdin`
-/// * `--stdin --check` → `StdinCheck`
-/// * `--stdin` + any positional path → error (mutually exclusive)
-///
-/// A machine output format (`--json` / `--plain`) is meaningful only for a
-/// `--check` scan (it reports which files are unformatted), and never with
-/// `--stdin` (that path already writes the formatted text or a diff to stdout);
-/// both misuses are rejected here.
+/// Parse `ipe check format`'s argument tail into a [`FormatArgs`].
 ///
 /// # Errors
-/// [`CliError::Usage`] / [`CliError::Usage`] naming the exact problem.
-pub fn parse_fmt(rest: &[String]) -> Result<FmtMode, CliError> {
+/// [`CliError::Usage`] on an unknown flag, `--stdin` with a path or a data form,
+/// or `--fix` with a data form.
+pub fn parse_check_format(rest: &[String]) -> Result<FormatArgs, CliError> {
+    let command = CheckVerb::Format.name();
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut check = false;
+    let mut fix = false;
     let mut stdin = false;
     let mut format: Option<OutputFormat> = None;
     for arg in rest {
-        if consume_format_flag(&mut format, arg, "fmt")? {
+        if consume_format_flag(&mut format, arg, command)? {
             continue;
         }
         match arg.as_str() {
-            "--check" => check = true,
+            "--fix" => fix = true,
             "--stdin" => stdin = true,
             flag if flag.starts_with('-') => {
-                return Err(usage_unknown_flag("fmt", flag));
+                return Err(usage_unknown_flag(command, flag));
             }
             positional => paths.push(PathBuf::from(positional)),
         }
     }
     let paths = NonEmpty::from_vec(paths);
     if stdin && paths.is_some() {
-        return Err(CliError::Usage(text::msg::fmt_stdin_and_path()));
+        return Err(CliError::Usage(text::msg::format_stdin_and_path()));
     }
-    let format = format.unwrap_or_default();
-    if format != OutputFormat::Human && stdin {
-        return Err(CliError::Usage(text::msg::fmt_format_with_stdin()));
+    if stdin && format.is_some() {
+        return Err(CliError::Usage(text::msg::format_data_form_with_stdin()));
     }
-    if format != OutputFormat::Human && !check {
-        return Err(CliError::Usage(text::msg::fmt_format_needs_check()));
+    Ok(
+        match (CheckMode::from_flags(fix, format, command)?, stdin) {
+            (CheckMode::Report(format), false) => FormatArgs::Report { paths, format },
+            (CheckMode::Fix, false) => FormatArgs::Fix { paths },
+            (CheckMode::Report(_), true) => FormatArgs::StdinReport,
+            (CheckMode::Fix, true) => FormatArgs::StdinFix,
+        },
+    )
+}
+
+/// Fully-parsed `ipe check capabilities` arguments.
+pub struct CapabilitiesArgs {
+    /// The positional entry (`None` → project-aware default).
+    pub entry: Option<String>,
+    /// `--json` / `--plain` — machine output format (default: human).
+    pub format: OutputFormat,
+}
+
+/// Parse `ipe check capabilities`' argument tail: an optional single positional
+/// path plus the shared `--plain` / `--json` forms.
+///
+/// # Errors
+/// [`CliError::Usage`] on an unknown flag, a second positional argument, or
+/// `--fix`: a capability is a grant a person writes, never an applied fix.
+pub fn parse_capabilities(rest: &[String]) -> Result<CapabilitiesArgs, CliError> {
+    let command = CheckVerb::Capabilities.name();
+    if rest.iter().any(|arg| arg == "--fix") {
+        return Err(CliError::Usage(text::msg::capabilities_fix_refused()));
     }
-    if stdin {
-        if check {
-            Ok(FmtMode::StdinCheck)
-        } else {
-            Ok(FmtMode::Stdin)
+    let (entry, format) = single_positional_with_format(rest, command)?;
+    Ok(CapabilitiesArgs {
+        entry: entry.map(str::to_owned),
+        format,
+    })
+}
+
+/// Parse `ipe check docs`' argument tail: an optional single project directory.
+///
+/// # Errors
+/// [`CliError::Usage`] on any flag, a second positional argument, or `--fix`: a
+/// doc comment is written by a person.
+pub fn parse_check_docs(rest: &[String]) -> Result<Option<&str>, CliError> {
+    if rest.iter().any(|arg| arg == "--fix") {
+        return Err(CliError::Usage(text::msg::docs_fix_refused()));
+    }
+    single_positional(rest, CheckVerb::Docs.name())
+}
+
+/// Fully-parsed `ipe check all` arguments.
+pub struct CheckAllArgs {
+    /// The positional project path (`None` → the current directory's project).
+    pub path: Option<String>,
+    /// Report, or apply every fix first.
+    pub mode: CheckMode,
+}
+
+/// Parse `ipe check all`'s argument tail: an optional single positional path,
+/// `--fix`, and `--json`.
+///
+/// # Errors
+/// [`CliError::Usage`] on an unknown flag, a second positional argument, or
+/// `--fix` with `--json`.
+pub fn parse_check_all(rest: &[String]) -> Result<CheckAllArgs, CliError> {
+    let command = CheckVerb::All.name();
+    let mut path: Option<String> = None;
+    let mut json: Option<OutputFormat> = None;
+    let mut fix = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--fix" => fix = true,
+            "--json" => {
+                consume_format_flag(&mut json, arg, command)?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(usage_unknown_flag(command, flag));
+            }
+            positional => set_once(&mut path, positional.to_owned(), "<path>", command)?,
         }
-    } else {
-        Ok(FmtMode::InPlace {
-            paths,
-            check,
-            format,
-        })
     }
+    let mode = CheckMode::from_flags(fix, json, command)?;
+    Ok(CheckAllArgs { path, mode })
 }
 
 #[cfg(test)]
@@ -2056,43 +2132,50 @@ mod tests {
         assert!(a.debugger);
     }
 
-    // ---- fix ----------------------------------------------------------------
+    // ---- check types --------------------------------------------------------
 
     #[test]
-    fn fix_requires_path() {
-        assert!(matches!(parse_fix(&[]), Err(CliError::Usage(_))));
+    fn check_types_reports_unless_fix_is_given() {
+        let a = parse_check_types(&[]).expect("empty");
+        assert!(a.entry.is_none());
+        assert_eq!(a.mode, ConsentMode::Report(OutputFormat::Human));
+        let a = parse_check_types(&s(&["Main.ipe", "--fix"])).expect("fix");
+        assert_eq!(a.entry.as_deref(), Some("Main.ipe"));
+        assert_eq!(a.mode, ConsentMode::Fix { assume_yes: false });
+        let a = parse_check_types(&s(&["-y", "--fix"])).expect("fix -y");
+        assert_eq!(a.mode, ConsentMode::Fix { assume_yes: true });
     }
 
     #[test]
-    fn fix_path_and_yes() {
-        let a = parse_fix(&s(&["Main.ipe", "--yes"])).expect("fix");
-        assert_eq!(a.entry, "Main.ipe");
-        assert!(a.auto);
+    fn check_types_refuses_yes_without_fix_and_fix_with_a_data_form() {
+        let command = CheckVerb::Types.name();
+        for args in [&["--yes"][..], &["-y", "--json"][..]] {
+            let res = parse_check_types(&s(args));
+            assert!(
+                matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::yes_needs_fix(&command)),
+                "{args:?}: {:?}",
+                res.err()
+            );
+        }
+        for args in [&["--fix", "--json"][..], &["--plain", "--fix"][..]] {
+            let res = parse_check_types(&s(args));
+            assert!(
+                matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::fix_with_format(&command)),
+                "{args:?}: {:?}",
+                res.err()
+            );
+        }
     }
 
     #[test]
-    fn fix_second_positional_rejected() {
-        assert!(parse_fix(&s(&["a.ipe", "b.ipe"])).is_err());
-    }
-
-    #[test]
-    fn fix_unknown_flag_rejected() {
-        assert!(parse_fix(&s(&["Main.ipe", "--bogus"])).is_err());
-    }
-
-    #[test]
-    fn fix_accepts_short_yes_alias() {
-        let a = parse_fix(&s(&["-y", "Main.ipe"])).expect("fix -y");
-        assert_eq!(a.entry, "Main.ipe");
-        assert!(a.auto);
-    }
-
-    #[test]
-    fn fix_short_flag_is_never_bound_as_the_path() {
-        // A single-dash token is a flag, not the entry path: `-z` is rejected as
-        // an unknown flag rather than silently opened as a file named `-z`.
-        assert!(parse_fix(&s(&["-z", "Main.ipe"])).is_err());
-        assert!(matches!(parse_fix(&s(&["-z"])), Err(CliError::Usage(_))));
+    fn check_types_refuses_a_second_path_and_an_unknown_flag() {
+        assert!(parse_check_types(&s(&["a.ipe", "b.ipe"])).is_err());
+        assert!(parse_check_types(&s(&["Main.ipe", "--bogus"])).is_err());
+        // A single-dash token is a flag, never bound as the path.
+        assert!(matches!(
+            parse_check_types(&s(&["-z"])),
+            Err(CliError::Usage(_))
+        ));
     }
 
     #[test]
@@ -2103,74 +2186,49 @@ mod tests {
         assert!(shadowing_note("src", |_| true).is_none());
     }
 
-    // ---- fmt ----------------------------------------------------------------
+    // ---- check format -------------------------------------------------------
 
     #[test]
-    fn fmt_empty_is_in_place_default() {
-        let m = parse_fmt(&[]).expect("empty fmt");
+    fn check_format_reads_unless_fix_is_given() {
         assert!(matches!(
-            m,
-            FmtMode::InPlace {
+            parse_check_format(&[]),
+            Ok(FormatArgs::Report {
                 paths: None,
-                check: false,
-                ..
-            }
+                format: OutputFormat::Human
+            })
+        ));
+        assert!(matches!(
+            parse_check_format(&s(&["--fix"])),
+            Ok(FormatArgs::Fix { paths: None })
+        ));
+        assert!(matches!(
+            parse_check_format(&s(&["--stdin"])),
+            Ok(FormatArgs::StdinReport)
+        ));
+        assert!(matches!(
+            parse_check_format(&s(&["--stdin", "--fix"])),
+            Ok(FormatArgs::StdinFix)
         ));
     }
 
+    /// Several paths are kept in the order given, with `--fix` anywhere.
     #[test]
-    fn fmt_path_sets_in_place() {
-        let m = parse_fmt(&s(&["src"])).expect("fmt src");
-        assert!(
-            matches!(m, FmtMode::InPlace { paths: Some(p), check: false, .. }
-            if p.iter().eq([&PathBuf::from("src")]))
-        );
-    }
-
-    #[test]
-    fn fmt_check_and_path() {
-        let m = parse_fmt(&s(&["src", "--check"])).expect("fmt");
-        assert!(
-            matches!(m, FmtMode::InPlace { paths: Some(p), check: true, .. }
-            if p.iter().eq([&PathBuf::from("src")]))
-        );
-    }
-
-    #[test]
-    fn fmt_stdin_only() {
-        let m = parse_fmt(&s(&["--stdin"])).expect("stdin");
-        assert!(matches!(m, FmtMode::Stdin));
-    }
-
-    #[test]
-    fn fmt_stdin_check() {
-        let m = parse_fmt(&s(&["--stdin", "--check"])).expect("stdin check");
-        assert!(matches!(m, FmtMode::StdinCheck));
-    }
-
-    #[test]
-    fn fmt_check_only() {
-        let m = parse_fmt(&s(&["--check"])).expect("check only");
-        assert!(matches!(
-            m,
-            FmtMode::InPlace {
-                paths: None,
-                check: true,
-                ..
-            }
-        ));
+    fn check_format_keeps_several_paths() {
+        let m = parse_check_format(&s(&["a.ipe", "--fix", "src", "a.ipe"])).expect("paths");
+        assert!(matches!(m, FormatArgs::Fix { paths: Some(p) }
+            if p.iter().eq([&PathBuf::from("a.ipe"), &PathBuf::from("src"), &PathBuf::from("a.ipe")])));
     }
 
     /// `--stdin` with any path, first or last among several, is refused.
     #[test]
-    fn fmt_stdin_with_path_rejected() {
-        let refusal = text::msg::fmt_stdin_and_path();
+    fn check_format_refuses_stdin_with_a_path() {
+        let refusal = text::msg::format_stdin_and_path();
         for args in [
             &["--stdin", "src"][..],
             &["a.ipe", "b.ipe", "--stdin"][..],
-            &["--check", "a.ipe", "--stdin", "src"][..],
+            &["--fix", "a.ipe", "--stdin", "src"][..],
         ] {
-            let res = parse_fmt(&s(args));
+            let res = parse_check_format(&s(args));
             assert!(
                 matches!(&res, Err(CliError::Usage(m)) if *m == refusal),
                 "{args:?}: {:?}",
@@ -2179,53 +2237,91 @@ mod tests {
         }
     }
 
-    /// Several paths are kept in the order given, with `--check` anywhere.
     #[test]
-    fn fmt_several_paths_in_place() {
-        let m = parse_fmt(&s(&["a.ipe", "--check", "src", "a.ipe"])).expect("fmt paths");
+    fn check_format_refuses_a_data_form_with_stdin_or_fix() {
+        let res = parse_check_format(&s(&["--stdin", "--json"]));
         assert!(
-            matches!(m, FmtMode::InPlace { paths: Some(p), check: true, .. }
-            if p.iter().eq([&PathBuf::from("a.ipe"), &PathBuf::from("src"), &PathBuf::from("a.ipe")]))
+            matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::format_data_form_with_stdin()),
+            "{:?}",
+            res.err()
+        );
+        for args in [&["--fix", "--json"][..], &["--plain", "--fix"][..]] {
+            let res = parse_check_format(&s(args));
+            assert!(
+                matches!(&res, Err(CliError::Usage(m))
+                    if *m == text::msg::fix_with_format(&CheckVerb::Format.name())),
+                "{args:?}: {:?}",
+                res.err()
+            );
+        }
+        assert!(parse_check_format(&s(&["--plain", "--json"])).is_err());
+    }
+
+    /// `--check` is not a flag of `check format`: reading is the default.
+    #[test]
+    fn check_format_refuses_unknown_flags() {
+        for flag in ["--bogus", "--check"] {
+            let res = parse_check_format(&s(&[flag]));
+            assert!(
+                matches!(&res, Err(CliError::Usage(m))
+                    if *m == format!("ipe check format: unknown flag `{flag}`")),
+                "{flag}: {:?}",
+                res.err()
+            );
+        }
+    }
+
+    // ---- check health -------------------------------------------------------
+
+    #[test]
+    fn health_empty_only_reports() {
+        assert_eq!(
+            parse_health(&[]).expect("empty health"),
+            ConsentMode::Report(OutputFormat::Human)
         );
     }
 
     #[test]
-    fn fmt_unknown_flag_rejected() {
-        assert!(parse_fmt(&s(&["--bogus"])).is_err());
-    }
-
-    // ---- health -------------------------------------------------------------
-
-    #[test]
-    fn health_empty_is_human_no_yes() {
-        let a = parse_health(&[]).expect("empty health");
-        assert_eq!(a.format, OutputFormat::Human);
-        assert!(!a.assume_yes);
-    }
-
-    #[test]
-    fn health_yes_and_short_yes() {
-        assert!(parse_health(&s(&["--yes"])).expect("yes").assume_yes);
-        assert!(parse_health(&s(&["-y"])).expect("short yes").assume_yes);
+    fn health_fix_takes_yes_and_short_yes() {
+        assert_eq!(
+            parse_health(&s(&["--fix"])).expect("fix"),
+            ConsentMode::Fix { assume_yes: false }
+        );
+        for yes in ["--yes", "-y"] {
+            assert_eq!(
+                parse_health(&s(&["--fix", yes])).expect("fix yes"),
+                ConsentMode::Fix { assume_yes: true }
+            );
+        }
     }
 
     #[test]
     fn health_plain_and_json_recognised() {
         assert_eq!(
-            parse_health(&s(&["--plain"])).expect("plain").format,
-            OutputFormat::Plain
+            parse_health(&s(&["--plain"])).expect("plain"),
+            ConsentMode::Report(OutputFormat::Plain)
         );
         assert_eq!(
-            parse_health(&s(&["--json"])).expect("json").format,
-            OutputFormat::Json
+            parse_health(&s(&["--json"])).expect("json"),
+            ConsentMode::Report(OutputFormat::Json)
         );
     }
 
     #[test]
-    fn health_yes_with_data_form_rejected() {
-        // A data form never mutates, so --yes with it is a usage error.
-        assert!(parse_health(&s(&["--yes", "--plain"])).is_err());
-        assert!(parse_health(&s(&["--json", "-y"])).is_err());
+    fn health_refuses_yes_without_fix_and_fix_with_a_data_form() {
+        let command = CheckVerb::Health.name();
+        for args in [&["--yes"][..], &["--yes", "--plain"][..]] {
+            let res = parse_health(&s(args));
+            assert!(
+                matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::yes_needs_fix(&command)),
+                "{args:?}: {res:?}"
+            );
+        }
+        let res = parse_health(&s(&["--fix", "--json", "-y"]));
+        assert!(
+            matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::fix_with_format(&command)),
+            "{res:?}"
+        );
     }
 
     #[test]
@@ -2234,16 +2330,58 @@ mod tests {
         assert!(parse_health(&s(&["--bogus"])).is_err());
     }
 
+    // ---- check capabilities / docs / all ------------------------------------
+
+    #[test]
+    fn check_capabilities_refuses_fix_and_a_second_path() {
+        let res = parse_capabilities(&s(&["--fix"]));
+        assert!(
+            matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::capabilities_fix_refused()),
+            "{:?}",
+            res.err()
+        );
+        let res = parse_capabilities(&s(&["a", "b"]));
+        assert!(
+            matches!(&res, Err(CliError::Usage(m))
+                if *m == "ipe check capabilities: unexpected argument `b`"),
+            "{:?}",
+            res.err()
+        );
+    }
+
+    #[test]
+    fn check_docs_refuses_fix_and_has_no_data_form() {
+        assert_eq!(parse_check_docs(&[]).expect("empty"), None);
+        let args = s(&["--fix"]);
+        let res = parse_check_docs(&args);
+        assert!(
+            matches!(&res, Err(CliError::Usage(m)) if *m == text::msg::docs_fix_refused()),
+            "{res:?}"
+        );
+        assert!(parse_check_docs(&s(&["--json"])).is_err());
+    }
+
+    #[test]
+    fn check_all_refuses_fix_with_json() {
+        let res = parse_check_all(&s(&["--fix", "--json"]));
+        assert!(
+            matches!(&res, Err(CliError::Usage(m))
+                if *m == text::msg::fix_with_format(&CheckVerb::All.name())),
+            "{:?}",
+            res.err()
+        );
+        assert!(parse_check_all(&s(&["--plain"])).is_err());
+        assert!(parse_check_all(&s(&["a", "b"])).is_err());
+    }
+
     // ---- misuse discipline (unknown flags) ----------------------------------
 
     #[test]
     fn split_format_rejects_unknown_leading_dash_flag() {
         // A `-`-leading token that is not a format flag is an unknown flag, never
         // swallowed into the positional list.
-        let err = split_format(&s(&["--nope"]), "capabilities").expect_err("must reject");
-        assert!(
-            matches!(err, CliError::Usage(m) if m == "ipe capabilities: unknown flag `--nope`")
-        );
+        let err = split_format(&s(&["--nope"]), "diff").expect_err("must reject");
+        assert!(matches!(err, CliError::Usage(m) if m == "ipe diff: unknown flag `--nope`"));
     }
 
     #[test]
@@ -2265,7 +2403,7 @@ mod tests {
     fn single_positional_with_format_rejects_unknown_flag_and_extra() {
         assert!(single_positional_with_format(&s(&["--nope"]), "test").is_err());
         assert!(single_positional_with_format(&s(&["a", "b"]), "test").is_err());
-        assert!(single_positional_with_format(&s(&["--plain", "--json"]), "verify").is_err());
+        assert!(single_positional_with_format(&s(&["--plain", "--json"]), "test").is_err());
     }
 
     #[test]
@@ -2283,35 +2421,6 @@ mod tests {
             usage_unexpected_argument("clean", "x").to_string(),
             "ipe clean: unexpected argument `x`"
         );
-    }
-
-    // ---- fmt machine flags --------------------------------------------------
-
-    #[test]
-    fn fmt_check_json_and_plain_recognised() {
-        assert!(matches!(
-            parse_fmt(&s(&["--check", "--json"])).expect("check json"),
-            FmtMode::InPlace {
-                check: true,
-                format: OutputFormat::Json,
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse_fmt(&s(&["--check", "--plain"])).expect("check plain"),
-            FmtMode::InPlace {
-                check: true,
-                format: OutputFormat::Plain,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn fmt_format_without_check_or_with_stdin_rejected() {
-        assert!(parse_fmt(&s(&["--json"])).is_err());
-        assert!(parse_fmt(&s(&["--stdin", "--json"])).is_err());
-        assert!(parse_fmt(&s(&["--check", "--plain", "--json"])).is_err());
     }
 
     // ---- compact JSON SSOT --------------------------------------------------
@@ -2349,11 +2458,11 @@ mod tests {
     #[test]
     fn format_plain_and_json_are_recognised() {
         let plain = s(&["x", "--plain"]);
-        let (fmt, pos) = split_format(&plain, "capabilities").expect("plain");
+        let (fmt, pos) = split_format(&plain, "diff").expect("plain");
         assert_eq!(fmt, OutputFormat::Plain);
         assert_eq!(pos, vec!["x"]);
         let json = s(&["--json", "x"]);
-        let (fmt, _) = split_format(&json, "capabilities").expect("json");
+        let (fmt, _) = split_format(&json, "diff").expect("json");
         assert_eq!(fmt, OutputFormat::Json);
     }
 
@@ -2402,7 +2511,7 @@ mod tests {
     }
 
     /// `--capabilities` / `--show-profile` are unknown flags of `release
-    /// build`: `ipe capabilities` is the one inspection form.
+    /// build`: `ipe check capabilities` is the one inspection form.
     #[test]
     fn release_build_capabilities_flags_are_unknown() {
         for flag in ["--capabilities", "--show-profile"] {

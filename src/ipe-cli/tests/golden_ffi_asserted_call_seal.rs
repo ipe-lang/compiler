@@ -340,7 +340,7 @@ fn asserted_program_discloses_ffi_raw() {
 }
 
 /// The ANALYSIS entrypoints run the same FFI seam the build does: the real
-/// `ipe type-check` dispatch type-checks an asserted program, and package
+/// `ipe check types` dispatch type-checks an asserted program, and package
 /// capability inference (the jail/admission input) reports `ffi-raw` instead
 /// of refusing on an unresolvable `Rust.Ffi` import.
 #[test]
@@ -352,10 +352,11 @@ fn analysis_entrypoints_accept_an_asserted_program() {
     );
 
     ipe::run_cli(&[
-        "type-check".to_owned(),
+        "check".to_owned(),
+        "types".to_owned(),
         fixture.path().display().to_string(),
     ])
-    .expect("`ipe type-check` must accept an asserted program");
+    .expect("`ipe check types` must accept an asserted program");
 
     let caps = ipe::infer_package_capabilities(&fixture.manifest_path())
         .expect("package capability inference must lower an asserted program");

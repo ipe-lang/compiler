@@ -1,6 +1,6 @@
 //! `ipe test` — build and run the project's `tests/Main.ipe`.
 //!
-//! `ipe test` shares its runner with `ipe verify`'s test stage, so these tests
+//! `ipe test` shares its runner with `ipe check all`'s test stage, so these tests
 //! assert the command's own contract: human-friendly output (a settled progress
 //! line plus the runner's `N passed, M failed` summary) and a machine-readable
 //! exit code (0 when every case passes or there is nothing to run, non-zero when

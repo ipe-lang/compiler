@@ -5,5 +5,5 @@
 # Per-project cache (FFI bindings, incremental build cache).
 /.ipe/
 
-# Copies ipe keeps of a source file before `ipe fix` / `lint --fix` rewrites it.
+# Copies ipe keeps of a source file before `ipe check types --fix` / `ipe check lint --fix` rewrites it.
 .ipe-backup/

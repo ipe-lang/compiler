@@ -1,4 +1,4 @@
-//! `ipe lint` (+ `--fix`) — a golden per rule (fixture → findings) plus the
+//! `ipe check lint` (+ `--fix`) — a golden per rule (fixture → findings) plus the
 //! `--fix` rewrite and idempotence for the one fixable rule.
 //!
 //! Each fixture exercises exactly one rule, linted as the `src/Main.ipe` of a
@@ -82,7 +82,7 @@ fn fixture_project(tag: &str, name: &str) -> Result<PathBuf, Box<dyn Error>> {
 /// Lint one fixture as its own project's `src/Main.ipe` and return the stdout.
 fn lint(fixture_name: &str) -> Result<String, Box<dyn Error>> {
     let dir = fixture_project("rule", fixture_name)?;
-    let (_ok, stdout, _stderr) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, stdout, _stderr) = run_ipe_in(&dir, &["check", "lint"])?;
     Ok(stdout)
 }
 
@@ -116,7 +116,7 @@ fn prim_param_resolves_an_aliased_qualifier() -> TestResult {
              open : String -> Bool\nopen p =\n    case P.fromString p of\n        Ok _ ->\n            True\n\n        Err _ ->\n            False\n",
         )],
     )?;
-    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["check", "lint"])?;
     assert!(
         out.contains("lint/prim-param") && out.contains("Ipe.Path.fromString"),
         "the aliased entry is resolved:\n{out}{err}"
@@ -140,7 +140,7 @@ fn prim_param_ignores_a_local_from_string() -> TestResult {
              open : String -> Int\nopen p =\n    fromString p\n",
         )],
     )?;
-    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["check", "lint"])?;
     assert!(
         !out.contains("lint/prim-param"),
         "a local `fromString` is no evidence:\n{out}{err}"
@@ -165,7 +165,7 @@ fn lint_of_an_import_cycle_does_not_panic() -> TestResult {
             ),
         ],
     )?;
-    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["check", "lint"])?;
     assert!(
         !err.contains("panicked") && !out.contains("panicked"),
         "an import cycle must not panic the linter:\n{out}{err}"
@@ -306,7 +306,7 @@ fn prefer_pipeline_reports_and_fixes() -> TestResult {
     // Fix: the nested call is rewritten to the pipeline, verbatim.
     let dir = fixture_project("fix", "prefer_pipeline.ipe")?;
     let path = dir.join("src/Main.ipe");
-    let (ok, stdout, _e) = run_ipe_in(&dir, &["lint", "--fix", "src/Main.ipe"])?;
+    let (ok, stdout, _e) = run_ipe_in(&dir, &["check", "lint", "--fix", "src/Main.ipe"])?;
     assert!(ok, "a warn-only --fix exits 0:\n{stdout}");
     let fixed = std::fs::read_to_string(&path)?;
     assert!(
@@ -319,7 +319,7 @@ fn prefer_pipeline_reports_and_fixes() -> TestResult {
     );
 
     // Idempotence: a second --fix pass changes nothing.
-    let (_ok2, stdout2, _e2) = run_ipe_in(&dir, &["lint", "--fix", "src/Main.ipe"])?;
+    let (_ok2, stdout2, _e2) = run_ipe_in(&dir, &["check", "lint", "--fix", "src/Main.ipe"])?;
     assert!(
         stdout2.contains("no machine-applicable fixes"),
         "re-running --fix finds nothing:\n{stdout2}"
@@ -336,7 +336,7 @@ fn inline_suppression_silences_a_site() -> TestResult {
             "module Main exposing (render)\n\n-- ipe-lint: allow adjacent-bools\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n",
         )],
     )?;
-    let (_ok, stdout, _e) = run_ipe_in(&dir, &["lint", "src/Main.ipe"])?;
+    let (_ok, stdout, _e) = run_ipe_in(&dir, &["check", "lint", "src/Main.ipe"])?;
     assert!(
         stdout.contains("no findings"),
         "inline suppression silences the only finding:\n{stdout}"
@@ -360,7 +360,7 @@ fn deny_gate_exits_nonzero() -> TestResult {
         dir.join("lint.ipe"),
         "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"adjacent-bools\"\n",
     )?;
-    let (ok, _stdout, _e) = run_ipe(&["lint", &dir.to_string_lossy()])?;
+    let (ok, _stdout, _e) = run_ipe(&["check", "lint", &dir.to_string_lossy()])?;
     assert!(
         !ok,
         "a surviving denied finding fails the gate (non-zero exit)"
@@ -383,11 +383,11 @@ fn a_tripped_gate_under_json_is_one_error_status_record() -> TestResult {
         dir.join("lint.ipe"),
         "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"adjacent-bools\"\n",
     )?;
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--json"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "--json"])?;
     assert!(!ok, "a tripped gate exits non-zero");
     assert!(
         stdout.starts_with(
-            "{\"schema\":\"ipe.cli.lint/2\",\"status\":\"error\",\"command\":\"lint\",\"payload\":{"
+            "{\"schema\":\"ipe.cli.check-lint/1\",\"status\":\"error\",\"command\":\"check lint\",\"payload\":{"
         ),
         "{stdout}"
     );
@@ -413,7 +413,7 @@ fn unknown_rule_in_config_fails_closed() -> TestResult {
         dir.join("lint.ipe"),
         "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"no-such-rule\"\n",
     )?;
-    let (ok, _stdout, stderr) = run_ipe(&["lint", &dir.to_string_lossy()])?;
+    let (ok, _stdout, stderr) = run_ipe(&["check", "lint", &dir.to_string_lossy()])?;
     assert!(!ok, "an unknown rule name must fail closed");
     assert!(
         stderr.contains("not a known lint rule"),
@@ -437,10 +437,10 @@ fn project_without_lint_config(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir)
 }
 
-/// Run `ipe lint <dir>` and require the typed not-a-regular-file refusal for its `lint.ipe`.
+/// Run `ipe check lint <dir>` and require the typed not-a-regular-file refusal for its `lint.ipe`.
 #[cfg(unix)]
 fn assert_lint_config_refused(dir: &std::path::Path) -> Result<String, Box<dyn Error>> {
-    let (ok, _stdout, stderr) = run_ipe(&["lint", &dir.to_string_lossy()])?;
+    let (ok, _stdout, stderr) = run_ipe(&["check", "lint", &dir.to_string_lossy()])?;
     assert!(!ok, "a non-regular lint.ipe must fail closed:\n{stderr}");
     assert!(
         stderr.contains("lint.ipe") && stderr.contains("not a regular file"),
@@ -457,7 +457,7 @@ fn a_directory_lint_config_is_refused() -> TestResult {
     assert_lint_config_refused(&dir)?;
     #[cfg(not(unix))]
     {
-        let (ok, _stdout, stderr) = run_ipe(&["lint", &dir.to_string_lossy()])?;
+        let (ok, _stdout, stderr) = run_ipe(&["check", "lint", &dir.to_string_lossy()])?;
         assert!(!ok, "a directory lint.ipe must fail closed:\n{stderr}");
     }
     Ok(())
@@ -481,13 +481,13 @@ fn a_symlinked_lint_config_is_refused_not_followed() -> TestResult {
     Ok(())
 }
 
-/// Human `ipe lint <file>` output is the one screen frame.
+/// Human `ipe check lint <file>` output is the one screen frame.
 ///
 /// The product header, then every line in the two-space gutter; `NO_COLOR` output carries no colour.
 #[test]
 fn human_output_is_framed_and_guttered() -> TestResult {
     let dir = fixture_project("framed", "prim_param.ipe")?;
-    let (_ok, stdout, _e) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, stdout, _e) = run_ipe_in(&dir, &["check", "lint"])?;
     let header = format!(
         "\n  Ipê language - v{} - {}\n",
         env!("CARGO_PKG_VERSION"),
@@ -511,10 +511,10 @@ fn human_output_is_framed_and_guttered() -> TestResult {
 #[test]
 fn machine_output_is_never_framed() -> TestResult {
     let dir = fixture_project("machine", "prim_param.ipe")?;
-    let (_ok, json, _e) = run_ipe_in(&dir, &["lint", "--json"])?;
+    let (_ok, json, _e) = run_ipe_in(&dir, &["check", "lint", "--json"])?;
     assert!(json.starts_with('{'), "JSON is flush and unframed:\n{json}");
     assert!(!json.contains("Ipê language"), "no header in JSON:\n{json}");
-    let (_ok, plain, _e) = run_ipe_in(&dir, &["lint", "--plain"])?;
+    let (_ok, plain, _e) = run_ipe_in(&dir, &["check", "lint", "--plain"])?;
     assert!(
         !plain.contains("Ipê language"),
         "no header in plain:\n{plain}"
@@ -526,11 +526,11 @@ fn machine_output_is_never_framed() -> TestResult {
     Ok(())
 }
 
-/// `lint --plain` leads each record with the severity, and the help page says so.
+/// `check lint --plain` leads each record with the severity, and the help page says so.
 #[test]
 fn plain_record_leads_with_the_severity_the_help_names() -> TestResult {
     let dir = fixture_project("plain-fields", "prim_param.ipe")?;
-    let (_ok, plain, _e) = run_ipe_in(&dir, &["lint", "--plain"])?;
+    let (_ok, plain, _e) = run_ipe_in(&dir, &["check", "lint", "--plain"])?;
     assert!(!plain.is_empty(), "the fixture has a finding");
     assert!(
         plain
@@ -538,7 +538,7 @@ fn plain_record_leads_with_the_severity_the_help_names() -> TestResult {
             .all(|l| matches!(l.split(':').next(), Some("warn" | "deny"))),
         "the first field is the severity:\n{plain}"
     );
-    let (ok, help, _e) = run_ipe_in(&dir, &["lint", "--help"])?;
+    let (ok, help, _e) = run_ipe_in(&dir, &["check", "lint", "--help"])?;
     assert!(ok, "lint --help exits 0:\n{help}");
     assert!(help.contains("severity:file:line:col"), "{help}");
     Ok(())
@@ -577,7 +577,7 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
     let main = dir.join("src/Main.ipe");
     let main_before = std::fs::read(&main)?;
 
-    let (_ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "src/Helper.ipe"])?;
+    let (_ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "src/Helper.ipe"])?;
     assert!(
         stdout.contains("lint/prefer-pipeline") && stdout.contains("Helper.ipe"),
         "the named module's finding is reported:\n{stdout}{stderr}"
@@ -587,7 +587,7 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
         "no other module's finding is reported:\n{stdout}"
     );
 
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--fix", "src/Helper.ipe"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "--fix", "src/Helper.ipe"])?;
     assert!(ok, "a warn-only --fix exits 0:\n{stdout}{stderr}");
     let helper = std::fs::read_to_string(dir.join("src/Helper.ipe"))?;
     assert!(
@@ -606,7 +606,7 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
         .join("elsewhere");
     std::fs::create_dir_all(&elsewhere)?;
     std::fs::write(elsewhere.join("X.ipe"), nested_call_module("X"))?;
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "../elsewhere/X.ipe"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "../elsewhere/X.ipe"])?;
     let want = format!(
         "error[IPE-E0011]: {} names no module of this project: a file argument must lie under \
          `src/` or `tests/` of the current directory, or be its package.ipe; move the module \
@@ -624,7 +624,7 @@ fn lint_of_a_named_module_reports_and_fixes_only_that_module() -> TestResult {
 #[test]
 fn lint_with_no_argument_reports_every_module() -> TestResult {
     let dir = two_module_project("whole")?;
-    let (_ok, stdout, stderr) = run_ipe_in(&dir, &["lint"])?;
+    let (_ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint"])?;
     assert!(
         stdout.contains("Main.ipe") && stdout.contains("Helper.ipe"),
         "every module's finding is reported:\n{stdout}{stderr}"
@@ -632,13 +632,13 @@ fn lint_with_no_argument_reports_every_module() -> TestResult {
     Ok(())
 }
 
-/// `ipe lint` in a subdirectory of a project is refused with the exact
+/// `ipe check lint` in a subdirectory of a project is refused with the exact
 /// `NoManifest` text: the manifest above it is never consulted.
 #[test]
 fn lint_in_a_subdirectory_of_a_project_is_refused() -> TestResult {
     let dir = two_module_project("subdir")?;
     let src = dir.join("src");
-    let (ok, stdout, stderr) = run_ipe_in(&src, &["lint"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&src, &["check", "lint"])?;
     let want = no_manifest_text(&src);
     assert!(
         !ok && stderr.contains(&want),
@@ -647,13 +647,13 @@ fn lint_in_a_subdirectory_of_a_project_is_refused() -> TestResult {
     Ok(())
 }
 
-/// `ipe lint` in a directory with no `package.ipe` is refused with the exact
+/// `ipe check lint` in a directory with no `package.ipe` is refused with the exact
 /// `NoManifest` text, never linting the loose files there.
 #[test]
 fn lint_without_a_manifest_is_refused_naming_the_directory() -> TestResult {
     let dir = std::fs::canonicalize(scratch("nomanifest")?)?;
     std::fs::write(dir.join("Main.ipe"), nested_call_module("Main"))?;
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint"])?;
     let want = no_manifest_text(&dir);
     assert!(
         !ok && stderr.contains(&want),
@@ -664,12 +664,12 @@ fn lint_without_a_manifest_is_refused_naming_the_directory() -> TestResult {
 
 // ── help / docs / registry agreement ────────────────────────────────────────
 
-/// `ipe lint --help` names every shipped rule, in registry order, as
+/// `ipe check lint --help` names every shipped rule, in registry order, as
 /// `` `<name>` — <summary> ``: the one place the help page's prose is pinned
 /// against [`ipe_lint::RULES`] instead of hand-synced.
 #[test]
 fn help_lists_every_rule() -> TestResult {
-    let (ok, stdout, _) = run_ipe(&["lint", "--help"])?;
+    let (ok, stdout, _) = run_ipe(&["check", "lint", "--help"])?;
     assert!(ok, "{stdout}");
     let mut pos = 0usize;
     for rule in ipe_lint::RULES {
@@ -765,7 +765,7 @@ const SERVER_MAIN: &str = "module Main exposing (main)\n\n\
     import Ipe.Io as Io\nimport Ipe.String as String\nimport Server\n\n\n\
     main : Task ()\nmain =\n    Io.println (String.fromInt (Server.banner 8080 + Server.render True False))\n";
 
-/// `lint --fix` writes only local rewrites, so the project it leaves still
+/// `check lint --fix` writes only local rewrites, so the project it leaves still
 /// type-checks: the `prim-param` and `adjacent-bools` findings are advisory,
 /// their callers in every module stay as written, and the `prefer-pipeline`
 /// sites are rewritten.
@@ -775,7 +775,7 @@ fn fix_leaves_the_project_type_checking() -> TestResult {
         "fix-type-checks",
         &[("Server.ipe", SERVER_MODULE), ("Main.ipe", SERVER_MAIN)],
     )?;
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint"])?;
     for rule in ["prim-param", "adjacent-bools", "prefer-pipeline"] {
         assert!(
             stdout.contains(&format!("lint/{rule}")),
@@ -784,7 +784,7 @@ fn fix_leaves_the_project_type_checking() -> TestResult {
     }
     assert!(ok, "a warn-only lint exits 0:\n{stdout}{stderr}");
 
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--fix"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "--fix"])?;
     assert!(ok, "a warn-only --fix exits 0:\n{stdout}{stderr}");
     let server = std::fs::read_to_string(dir.join("src/Server.ipe"))?;
     assert!(
@@ -801,10 +801,10 @@ fn fix_leaves_the_project_type_checking() -> TestResult {
         "the cross-module callers are left as written:\n{main}"
     );
 
-    let (ok, stdout, stderr) = run_ipe_in(&dir, &["type-check"])?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "types"])?;
     assert!(
         ok,
-        "the project `lint --fix` leaves type-checks:\n{stdout}{stderr}\n{server}\n{main}"
+        "the project `check lint --fix` leaves type-checks:\n{stdout}{stderr}\n{server}\n{main}"
     );
     Ok(())
 }

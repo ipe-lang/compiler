@@ -104,7 +104,7 @@ fn registry_unreachable_matches_network_signals_only() {
 /// Both read the ambient environment, so a dependency-model `dev build` that
 /// links the runtime as a crate never pairs with a test build that demands the
 /// vendored source tree (the split that made `ipe test` refuse to locate a
-/// runtime `ipe dev build` and `ipe health` found).
+/// runtime `ipe dev build` and `ipe check health` found).
 #[test]
 fn test_build_resolves_the_runtime_like_dev_build() {
     let dev_build = BuildOptions {
@@ -608,7 +608,7 @@ fn emit_ir_prints_a_tree_for_the_golden() {
 
 /// A program importing a compiled-source stdlib module that defines its own
 /// types (`Ipe.Test`) must resolve its qualified members through the CLI
-/// analysis path (`ipe dev build --emit-ir` / `ipe capabilities`), exactly as it
+/// analysis path (`ipe dev build --emit-ir` / `ipe check capabilities`), exactly as it
 /// does through a real `ipe dev build`. Both share the injection-aware
 /// source-graph pipeline: the analysis path once ran a bare single-module
 /// lower that never injected the closure, so `Test.runMain` / `Test.equal`
@@ -701,10 +701,10 @@ fn apply_fixes_refuses_mismatched_replaces() {
     assert_eq!(apply_fixes("main = Lsit.map f", &[s]), None);
 }
 
-/// `ipe fix` on a misspelt qualifier rewrites only the qualifier: the member
+/// `check types --fix` on a misspelt qualifier rewrites only the qualifier: the member
 /// after the dot survives.
 #[test]
-fn ipe_fix_never_rewrites_qualified_token_whole() {
+fn check_types_fix_never_rewrites_qualified_token_whole() {
     let src = "module Main exposing (main)\n\nimport Ipe.Crypto\n\nmain =\n    Crpyto.constantTimeEqual \"x\" \"y\"\n";
     let dir = fix_project("fix_qualifier", FIX_MANIFEST, &[("Main.ipe", src)]);
     let (fixed, out, after) = fix_main_of(&dir);
@@ -718,19 +718,23 @@ fn ipe_fix_never_rewrites_qualified_token_whole() {
     );
 }
 
-/// `ipe fix` on a file it cannot fix exits non-zero, naming the command that shows the error.
+/// `check types --fix` on a file it cannot fix fails with that file's diagnostic.
 #[test]
-fn ipe_fix_fails_while_the_file_still_has_an_error() {
+fn check_types_fix_fails_while_the_file_still_has_an_error() {
     let dir = fix_project(
         "fix_no_suggestion",
         FIX_MANIFEST,
         &[("Main.ipe", "module Main exposing (main)\n\nmain = (1 +\n")],
     );
-    let args = ["src/Main.ipe".to_owned(), "--yes".to_owned()];
-    let fixed = super::commands::run_fix_in(&dir, &args);
+    let args = [
+        "src/Main.ipe".to_owned(),
+        "--fix".to_owned(),
+        "--yes".to_owned(),
+    ];
+    let fixed = super::run_check_types_in(&dir, &args);
     let _ = fs::remove_dir_all(&dir);
     assert!(
-        matches!(&fixed, Err(CliError::CheckFailed(m)) if m.to_string().contains("`ipe type-check src/Main.ipe`")),
+        matches!(&fixed, Err(CliError::Pipeline { file, .. }) if file.ends_with("src/Main.ipe")),
         "{fixed:?}"
     );
 }
@@ -765,7 +769,7 @@ fn fix_project(tag: &str, manifest: &str, modules: &[(&str, &str)]) -> PathBuf {
 const FIX_MANIFEST: &str =
     "module Package exposing (package)\n\n\npackage =\n    { name = \"fix\" }\n";
 
-/// Run `ipe fix --yes` in the root `dir` over the optional file argument `arg`, reporting to `out`.
+/// Run `check types --fix --yes` in the root `dir` over the optional file argument `arg`, reporting to `out`.
 fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<FixVerdict, CliError> {
     let (root, file) = analysis_root(dir, arg.map(Path::new))?;
     apply_fixes_cmd(
@@ -777,7 +781,7 @@ fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<FixVerdict
     )
 }
 
-/// Run `ipe fix --yes` on `src/Main.ipe` of `dir`, then remove `dir`.
+/// Run `check types --fix --yes` on `src/Main.ipe` of `dir`, then remove `dir`.
 ///
 /// Returns the command's result, its report, and `Main.ipe` as it was left.
 fn fix_main_of(dir: &Path) -> (Result<FixVerdict, CliError>, String, Option<String>) {
@@ -792,7 +796,7 @@ fn fix_main_of(dir: &Path) -> (Result<FixVerdict, CliError>, String, Option<Stri
 /// A name the build binds through a user import is never "corrected" to a
 /// nearby local binding: the program compiles, so the file is left byte-identical.
 #[test]
-fn ipe_fix_never_rewrites_a_name_the_build_binds_through_an_import() {
+fn check_types_fix_never_rewrites_a_name_the_build_binds_through_an_import() {
     let dir = fix_project(
         "fix_import_bound",
         FIX_MANIFEST,
@@ -810,7 +814,7 @@ fn ipe_fix_never_rewrites_a_name_the_build_binds_through_an_import() {
 /// Control for the import-bound refusal: the same misspelling, bound by
 /// nothing, is fixed in the same project shape.
 #[test]
-fn ipe_fix_corrects_a_misspelling_no_import_binds() {
+fn check_types_fix_corrects_a_misspelling_no_import_binds() {
     let dir = fix_project(
         "fix_unbound_typo",
         FIX_MANIFEST,
@@ -851,7 +855,7 @@ impl std::io::Write for FailingOnce {
 
 /// One entry's refusal never stops the next: the other entry is fixed, the refusal still returned.
 #[test]
-fn ipe_fix_tries_every_entry_past_a_refusal() {
+fn check_types_fix_tries_every_entry_past_a_refusal() {
     let dir = fix_project(
         "fix_every_entry",
         "module Package exposing (package)\n\n\npackage =\n    { name = \"fix\", exposedModules = [ \"Clean\", \"Helpers\" ] }\n",
@@ -889,7 +893,7 @@ fn ipe_fix_tries_every_entry_past_a_refusal() {
 
 /// Several entries left unfixed are each reported, then refused together.
 #[test]
-fn ipe_fix_reports_every_unfixed_entry() {
+fn check_types_fix_reports_every_unfixed_entry() {
     let mut out = Vec::new();
     let refused = |name: &str| CliError::Io {
         role: crate::PathRole::Entry,
@@ -922,7 +926,7 @@ fn ipe_fix_reports_every_unfixed_entry() {
 /// A project whose context cannot be built is refused with the manifest's own
 /// typed error, never diagnosed by a reduced resolution: the file is untouched.
 #[test]
-fn ipe_fix_refuses_a_project_whose_context_cannot_be_built() {
+fn check_types_fix_refuses_a_project_whose_context_cannot_be_built() {
     let dir = fix_project(
         "fix_broken_manifest",
         "module Package exposing (package)\n\npackage = {\n",
@@ -947,7 +951,7 @@ const MAIN_IMPORTING_X: &str =
 /// A diagnostic another module owns is reported, never patched into the fix
 /// target or into the module that owns it.
 #[test]
-fn ipe_fix_never_patches_a_diagnostic_another_module_owns() {
+fn check_types_fix_never_patches_a_diagnostic_another_module_owns() {
     let dir = fix_project(
         "fix_elsewhere",
         FIX_MANIFEST,
@@ -973,7 +977,7 @@ fn ipe_fix_never_patches_a_diagnostic_another_module_owns() {
 /// With no file argument the root is the project, so `ipe dev build --fix`
 /// fixes the entry its build compiles from.
 #[test]
-fn ipe_fix_of_a_project_directory_fixes_its_entry() {
+fn check_types_fix_of_a_project_directory_fixes_its_entry() {
     let dir = fix_project(
         "fix_project_dir",
         FIX_MANIFEST,
@@ -1146,7 +1150,7 @@ fn apply_fixes_rejects_non_char_boundary_span() {
 }
 
 /// A sole candidate the ranker only finds plausible is a hint, never a
-/// rewrite `ipe fix --yes` applies unprompted.
+/// rewrite `ipe check types --fix --yes` applies unprompted.
 #[test]
 fn a_plausible_sole_candidate_is_never_collected_as_a_fix() {
     let diag = value_not_found("lenght", &["lengths"]);
@@ -1166,29 +1170,47 @@ fn a_single_edit_with_a_close_runner_up_is_never_collected_as_a_fix() {
 
 #[test]
 fn a_mistyped_command_names_its_nearest_command() {
-    assert_eq!(nearest_command("verfy"), Some("verify"));
+    assert_eq!(nearest_command("verson"), Some("version"));
     assert_eq!(nearest_command("tset"), Some("test"));
 }
 
 #[test]
 fn typo_suggests_grouped_verb() {
     assert_eq!(nearest_command("buld"), Some("dev build"));
-    assert_eq!(nearest_command("check"), Some("type-check"));
+    assert_eq!(nearest_command("chek"), Some("check"));
 }
 
 #[test]
 fn another_toolchains_word_suggests_the_command_that_does_it() {
     for (word, command) in [
         ("new", "init"),
-        ("format", "fmt"),
+        ("format", "check format"),
         ("install", "add"),
         ("uninstall", "remove"),
         ("publish", "package publish"),
     ] {
         assert_eq!(nearest_command(word), Some(command), "{word}");
         let first = command.split(' ').next().unwrap_or(command);
-        assert!(crate::help::is_command(first), "{command}");
+        assert!(
+            crate::help::is_command(first) || crate::help::is_group(first),
+            "{command}"
+        );
         assert!(!crate::help::is_command(word), "{word} is a real command");
+    }
+}
+
+/// A retired spelling is never a command, and suggests exactly its replacement.
+#[test]
+fn a_retired_spelling_suggests_its_replacement_and_never_dispatches() {
+    for (old, new) in crate::help::RETIRED_SPELLINGS {
+        assert_eq!(nearest_command(old), Some(new), "{old}");
+        assert!(!crate::help::is_command(old), "{old} still dispatches");
+        assert!(!crate::help::is_group(old), "{old} is a group");
+        let refused = crate::run_cli(&[old.to_owned()]);
+        assert!(
+            matches!(refused, Err(CliError::UnknownCommand { .. })),
+            "{old}: {refused:?}"
+        );
     }
 }
 
@@ -3983,7 +4005,7 @@ fn a_file_outside_src_and_tests_is_refused_by_every_analysis() {
 }
 
 /// A planted type error in `tests/Main.ipe`, beside a clean `src/Main.ipe`,
-/// fails `ipe type-check tests/Main.ipe`, blamed on the named file: a file
+/// fails `ipe check types tests/Main.ipe`, blamed on the named file: a file
 /// argument is never substituted for the project's entry. The whole-project
 /// check fails too, blamed on the same file: it judges the test program.
 #[test]
@@ -6727,7 +6749,7 @@ fn release_build_capabilities_flag_is_unknown() {
             return;
         };
         assert!(
-            !err.to_string().contains("ipe capabilities"),
+            !err.to_string().contains("ipe check capabilities"),
             "the refusal must not redirect to another command: {err}"
         );
     }
@@ -7649,7 +7671,7 @@ fn vendored_debugger_build_is_refused_before_compiling() {
     let _ = fs::remove_dir_all(&out);
 }
 
-// A `src/` module `ipe fix` is pointed at through a link is refused, never read through it.
+// A `src/` module `check types --fix` is pointed at through a link is refused, never read through it.
 #[cfg(unix)]
 #[test]
 fn a_user_named_fix_target_symlink_is_refused() {

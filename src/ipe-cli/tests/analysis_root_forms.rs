@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `ipe type-check` analyses a project the same way whichever form names it.
+//! `ipe check types` analyses a project the same way whichever form names it.
 //!
 //! The no-argument form, the directory form (`.`) and the file form naming the
 //! project's entry all resolve through one `src` root — the build's — so a
@@ -41,11 +41,11 @@ fn nested_entry_project(name: &str, main_body: &str) -> std::io::Result<PathBuf>
     Ok(root)
 }
 
-/// Run `ipe type-check <args>` in `dir`, bounded, returning its exit code and
+/// Run `ipe check types <args>` in `dir`, bounded, returning its exit code and
 /// stderr.
 fn type_check_in(dir: &Path, args: &[&str]) -> std::io::Result<(Option<i32>, String)> {
     let mut child = Command::new(support::ipe_bin())
-        .arg("type-check")
+        .args(["check", "types"])
         .args(args)
         .current_dir(dir)
         .env("NO_COLOR", "1")
@@ -60,7 +60,7 @@ fn type_check_in(dir: &Path, args: &[&str]) -> std::io::Result<(Option<i32>, Str
         child.kill()?;
     }
     let out = child.wait_with_output()?;
-    assert!(exited, "ipe type-check {args:?} did not exit");
+    assert!(exited, "ipe check types {args:?} did not exit");
     Ok((
         out.status.code(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

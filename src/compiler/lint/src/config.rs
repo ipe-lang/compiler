@@ -264,7 +264,7 @@ impl Reader<'_> {
             return Err(self.reject(
                 span,
                 &format!(
-                    "`{rule}` is not a known lint rule — see `ipe lint --help` for the rule set"
+                    "`{rule}` is not a known lint rule — see `ipe check lint --help` for the rule set"
                 ),
             ));
         }

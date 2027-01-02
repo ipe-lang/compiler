@@ -4,10 +4,10 @@ An Ipê library scaffolded by `ipe init --lib`. `src/{module}.ipe` holds the
 library's public surface; `package.ipe`'s `exposedModules` names the modules a
 downstream consumer may import.
 
-Check it (format, type-check and tests; a library builds no program of its own):
+Check it (format, types, lint, docs and tests; a library builds no program of its own):
 
 ```sh
-ipe verify
+ipe check all
 ```
 
 Add more public modules under `src/` and list each in both the module's own

@@ -1,7 +1,7 @@
 Run extensible static analysis over Ipê source (idiom, consistency, safety-by-convention).
 
 ```
-ipe lint [<path>]
+ipe check lint [<path>]
 ```
 
 ## Arguments
@@ -10,9 +10,9 @@ ipe lint [<path>]
 
 ## Options
 
-- `[--fix]` — apply every machine-applicable (semantics-preserving) fix instead of only reporting
-- `[--json]` — emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
-- `[--plain]` — print one finding per line flush-left (severity:file:line:col: message, severity `warn` or `deny`), no decoration
+- `[--fix]` — apply every machine-applicable (semantics-preserving) fix, then report the findings left
+- `[--json]` — emit one `ipe.cli.check-lint/1` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips; not with --fix
+- `[--plain]` — print one finding per line flush-left (severity:file:line:col: message, severity `warn` or `deny`), no decoration; not with --fix
 
 ## Notes
 

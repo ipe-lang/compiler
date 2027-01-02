@@ -27,6 +27,7 @@ use crate::doc::{
 use crate::doc_bundle::{DocBundle, DocKind, DocsOverlay};
 use crate::help::{CommandSpec, FlagSpec, all_command_specs, group_member, is_command, is_group};
 use crate::progress::Indicator;
+use crate::verb::GroupedVerb;
 
 /// The names the guide states do not exist; each must stay unresolvable.
 const ABSENT: &[&str] = &["Result.fromTask", "Ipe.Prelude"];
@@ -477,7 +478,6 @@ impl Producers {
             ),
             DocMode::Generate { .. }
             | DocMode::Serve { .. }
-            | DocMode::Check { .. }
             | DocMode::List { .. }
             | DocMode::CheckExamples
             | DocMode::TypeSearch { .. } => false,
@@ -566,16 +566,20 @@ impl Producers {
         let Some((head, rest)) = argv.split_first() else {
             return Err("a bare `ipe` claims no command".to_owned());
         };
-        let (name, rest) = if is_group(head) {
+        let (name, rest, delivers) = if is_group(head) {
             let Some((sub, tail)) = rest.split_first() else {
                 return Ok(());
             };
-            if group_member(head, sub).is_none() {
+            let Some(verb) = group_member(head, sub) else {
                 return Err(format!("`ipe {shown}`: `{head} {sub}` is no command"));
-            }
-            (format!("{head} {sub}"), tail)
+            };
+            (
+                format!("{head} {sub}"),
+                tail,
+                matches!(verb, GroupedVerb::Build(_)),
+            )
         } else if is_command(head) {
-            (head.clone(), rest)
+            (head.clone(), rest, false)
         } else {
             return Err(format!("`ipe {shown}`: `{head}` is no command"));
         };
@@ -610,7 +614,7 @@ impl Producers {
                 _ => Ok(()),
             };
         }
-        if is_group(head) {
+        if delivers {
             let tail = match positionals.split_first() {
                 Some((first, tail)) if Shape::from_word(first).is_some() => tail,
                 _ => positionals.as_slice(),
@@ -708,7 +712,9 @@ fn every_guide_claim_resolves() {
 #[test]
 fn an_unknown_verb_is_refused() {
     assert!(!failures("`ipe frobnicate`").is_empty());
-    assert!(failures("`ipe fmt`").is_empty());
+    assert!(!failures("`ipe check frobnicate`").is_empty());
+    assert!(failures("`ipe check format`").is_empty());
+    assert!(failures("`ipe check format src/Main.ipe`").is_empty());
 }
 
 /// A flag the verb's help does not advertise is refused, in a span and in an
@@ -716,9 +722,9 @@ fn an_unknown_verb_is_refused() {
 #[test]
 fn an_unadvertised_flag_is_refused() {
     assert!(!failures("`ipe doc --frob`").is_empty());
-    assert!(!failures("```sh\nipe lint --frob   # x\n```").is_empty());
+    assert!(!failures("```sh\nipe check lint --frob   # x\n```").is_empty());
     assert!(failures("`ipe doc list --plain`").is_empty());
-    assert!(failures("```sh\nipe lint --fix   # x\n```").is_empty());
+    assert!(failures("```sh\nipe check lint --fix   # x\n```").is_empty());
 }
 
 /// A flag span with no command on its line or in its section is refused; one

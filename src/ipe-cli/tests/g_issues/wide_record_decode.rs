@@ -3,7 +3,7 @@
 //! The runtime curries a `succeed` constructor through one helper per
 //! parameter count, so the widest constructor a pipeline can feed is a single
 //! constant. A wider constructor is refused IPE-L0121 at the `succeed` call,
-//! by `ipe type-check` as by a build, and the remedy the refusal names (split
+//! by `ipe check types` as by a build, and the remedy the refusal names (split
 //! into sub-records joined with `map2`) builds. Each source goes through the
 //! real build front end, never accepted and left to fail `cargo build`.
 //!
@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `succeed_arity_32_builds` | `Config.succeed` of a 32-field record through `Json.Decode.Pipeline.required` | accepted; runs under `IPE_E2E=1` |
 //! | `succeed_arity_33_refused_at_the_call` | `Json.Decode.succeed` of a 33-field record alias, and of a 33-parameter named function | IPE-L0121 at `Json.Decode.succeed` |
-//! | `type_check_refuses_succeed_arity_33_naming_the_line` | that record alias under `ipe type-check` | non-zero exit naming IPE-L0121 and the `succeed` line |
+//! | `type_check_refuses_succeed_arity_33_naming_the_line` | that record alias under `ipe check types` | non-zero exit naming IPE-L0121 and the `succeed` line |
 //! | `sub_record_remedy_builds_and_runs` | the 33 fields as two sub-records joined with `Json.Decode.map2` | accepted; runs under `IPE_E2E=1` |
 //! | `codec_auto_wider_than_the_cap_refused_at_the_call` | `Codec.auto` of a 33-field witness, and of a witness nesting a 33-field record | IPE-N0041 at `Codec.auto` |
 //! | `codec_auto_nested_remedy_builds_and_runs` | the 33 fields as two nested records under `Codec.auto` | accepted; runs under `IPE_E2E=1` |
@@ -217,7 +217,7 @@ fn succeed_arity_33_refused_at_the_call() {
     );
 }
 
-/// `ipe type-check` refuses the 33-field pipeline, naming IPE-L0121 and the `succeed` line.
+/// `ipe check types` refuses the 33-field pipeline, naming IPE-L0121 and the `succeed` line.
 #[test]
 #[allow(clippy::expect_used)] // a binary that cannot spawn fails the test
 fn type_check_refuses_succeed_arity_33_naming_the_line() {
@@ -229,23 +229,23 @@ fn type_check_refuses_succeed_arity_33_naming_the_line() {
     assert!(line.is_some(), "the fixture holds a `succeed` call");
     let program = crate::root_fixture::main(&source);
     let ran = Command::new(crate::support::ipe_bin())
-        .args(["type-check", "--json"])
+        .args(["check", "types", "--json"])
         .current_dir(program.path())
         .output()
         .expect("spawn the ipe binary");
     let stderr = String::from_utf8_lossy(&ran.stderr);
     assert!(
         !ran.status.success(),
-        "`ipe type-check` must refuse a 33-field `succeed`; stderr:\n{stderr}"
+        "`ipe check types` must refuse a 33-field `succeed`; stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("IPE-L0121"),
-        "`ipe type-check` must name IPE-L0121; stderr:\n{stderr}"
+        "`ipe check types` must name IPE-L0121; stderr:\n{stderr}"
     );
     let at_line = line.map(|n| format!("\"line\":{n},"));
     assert!(
         at_line.is_some_and(|l| stderr.contains(&l)),
-        "`ipe type-check` must name the `succeed` line {line:?}; stderr:\n{stderr}"
+        "`ipe check types` must name the `succeed` line {line:?}; stderr:\n{stderr}"
     );
 }
 

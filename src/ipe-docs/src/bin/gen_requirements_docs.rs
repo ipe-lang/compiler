@@ -348,7 +348,7 @@ pub fn render_requirements_docs(facts: &RequirementsFacts) -> String {
     out.push_str("## Web client\n\n");
     let _ = writeln!(
         out,
-        "A web app's browser client also needs the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and `wasm-bindgen` `{version}` exactly (`cargo install wasm-bindgen-cli --version {version} --locked`). `ipe health` checks both.\n",
+        "A web app's browser client also needs the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and `wasm-bindgen` `{version}` exactly (`cargo install wasm-bindgen-cli --version {version} --locked`). `ipe check health` checks both.\n",
         version = facts.wasm_bindgen
     );
 

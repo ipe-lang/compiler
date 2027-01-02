@@ -112,7 +112,7 @@ struct Layout {
 /// proof of it, so it runs no rule rather than read a guessed directory whose
 /// absent `lint.ipe` would enable rules the project disabled.
 enum LintSource {
-    /// The directory the loader named, the one `ipe lint` reads for the same project.
+    /// The directory the loader named, the one `ipe check lint` reads for the same project.
     Project(PathBuf),
     /// No load resolved the project, so no configuration is known.
     Unresolved,
@@ -1498,7 +1498,7 @@ enum LintPass {
 }
 
 impl LintPass {
-    /// Load `lint.ipe` from `dir` through the loader `ipe lint` uses.
+    /// Load `lint.ipe` from `dir` through the loader `ipe check lint` uses.
     fn load(dir: &Path) -> Self {
         match ipe_lint::load_lint_config(dir) {
             Ok(config) => Self::Run(config),
@@ -4118,7 +4118,7 @@ mod tests {
     ///
     /// The test program holds `src/Util` only as context: it is neither
     /// located nor published on there, and opening it loads the build, the
-    /// universe `ipe type-check` checks it in.
+    /// universe `ipe check types` checks it in.
     #[test]
     fn opening_a_context_module_after_the_test_program_loads_its_own_universe() {
         let loader = TwoUniverseLoader::new("open");

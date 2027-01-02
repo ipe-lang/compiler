@@ -87,7 +87,7 @@ pub struct MachineOutput<'a> {
     schema: &'a str,
     /// Whether this record reports success or failure.
     status: MachineStatus,
-    /// The command that produced the record (`type-check`, `lint`, …).
+    /// The command that produced the record (`check types`, `check lint`, …).
     command: &'a str,
     /// The command's own result, a JSON object rendered by [`json::object`].
     payload: String,
@@ -263,7 +263,7 @@ mod tests {
         // lead-in must reach the machine stream with the escapes stripped and no
         // banner framing/gutter.
         let hostile = "boom \u{1b}[1;31mred\u{1b}[0m at \u{7}path";
-        let line = machine_error(OutputFormat::Json, "type-check", "pipeline", hostile);
+        let line = machine_error(OutputFormat::Json, "check types", "pipeline", hostile);
         assert!(!line.contains('\x1b'), "no ESC survives: {line:?}");
         assert!(!line.contains('\u{7}'), "no bell survives: {line:?}");
         // Envelope shape, flush-left, no leading gutter/frame newline.
@@ -283,7 +283,7 @@ mod tests {
     fn json_machine_error_escapes_a_quote_in_the_message() {
         let line = machine_error(
             OutputFormat::Json,
-            "lint",
+            "check lint",
             "pipeline",
             "unexpected \"token\"",
         );
@@ -328,7 +328,7 @@ mod tests {
         // The `--plain` failure surface: the bare sanitised reason, flush-left,
         // one line — never the human banner, never an ANSI escape.
         let hostile = "boom \u{1b}[1;31mred\u{1b}[0m at path";
-        let line = machine_error(OutputFormat::Plain, "type-check", "pipeline", hostile);
+        let line = machine_error(OutputFormat::Plain, "check types", "pipeline", hostile);
         assert!(!line.contains('\x1b'), "no ESC survives: {line:?}");
         assert!(
             !line.contains("Ipê lang"),

@@ -123,7 +123,9 @@ impl DirectiveError {
             Self::NotAllow | Self::EmptyRuleList | Self::TrailingText(_) | Self::EmptyReason => {
                 "write `-- ipe-lint: allow <rule>` (or `allow <rule>, <rule>`, or `allow all`), optionally followed by ` -- <reason>`"
             }
-            Self::UnknownRule(_) => "check for a typo; run `ipe lint --help` for the rule list",
+            Self::UnknownRule(_) => {
+                "check for a typo; run `ipe check lint --help` for the rule list"
+            }
         }
     }
 }

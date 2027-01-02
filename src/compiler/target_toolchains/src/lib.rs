@@ -5,7 +5,7 @@
 //! installs a native musl compiler on each Linux family, what to do on a host
 //! of another architecture, and which linker the emitted crate's
 //! `.cargo/config.toml` pins. The backend, the host toolchain resolver,
-//! `ipe health`, the requirements reference and CI all read this table, so an
+//! `ipe check health`, the requirements reference and CI all read this table, so an
 //! install hint cannot drift from the check it is meant to clear.
 //!
 //! The crate depends on nothing, so the docs generator reads the table without
