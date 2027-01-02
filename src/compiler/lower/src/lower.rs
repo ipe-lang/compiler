@@ -8677,9 +8677,9 @@ enum CarrierRole {
     ///
     /// An unpromoted parameter is on `Box`. A binder promotion that moves it
     /// onto `Arc` shims each of its non-callee reads outside storage back
-    /// onto `Box` ([`fn_read_shim`]), and a join branch is no storage
-    /// position, so a join reads it on its declared type either way. A
-    /// kernel plan defers to the promotion, as for [`Self::Deferred`].
+    /// onto `Box` ([`fn_read_shim`]), and neither a join branch nor a call
+    /// argument is a storage position, so a join and a kernel plan both read
+    /// it on its declared type.
     DirectParam,
 }
 
@@ -9284,7 +9284,8 @@ impl SchemeVarCarriers {
     /// A variable in `clone_vars` (the runtime bounds it `Clone`) that no
     /// rule targets, is not held under an opaque constructor, and has a bare
     /// binding that is a direct function targets the shared carrier of that
-    /// function, the `Clone` one.
+    /// function, the `Clone` one. So does a variable some position of the
+    /// signature stores ([`spine_stores_var`]): an element is on `Arc`.
     ///
     /// A variable with a target some bare slot disagrees with is converted:
     /// every bare slot of it goes through [`Lowerer::fn_carrier_coerce`] to
@@ -9300,7 +9301,7 @@ impl SchemeVarCarriers {
         for (index, arg) in args.iter().enumerate() {
             if let (Some(slot), Some(ty)) = (ipe_kernels::spine_arg(shape, index), arg.ty.as_ref())
             {
-                let typed = arg.role == CarrierRole::Typed;
+                let typed = matches!(arg.role, CarrierRole::Typed | CarrierRole::DirectParam);
                 collect_shape_bindings(slot, ty, true, typed, &mut bindings);
             }
         }
@@ -9322,7 +9323,7 @@ impl SchemeVarCarriers {
                 None
             };
             let target = target.or_else(|| {
-                (typed && !opaque && clone_vars.contains(&var))
+                (typed && !opaque && (clone_vars.contains(&var) || spine_stores_var(shape, var)))
                     .then(|| {
                         of_var
                             .iter()
@@ -9370,6 +9371,16 @@ impl SchemeVarCarriers {
             .iter()
             .find(|(bound_var, _)| *bound_var == var)
             .map(|(_, ty)| ty)
+    }
+}
+
+/// Whether a parameter or the result of the signature `shape` stores scheme variable `var` ([`ipe_kernels::shape_stores_var`]).
+fn spine_stores_var(shape: &ipe_kernels::TyShape, var: u8) -> bool {
+    match shape {
+        ipe_kernels::TyShape::Fun(param, rest) => {
+            ipe_kernels::shape_stores_var(param, var) || spine_stores_var(rest, var)
+        }
+        result => ipe_kernels::shape_stores_var(result, var),
     }
 }
 
@@ -9435,6 +9446,21 @@ fn overlay_shape_carriers(
         },
         TyShape::Tuple(_) | TyShape::Fun(..) | TyShape::Record { .. } | TyShape::Unit => base,
     }
+}
+
+/// Whether argument `slot` of a call of `callee` is a collection element: a bare
+/// scheme variable the kernel signature stores ([`spine_stores_var`]).
+fn kernel_slot_is_element(callee: &Callee, slot: usize) -> bool {
+    let Callee::Kernel(kernel) = callee else {
+        return false;
+    };
+    let Some(shape) = kernel.scheme_shape() else {
+        return false;
+    };
+    matches!(
+        ipe_kernels::spine_arg(shape, slot),
+        Some(ipe_kernels::TyShape::Var(var)) if spine_stores_var(shape, *var)
+    )
 }
 
 /// The fixed inputs of one [`shim_fn_value_reads`] walk, plus whether it rewrote a read.
@@ -9516,12 +9542,21 @@ fn shim_fn_value_reads_at(site: &ShimSite<'_>, expr: Expr, in_storage: bool) -> 
             args,
             pin,
             on_form,
-        } => Ok(Expr::Call {
-            callee,
-            args: recurse_all(args)?,
-            pin,
-            on_form,
-        }),
+        } => {
+            let args = args
+                .into_iter()
+                .enumerate()
+                .map(|(slot, arg)| {
+                    shim_fn_value_reads_at(site, arg, kernel_slot_is_element(&callee, slot))
+                })
+                .collect::<DResult<Vec<Expr>>>()?;
+            Ok(Expr::Call {
+                callee,
+                args,
+                pin,
+                on_form,
+            })
+        }
         Expr::Lambda {
             params,
             ret: lret,
@@ -26623,9 +26658,12 @@ impl<'a> Lowerer<'a> {
                     call_span,
                 )?;
                 // The same conversion for a direct function parameter of a
-                // top-level user def, on the same site budget.
+                // top-level user def, on the same site budget. A schemed
+                // kernel's slots belong to its carrier plan above.
+                let schemed_kernel =
+                    matches!(&resolved, Callee::Kernel(k) if k.scheme_shape().is_some());
                 let site = match &callee.value {
-                    canon::Expr_::VarTopLevel { module, name } => {
+                    canon::Expr_::VarTopLevel { module, name } if !schemed_kernel => {
                         match self.types.env.get(&(module.clone(), *name)) {
                             Some(declared) => self.demote_shared_fn_read_args(
                                 declared,
@@ -41056,6 +41094,12 @@ mod tests {
     const MAYBE_A_TWICE: ipe_kernels::TyShape =
         ipe_kernels::TyShape::Fun(&MAYBE_A, &ipe_kernels::TyShape::Fun(&MAYBE_A, &MAYBE_A));
 
+    /// `a -> a -> a`, storing `a` in no position.
+    const A_TWICE: ipe_kernels::TyShape = ipe_kernels::TyShape::Fun(
+        &ipe_kernels::TyShape::Var(0),
+        &ipe_kernels::TyShape::Fun(&ipe_kernels::TyShape::Var(0), &ipe_kernels::TyShape::Var(0)),
+    );
+
     /// `Maybe a -> Task a`, holding `a` under an opaque result constructor.
     const MAYBE_A_TO_TASK_A: ipe_kernels::TyShape = ipe_kernels::TyShape::Fun(
         &MAYBE_A,
@@ -41114,9 +41158,10 @@ mod tests {
         }
     }
 
-    /// A `Clone`-bounded variable bare-bound to a direct function converts to the shared carrier.
+    /// A variable bare-bound to a direct function converts to the shared carrier when it
+    /// is `Clone`-bounded or the signature stores it, and keeps `Box` otherwise.
     #[test]
-    fn scheme_var_plan_promotes_a_cloned_direct_function() {
+    fn scheme_var_plan_promotes_a_cloned_or_stored_direct_function() {
         use super::{Carried, SchemeVarCarriers};
         let args = [
             Carried::typed(Some(IrType::Int)),
@@ -41130,12 +41175,21 @@ mod tests {
             matches!(&promoted, Some(Ok(plan)) if plan.conversion(0) == Some(&shared)),
             "a `Box` element of `List.repeat` is not moved onto `Arc`: {promoted:?}"
         );
-        let kept = KernelFn::ListRepeat
+        let stored = KernelFn::ListRepeat
             .scheme_shape()
             .map(|shape| SchemeVarCarriers::plan(shape, &args, &[]));
         assert!(
-            matches!(&kept, Some(Ok(plan)) if plan.conversion(0).is_none()),
-            "a variable without a `Clone` row is promoted: {kept:?}"
+            matches!(&stored, Some(Ok(plan)) if plan.conversion(0) == Some(&shared)),
+            "a `Box` function stored by `List.repeat` is not moved onto `Arc`: {stored:?}"
+        );
+        let both = [
+            Carried::typed(Some(direct_fn())),
+            Carried::typed(Some(direct_fn())),
+        ];
+        let kept = SchemeVarCarriers::plan(&A_TWICE, &both, &[]);
+        assert!(
+            kept.as_ref().is_ok_and(|plan| plan.conversion(0).is_none()),
+            "a variable neither `Clone`-bounded nor stored is promoted: {kept:?}"
         );
     }
 
@@ -41185,9 +41239,10 @@ mod tests {
         );
     }
 
-    /// A function def parameter's read is settled at a join, and still undecided in a kernel plan.
+    /// A function def parameter's read is `Box` at a join and in a kernel plan, and
+    /// still converts at a def return.
     #[test]
-    fn direct_param_read_is_settled_at_a_join_only() {
+    fn direct_param_read_is_settled_at_a_join_and_in_a_kernel_plan() {
         use super::{Carried, CarrierRole, SchemeVarCarriers};
         let param = Carried {
             ty: Some(direct_fn()),
@@ -41203,7 +41258,7 @@ mod tests {
         assert_eq!(
             CarrierRole::of_join(&[stored, param.clone()]),
             CarrierRole::DirectParam,
-            "a join over a parameter read is decided for a kernel plan"
+            "a join over a parameter read loses its direct-parameter role"
         );
         let deferred = Carried {
             ty: Some(direct_fn()),
@@ -41219,12 +41274,12 @@ mod tests {
             .map(|shape| SchemeVarCarriers::plan(shape, &args, &[]));
         let expected = SchemeVarCarriers {
             bound: vec![(0, shared_fn())],
-            converted: Vec::new(),
+            converted: vec![0],
         };
         assert_eq!(
             plan,
             Some(Ok(expected)),
-            "a parameter read is converted in a kernel plan"
+            "a parameter read keeps `Box` in a kernel plan binding `Arc`"
         );
     }
 

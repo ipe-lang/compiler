@@ -2003,6 +2003,86 @@ main =
     );
 }
 
+/// A kernel argument that becomes a collection element takes the element's
+/// carrier, whether the function is a parameter, is reused, or the kernel is
+/// passed as a value.
+#[test]
+fn a_function_entering_a_collection_through_a_kernel_builds_and_runs() {
+    assert_accepted(
+        "fn_into_kernel_element",
+        r#"module Main exposing (main)
+
+import Ipe.Dict as Dict
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.Result as Result
+import Ipe.String as String
+
+
+run : (String -> String) -> String
+run f =
+    f "z"
+
+
+joined : List (String -> String) -> String
+joined gs =
+    String.join "" (List.map run gs)
+
+
+fs : List (String -> String)
+fs =
+    [ \z -> z ++ "?" ]
+
+
+direct : String -> String
+direct z =
+    z ++ "d"
+
+
+once : (String -> String) -> String
+once v =
+    joined (List.singleton v)
+
+
+use : (String -> String) -> String
+use v =
+    String.join ","
+        [ joined (List.repeat 2 v)
+        , joined (List.intersperse v [ v ])
+        , joined (List.cons v [ v ])
+        , joined (v :: v :: [])
+        , joined (List.foldr List.cons [] [ v, v ])
+        , joined (List.concatMap List.singleton [ v, v ])
+        , joined (List.concatMap (\n -> List.repeat n v) [ 1, 2 ])
+        , joined (List.foldl (\_ acc -> v :: acc) [ v ] [ 1 ])
+        , String.join "" (List.map run (Dict.values (Dict.insert 2 v (Dict.singleton 1 v))))
+        , run (Maybe.withDefault v (Dict.get 1 (Dict.singleton 1 v)))
+        , run (Maybe.withDefault v (List.head fs))
+        , run (Maybe.withDefault v Nothing)
+        , run (Result.withDefault v (Ok v))
+        , run (identity v)
+        , run (always v 1)
+        ]
+
+
+main : Task Error ()
+main =
+    let
+        stored =
+            case fs of
+                x :: _ ->
+                    once x ++ ";" ++ use x
+
+                [] ->
+                    ""
+    in
+    Io.writeStdout (stored ++ ";" ++ once direct ++ ";" ++ use direct)
+"#,
+        "z?;z?z?,z?,z?z?,z?z?,z?z?,z?z?,z?z?z?,z?z?,z?z?,z?,z?,z?,z?,z?,z?;zd;zdzd,zd,zdzd,zdzd,zdzd,zdzd,zdzdzd,zdzd,zdzd,zd,z?,zd,zd,zd,zd",
+    );
+}
+
 /// One value kind of the use-position matrix.
 struct MatrixKind {
     name: &'static str,
@@ -2312,7 +2392,7 @@ const MATRIX_POSITIONS: &[MatrixPosition] = &[
         name: "repeat",
         body: r#"String.join "" (List.map show (List.repeat 2 v)) ++ show v"#,
         renders: 3,
-        takes_fun: false,
+        takes_fun: true,
         takes_generic: true,
     },
     MatrixPosition {
@@ -2417,7 +2497,8 @@ identity x =
 ";
 
 /// The matrix program and the output it must print: every kind in every
-/// position, with `v` as a parameter, a `let` local, and a type variable.
+/// position, with `v` as a parameter, a `let` local, a collection element, and a
+/// type variable.
 fn use_position_matrix() -> (String, String) {
     let mut defs: Vec<String> = Vec::new();
     let mut calls: Vec<String> = Vec::new();
@@ -2457,10 +2538,19 @@ fn use_position_matrix() -> (String, String) {
             ));
             calls.push(format!("par_{p}_{k} {literal}"));
             expected.push(rendered.clone());
+            // A `let`-bound lambda has no copy to repeat (IPE-L0164).
+            if !(is_fun && p == "repeat") {
+                defs.push(format!(
+                    "loc_{p}_{k} : String\nloc_{p}_{k} =\n    let\n        v =\n            {literal}\n\n        show =\n            show_{k}\n    in\n    {body}\n"
+                ));
+                calls.push(format!("loc_{p}_{k}"));
+                expected.push(rendered.clone());
+            }
             defs.push(format!(
-                "loc_{p}_{k} : String\nloc_{p}_{k} =\n    let\n        v =\n            {literal}\n\n        show =\n            show_{k}\n    in\n    {body}\n"
+                "sto_{p}_{k} : String\nsto_{p}_{k} =\n    let\n        show =\n            show_{k}\n    in\n    case [ {literal} ] of\n        v :: _ ->\n            {}\n\n        [] ->\n            \"\"\n",
+                body.replace('\n', "\n    ")
             ));
-            calls.push(format!("loc_{p}_{k}"));
+            calls.push(format!("sto_{p}_{k}"));
             expected.push(rendered.clone());
             // A function at a type variable is refused (IPE-L0107).
             if pos.takes_generic && !is_fun {
