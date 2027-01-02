@@ -2003,6 +2003,40 @@ const _: () = assert!(
     "a kernel declaring Random or Clock must yield a Task or Sub, and StdlibKernel::answers_undeferred must name only those that do not",
 );
 
+/// Whether a kernel's result type agrees with its reach into process-global state.
+///
+/// A kernel whose [`StdlibKernel::reaches_process_state`] holds answers through
+/// a `Task` or a `Sub`, so no pure expression reads or writes a value that
+/// outlives the call; an unschemed one is refused.
+#[must_use]
+pub const fn process_state_result_agrees(reaches: bool, shape: Option<&TyShape>) -> bool {
+    let deferred = match shape {
+        Some(shape) => shape_yields_effect(shape),
+        None => false,
+    };
+    !reaches || deferred
+}
+
+/// Whether every kernel of `kernels` satisfies [`process_state_result_agrees`].
+#[must_use]
+pub const fn process_state_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
+    let mut rest = kernels;
+    while let Some((kernel, tail)) = rest.split_first() {
+        if !process_state_result_agrees(kernel.reaches_process_state(), kernel.scheme_shape()) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel reaching process-global mutable state has a scheme that is not a `Task` or `Sub`, so a pure expression never reads or writes it [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    process_state_kernels_are_deferred(StdlibKernel::ALL),
+    "a kernel named by StdlibKernel::reaches_process_state must yield a Task or Sub",
+);
+
 /// The widest constructor a decoder `succeed` takes (`Json.Decode`, `Config`, `Db.Decode`).
 ///
 /// The runtime curries a `succeed` constructor through one helper per
@@ -4614,15 +4648,15 @@ pub enum StdlibKernel {
     /// distributed toward zero. Caps `parts` at 100k (memory-amplification
     /// guard) and returns `[]` on overflow / non-positive parts.
     MoneyAllocate,
-    /// `Money.setRate : String -> String -> Decimal -> Result Error ()` —
+    /// `Money.setRate : String -> String -> Decimal -> Task Error ()` —
     /// register an FX rate (positive-only; auto-inverse; bounded registry).
     MoneySetRate,
-    /// `Money.getRate : String -> String -> Result Error Decimal` — look up a
+    /// `Money.getRate : String -> String -> Task Error Decimal` — look up a
     /// registered rate (identity for from==to; missing → Err).
     MoneyGetRate,
-    /// `Money.hasRate : String -> String -> Bool`.
+    /// `Money.hasRate : String -> String -> Task Error Bool`.
     MoneyHasRate,
-    /// `Money.clearRates : () -> Result Error ()` — drop every registered rate.
+    /// `Money.clearRates : () -> Task Error ()` — drop every registered rate.
     MoneyClearRates,
     // ── Ipe.Db.Sql — SqlFragment builder ───────────────────────
     // Typed, parameterized WHERE-fragment combinators. Replace the removed
@@ -6873,6 +6907,11 @@ impl StdlibKernel {
                 | Self::AuthSignToken
                 | Self::AuthHashPassword
                 | Self::AuthHashPasswordBcrypt
+                | Self::RateLimitAllow
+                | Self::MoneySetRate
+                | Self::MoneyGetRate
+                | Self::MoneyHasRate
+                | Self::MoneyClearRates
                 | Self::LogInfo
                 | Self::LogDebug
                 | Self::LogWarn
@@ -7968,6 +8007,31 @@ impl StdlibKernel {
     #[must_use]
     pub const fn answers_undeferred(self) -> bool {
         matches!(self, Self::AuthVerifyToken)
+    }
+
+    /// `true` when this kernel's runtime reads or writes a process-global mutable registry.
+    ///
+    /// The `RateLimit` buckets, the `Money` rate table and the `Cache` instances
+    /// outlive the call, so one call observes another. A new kernel over such a
+    /// registry is listed here; a build-time check then refuses a pure scheme.
+    #[must_use]
+    pub const fn reaches_process_state(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimitAllow
+                | Self::MoneySetRate
+                | Self::MoneyGetRate
+                | Self::MoneyHasRate
+                | Self::MoneyClearRates
+                | Self::CacheNewRaw
+                | Self::CacheGet
+                | Self::CachePut
+                | Self::CacheRemove
+                | Self::CacheClear
+                | Self::CacheSize
+                | Self::CacheStats
+                | Self::CacheDestroyRaw
+        )
     }
 
     /// `true` when this variant belongs to the `Ipe.Auth` kernel family
@@ -9369,7 +9433,7 @@ mod tests {
     use super::StdlibKernel;
     use super::{
         Capability, EndpointKind, RemoteRole, TyShape, capability_result_agrees,
-        remote_roles_cover_remote_kernels, shape_yields_setting,
+        process_state_result_agrees, remote_roles_cover_remote_kernels, shape_yields_setting,
         split_settings_cover_setting_kernels,
     };
 
@@ -9389,6 +9453,26 @@ mod tests {
         }
         assert!(capability_result_agrees(None, Some(PLAIN), false));
         assert!(!capability_result_agrees(None, Some(PLAIN), true));
+    }
+
+    /// A kernel reaching process-global state is refused a plain or missing scheme.
+    #[test]
+    fn a_process_state_kernel_with_a_plain_result_is_refused() {
+        const PLAIN: &TyShape = &super::schemes::STRING_TO_STRING_TO_BOOL;
+        const DEFERRED: &TyShape = &super::schemes::MONEY_HAS_RATE;
+        assert!(!process_state_result_agrees(true, Some(PLAIN)));
+        assert!(!process_state_result_agrees(true, None));
+        assert!(process_state_result_agrees(true, Some(DEFERRED)));
+        assert!(process_state_result_agrees(false, Some(PLAIN)));
+        for kernel in [
+            StdlibKernel::RateLimitAllow,
+            StdlibKernel::MoneySetRate,
+            StdlibKernel::MoneyGetRate,
+            StdlibKernel::MoneyHasRate,
+            StdlibKernel::MoneyClearRates,
+        ] {
+            assert!(kernel.reaches_process_state(), "{kernel:?}");
+        }
     }
 
     /// Whether `kernel`'s mapper argument `arg` binds a stored element at parameter `param`.

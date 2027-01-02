@@ -1,13 +1,15 @@
 -- | Limit how often something may happen, per key.
 --
 -- Each pair of a limit name and a key, such as a user name, has its own bucket
--- of tokens. A call takes one token; the bucket refills at a steady rate.
+-- of tokens. Running the task takes one token; the bucket refills at a steady
+-- rate. The task yields `False` when the caller must be turned away, so act on
+-- the value it yields.
 --
 -- ```ipe
 -- import Ipe.Server.RateLimit as RateLimit
 --
 --
--- mayTryLogin : String -> Bool
+-- mayTryLogin : String -> Task Error Bool
 -- mayTryLogin user =
 --     RateLimit.allow "login" user 5 1
 -- ```
@@ -24,6 +26,9 @@ import Ipe.Ffi.Kernel as Kernel
 
 
 -- | Take a token for a key, and give `False` when none is left.
+--
+-- The token is taken each time the task runs, and building the task takes
+-- nothing.
 --
 -- The arguments are the limit's name, the key, the number of tokens a full
 -- bucket holds, and how many tokens return each second.

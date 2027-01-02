@@ -26,6 +26,29 @@ Three knots.
   [`Decimal`](decimal.md) underneath, then rendered by `Money.format` with the
   currency's own minor-unit rules.
 
+## Exchange rates are effects
+
+The rate table is one mutable table shared by the whole program, so reading or
+writing it is a `Task`, never a plain value:
+
+| Function | Type |
+|----------|------|
+| `Money.setRate` | `Currency -> Currency -> Decimal -> Task Error ()` |
+| `Money.getRate` | `Currency -> Currency -> Task Error Decimal` |
+| `Money.hasRate` | `Currency -> Currency -> Task Error Bool` |
+| `Money.clearRates` | `() -> Task Error ()` |
+| `Money.convert` | `Currency -> Money -> Task Error Money` |
+
+Chain them with `Task.andThen`, so a conversion runs after the rate it needs is
+registered:
+
+```ipe
+inEuros : Money -> Task Error Money
+inEuros bill =
+    Money.setRate USD EUR (Decimal.fromInt 2)
+        |> Task.andThen (\_ -> Money.convert EUR bill)
+```
+
 ## A worked example: splitting a restaurant bill
 
 The example under
@@ -111,7 +134,8 @@ amount.
   `ipe doc Ipe.Money.allocate` the fair split.
 - **Sibling guides:** [Decimal](decimal.md) — the exact-arithmetic magnitude every
   `Money` is built on. [Result](result.md) — the failure type a currency mismatch
-  or a bad conversion returns. [Lists](list.md) — `allocate` returns a list of
+  returns. [Task](task.md) — what the rate table functions return; a missing rate
+  fails the task. [Lists](list.md) — `allocate` returns a list of
   shares; `sumOf` folds one back. [Strings](string.md) — formatting the rendered
   amounts.
 - **Concepts:** [Types and inference](types.md) — how the `Currency` in a `Money`'s

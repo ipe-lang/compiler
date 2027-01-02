@@ -6708,10 +6708,24 @@ struct Bucket {
     last: f64,
 }
 
-/// RateLimit.allow : String -> String -> Int -> Int -> Bool — token bucket per
-/// (name, key); capacity tokens, refilled `refill_per_sec`. True if a token was
-/// consumed.
-pub fn rate_limit_allow(name: String, key: String, capacity: i64, refill_per_sec: i64) -> bool {
+/// `RateLimit.allow : String -> String -> Int -> Int -> Task Error Bool`.
+///
+/// Token bucket per (name, key): `capacity` tokens, refilled `refill_per_sec`.
+/// `True` if a token was consumed. Each run of the task reads the clock and
+/// checks and consumes under one hold of the bucket lock; building the task
+/// consumes nothing.
+#[must_use]
+pub fn rate_limit_allow<E: Send + 'static>(
+    name: String,
+    key: String,
+    capacity: i64,
+    refill_per_sec: i64,
+) -> IpeTask<E, bool> {
+    Box::pin(async move { ok_res(take_token(name, key, capacity, refill_per_sec)) })
+}
+
+/// Consume one token of the (name, key) bucket, `false` when none is left.
+fn take_token(name: String, key: String, capacity: i64, refill_per_sec: i64) -> bool {
     static B: OnceLock<Mutex<HashMap<(String, String), Bucket>>> = OnceLock::new();
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let cap = capacity.max(0) as f64;

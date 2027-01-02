@@ -7,7 +7,7 @@
 //! these kernels — so every function below takes the code as a plain String.
 
 use super::decimal::{exact_scaled, fixed_places};
-use super::{Decimal, IpeMaybe, IpeResult};
+use super::{Decimal, IpeMaybe, IpeResult, IpeTask, ok_res};
 use crate::core::{CeilingKernel, DecimalOp, RuntimeTrip, trip};
 use rust_decimal::Decimal as RD;
 use rust_decimal::RoundingStrategy;
@@ -198,15 +198,22 @@ fn rates() -> &'static Mutex<HashMap<(String, String), RD>> {
     RATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `setRate : Code -> Code -> Decimal -> Result Error ()`.
+/// `setRate : Code -> Code -> Decimal -> Task Error ()`.
+///
 /// Negative or zero rate → error. The inverse, rounded to 16 decimal places, is
-/// auto-registered; an inverse that rounds to zero is never registered.
+/// auto-registered; an inverse that rounds to zero is never registered. The
+/// registry changes when the task runs, not when it is built.
 #[must_use]
-pub fn money_set_rate<E: From<String>>(
+pub fn money_set_rate<E: From<String> + Send + 'static>(
     from: String,
     to: String,
     rate: Decimal,
-) -> IpeResult<E, ()> {
+) -> IpeTask<E, ()> {
+    Box::pin(async move { set_rate(&from, &to, rate) })
+}
+
+/// Registers `rate` and its inverse under one hold of the registry lock.
+fn set_rate<E: From<String>>(from: &str, to: &str, rate: Decimal) -> IpeResult<E, ()> {
     // Reject absurd codes (real ISO-4217 / crypto tickers are ≤ ~5 chars; 16 is
     // generous) so the registry key can't be a memory-amplification vector.
     const MAX_CODE_LEN: usize = 16;
@@ -252,10 +259,19 @@ pub fn money_set_rate<E: From<String>>(
     IpeResult::Ok(())
 }
 
-/// `getRate : Code -> Code -> Result Error Decimal`.
-/// from == to returns 1.0; else looks up. Missing → Err.
+/// `getRate : Code -> Code -> Task Error Decimal`.
+///
+/// from == to returns 1.0; else looks up when the task runs. Missing → Err.
 #[must_use]
-pub fn money_get_rate<E: From<String>>(from: String, to: String) -> IpeResult<E, Decimal> {
+pub fn money_get_rate<E: From<String> + Send + 'static>(
+    from: String,
+    to: String,
+) -> IpeTask<E, Decimal> {
+    Box::pin(async move { get_rate(&from, &to) })
+}
+
+/// The rate registered for the pair now.
+fn get_rate<E: From<String>>(from: &str, to: &str) -> IpeResult<E, Decimal> {
     let from = from.trim().to_uppercase();
     let to = to.trim().to_uppercase();
     if from == to {
@@ -270,9 +286,14 @@ pub fn money_get_rate<E: From<String>>(from: String, to: String) -> IpeResult<E,
     }
 }
 
-/// `hasRate : Code -> Code -> Bool`.
+/// `hasRate : Code -> Code -> Task Error Bool`.
 #[must_use]
-pub fn money_has_rate(from: String, to: String) -> bool {
+pub fn money_has_rate<E: Send + 'static>(from: String, to: String) -> IpeTask<E, bool> {
+    Box::pin(async move { ok_res(has_rate(&from, &to)) })
+}
+
+/// Whether a rate is registered for the pair now.
+fn has_rate(from: &str, to: &str) -> bool {
     let from = from.trim().to_uppercase();
     let to = to.trim().to_uppercase();
     if from == to {
@@ -284,17 +305,25 @@ pub fn money_has_rate(from: String, to: String) -> bool {
     map.contains_key(&(from, to))
 }
 
-/// `clearRates : () -> Result Error ()` — test/admin only.
+/// `clearRates : () -> Task Error ()` — test/admin only.
+///
 /// The compiled-source `Ipe.Money.clearRates` is a point-free `Kernel.kernel`
-/// alias of type `() -> Result Error ()`, so the emit passes a unit argument
-/// (matching the arity-1 unit-kernel convention, e.g. `uuid_v4(_: ())`).
+/// alias, so the emit passes a unit argument (the arity-1 unit-kernel
+/// convention, as in `uuid_v4(_: ())`).
 #[must_use]
-pub fn money_clear_rates<E: From<String>>(_: ()) -> IpeResult<E, ()> {
-    let mut map = rates()
+pub fn money_clear_rates<E: Send + 'static>(_: ()) -> IpeTask<E, ()> {
+    Box::pin(async move {
+        clear_rates();
+        ok_res(())
+    })
+}
+
+/// Empties the rate registry now.
+fn clear_rates() {
+    rates()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.clear();
-    IpeResult::Ok(())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 // ── Allocate (fair split with residue distributed early) ───────────
@@ -486,35 +515,35 @@ mod tests {
     fn test_money_rates_roundtrip() {
         let _guard = rate_test_lock();
         // Clear any rates from prior tests
-        let _: IpeResult<String, ()> = money_clear_rates(());
+        clear_rates();
         // Set USD->EUR = 0.9; auto-registers EUR->USD ≈ 1.111
-        let _: IpeResult<String, ()> = money_set_rate("USD".into(), "EUR".into(), d("0.9"));
-        assert!(money_has_rate("USD".into(), "EUR".into()));
-        assert!(money_has_rate("EUR".into(), "USD".into()));
-        let r: IpeResult<String, Decimal> = money_get_rate("USD".into(), "EUR".into());
+        let _: IpeResult<String, ()> = set_rate("USD", "EUR", d("0.9"));
+        assert!(has_rate("USD", "EUR"));
+        assert!(has_rate("EUR", "USD"));
+        let r: IpeResult<String, Decimal> = get_rate("USD", "EUR");
         match r {
             IpeResult::Ok(v) => assert_eq!(v.0.to_string(), "0.9"),
             IpeResult::Err(_) => panic!("getRate USD->EUR failed"),
         }
         // Identity
-        let r2: IpeResult<String, Decimal> = money_get_rate("USD".into(), "USD".into());
+        let r2: IpeResult<String, Decimal> = get_rate("USD", "USD");
         if let IpeResult::Ok(v) = r2 {
             assert_eq!(v.0, RD::from(1));
         } else {
             panic!("identity rate failed");
         }
         // Missing
-        let r3: IpeResult<String, Decimal> = money_get_rate("USD".into(), "XYZ".into());
+        let r3: IpeResult<String, Decimal> = get_rate("USD", "XYZ");
         assert!(matches!(r3, IpeResult::Err(_)));
     }
 
     #[test]
     fn test_money_set_rate_negative_rejected() {
         let _guard = rate_test_lock();
-        let _: IpeResult<String, ()> = money_clear_rates(());
-        let r: IpeResult<String, ()> = money_set_rate("USD".into(), "EUR".into(), d("-1"));
+        clear_rates();
+        let r: IpeResult<String, ()> = set_rate("USD", "EUR", d("-1"));
         assert!(matches!(r, IpeResult::Err(_)));
-        let r: IpeResult<String, ()> = money_set_rate("USD".into(), "EUR".into(), d("0"));
+        let r: IpeResult<String, ()> = set_rate("USD", "EUR", d("0"));
         assert!(matches!(r, IpeResult::Err(_)));
     }
 
@@ -628,17 +657,39 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_task_touches_the_registry_only_when_run() {
+        let _guard = rate_test_lock();
+        clear_rates();
+        let code = |c: &str| c.to_string();
+        let set: IpeTask<crate::error::IpeError, ()> =
+            money_set_rate(code("QQC"), code("QQD"), d("2"));
+        let has: IpeTask<crate::error::IpeError, bool> = money_has_rate(code("QQC"), code("QQD"));
+        assert!(
+            !has_rate("QQC", "QQD"),
+            "building the task registered a rate"
+        );
+        assert!(crate::task::block_on(set).is_ok());
+        assert!(matches!(crate::task::block_on(has), IpeResult::Ok(true)));
+        let clear: IpeTask<crate::error::IpeError, ()> = money_clear_rates(());
+        assert!(
+            has_rate("QQC", "QQD"),
+            "building the task cleared the registry"
+        );
+        assert!(crate::task::block_on(clear).is_ok());
+        assert!(!has_rate("QQC", "QQD"));
+    }
+
+    #[test]
     fn a_zero_rounding_inverse_is_never_registered() {
         let _guard = rate_test_lock();
-        let code = |c: &str| c.to_string();
         let set = |rate: &str| -> bool {
-            let r: IpeResult<String, ()> = money_set_rate(code("QQA"), code("QQB"), d(rate));
+            let r: IpeResult<String, ()> = set_rate("QQA", "QQB", d(rate));
             matches!(r, IpeResult::Ok(()))
         };
         assert!(set("2"));
-        assert!(money_has_rate(code("QQB"), code("QQA")));
+        assert!(has_rate("QQB", "QQA"));
         assert!(set("100000000000000000000"));
-        assert!(money_has_rate(code("QQA"), code("QQB")));
-        assert!(!money_has_rate(code("QQB"), code("QQA")));
+        assert!(has_rate("QQA", "QQB"));
+        assert!(!has_rate("QQB", "QQA"));
     }
 }

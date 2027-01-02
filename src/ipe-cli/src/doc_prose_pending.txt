@@ -370,7 +370,6 @@ Ipe.Money.fromMinor
 Ipe.Money.fromString
 Ipe.Money.gt
 Ipe.Money.gte
-Ipe.Money.hasRate
 Ipe.Money.isNegative
 Ipe.Money.isPositive
 Ipe.Money.isZero

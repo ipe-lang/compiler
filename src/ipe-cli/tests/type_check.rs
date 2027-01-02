@@ -254,6 +254,37 @@ fn crypto_aead_wrong_roles_are_type_errors() -> TestResult {
     Ok(())
 }
 
+/// The `Money` rate table is process-global: every use of it is a `Task`.
+#[test]
+fn money_rate_effects_type_check_as_tasks() -> TestResult {
+    let (ok, _, stderr) = check_fixture("money_rate_effects_ok.ipe")?;
+    assert!(
+        ok,
+        "the rate table used as a Task must type-check:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// No pure type reads or writes the `Money` rate table.
+#[test]
+fn money_rate_table_used_as_a_pure_value_is_a_type_error() -> TestResult {
+    for name in [
+        "money_set_rate_as_result_is_type_error.ipe",
+        "money_get_rate_as_result_is_type_error.ipe",
+        "money_has_rate_as_bool_is_type_error.ipe",
+        "money_clear_rates_as_result_is_type_error.ipe",
+        "money_convert_as_result_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(name)?;
+        assert!(!ok, "{name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{name}: expected a type mismatch, got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// SECURITY: the typed-`Key` path type-checks. A `Key` built once at the parse
 /// boundary (`keyFromString`) flows into both `hmacSha256` and the AEAD
 /// `aesGcmEncrypt` — the only sanctioned way to supply key material. This is the

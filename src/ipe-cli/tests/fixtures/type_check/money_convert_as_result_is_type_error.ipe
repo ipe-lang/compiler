@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Decimal as Decimal exposing (Decimal)
+import Ipe.Io as Io
+import Ipe.Money as Money exposing (Money, Currency(..))
+import Ipe.Task as Task
+
+-- A conversion reads the shared rate table, so it is never a pure value.
+
+inEuros : Money -> Result Error Money
+inEuros bill =
+    Money.convert EUR bill
+
+main : Task ()
+main =
+    Io.println "unreachable"

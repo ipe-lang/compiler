@@ -8880,6 +8880,37 @@ mod tests {
         }
     }
 
+    /// `RateLimit.allow` consumes a token from a process-global bucket, so it is
+    /// a `Task`: a limit decision never type-checks as a pure `Bool`.
+    #[test]
+    fn rate_limit_allow_used_as_a_bool_is_refused() {
+        let head = "module Main exposing (run)\n\n\
+             import Ipe.Server.RateLimit as RateLimit\n\n";
+        let call = "RateLimit.allow \"login\" \"user\" 5 1";
+
+        let task = format!("{head}run : Task Error Bool\nrun =\n    {call}\n");
+        let (m, mut i) = canon_src(&task).expect("the Task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            solved.is_ok(),
+            "`{call}` must type-check as a Task: {solved:?}"
+        );
+
+        let annotated = format!("{head}run : Bool\nrun =\n    {call}\n");
+        let branched = format!(
+            "{head}run : String\nrun =\n    if {call} then\n        \
+             \"in\"\n\n    else\n        \"out\"\n"
+        );
+        for src in [annotated, branched] {
+            let (m, mut i) = canon_src(&src).expect("the Bool-use fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "`{call}` used as a Bool must be rejected at type-check: {solved:?}"
+            );
+        }
+    }
+
     /// Reference-parity semantics (Boundary Scheme Promotion, class-1
     /// inference fix #2): an *un*annotated binding is monomorphic *within its
     /// home module* — every same-module reference shares one variable, so

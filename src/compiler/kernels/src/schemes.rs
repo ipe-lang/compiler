@@ -81,11 +81,13 @@ pub const CHAR_TO_CHAR_ARROW: TyShape = TyShape::Fun(&CHAR_TO_CHAR, &STRING_TO_S
 pub const CHAR_TO_BOOL_TO_STRING_STRING: TyShape = TyShape::Fun(&CHAR_TO_BOOL, &STRING_TO_STRING);
 pub const STRING_TO_BOOL_SPINE: TyShape = TyShape::Fun(&STRING, &BOOL);
 pub const CHAR_TO_BOOL_TO_STRING_BOOL: TyShape = TyShape::Fun(&CHAR_TO_BOOL, &STRING_TO_BOOL_SPINE);
-// `String -> String -> Int -> Int -> Bool` (RateLimit.allow).
-pub const INT_TO_INT_TO_BOOL: TyShape = TyShape::Fun(&INT, &INT_TO_BOOL);
-pub const STRING_TO_INT_TO_INT_TO_BOOL: TyShape = TyShape::Fun(&STRING, &INT_TO_INT_TO_BOOL);
-pub const STRING_TO_STRING_TO_INT_TO_INT_TO_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_INT_TO_INT_TO_BOOL);
+// `String -> String -> Int -> Int -> Task Error Bool` (RateLimit.allow).
+pub const INT_TO_TASK_BOOL: TyShape = TyShape::Fun(&INT, &TASK_BOOL);
+pub const INT_TO_INT_TO_TASK_BOOL: TyShape = TyShape::Fun(&INT, &INT_TO_TASK_BOOL);
+pub const STRING_TO_INT_TO_INT_TO_TASK_BOOL: TyShape =
+    TyShape::Fun(&STRING, &INT_TO_INT_TO_TASK_BOOL);
+pub const STRING_TO_STRING_TO_INT_TO_INT_TO_TASK_BOOL: TyShape =
+    TyShape::Fun(&STRING, &STRING_TO_INT_TO_INT_TO_TASK_BOOL);
 
 // ── Polymorphic leaves for the core `List` combinator family. ──
 // Scheme-local type variables `a` (index 0) and `b` (index 1); `Int` /
@@ -2688,16 +2690,16 @@ pub const STRING_TO_DECIMAL_TO_STRING: TyShape = TyShape::Fun(&STRING, &DECIMAL_
 pub const DECIMAL_TO_LIST_DECIMAL: TyShape = TyShape::Fun(&DECIMAL, &LIST_DECIMAL);
 pub const INT_TO_DECIMAL_TO_LIST_DECIMAL: TyShape = TyShape::Fun(&INT, &DECIMAL_TO_LIST_DECIMAL);
 pub const MONEY_ALLOCATE: TyShape = TyShape::Fun(&INT, &INT_TO_DECIMAL_TO_LIST_DECIMAL);
-// `Money.setRate : String -> String -> Decimal -> Result Error ()`.
-pub const DECIMAL_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&DECIMAL, &RESULT_ERR_UNIT);
-pub const STRING_TO_DECIMAL_TO_RESULT_ERR_UNIT: TyShape =
-    TyShape::Fun(&STRING, &DECIMAL_TO_RESULT_ERR_UNIT);
-pub const MONEY_SET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_DECIMAL_TO_RESULT_ERR_UNIT);
-// `Money.getRate : String -> String -> Result Error Decimal`.
-pub const STRING_TO_RESULT_ERR_DECIMAL_MONEY: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_DECIMAL);
-pub const MONEY_GET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_DECIMAL_MONEY);
-// `Money.clearRates : () -> Result Error ()`.
-pub const UNIT_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&UNIT, &RESULT_ERR_UNIT);
+// `Money.setRate : String -> String -> Decimal -> Task Error ()`.
+pub const DECIMAL_TO_TASK_UNIT: TyShape = TyShape::Fun(&DECIMAL, &TASK_UNIT);
+pub const STRING_TO_DECIMAL_TO_TASK_UNIT: TyShape = TyShape::Fun(&STRING, &DECIMAL_TO_TASK_UNIT);
+pub const MONEY_SET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_DECIMAL_TO_TASK_UNIT);
+// `Money.getRate : String -> String -> Task Error Decimal`.
+pub const TASK_DECIMAL: TyShape = TyShape::Con(BuiltinTag::Task, &[DECIMAL]);
+pub const STRING_TO_TASK_DECIMAL: TyShape = TyShape::Fun(&STRING, &TASK_DECIMAL);
+pub const MONEY_GET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_DECIMAL);
+// `Money.hasRate : String -> String -> Task Error Bool`.
+pub const MONEY_HAS_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_BOOL);
 
 // ── Ipe.App runtime-config front door / Ipe.Web settings. ──
 pub const SETTING_A: TyShape = TyShape::Con(BuiltinTag::Setting, &[A]);

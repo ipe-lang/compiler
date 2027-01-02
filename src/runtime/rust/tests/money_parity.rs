@@ -24,6 +24,14 @@ fn d(s: &str) -> ipe_runtime_rust::decimal::Decimal {
     }
 }
 
+/// Whether the registry holds a rate for the pair, read by running the task.
+fn has_rate(from: String, to: String) -> bool {
+    matches!(
+        block_on(money_has_rate::<IpeError>(from, to)),
+        IpeResult::Ok(true)
+    )
+}
+
 // ── Currency properties ─────────────────────────────────────────────────────
 
 #[test]
@@ -222,22 +230,25 @@ fn rate_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn fx_rate_round_trip_matches_go() {
     let _g = rate_test_lock();
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 
     // setRate: USD→EUR = 0.92
-    let set: IpeResult<IpeError, ()> =
-        money_set_rate("USD".to_string(), "EUR".to_string(), d("0.92"));
+    let set: IpeResult<IpeError, ()> = block_on(money_set_rate(
+        "USD".to_string(),
+        "EUR".to_string(),
+        d("0.92"),
+    ));
     assert!(set.is_ok(), "setRate must succeed for a positive rate");
 
     // hasRate: USD→EUR and auto-inverse EUR→USD both true
-    assert!(money_has_rate("USD".to_string(), "EUR".to_string()));
-    assert!(money_has_rate("EUR".to_string(), "USD".to_string()));
+    assert!(has_rate("USD".to_string(), "EUR".to_string()));
+    assert!(has_rate("EUR".to_string(), "USD".to_string()));
     // Unregistered pair → false
-    assert!(!money_has_rate("USD".to_string(), "GBP".to_string()));
+    assert!(!has_rate("USD".to_string(), "GBP".to_string()));
 
     // getRate: USD→EUR = 0.92
     let got: IpeResult<IpeError, ipe_runtime_rust::decimal::Decimal> =
-        money_get_rate("USD".to_string(), "EUR".to_string());
+        block_on(money_get_rate("USD".to_string(), "EUR".to_string()));
     assert!(got.is_ok());
     if let IpeResult::Ok(v) = got {
         assert_eq!(decimal_to_string(v), "0.92");
@@ -245,7 +256,7 @@ fn fx_rate_round_trip_matches_go() {
 
     // Same-currency always returns 1
     let same: IpeResult<IpeError, ipe_runtime_rust::decimal::Decimal> =
-        money_get_rate("USD".to_string(), "USD".to_string());
+        block_on(money_get_rate("USD".to_string(), "USD".to_string()));
     assert!(same.is_ok());
     if let IpeResult::Ok(v) = same {
         assert_eq!(decimal_to_string(v), "1");
@@ -253,51 +264,56 @@ fn fx_rate_round_trip_matches_go() {
 
     // Unregistered pair → Err
     let missing: IpeResult<IpeError, ipe_runtime_rust::decimal::Decimal> =
-        money_get_rate("USD".to_string(), "GBP".to_string());
+        block_on(money_get_rate("USD".to_string(), "GBP".to_string()));
     assert!(missing.is_err(), "getRate for unregistered pair must Err");
 
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 }
 
 #[test]
 fn fx_auto_inverse_rate_capped_to_16_dp_matches_go() {
     let _g = rate_test_lock();
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 
     // setRate USD→EUR = 3 ⇒ auto-inverse EUR→USD = 1/3. the implementation derives the inverse
     // with shopspring's `Div` (DivisionPrecision = 16, half-away-from-zero), so
     // getRate of the inverse pair is sixteen 3s — Ipê-Rust caps identically.
-    let set: IpeResult<IpeError, ()> = money_set_rate("USD".to_string(), "EUR".to_string(), d("3"));
+    let set: IpeResult<IpeError, ()> =
+        block_on(money_set_rate("USD".to_string(), "EUR".to_string(), d("3")));
     assert!(set.is_ok(), "setRate must succeed for a positive rate");
 
     let fwd: IpeResult<IpeError, ipe_runtime_rust::decimal::Decimal> =
-        money_get_rate("USD".to_string(), "EUR".to_string());
+        block_on(money_get_rate("USD".to_string(), "EUR".to_string()));
     assert!(fwd.is_ok());
     if let IpeResult::Ok(v) = fwd {
         assert_eq!(decimal_to_string(v), "3");
     }
 
     let inv: IpeResult<IpeError, ipe_runtime_rust::decimal::Decimal> =
-        money_get_rate("EUR".to_string(), "USD".to_string());
+        block_on(money_get_rate("EUR".to_string(), "USD".to_string()));
     assert!(inv.is_ok());
     if let IpeResult::Ok(v) = inv {
         assert_eq!(decimal_to_string(v), "0.3333333333333333");
     }
 
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 }
 
 #[test]
 fn set_rate_zero_and_negative_rejected_matches_go() {
     let _g = rate_test_lock();
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
     // the golden oracle: "rate must be positive" → Err on zero or negative
-    let r: IpeResult<IpeError, ()> = money_set_rate("USD".to_string(), "EUR".to_string(), d("0"));
+    let r: IpeResult<IpeError, ()> =
+        block_on(money_set_rate("USD".to_string(), "EUR".to_string(), d("0")));
     assert!(r.is_err(), "setRate(0) must fail");
-    let r2: IpeResult<IpeError, ()> =
-        money_set_rate("USD".to_string(), "EUR".to_string(), d("-0.5"));
+    let r2: IpeResult<IpeError, ()> = block_on(money_set_rate(
+        "USD".to_string(),
+        "EUR".to_string(),
+        d("-0.5"),
+    ));
     assert!(r2.is_err(), "setRate(-0.5) must fail");
-    let _: IpeResult<IpeError, ()> = money_clear_rates(());
+    let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 }
 
 // `Ipe.Money.convert` composes the rated amount as

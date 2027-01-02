@@ -6280,7 +6280,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_INT_TO_INT_TO_BOOL),
+                Schemed(&s::STRING_TO_STRING_TO_INT_TO_INT_TO_TASK_BOOL),
             ),
             Self::UiLayout => row!(
                 d("Ui", "layout", 2, Ui, "ui_layout", IpeOrder),
@@ -10671,7 +10671,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_BOOL),
+                Schemed(&s::MONEY_HAS_RATE),
             ),
             Self::MoneyClearRates => row!(
                 d(
@@ -10686,7 +10686,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::UNIT_TO_RESULT_ERR_UNIT),
+                Schemed(&s::UNIT_TO_TASK_UNIT),
             ),
             Self::SqlColumn => row!(
                 d("Sql", "column", 1, Db, "sql_column", IpeOrder),
