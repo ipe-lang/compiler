@@ -44,6 +44,17 @@
 -- survive, since the NO_COLOR convention governs colour, not text
 -- attributes.
 --
+-- ## Reading a line or a password
+--
+-- A running `Cli.tea` app owns stdin. An `Io.readLine` or `Io.readSecret` task
+-- run from a `Cmd` is served by the app: the line answers that task alone, and
+-- `Sub.onLine` never sees it. A password is typed with nothing shown; on a
+-- Windows console the app refuses `Io.readSecret`.
+--
+-- A line read before the task asks still reaches `onLine`. A pipe is read
+-- ahead, so lines meant for a task may go to `onLine`: a program fed by a
+-- script reads with `Io.readLine` outside an app.
+--
 -- Divergences from a naive line-by-line reading, stated here rather than
 -- left silent:
 --
