@@ -71,26 +71,6 @@ pub const TRUSTED_PROXY: FlagKey = FlagKey::new(
     },
 );
 
-/// Whether CSV output quotes cells a spreadsheet would read as a formula.
-pub const CSV_SANITIZE_FORMULAS: FlagKey = FlagKey::new(
-    "IPE_CSV_SANITIZE_FORMULAS",
-    EnvFlag::On,
-    Doc {
-        class: Class::SecurityTunable,
-        feature: Feature::Csv,
-        lifetime: Lifetime::Startup,
-        subsystem: Subsystem::Csv,
-        purpose: "Prefix a CSV output cell starting with `=`, `+`, `-`, `@`, a tab or a \
-                  carriage return with a single quote, so a spreadsheet does not run it \
-                  as a formula. On by default, so attacker-supplied cell text never \
-                  reaches a spreadsheet as a formula; the prefix changes the data \
-                  (`-5` becomes `'-5`), so turn it off when the output must round-trip \
-                  through `Csv.parse` and never reaches a spreadsheet. `1`, `true`, `on`, `0`, \
-                  `false` or `off`, ASCII case-insensitive; any other value, an empty \
-                  one included, refuses startup. Read once at process start.",
-    },
-);
-
 /// Whether outbound dials to private, loopback and link-local addresses are refused.
 pub const HTTP_DENY_PRIVATE: ScopedFlagKey = ScopedFlagKey::new(
     "IPE_HTTP_DENY_PRIVATE",
@@ -202,7 +182,6 @@ pub const ENTRIES: &[EnvEntry] = &[
     WEB_CSRF_ORIGIN_CHECK.entry(),
     CSRF.entry(),
     TRUSTED_PROXY.entry(),
-    CSV_SANITIZE_FORMULAS.entry(),
     HTTP_DENY_PRIVATE.entry(),
     CONSOLE_AUTH.entry(),
     ADMIN_TOKEN.entry(),
@@ -250,8 +229,6 @@ pub struct SecurityPosture {
     pub csrf: EnvFlag,
     /// `IPE_WEB_CSRF_ORIGIN_CHECK`.
     pub csrf_origin_check: EnvFlag,
-    /// `IPE_CSV_SANITIZE_FORMULAS`.
-    pub csv_formula_guard: EnvFlag,
     /// `IPE_HTTP_DENY_PRIVATE`; `None` while unset, where the process's posture picks.
     pub deny_private: Option<EnvFlag>,
     /// `IPE_CONSOLE_AUTH`.
@@ -271,7 +248,6 @@ crate::redact::redacting_debug!(SecurityPosture {
         trusted_proxy,
         csrf,
         csrf_origin_check,
-        csv_formula_guard,
         deny_private,
         console_auth,
     ],
@@ -293,7 +269,6 @@ impl SecurityPosture {
             },
             csrf: flag(CSRF, EnvFlag::On),
             csrf_origin_check: flag(WEB_CSRF_ORIGIN_CHECK, EnvFlag::On),
-            csv_formula_guard: flag(CSV_SANITIZE_FORMULAS, EnvFlag::On),
             deny_private: HTTP_DENY_PRIVATE
                 .parse(lookup(HTTP_DENY_PRIVATE.name()))
                 .unwrap_or(Some(EnvFlag::On)),
@@ -352,7 +327,6 @@ mod tests {
         assert_eq!(posture.trusted_proxy, ProxyTrust::Untrusted);
         assert_eq!(posture.csrf, EnvFlag::On);
         assert_eq!(posture.csrf_origin_check, EnvFlag::On);
-        assert_eq!(posture.csv_formula_guard, EnvFlag::On);
         assert_eq!(posture.deny_private, None);
         assert_eq!(posture.console_auth, ConsoleAuthSetting::Unset);
         assert_eq!(posture.admin_token, SecretSetting::Unset);
@@ -366,7 +340,6 @@ mod tests {
             ("IPE_TRUSTED_PROXY", "yes"),
             ("IPE_CSRF", "maybe"),
             ("IPE_WEB_CSRF_ORIGIN_CHECK", ""),
-            ("IPE_CSV_SANITIZE_FORMULAS", "no "),
             ("IPE_HTTP_DENY_PRIVATE", "nope"),
             ("IPE_CONSOLE_AUTH", "open"),
             ("IPE_ADMIN_TOKEN", ""),
@@ -374,7 +347,6 @@ mod tests {
         assert_eq!(posture.trusted_proxy, ProxyTrust::Untrusted);
         assert_eq!(posture.csrf, EnvFlag::On);
         assert_eq!(posture.csrf_origin_check, EnvFlag::On);
-        assert_eq!(posture.csv_formula_guard, EnvFlag::On);
         assert_eq!(posture.deny_private, Some(EnvFlag::On));
         assert_eq!(posture.console_auth, ConsoleAuthSetting::Refused);
         assert_eq!(posture.admin_token, SecretSetting::Refused);
@@ -386,14 +358,12 @@ mod tests {
         let posture = SecurityPosture::from_lookup(lookup(&[
             ("IPE_TRUSTED_PROXY", "TRUE"),
             ("IPE_CSRF", "off"),
-            ("IPE_CSV_SANITIZE_FORMULAS", "1"),
             ("IPE_HTTP_DENY_PRIVATE", "0"),
             ("IPE_CONSOLE_AUTH", "Token"),
             ("IPE_METRICS_TOKEN", "m-token"),
         ]));
         assert_eq!(posture.trusted_proxy, ProxyTrust::Trusted);
         assert_eq!(posture.csrf, EnvFlag::Off);
-        assert_eq!(posture.csv_formula_guard, EnvFlag::On);
         assert_eq!(posture.deny_private, Some(EnvFlag::Off));
         assert_eq!(posture.console_auth, ConsoleAuthSetting::Named("token"));
         assert!(matches!(&posture.metrics_token, SecretSetting::Set(s) if s.expose() == "m-token"));
@@ -442,7 +412,6 @@ mod tests {
         for entry in [
             CSRF.entry(),
             TRUSTED_PROXY.entry(),
-            CSV_SANITIZE_FORMULAS.entry(),
             HTTP_DENY_PRIVATE.entry(),
         ] {
             crate::system::locked_set_var(entry.name(), "maybe");
@@ -480,7 +449,6 @@ mod tests {
         let written = [
             ("IPE_CSRF", "off"),
             ("IPE_TRUSTED_PROXY", "1"),
-            ("IPE_CSV_SANITIZE_FORMULAS", "0"),
             ("IPE_HTTP_DENY_PRIVATE", "off"),
             ("IPE_ADMIN_TOKEN", "planted"),
         ];

@@ -3467,11 +3467,11 @@ impl StdlibKernel {
                     "ipe_jwt_decode_hs256",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Clock),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::JwtEncodeRs256 => row!(
                 d(
@@ -3497,11 +3497,11 @@ impl StdlibKernel {
                     "ipe_jwt_decode_rs256",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Clock),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::JwtClaims => row!(
                 d("Jwt", "claims", 0, Pure, "ipe_jwt_claims", IpeOrder),
@@ -3955,7 +3955,7 @@ impl StdlibKernel {
             ),
             Self::TimeTimeString => row!(
                 d("Time", "timeString", 1, Pure, "time_time_string", IpeOrder),
-                Some(Capability::Clock),
+                PURE,
                 None,
                 None,
                 NO_SLOTS,
@@ -4068,7 +4068,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_STRING),
+                Schemed(&s::STRING_TO_STRING_TO_TASK_STRING),
             ),
             Self::SystemGetArg => row!(
                 d("System", "getArg", 1, Pure, "system_get_arg", IpeOrder),
@@ -4132,14 +4132,6 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::UNIT_TO_TASK_STRING),
             ),
-            Self::SystemGetcwd => row!(
-                d("System", "getcwd", 1, Pure, "system_getcwd", IpeOrder),
-                Some(Capability::Filesystem),
-                None,
-                None,
-                NO_SLOTS,
-                Schemed(&s::UNIT_TO_TASK_STRING),
-            ),
             Self::SystemLoadEnv => row!(
                 d("System", "loadEnv", 1, Pure, "system_load_env", IpeOrder),
                 Some(Capability::Filesystem),
@@ -4154,7 +4146,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::INT_TO_A),
+                Schemed(&s::INT_TO_TASK_A),
             ),
             Self::RandomInt => row!(
                 d("Random", "int", 2, Pure, "random_int", IpeOrder),
@@ -6280,7 +6272,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_INT_TO_INT_TO_BOOL),
+                Schemed(&s::STRING_TO_STRING_TO_INT_TO_INT_TO_TASK_BOOL),
             ),
             Self::UiLayout => row!(
                 d("Ui", "layout", 2, Ui, "ui_layout", IpeOrder),
@@ -9080,11 +9072,11 @@ impl StdlibKernel {
                     "auth_hash_password",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Random),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::SECRET_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_TASK_STRING),
             ),
             Self::AuthHashPasswordBcrypt => row!(
                 d(
@@ -9095,11 +9087,11 @@ impl StdlibKernel {
                     "auth_hash_password_bcrypt",
                     IpeOrder,
                 ),
-                PURE,
+                Some(Capability::Random),
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::SECRET_TO_INT_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_INT_TO_TASK_STRING),
             ),
             Self::AuthVerifyPassword => row!(
                 d(
@@ -10671,7 +10663,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_BOOL),
+                Schemed(&s::MONEY_HAS_RATE),
             ),
             Self::MoneyClearRates => row!(
                 d(
@@ -10686,7 +10678,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::UNIT_TO_RESULT_ERR_UNIT),
+                Schemed(&s::UNIT_TO_TASK_UNIT),
             ),
             Self::SqlColumn => row!(
                 d("Sql", "column", 1, Db, "sql_column", IpeOrder),
@@ -11275,6 +11267,29 @@ impl StdlibKernel {
                     2,
                     Pure,
                     "csv_encode_with_delimiter",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CSV_ENCODE_WITH_DELIMITER),
+            ),
+            Self::CsvEncodeRaw => row!(
+                d("Csv", "encodeRaw", 1, Pure, "csv_encode_raw", IpeOrder),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CSV_ENCODE),
+            ),
+            Self::CsvEncodeRawWithDelimiter => row!(
+                d(
+                    "Csv",
+                    "encodeRawWithDelimiter",
+                    2,
+                    Pure,
+                    "csv_encode_raw_with_delimiter",
                     IpeOrder,
                 ),
                 PURE,

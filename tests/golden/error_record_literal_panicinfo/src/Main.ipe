@@ -29,6 +29,12 @@ describe details =
         Custom msg ->
             "Custom " ++ msg
 
+        Database _ ->
+            "Database"
+
+        Authentication _ ->
+            "Authentication"
+
 
 main =
     Io.println (describe (FfiPanic { message = "boom", stack = [] }))

@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Decimal as Decimal exposing (Decimal)
+import Ipe.Io as Io
+import Ipe.Money as Money exposing (Money, Currency(..))
+import Ipe.Task as Task
+
+-- Whether a rate exists depends on what was registered, so it is no `Bool`.
+
+known : Bool
+known =
+    Money.hasRate USD EUR
+
+main : Task ()
+main =
+    Io.println "unreachable"

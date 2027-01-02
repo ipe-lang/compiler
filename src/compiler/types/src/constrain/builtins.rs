@@ -178,7 +178,7 @@ pub struct Builtins {
     /// Registered as a Prelude built-in; seeded by `ipe_lower`'s
     /// `enum_variants`/`ctor_arity` (via `BuiltinTag::BackoffStrategy`).
     pub backoffstrategy: Symbol,
-    /// The 6 `ErrorDetails` constructor symbols, in canon's registered index
+    /// The 7 `ErrorDetails` constructor symbols, in canon's registered index
     /// order (`crates/ipe_canon/src/env.rs`) — do not reorder.
     pub ed_ffi_panic: Symbol,
     pub ed_type_mismatch: Symbol,
@@ -186,11 +186,12 @@ pub struct Builtins {
     pub ed_json_decode: Symbol,
     pub ed_custom: Symbol,
     pub ed_database: Symbol,
+    pub ed_authentication: Symbol,
     /// `DbFailure` — the closed database-failure-cause union carried by
     /// `ErrorDetails.Database`.
     pub db_failure: Symbol,
     /// `AuthError` — the closed, payload-free refusal union of
-    /// `Auth.verifyToken`.
+    /// `Auth.verifyToken`, carried by `ErrorDetails.Authentication`.
     pub auth_error: Symbol,
     /// `PanicInfo` / `TypeInfo` / `ErrorInfo` — NOMINAL type-constructor
     /// symbols (SEAL fix, see
@@ -813,6 +814,7 @@ impl Builtins {
             ed_json_decode: interner.intern("JsonDecode")?,
             ed_custom: interner.intern("Custom")?,
             ed_database: interner.intern("Database")?,
+            ed_authentication: interner.intern("Authentication")?,
             db_failure: interner.intern("DbFailure")?,
             auth_error: interner.intern("AuthError")?,
             panicinfo: interner.intern("PanicInfo")?,
@@ -1168,6 +1170,7 @@ impl Builtins {
             ("ErrorDetails", "FfiPanic") => vec![untagged(self.panicinfo)],
             ("ErrorDetails", "TypeMismatch") => vec![untagged(self.typeinfo)],
             ("ErrorDetails", "Database") => vec![tagged(BuiltinTag::DbFailure)],
+            ("ErrorDetails", "Authentication") => vec![tagged(BuiltinTag::AuthError)],
             // A stream handle is minted only by the runtime; source never names it.
             ("StreamId", "StreamId") => return Ok(CtorPayload::Sealed),
             _ => return Err(payload_bug(type_name, ctor)),

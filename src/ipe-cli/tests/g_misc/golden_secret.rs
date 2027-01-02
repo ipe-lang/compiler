@@ -191,8 +191,8 @@ fn map_seal_over_runtime_strings_builds_and_redacts() {
     );
 }
 
-/// `Secret.fromString (System.getenvOr "APP_SECRET" "…")` — the seal applied
-/// DIRECTLY to a runtime `String`. A saturated call whose argument is a runtime
+/// `Secret.fromString` over the value `System.getenvOr "APP_SECRET" "…"` yields:
+/// the seal applied DIRECTLY to a runtime `String`. A saturated call whose argument is a runtime
 /// value is accepted (only a source-text literal is refused); `Secret.redacted`
 /// proves the plaintext (the default marker) never echoes.
 #[test]

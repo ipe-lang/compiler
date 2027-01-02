@@ -50,13 +50,10 @@ import Ipe.Db as Db
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task as Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/" (\req -> Task.map (\_ -> Server.text "ok") (Db.connect ()))
         ]
 "#;
@@ -69,13 +66,10 @@ import Ipe.Db.Location as Location
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task as Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/" (\req -> Task.map (\_ -> Server.text "ok") (Db.open Location.memory))
         ]
 "#;

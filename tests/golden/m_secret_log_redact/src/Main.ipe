@@ -13,5 +13,6 @@ import Ipe.System as System
 
 main : Task Error ()
 main =
-    Log.infoWith "boot"
-        [ Secret.redacted (Secret.fromString (System.getenvOr "LOG_SECRET" "sk_live_LOGGED_SECRET_MARKER")) ]
+    System.getenvOr "LOG_SECRET" "sk_live_LOGGED_SECRET_MARKER"
+        |> Task.andThen
+            (\raw -> Log.infoWith "boot" [ Secret.redacted (Secret.fromString raw) ])

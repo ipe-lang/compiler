@@ -1,0 +1,29 @@
+module Main exposing (main)
+
+import Ipe.Decimal as Decimal exposing (Decimal)
+import Ipe.Io as Io
+import Ipe.Money as Money exposing (Money, Currency(..))
+import Ipe.Task as Task
+
+-- The rate table is shared by the whole program, so each use of it is a `Task`.
+
+inEuros : Money -> Task Error Money
+inEuros bill =
+    Money.setRate USD EUR (Decimal.fromInt 2)
+        |> Task.andThen (\_ -> Money.convert EUR bill)
+
+rate : Task Error Decimal
+rate =
+    Money.getRate USD EUR
+
+known : Task Error Bool
+known =
+    Money.hasRate USD EUR
+
+reset : Task Error ()
+reset =
+    Money.clearRates ()
+
+main : Task ()
+main =
+    Io.println "unreachable"

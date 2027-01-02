@@ -1,0 +1,28 @@
+-- | Prose for the flat `Jwt` decoders.
+module Jwt exposing
+    ( decodeHs256
+    , decodeRs256
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Verify an HS256 token and give its claims as JSON text.
+--
+-- `Jwt.decodeHs256 secret token` gives a `Task Error String`, not a `Result`,
+-- because it reads the clock: chain it with `Task.andThen`, or run it with
+-- `Cmd.perform` in an app. The task fails on a bad signature, another
+-- algorithm, a `secret` under 32 bytes, or a token outside its `exp` or `nbf`
+-- time. A token without `exp` does not expire, and `aud` is not checked.
+decodeHs256 =
+    Kernel.kernel "Jwt_decodeHs256"
+
+
+-- | Verify an RS256 token and give its claims as JSON text.
+--
+-- `Jwt.decodeRs256 publicKeyPem token` is a `Task Error String`, like
+-- `decodeHs256`, and judges `exp`, `nbf` and `aud` the same way. The task also
+-- fails on a key that is not an RSA public key in PEM form.
+decodeRs256 =
+    Kernel.kernel "Jwt_decodeRs256"

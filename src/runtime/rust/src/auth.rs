@@ -1,9 +1,9 @@
 //! Ipe.Auth kernels — authentication helpers.
 //!
 //! Two tiers (matches the Ipê-side `Ipe.Auth` doc):
-//!   - Pure crypto (Result Error _): the password hash, verify and policy
-//!     kernels, signToken, verifyToken.
-//!   - DB flows (Task Error _): register, login, setRole.
+//!   - Plain results (Result): the password verify and policy kernels.
+//!   - Tasks (Task Error _): the password hash kernels, signToken, verifyToken,
+//!     and the DB flows register, login, setRole.
 //!
 //! Passwords are hashed with Argon2id (`auth/password.rs`); `jsonwebtoken`
 //! backs JWT HS256. DB kernels reuse the sqlx pool from the `db` module.
@@ -29,21 +29,29 @@ fn password_result<E: crate::FromIpeError, T>(result: Result<T, IpeError>) -> Ip
 }
 
 /// Ipê `hashPassword`: the Argon2id hash of a new password.
-pub fn auth_hash_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, String> {
-    password_result(password::hash_password(&password::HASH_BUDGET, &pw))
+///
+/// The salt is drawn when the task runs, never when it is built.
+pub fn auth_hash_password<E: crate::FromIpeError + Send + 'static>(
+    pw: Secret,
+) -> IpeTask<E, String> {
+    Box::pin(async move { password_result(password::hash_password(&password::HASH_BUDGET, &pw)) })
 }
 
 /// Ipê `hashPasswordBcrypt`: a bcrypt hash of a new password, for a system
 /// that reads only bcrypt. `cost` is clamped to 10 to 15.
-pub fn auth_hash_password_bcrypt<E: crate::FromIpeError>(
+///
+/// The salt is drawn when the task runs, never when it is built.
+pub fn auth_hash_password_bcrypt<E: crate::FromIpeError + Send + 'static>(
     pw: Secret,
     cost: i64,
-) -> IpeResult<E, String> {
-    password_result(password::hash_password_bcrypt(
-        &password::HASH_BUDGET,
-        &pw,
-        cost,
-    ))
+) -> IpeTask<E, String> {
+    Box::pin(async move {
+        password_result(password::hash_password_bcrypt(
+            &password::HASH_BUDGET,
+            &pw,
+            cost,
+        ))
+    })
 }
 
 /// Ipê `verifyPassword`: whether the password matches an Argon2id or bcrypt
@@ -63,10 +71,8 @@ pub fn auth_check_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, (
 
 // ─── JWT kernels (HS256) ──────────────────────────────────────────────
 
-/// Ipê `signToken : String -> a -> Int -> Result Error String`.
-/// `signToken secret claims expirySeconds`. `claims` is a string-keyed map of
-/// string values at the runtime level (Ipê's polymorphic `a` resolves to
-/// HashMap<String,String> at the FFI boundary). Adds `exp` (now + expirySeconds),
+/// Ipê `signToken : Secret -> Dict String String -> Int -> Task Error String`.
+/// `signToken secret claims expirySeconds`. Adds `exp` (now + expirySeconds),
 /// `iat` (now), `cap` (now + AuthMaxLifetime), and `jti` (a random session id)
 /// claims. Secret must be ≥32 bytes (matches  production gate).
 ///
@@ -80,13 +86,16 @@ pub fn auth_check_password<E: crate::FromIpeError>(pw: Secret) -> IpeResult<E, (
 /// guarantees `jti` is immutable across re-issues, exactly like `cap`.
 ///
 /// A fresh `jti` is drawn from the OS random source; a host without entropy
-/// mints no token and fails with kind `Unavailable`.
-pub fn auth_sign_token<E: From<String> + crate::FromUnavailable>(
+/// mints no token and fails with kind `Unavailable`. The clock is read and the
+/// `jti` drawn when the task runs, never when it is built.
+pub fn auth_sign_token<E: From<String> + crate::FromUnavailable + Send + 'static>(
     secret: String,
     claims: HashMap<String, String>,
     expiry_seconds: i64,
-) -> IpeResult<E, String> {
-    sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+) -> IpeTask<E, String> {
+    Box::pin(async move {
+        sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+    })
 }
 
 /// [`auth_sign_token`] drawing a fresh `jti`'s bytes from `fill`.
@@ -543,9 +552,14 @@ pub(crate) fn verify_claims(secret: &str, token: &str) -> Result<VerifiedClaims,
     })
 }
 
-/// Ipê `verifyToken : Secret -> String -> Result AuthError (Dict String String)`.
+/// Ipê `verifyToken : Secret -> String -> Task Error (Dict String String)`.
 /// Verifies the token (`verify_claims`) and returns its claims as a
 /// `HashMap<String, String>`.
+///
+/// The channel owner is read when the task is built. The clock is read, the
+/// gate resolved and the credential admitted and bound when the task runs. A
+/// task built for a `Web` session or a `Server` request runs only for that
+/// owner, armed or not.
 ///
 /// When the process revocation mode is `Store`
 /// ([`process_mode`](crate::revocation::process_mode)), the token must also
@@ -558,16 +572,19 @@ pub(crate) fn verify_claims(secret: &str, token: &str) -> Result<VerifiedClaims,
 /// Inside a `Server` request, armed or not, the token's lifetime also bounds
 /// every channel the request opens.
 ///
-/// Every refusal is a payload-free [`IpeAuthError`].
-pub fn auth_verify_token(
+/// Every refusal is an `Error` carrying `ErrorDetails.Authentication`.
+pub fn auth_verify_token<E: crate::FromIpeError + Send + 'static>(
     secret: String,
     token: String,
-) -> IpeResult<IpeAuthError, HashMap<String, String>> {
-    let gate = crate::revocation::ArmedGate::resolve(crate::revocation::process_mode());
-    match verify_token_under(gate, &secret, &token) {
-        Ok(claims) => IpeResult::Ok(claims),
-        Err(refusal) => IpeResult::Err(refusal),
-    }
+) -> IpeTask<E, HashMap<String, String>> {
+    let built = bind_target();
+    Box::pin(async move {
+        let gate = crate::revocation::ArmedGate::resolve(crate::revocation::process_mode());
+        match verify_token_polled(gate, &built, bind_target(), &secret, &token) {
+            Ok(claims) => IpeResult::Ok(claims),
+            Err(refusal) => IpeResult::Err(E::from_ipe_error(IpeError::authentication(refusal))),
+        }
+    })
 }
 
 /// Where an armed `Auth.verifyToken` binds the credential it admits.
@@ -585,6 +602,36 @@ enum BindTarget {
     Unscoped,
     /// No channel owner: a script, a CLI program or a background task.
     Outside,
+}
+
+impl BindTarget {
+    /// The credential set of the session or request that owns this target.
+    #[allow(clippy::match_same_arms)] // the `Unscoped` arm exists only with `web`
+    const fn owner(
+        &self,
+    ) -> Option<&std::sync::Arc<std::sync::Mutex<crate::revocation::SessionBindings>>> {
+        match self {
+            #[cfg(feature = "web")]
+            Self::Session(bindings) => Some(bindings),
+            #[cfg(feature = "server")]
+            Self::ServerRequest(bindings) => Some(bindings),
+            #[cfg(feature = "web")]
+            Self::Unscoped => None,
+            Self::Outside => None,
+        }
+    }
+
+    /// Whether a task built under this target may run under `current`.
+    ///
+    /// A task built for a session or request runs for no other owner; one built
+    /// with no owner is judged by `current` alone.
+    fn may_run_under(&self, current: &Self) -> bool {
+        self.owner().is_none_or(|built| {
+            current
+                .owner()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(built, now))
+        })
+    }
 }
 
 /// The channel owner the current task runs on behalf of, in this process.
@@ -626,8 +673,23 @@ fn bind_target_in(web_serving: bool) -> BindTarget {
     BindTarget::Outside
 }
 
-/// The `Auth.verifyToken` kernel under `gate`: verify, then (when armed) admit
-/// and bind.
+/// The `Auth.verifyToken` task's run: refuse a foreign owner, then verify.
+fn verify_token_polled(
+    gate: Option<crate::revocation::ArmedGate>,
+    built: &BindTarget,
+    current: BindTarget,
+    secret: &str,
+    token: &str,
+) -> Result<HashMap<String, String>, IpeAuthError> {
+    if !built.may_run_under(&current) {
+        return Err(crate::revocation::Denial::Unscoped.auth_error());
+    }
+    verify_token_bound(gate, move || current, secret, token)
+}
+
+/// Verification under `gate` for the current owner: verify, then (when armed)
+/// admit and bind.
+#[cfg(test)]
 fn verify_token_under(
     gate: Option<crate::revocation::ArmedGate>,
     secret: &str,
@@ -1045,6 +1107,46 @@ pub fn auth_set_role<E: Send + From<String> + crate::FromIpeError + 'static>(
 mod tests {
     use super::*;
 
+    /// The body `auth_sign_token`'s task runs, for the synchronous cases.
+    fn sign_now<E: From<String> + crate::FromUnavailable>(
+        secret: String,
+        claims: HashMap<String, String>,
+        expiry_seconds: i64,
+    ) -> IpeResult<E, String> {
+        sign_token_with(crate::entropy::fill_entropy, secret, claims, expiry_seconds)
+    }
+
+    /// `auth_verify_token` built and run here, its refusal read from the error.
+    fn verify_now(
+        secret: String,
+        token: String,
+    ) -> Result<HashMap<String, String>, Option<IpeAuthError>> {
+        refusal_of(crate::task::block_on(auth_verify_token(secret, token)))
+    }
+
+    /// The `Authentication` refusal a verify task's error carries.
+    fn refusal_of(
+        result: IpeResult<IpeError, HashMap<String, String>>,
+    ) -> Result<HashMap<String, String>, Option<IpeAuthError>> {
+        match result {
+            IpeResult::Ok(claims) => Ok(claims),
+            IpeResult::Err(IpeError::Error(_, info)) => Err(match info.details {
+                IpeMaybe::Just(IpeErrorDetails::Authentication(refusal)) => Some(refusal),
+                _ => None,
+            }),
+        }
+    }
+
+    /// `auth_hash_password`'s task, run to its result.
+    fn hash_now(pw: Secret) -> IpeResult<IpeError, String> {
+        crate::task::block_on(auth_hash_password(pw))
+    }
+
+    /// `auth_hash_password_bcrypt`'s task, run to its result.
+    fn hash_bcrypt_now(pw: Secret, cost: i64) -> IpeResult<IpeError, String> {
+        crate::task::block_on(auth_hash_password_bcrypt(pw, cost))
+    }
+
     /// A passphrase every policy admits.
     const PASSPHRASE: &str = "correct horse battery staple";
 
@@ -1058,7 +1160,7 @@ mod tests {
 
     #[test]
     fn test_hash_verify_roundtrip() {
-        let hash: IpeResult<IpeError, String> = auth_hash_password(pw());
+        let hash: IpeResult<IpeError, String> = hash_now(pw());
         let IpeResult::Ok(hash) = hash else {
             #[allow(clippy::panic)] // test
             {
@@ -1077,7 +1179,7 @@ mod tests {
 
     #[test]
     fn test_hash_too_short() {
-        let r: IpeResult<IpeError, String> = auth_hash_password(typed("short"));
+        let r: IpeResult<IpeError, String> = hash_now(typed("short"));
         assert!(matches!(r, IpeResult::Err(_)));
     }
 
@@ -1088,15 +1190,13 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "user-123".to_string());
         claims.insert("role".to_string(), "admin".to_string());
-        let token: IpeResult<String, String> = auth_sign_token(secret.clone(), claims, 3600);
+        let token: IpeResult<String, String> = sign_now(secret.clone(), claims, 3600);
         let t = match token {
             IpeResult::Ok(t) => t,
             _ => panic!("sign"),
         };
-        let verified: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(secret, t);
-        match verified {
-            IpeResult::Ok(m) => {
+        match verify_now(secret, t) {
+            Ok(m) => {
                 assert_eq!(m.get("sub").unwrap(), "user-123");
                 assert_eq!(m.get("role").unwrap(), "admin");
                 assert!(m.contains_key("exp"));
@@ -1108,8 +1208,7 @@ mod tests {
 
     #[test]
     fn test_jwt_short_secret_rejected() {
-        let token: IpeResult<String, String> =
-            auth_sign_token("short".into(), HashMap::new(), 3600);
+        let token: IpeResult<String, String> = sign_now("short".into(), HashMap::new(), 3600);
         assert!(matches!(token, IpeResult::Err(_)));
     }
 
@@ -1159,7 +1258,7 @@ mod tests {
         claims.insert("sub".to_string(), "u".to_string());
         claims.insert("zzz".to_string(), "z".to_string());
         claims.insert("role".to_string(), "admin".to_string());
-        let token = match auth_sign_token::<String>(secret, claims, 3600) {
+        let token = match sign_now::<String>(secret, claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("sign: {}", e),
         };
@@ -1196,11 +1295,11 @@ mod tests {
         };
         let mut matched = false;
         for _ in 0..5 {
-            let a = match auth_sign_token::<String>(secret.clone(), make_claims(), 0) {
+            let a = match sign_now::<String>(secret.clone(), make_claims(), 0) {
                 IpeResult::Ok(t) => t,
                 IpeResult::Err(e) => panic!("sign a: {}", e),
             };
-            let b = match auth_sign_token::<String>(secret.clone(), make_claims(), 0) {
+            let b = match sign_now::<String>(secret.clone(), make_claims(), 0) {
                 IpeResult::Ok(t) => t,
                 IpeResult::Err(e) => panic!("sign b: {}", e),
             };
@@ -1235,10 +1334,9 @@ mod tests {
         let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
         let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
         let token = jsonwebtoken::encode(&header, &claims, &key).expect("encode");
-        let verified: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(secret, token);
+        let verified = verify_now(secret, token);
         assert!(
-            matches!(verified, IpeResult::Err(IpeAuthError::Expired)),
+            matches!(verified, Err(Some(IpeAuthError::Expired))),
             "an Auth token expired 30s ago must be rejected (no clock-skew leeway)"
         );
     }
@@ -1254,18 +1352,16 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "user-123".to_string());
         claims.insert("aud".to_string(), "my-service".to_string());
-        let token: IpeResult<String, String> = auth_sign_token(secret.clone(), claims, 3600);
+        let token: IpeResult<String, String> = sign_now(secret.clone(), claims, 3600);
         let t = match token {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("sign: {e}"),
         };
-        let verified: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(secret, t);
-        match verified {
-            IpeResult::Ok(m) => {
+        match verify_now(secret, t) {
+            Ok(m) => {
                 assert_eq!(m.get("aud").map(String::as_str), Some("my-service"));
             }
-            IpeResult::Err(e) => panic!("verify must accept aud-bearing claims: {e:?}"),
+            Err(e) => panic!("verify must accept aud-bearing claims: {e:?}"),
         }
     }
 
@@ -1274,14 +1370,14 @@ mod tests {
         // A negative TTL must NOT mint a token (it would otherwise underflow
         // into a never-expiring token). Expect Err.
         let secret = "a-test-secret-of-32-bytes-padding".to_string();
-        let token: IpeResult<String, String> = auth_sign_token(secret, HashMap::new(), -1);
+        let token: IpeResult<String, String> = sign_now(secret, HashMap::new(), -1);
         assert!(
             matches!(token, IpeResult::Err(_)),
             "negative expiry must be rejected"
         );
         // i64::MIN (the pathological underflow case) must also be rejected.
         let secret = "a-test-secret-of-32-bytes-padding".to_string();
-        let token2: IpeResult<String, String> = auth_sign_token(secret, HashMap::new(), i64::MIN);
+        let token2: IpeResult<String, String> = sign_now(secret, HashMap::new(), i64::MIN);
         assert!(matches!(token2, IpeResult::Err(_)));
     }
 
@@ -1339,10 +1435,9 @@ mod tests {
             "exp": now + 3600,
             "cap": now - 1,
         }));
-        let result: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(SECRET.to_string(), token);
+        let result = verify_now(SECRET.to_string(), token);
         assert!(
-            matches!(result, IpeResult::Err(IpeAuthError::Expired)),
+            matches!(result, Err(Some(IpeAuthError::Expired))),
             "a session past its absolute cap must be rejected even if exp is still future"
         );
     }
@@ -1355,28 +1450,26 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u2".to_string());
         // Original mint.
-        let first_token: String =
-            match auth_sign_token::<String>(SECRET.to_string(), claims.clone(), 3600) {
-                IpeResult::Ok(t) => t,
-                IpeResult::Err(e) => panic!("first mint: {e}"),
-            };
+        let first_token: String = match sign_now::<String>(SECRET.to_string(), claims.clone(), 3600)
+        {
+            IpeResult::Ok(t) => t,
+            IpeResult::Err(e) => panic!("first mint: {e}"),
+        };
         // Extract the cap from the first token.
         let payload = crate::jwt::decode_payload(&first_token).expect("first payload");
         let original_cap = crate::jwt::read_numeric_date(&payload, "cap")
             .expect("a numeric date")
             .expect("cap in first token");
         // Simulate a re-issue: extract all claims and pass them (including cap) back.
-        let verified: HashMap<String, String> =
-            match auth_verify_token(SECRET.to_string(), first_token) {
-                IpeResult::Ok(m) => m,
-                IpeResult::Err(e) => panic!("first verify: {e:?}"),
-            };
+        let verified: HashMap<String, String> = match verify_now(SECRET.to_string(), first_token) {
+            Ok(m) => m,
+            Err(e) => panic!("first verify: {e:?}"),
+        };
         // Re-issue by signing with the original claims (including cap).
-        let reissued_token: String =
-            match auth_sign_token::<String>(SECRET.to_string(), verified, 3600) {
-                IpeResult::Ok(t) => t,
-                IpeResult::Err(e) => panic!("re-issue mint: {e}"),
-            };
+        let reissued_token: String = match sign_now::<String>(SECRET.to_string(), verified, 3600) {
+            IpeResult::Ok(t) => t,
+            IpeResult::Err(e) => panic!("re-issue mint: {e}"),
+        };
         let reissued_payload =
             crate::jwt::decode_payload(&reissued_token).expect("reissued payload");
         let reissued_cap = crate::jwt::read_numeric_date(&reissued_payload, "cap")
@@ -1394,7 +1487,7 @@ mod tests {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u-cap".to_string());
         claims.insert("cap".to_string(), i64::MAX.to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1422,8 +1515,7 @@ mod tests {
         let now = now_unix();
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u3".to_string());
-        let valid_token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
-        {
+        let valid_token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1442,10 +1534,9 @@ mod tests {
         let tampered_payload_json = serde_json::to_string(&payload).expect("serialise");
         let tampered_payload_seg = URL_SAFE_NO_PAD.encode(tampered_payload_json.as_bytes());
         let forged_token = format!("{header_seg}.{tampered_payload_seg}.{sig_seg}");
-        let result: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(SECRET.to_string(), forged_token);
+        let result = verify_now(SECRET.to_string(), forged_token);
         assert!(
-            matches!(result, IpeResult::Err(IpeAuthError::BadSignature)),
+            matches!(result, Err(Some(IpeAuthError::BadSignature))),
             "a token with a client-mutated cap must fail signature verification"
         );
     }
@@ -1462,10 +1553,9 @@ mod tests {
             "exp": now + 3600,
             // deliberately no `cap` claim
         }));
-        let result: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(SECRET.to_string(), token);
+        let result = verify_now(SECRET.to_string(), token);
         assert!(
-            matches!(result, IpeResult::Ok(_)),
+            result.is_ok(),
             "a legacy token without cap must be accepted when exp is still future"
         );
     }
@@ -1481,10 +1571,9 @@ mod tests {
             "exp": now - 1,
             // no `cap` claim
         }));
-        let result: IpeResult<IpeAuthError, HashMap<String, String>> =
-            auth_verify_token(SECRET.to_string(), token);
+        let result = verify_now(SECRET.to_string(), token);
         assert!(
-            matches!(result, IpeResult::Err(IpeAuthError::Expired)),
+            matches!(result, Err(Some(IpeAuthError::Expired))),
             "a legacy token without cap must be rejected when exp is past"
         );
     }
@@ -1493,7 +1582,7 @@ mod tests {
     fn fresh_minted_token_carries_cap_claim() {
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u4".to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 3600) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 3600) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1534,7 +1623,7 @@ mod tests {
         // Token with 1800s slide window; exp ≈ now + 1800.
         let mut claims = HashMap::new();
         claims.insert("sub".to_string(), "u5".to_string());
-        let token: String = match auth_sign_token::<String>(SECRET.to_string(), claims, 1800) {
+        let token: String = match sign_now::<String>(SECRET.to_string(), claims, 1800) {
             IpeResult::Ok(t) => t,
             IpeResult::Err(e) => panic!("mint: {e}"),
         };
@@ -1843,7 +1932,7 @@ mod tests {
             let mut claims = HashMap::new();
             claims.insert("sub".to_string(), "u".to_string());
             claims.insert("nbf".to_string(), nbf);
-            auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
+            sign_now::<String>(SECRET.to_string(), claims, 3600)
         };
         let IpeResult::Ok(future) = sign((now + 3600).to_string()) else {
             panic!("an integer `nbf` signs");
@@ -1875,7 +1964,7 @@ mod tests {
             let mut claims = HashMap::new();
             claims.insert("sub".to_string(), "u".to_string());
             claims.insert("cap".to_string(), cap);
-            auth_sign_token::<String>(SECRET.to_string(), claims, 3600)
+            sign_now::<String>(SECRET.to_string(), claims, 3600)
         };
         assert!(
             matches!(sign(format!("{}.5", now + 120)), IpeResult::Err(_)),
@@ -2128,6 +2217,10 @@ mod tests {
             let Some(refusal) = refusal else { return };
             assert!(!refusal.phrase().contains(MARKER));
             assert!(!format!("{refusal:?}").contains(MARKER));
+            let error: IpeResult<IpeError, HashMap<String, String>> =
+                crate::task::block_on(auth_verify_token(SECRET.to_owned(), token));
+            assert!(matches!(error, IpeResult::Err(_)), "{segment_json}");
+            assert!(!format!("{error:?}").contains(MARKER), "{segment_json}");
         }
     }
 
@@ -2170,12 +2263,9 @@ mod tests {
         let short = "fourteen chars";
         assert_eq!(short.chars().count(), 14);
         let expected = invalid("password must be at least 15 characters");
+        assert_eq!(refusal::<String>(hash_now(typed(short))), expected);
         assert_eq!(
-            refusal::<String>(auth_hash_password(typed(short))),
-            expected
-        );
-        assert_eq!(
-            refusal::<String>(auth_hash_password_bcrypt(typed(short), 10)),
+            refusal::<String>(hash_bcrypt_now(typed(short), 10)),
             expected
         );
         assert_eq!(refusal::<()>(auth_check_password(typed(short))), expected);
@@ -2207,10 +2297,7 @@ mod tests {
         };
         let expected = invalid("password is on the list of common passwords");
         for typed_as in [(*listed).to_owned(), listed.to_uppercase()] {
-            assert_eq!(
-                refusal::<String>(auth_hash_password(typed(&typed_as))),
-                expected
-            );
+            assert_eq!(refusal::<String>(hash_now(typed(&typed_as))), expected);
             assert_eq!(
                 refusal::<()>(auth_check_password(typed(&typed_as))),
                 expected
@@ -2220,8 +2307,7 @@ mod tests {
 
     #[test]
     fn composed_and_decomposed_forms_are_one_password() {
-        let hash: IpeResult<IpeError, String> =
-            auth_hash_password(typed("caf\u{e9} au lait tous les jours"));
+        let hash: IpeResult<IpeError, String> = hash_now(typed("caf\u{e9} au lait tous les jours"));
         let IpeResult::Ok(hash) = hash else {
             #[allow(clippy::panic)] // test
             {
@@ -2252,7 +2338,7 @@ mod tests {
 
     #[test]
     fn the_bcrypt_writer_clamps_its_cost_and_refuses_73_bytes() {
-        let written: IpeResult<IpeError, String> = auth_hash_password_bcrypt(pw(), 9);
+        let written: IpeResult<IpeError, String> = hash_bcrypt_now(pw(), 9);
         let IpeResult::Ok(written) = written else {
             #[allow(clippy::panic)] // test
             {
@@ -2263,7 +2349,7 @@ mod tests {
         let verified = auth_verify_password(pw(), written);
         assert!(matches!(verified, IpeResult::Ok(true)), "{verified:?}");
         assert_eq!(
-            refusal::<String>(auth_hash_password_bcrypt(typed(&"ab".repeat(37)), 10)),
+            refusal::<String>(hash_bcrypt_now(typed(&"ab".repeat(37)), 10)),
             invalid("a bcrypt password must be at most 72 bytes")
         );
     }
@@ -2440,6 +2526,87 @@ mod tests {
         assert_eq!(held.len(), bound);
         assert!((0..bound).all(|n| held.binds_session(&format!("k5-jti-{n}"))));
         assert!(!held.binds_session("k5-jti-ninth"));
+    }
+
+    /// A task built inside one `Server` request runs for no other owner,
+    /// whether the gate is armed or not.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_verify_task_built_for_a_request_refuses_any_other_owner() {
+        let build = || async {
+            let token = session_token("p1-subject", "p1-jti");
+            auth_verify_token::<IpeError>(SECRET.to_owned(), token)
+        };
+        let refused = Err(Some(IpeAuthError::RevocationUnavailable));
+
+        let built = crate::server::in_request_scope(build()).await;
+        assert_eq!(
+            refusal_of(crate::server::in_request_scope(built).await),
+            refused,
+            "another request"
+        );
+        let built = crate::server::in_request_scope(build()).await;
+        assert_eq!(refusal_of(built.await), refused, "no request");
+
+        let same = crate::server::in_request_scope(async {
+            let built = build().await;
+            refusal_of(built.await)
+        })
+        .await;
+        assert!(same.is_ok(), "the owner that built it: {same:?}");
+    }
+
+    /// A task built inside one `Web` session runs for no other session.
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    async fn a_verify_task_built_for_a_session_refuses_any_other_owner() {
+        use crate::web::pubsub::SessionScope;
+        let build = || async {
+            let token = session_token("p2-subject", "p2-jti");
+            auth_verify_token::<IpeError>(SECRET.to_owned(), token)
+        };
+        let refused = Err(Some(IpeAuthError::RevocationUnavailable));
+
+        let built = SessionScope::new("p2-first".to_owned())
+            .scoped(build())
+            .await;
+        let second = SessionScope::new("p2-second".to_owned());
+        assert_eq!(
+            refusal_of(second.scoped(built).await),
+            refused,
+            "another session"
+        );
+        let built = SessionScope::new("p2-first".to_owned())
+            .scoped(build())
+            .await;
+        assert_eq!(refusal_of(built.await), refused, "no session");
+    }
+
+    /// A task built with no owner is judged by the owner it runs under, so an
+    /// unscoped run while a `Web` app serves stays refused.
+    #[test]
+    fn a_verify_task_built_with_no_owner_is_judged_where_it_runs() {
+        let token = session_token("p3-subject", "p3-jti");
+        let admitted = verify_token_polled(
+            None,
+            &BindTarget::Outside,
+            BindTarget::Outside,
+            SECRET,
+            &token,
+        );
+        assert!(admitted.is_ok(), "{admitted:?}");
+        #[cfg(feature = "web")]
+        assert_eq!(
+            verify_token_polled(
+                armed(),
+                &BindTarget::Unscoped,
+                BindTarget::Unscoped,
+                SECRET,
+                &token
+            ),
+            Err(IpeAuthError::RevocationUnavailable),
+            "an unscoped run while a Web app serves is refused"
+        );
     }
 
     /// While a `Web` app serves, an armed `verifyToken` no session or request

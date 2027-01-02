@@ -21317,7 +21317,10 @@ mod web_revocation_tests {
     /// Whether `Auth.verifyToken` admits `token` where it is called.
     fn verifies(token: &str) -> bool {
         matches!(
-            crate::auth::auth_verify_token(SECRET.to_owned(), token.to_owned()),
+            crate::task::block_on(crate::auth::auth_verify_token::<String>(
+                SECRET.to_owned(),
+                token.to_owned()
+            )),
             crate::IpeResult::Ok(_)
         )
     }
@@ -21378,7 +21381,13 @@ mod web_revocation_tests {
             Msg::RunTask => {
                 let token = model.task_token.clone();
                 let task: IpeCmd<Msg> = crate::tea::perform_for_test(
-                    move || Box::pin(async move { Msg::TaskDone(verifies(&token)) }),
+                    move || {
+                        Box::pin(async move {
+                            let verify =
+                                crate::auth::auth_verify_token::<String>(SECRET.to_owned(), token);
+                            Msg::TaskDone(matches!(verify.await, crate::IpeResult::Ok(_)))
+                        })
+                    },
                     Msg::TaskDone(false),
                 );
                 (model, task)

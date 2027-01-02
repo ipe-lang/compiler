@@ -459,7 +459,8 @@ pub enum BuiltinTag {
     RedirectPolicy,
     /// `DbFailure` — the closed database-failure-cause ADT carried by `ErrorDetails.Database`.
     DbFailure,
-    /// `AuthError` — the closed, payload-free refusal of `Auth.verifyToken`:
+    /// `AuthError` — the closed, payload-free refusal of `Auth.verifyToken`,
+    /// carried by `ErrorDetails.Authentication`:
     /// `Malformed | BadSignature | Expired | NotYetValid | MissingClaim |
     /// Revoked | RevocationUnavailable | TooManyCredentials | SecretTooShort`,
     /// each `Auth.`-qualified.
@@ -1944,6 +1945,98 @@ const _: () = assert!(
     "a kernel whose scheme yields a Program / WebApp carrier must be StdlibKernel::is_app_entry, and only those",
 );
 
+/// Whether `shape`'s final result, past every arrow, runs later: a `Task` or a `Sub`.
+#[must_use]
+pub const fn shape_yields_effect(shape: &TyShape) -> bool {
+    match shape {
+        TyShape::Fun(_, res) => shape_yields_effect(res),
+        TyShape::Con(tag, _) => matches!(tag, BuiltinTag::Task | BuiltinTag::Sub),
+        TyShape::Var(_) | TyShape::Tuple(_) | TyShape::Record { .. } | TyShape::Unit => false,
+    }
+}
+
+/// Whether a kernel's declared capability and its result type agree on determinism.
+///
+/// A kernel declaring [`Capability::Random`], [`Capability::Clock`] or
+/// [`Capability::Env`] answers through a `Task` or a `Sub`, so the same
+/// arguments never give a pure expression two values; an unschemed one is
+/// refused.
+#[must_use]
+pub const fn capability_result_agrees(
+    capability: Option<Capability>,
+    shape: Option<&TyShape>,
+) -> bool {
+    let nondeterministic = matches!(
+        capability,
+        Some(Capability::Random | Capability::Clock | Capability::Env)
+    );
+    let deferred = match shape {
+        Some(shape) => shape_yields_effect(shape),
+        None => false,
+    };
+    !nondeterministic || deferred
+}
+
+/// Whether every kernel of `kernels` satisfies [`capability_result_agrees`].
+///
+/// [`StdlibKernel::is_deployment_config_source`] admits an environment read with
+/// a plain result, and nothing else.
+#[must_use]
+pub const fn nondeterministic_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
+    let mut rest = kernels;
+    while let Some((kernel, tail)) = rest.split_first() {
+        let capability = kernel.row().capability;
+        let config_read =
+            matches!(capability, Some(Capability::Env)) && kernel.is_deployment_config_source();
+        if !config_read && !capability_result_agrees(capability, kernel.scheme_shape()) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel declaring entropy, clock or environment use has a scheme that is not a `Task` or `Sub`, so a pure expression never observes them, deployment configuration sources aside [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    nondeterministic_kernels_are_deferred(StdlibKernel::ALL),
+    "a kernel declaring Random, Clock or Env must yield a Task or Sub",
+);
+
+/// Whether a kernel's result type agrees with its reach into process-global state.
+///
+/// A kernel whose [`StdlibKernel::reaches_process_state`] holds answers through
+/// a `Task` or a `Sub`, so no pure expression reads or writes a value that
+/// outlives the call, or ends the process; an unschemed one is refused.
+#[must_use]
+pub const fn process_state_result_agrees(reaches: bool, shape: Option<&TyShape>) -> bool {
+    let deferred = match shape {
+        Some(shape) => shape_yields_effect(shape),
+        None => false,
+    };
+    !reaches || deferred
+}
+
+/// Whether every kernel of `kernels` satisfies [`process_state_result_agrees`].
+#[must_use]
+pub const fn process_state_kernels_are_deferred(kernels: &[StdlibKernel]) -> bool {
+    let mut rest = kernels;
+    while let Some((kernel, tail)) = rest.split_first() {
+        if !process_state_result_agrees(kernel.reaches_process_state(), kernel.scheme_shape()) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel reaching process-global mutable state has a scheme that is not a `Task` or `Sub`, so a pure expression never reads or writes it [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    process_state_kernels_are_deferred(StdlibKernel::ALL),
+    "a kernel named by StdlibKernel::reaches_process_state must yield a Task or Sub",
+);
+
 /// The widest constructor a decoder `succeed` takes (`Json.Decode`, `Config`, `Db.Decode`).
 ///
 /// The runtime curries a `succeed` constructor through one helper per
@@ -3272,9 +3365,6 @@ pub enum StdlibKernel {
     SystemSetenv,
     SystemUnsetenv,
     SystemCwd,
-    /// `System.getcwd : () -> Task Error String` — backward-compatible alias of
-    /// `System.cwd`; both resolve to the same `system_getcwd` runtime effect.
-    SystemGetcwd,
     SystemLoadEnv,
     SystemExit,
     // ── Random ──────────────────────────────────────────────────────────────
@@ -4555,15 +4645,15 @@ pub enum StdlibKernel {
     /// distributed toward zero. Caps `parts` at 100k (memory-amplification
     /// guard) and returns `[]` on overflow / non-positive parts.
     MoneyAllocate,
-    /// `Money.setRate : String -> String -> Decimal -> Result Error ()` —
+    /// `Money.setRate : String -> String -> Decimal -> Task Error ()` —
     /// register an FX rate (positive-only; auto-inverse; bounded registry).
     MoneySetRate,
-    /// `Money.getRate : String -> String -> Result Error Decimal` — look up a
+    /// `Money.getRate : String -> String -> Task Error Decimal` — look up a
     /// registered rate (identity for from==to; missing → Err).
     MoneyGetRate,
-    /// `Money.hasRate : String -> String -> Bool`.
+    /// `Money.hasRate : String -> String -> Task Error Bool`.
     MoneyHasRate,
-    /// `Money.clearRates : () -> Result Error ()` — drop every registered rate.
+    /// `Money.clearRates : () -> Task Error ()` — drop every registered rate.
     MoneyClearRates,
     // ── Ipe.Db.Sql — SqlFragment builder ───────────────────────
     // Typed, parameterized WHERE-fragment combinators. Replace the removed
@@ -4826,6 +4916,10 @@ pub enum StdlibKernel {
     CsvEncode,
     /// `Csv.encodeWithDelimiter : String -> Csv -> String`.
     CsvEncodeWithDelimiter,
+    /// `Csv.encodeRaw : Csv -> String`.
+    CsvEncodeRaw,
+    /// `Csv.encodeRawWithDelimiter : String -> Csv -> String`.
+    CsvEncodeRawWithDelimiter,
     /// `Csv.parseStreamFromFile : String -> Task Error (List (List String))`.
     CsvParseStreamFromFile,
 
@@ -5561,7 +5655,6 @@ impl StdlibKernel {
         Self::SystemSetenv,
         Self::SystemUnsetenv,
         Self::SystemCwd,
-        Self::SystemGetcwd,
         Self::SystemLoadEnv,
         Self::SystemExit,
         // Random
@@ -6337,6 +6430,8 @@ impl StdlibKernel {
         Self::CsvParseWithDelimiter,
         Self::CsvEncode,
         Self::CsvEncodeWithDelimiter,
+        Self::CsvEncodeRaw,
+        Self::CsvEncodeRawWithDelimiter,
         Self::CsvParseStreamFromFile,
         // ── Ipe.Cache ─────────────────────────────────────────────────
         Self::CacheNewRaw,
@@ -6811,6 +6906,15 @@ impl StdlibKernel {
         matches!(
             self,
             Self::TaskSucceed
+                | Self::AuthSignToken
+                | Self::AuthVerifyToken
+                | Self::AuthHashPassword
+                | Self::AuthHashPasswordBcrypt
+                | Self::RateLimitAllow
+                | Self::MoneySetRate
+                | Self::MoneyGetRate
+                | Self::MoneyHasRate
+                | Self::MoneyClearRates
                 | Self::LogInfo
                 | Self::LogDebug
                 | Self::LogWarn
@@ -6874,7 +6978,6 @@ impl StdlibKernel {
                 | Self::SystemSetenv
                 | Self::SystemUnsetenv
                 | Self::SystemCwd
-                | Self::SystemGetcwd
                 | Self::SystemLoadEnv
                 | Self::RandomInt
                 | Self::RandomFloat
@@ -7589,7 +7692,7 @@ impl StdlibKernel {
 
     /// `true` when this variant belongs to the `Ipe.Csv` kernel family
     /// (`Csv.parse` / `parseWithDelimiter` / `encode` / `encodeWithDelimiter` /
-    /// `parseStreamFromFile`).
+    /// `encodeRaw` / `encodeRawWithDelimiter` / `parseStreamFromFile`).
     ///
     /// The `csv` runtime module is the sole consumer of the `csv` crate. Used by
     /// `ipe_lower` to detect `uses_csv` and by the backend to declare `csv` in
@@ -7607,6 +7710,8 @@ impl StdlibKernel {
                 | Self::CsvParseWithDelimiter
                 | Self::CsvEncode
                 | Self::CsvEncodeWithDelimiter
+                | Self::CsvEncodeRaw
+                | Self::CsvEncodeRawWithDelimiter
                 | Self::CsvParseStreamFromFile
         )
     }
@@ -7900,6 +8005,33 @@ impl StdlibKernel {
         )
     }
 
+    /// `true` when this kernel's runtime touches state of the whole process.
+    ///
+    /// The `RateLimit` buckets, the `Money` rate table and the `Cache` instances
+    /// outlive the call, so one call observes another; `System.exit` ends the
+    /// process. A new kernel of either sort is listed here; a build-time check
+    /// then refuses a pure scheme.
+    #[must_use]
+    pub const fn reaches_process_state(self) -> bool {
+        matches!(
+            self,
+            Self::SystemExit
+                | Self::RateLimitAllow
+                | Self::MoneySetRate
+                | Self::MoneyGetRate
+                | Self::MoneyHasRate
+                | Self::MoneyClearRates
+                | Self::CacheNewRaw
+                | Self::CacheGet
+                | Self::CachePut
+                | Self::CacheRemove
+                | Self::CacheClear
+                | Self::CacheSize
+                | Self::CacheStats
+                | Self::CacheDestroyRaw
+        )
+    }
+
     /// `true` when this variant belongs to the `Ipe.Auth` kernel family
     /// (`Ipe.Auth.hashPassword` / `verifyPassword` / `signToken` / `verifyToken` /
     /// `register` / `login` / `setRole` and companions).
@@ -8032,6 +8164,19 @@ impl StdlibKernel {
         matches!(
             self,
             Self::SecretFromString | Self::SecretReveal | Self::SecretUse | Self::SecretRedacted
+        )
+    }
+
+    /// `true` when this kernel is a configuration value the deployment supplies.
+    ///
+    /// `App.fromEnv` and `App.fromEnvRequired` build the secret a `Setting`
+    /// carries and `Env.public` reads the public allowlist: each reads the
+    /// environment with a plain result.
+    #[must_use]
+    pub const fn is_deployment_config_source(self) -> bool {
+        matches!(
+            self,
+            Self::AppFromEnv | Self::AppFromEnvRequired | Self::EnvPublic
         )
     }
 
@@ -9298,9 +9443,68 @@ mod tests {
 
     use super::StdlibKernel;
     use super::{
-        EndpointKind, RemoteRole, remote_roles_cover_remote_kernels, shape_yields_setting,
+        Capability, EndpointKind, RemoteRole, TyShape, capability_result_agrees,
+        process_state_result_agrees, remote_roles_cover_remote_kernels, shape_yields_setting,
         split_settings_cover_setting_kernels,
     };
+
+    /// A kernel drawing entropy, reading the clock or reading the environment is
+    /// refused a plain result.
+    #[test]
+    fn a_nondeterministic_kernel_with_a_plain_result_is_refused() {
+        const PLAIN: &TyShape = &super::schemes::STRING_TO_STRING_TO_RESULT_ERR_STRING;
+        const DEFERRED: &TyShape = &super::schemes::AUTH_SIGN_TOKEN;
+        for capability in [Capability::Random, Capability::Clock, Capability::Env] {
+            let capability = Some(capability);
+            assert!(!capability_result_agrees(capability, Some(PLAIN)));
+            assert!(!capability_result_agrees(capability, None));
+            assert!(capability_result_agrees(capability, Some(DEFERRED)));
+        }
+        assert!(capability_result_agrees(None, Some(PLAIN)));
+    }
+
+    /// The only plain results the tripwire admits for these capabilities are the
+    /// deployment configuration sources.
+    #[test]
+    fn only_deployment_configuration_reads_the_environment_purely() {
+        let plain: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| !capability_result_agrees(k.capability(), k.scheme_shape()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                StdlibKernel::AppFromEnv,
+                StdlibKernel::AppFromEnvRequired,
+                StdlibKernel::EnvPublic,
+            ]
+        );
+        assert!(
+            plain.iter().all(|k| k.is_deployment_config_source()),
+            "a plain environment read outside the configuration sources: {plain:?}"
+        );
+    }
+
+    /// A kernel reaching process-global state is refused a plain or missing scheme.
+    #[test]
+    fn a_process_state_kernel_with_a_plain_result_is_refused() {
+        const PLAIN: &TyShape = &super::schemes::STRING_TO_STRING_TO_BOOL;
+        const DEFERRED: &TyShape = &super::schemes::MONEY_HAS_RATE;
+        assert!(!process_state_result_agrees(true, Some(PLAIN)));
+        assert!(!process_state_result_agrees(true, None));
+        assert!(process_state_result_agrees(true, Some(DEFERRED)));
+        assert!(process_state_result_agrees(false, Some(PLAIN)));
+        for kernel in [
+            StdlibKernel::RateLimitAllow,
+            StdlibKernel::MoneySetRate,
+            StdlibKernel::MoneyGetRate,
+            StdlibKernel::MoneyHasRate,
+            StdlibKernel::MoneyClearRates,
+        ] {
+            assert!(kernel.reaches_process_state(), "{kernel:?}");
+        }
+    }
 
     /// Whether `kernel`'s mapper argument `arg` binds a stored element at parameter `param`.
     fn binds(kernel: StdlibKernel, arg: usize, param: usize) -> bool {
@@ -9796,6 +10000,9 @@ mod tests {
         //   - Auth kernels over a live `Db` handle disclose `database`;
         //     `Auth.signToken` mints a random `jti`, `Auth.verifyToken` reads the
         //     clock for `exp`/`nbf`.
+        //   - the password hash kernels draw a salt; the flat `Jwt` decoders
+        //     read the clock for `exp`/`nbf`; `Time.timeString` formats the
+        //     instant its caller passes in.
         let cases: &[(StdlibKernel, Option<Capability>)] = &[
             (StdlibKernel::HttpGet, Some(Capability::Network)),
             (StdlibKernel::ServerListen, Some(Capability::Network)),
@@ -9827,6 +10034,14 @@ mod tests {
             (StdlibKernel::AuthSetRole, Some(Capability::Database)),
             (StdlibKernel::AuthSignToken, Some(Capability::Random)),
             (StdlibKernel::AuthVerifyToken, Some(Capability::Clock)),
+            (StdlibKernel::AuthHashPassword, Some(Capability::Random)),
+            (
+                StdlibKernel::AuthHashPasswordBcrypt,
+                Some(Capability::Random),
+            ),
+            (StdlibKernel::JwtDecodeHs256, Some(Capability::Clock)),
+            (StdlibKernel::JwtDecodeRs256, Some(Capability::Clock)),
+            (StdlibKernel::TimeTimeString, None),
             // An AEAD seal draws its nonce; an open draws nothing.
             (StdlibKernel::CryptoAesGcmEncrypt, Some(Capability::Random)),
             (

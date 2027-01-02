@@ -268,6 +268,9 @@ dbRefusalOf present e =
                 Just (Custom _) ->
                     absentOr present Unusable
 
+                Just (Authentication _) ->
+                    absentOr present Unusable
+
                 Just (FfiPanic _) ->
                     absentOr present Unusable
 

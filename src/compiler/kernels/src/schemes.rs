@@ -81,11 +81,13 @@ pub const CHAR_TO_CHAR_ARROW: TyShape = TyShape::Fun(&CHAR_TO_CHAR, &STRING_TO_S
 pub const CHAR_TO_BOOL_TO_STRING_STRING: TyShape = TyShape::Fun(&CHAR_TO_BOOL, &STRING_TO_STRING);
 pub const STRING_TO_BOOL_SPINE: TyShape = TyShape::Fun(&STRING, &BOOL);
 pub const CHAR_TO_BOOL_TO_STRING_BOOL: TyShape = TyShape::Fun(&CHAR_TO_BOOL, &STRING_TO_BOOL_SPINE);
-// `String -> String -> Int -> Int -> Bool` (RateLimit.allow).
-pub const INT_TO_INT_TO_BOOL: TyShape = TyShape::Fun(&INT, &INT_TO_BOOL);
-pub const STRING_TO_INT_TO_INT_TO_BOOL: TyShape = TyShape::Fun(&STRING, &INT_TO_INT_TO_BOOL);
-pub const STRING_TO_STRING_TO_INT_TO_INT_TO_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_INT_TO_INT_TO_BOOL);
+// `String -> String -> Int -> Int -> Task Error Bool` (RateLimit.allow).
+pub const INT_TO_TASK_BOOL: TyShape = TyShape::Fun(&INT, &TASK_BOOL);
+pub const INT_TO_INT_TO_TASK_BOOL: TyShape = TyShape::Fun(&INT, &INT_TO_TASK_BOOL);
+pub const STRING_TO_INT_TO_INT_TO_TASK_BOOL: TyShape =
+    TyShape::Fun(&STRING, &INT_TO_INT_TO_TASK_BOOL);
+pub const STRING_TO_STRING_TO_INT_TO_INT_TO_TASK_BOOL: TyShape =
+    TyShape::Fun(&STRING, &STRING_TO_INT_TO_INT_TO_TASK_BOOL);
 
 // ── Polymorphic leaves for the core `List` combinator family. ──
 // Scheme-local type variables `a` (index 0) and `b` (index 1); `Int` /
@@ -609,8 +611,8 @@ pub const STRING_TO_MAYBE_STRING: TyShape = TyShape::Fun(&STRING, &MAYBE_STRING)
 // ── Miscellaneous arrow-only polymorphic / primitive schemes. ──
 // Debug.log : String -> a -> a   (base scheme; STRINGIFY obligation layered)
 pub const STRING_TO_A_TO_A: TyShape = TyShape::Fun(&STRING, &A_TO_A);
-// System.exit : Int -> a
-pub const INT_TO_A: TyShape = TyShape::Fun(&INT, &A);
+// System.exit : Int -> Task Error a
+pub const INT_TO_TASK_A: TyShape = TyShape::Fun(&INT, &TASK_A);
 pub const DICT_STRING_STRING: TyShape = TyShape::Con(BuiltinTag::Dict, &[STRING, STRING]);
 // A raw Db row as every row-returning read gives it: column name → cell
 // text, SQL `NULL` as `Nothing` (`Ipe.Db.Store.Row`).
@@ -865,7 +867,7 @@ pub const PATH_TO_TASK_LIST_PATH: TyShape = TyShape::Fun(&PATH, &TASK_LIST_PATH)
 pub const PATH_TO_BOOL_TO_TASK_LIST_PATH: TyShape =
     TyShape::Fun(&PATH, &TyShape::Fun(&PATH_TO_BOOL, &TASK_LIST_PATH));
 // `Int -> a` (system.exit).
-// (INT_TO_A already defined above.)
+// (INT_TO_TASK_A already defined above.)
 
 // ── Task combinator shapes. ──
 // `a -> Task a` (succeed).
@@ -1380,6 +1382,8 @@ pub const CRYPTO_KEY_TO_AAD_TO_CIPHERTEXT_TO_RESULT_ERR_BYTES: TyShape =
 // Crypto/Jwt `String -> String -> Result Error String`.
 pub const STRING_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_STRING);
+// Jwt.decodeHs256 / decodeRs256.
+pub const STRING_TO_STRING_TO_TASK_STRING: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_STRING);
 // Crypto.randomToken : Int -> Task String.
 pub const INT_TO_TASK_STRING_LEAF: TyShape = TyShape::Fun(&INT, &TASK_STRING);
 // EmailAddress.
@@ -1388,25 +1392,20 @@ pub const STRING_TO_MAYBE_EMAIL_ADDRESS: TyShape = TyShape::Fun(&STRING, &MAYBE_
 pub const EMAIL_ADDRESS_TO_STRING: TyShape = TyShape::Fun(&EMAIL_ADDRESS, &STRING);
 // Email.send : EmailProvider -> EmailMessage -> Task String  (record → S4).
 // Auth.
-pub const DICT_SS_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&DICT_STRING_STRING, &TyShape::Fun(&INT, &RESULT_ERR_STRING));
-pub const AUTH_SIGN_TOKEN: TyShape = TyShape::Fun(&SECRET, &DICT_SS_TO_INT_TO_RESULT_ERR_STRING);
+pub const DICT_SS_TO_INT_TO_TASK_STRING: TyShape =
+    TyShape::Fun(&DICT_STRING_STRING, &TyShape::Fun(&INT, &TASK_STRING));
+pub const AUTH_SIGN_TOKEN: TyShape = TyShape::Fun(&SECRET, &DICT_SS_TO_INT_TO_TASK_STRING);
 pub const STRING_TO_RESULT_ERR_DICT_SS: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_DICT_SS);
-// Auth.verifyToken : Secret -> String -> Result AuthError (Dict String String).
-pub const AUTH_ERROR: TyShape = TyShape::Con(BuiltinTag::AuthError, &[]);
-pub const RESULT_AUTH_ERROR_DICT_SS: TyShape =
-    TyShape::Con(BuiltinTag::Result, &[AUTH_ERROR, DICT_STRING_STRING]);
-pub const AUTH_VERIFY_TOKEN: TyShape =
-    TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &RESULT_AUTH_ERROR_DICT_SS));
+// Auth.verifyToken : Secret -> String -> Task (Dict String String).
+pub const TASK_DICT_SS: TyShape = TyShape::Con(BuiltinTag::Task, &[DICT_STRING_STRING]);
+pub const AUTH_VERIFY_TOKEN: TyShape = TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &TASK_DICT_SS));
 pub const STRING_TO_RESULT_ERR_BOOL: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_BOOL);
 // Auth passwords cross as `Secret`; a stored hash stays a `String`.
-pub const SECRET_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_STRING);
+pub const SECRET_TO_TASK_STRING: TyShape = TyShape::Fun(&SECRET, &TASK_STRING);
 pub const SECRET_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
     TyShape::Fun(&SECRET, &STRING_TO_RESULT_ERR_BOOL);
 pub const SECRET_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_UNIT);
-pub const INT_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&INT, &RESULT_ERR_STRING);
-pub const SECRET_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&SECRET, &INT_TO_RESULT_ERR_STRING);
+pub const SECRET_TO_INT_TO_TASK_STRING: TyShape = TyShape::Fun(&SECRET, &INT_TO_TASK_STRING);
 pub const DB_TO_STRING_TO_SECRET_TO_TASK_INT: TyShape = TyShape::Fun(
     &DB,
     &TyShape::Fun(&STRING, &TyShape::Fun(&SECRET, &TASK_INT)),
@@ -2688,16 +2687,16 @@ pub const STRING_TO_DECIMAL_TO_STRING: TyShape = TyShape::Fun(&STRING, &DECIMAL_
 pub const DECIMAL_TO_LIST_DECIMAL: TyShape = TyShape::Fun(&DECIMAL, &LIST_DECIMAL);
 pub const INT_TO_DECIMAL_TO_LIST_DECIMAL: TyShape = TyShape::Fun(&INT, &DECIMAL_TO_LIST_DECIMAL);
 pub const MONEY_ALLOCATE: TyShape = TyShape::Fun(&INT, &INT_TO_DECIMAL_TO_LIST_DECIMAL);
-// `Money.setRate : String -> String -> Decimal -> Result Error ()`.
-pub const DECIMAL_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&DECIMAL, &RESULT_ERR_UNIT);
-pub const STRING_TO_DECIMAL_TO_RESULT_ERR_UNIT: TyShape =
-    TyShape::Fun(&STRING, &DECIMAL_TO_RESULT_ERR_UNIT);
-pub const MONEY_SET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_DECIMAL_TO_RESULT_ERR_UNIT);
-// `Money.getRate : String -> String -> Result Error Decimal`.
-pub const STRING_TO_RESULT_ERR_DECIMAL_MONEY: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_DECIMAL);
-pub const MONEY_GET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_DECIMAL_MONEY);
-// `Money.clearRates : () -> Result Error ()`.
-pub const UNIT_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&UNIT, &RESULT_ERR_UNIT);
+// `Money.setRate : String -> String -> Decimal -> Task Error ()`.
+pub const DECIMAL_TO_TASK_UNIT: TyShape = TyShape::Fun(&DECIMAL, &TASK_UNIT);
+pub const STRING_TO_DECIMAL_TO_TASK_UNIT: TyShape = TyShape::Fun(&STRING, &DECIMAL_TO_TASK_UNIT);
+pub const MONEY_SET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_DECIMAL_TO_TASK_UNIT);
+// `Money.getRate : String -> String -> Task Error Decimal`.
+pub const TASK_DECIMAL: TyShape = TyShape::Con(BuiltinTag::Task, &[DECIMAL]);
+pub const STRING_TO_TASK_DECIMAL: TyShape = TyShape::Fun(&STRING, &TASK_DECIMAL);
+pub const MONEY_GET_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_DECIMAL);
+// `Money.hasRate : String -> String -> Task Error Bool`.
+pub const MONEY_HAS_RATE: TyShape = TyShape::Fun(&STRING, &STRING_TO_TASK_BOOL);
 
 // ── Ipe.App runtime-config front door / Ipe.Web settings. ──
 pub const SETTING_A: TyShape = TyShape::Con(BuiltinTag::Setting, &[A]);

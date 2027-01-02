@@ -3917,7 +3917,7 @@ impl<'a> EmitCtx<'a> {
             // `ErrorDetails` is backed by `IpeErrorDetails`. Constructor names
             // match Ipê source verbatim:
             // `FfiPanic` / `TypeMismatch` / `HttpStatus` / `JsonDecode` /
-            // `Custom` / `Database`.
+            // `Custom` / `Database` / `Authentication`.
             Some("ErrorDetails") => Some("IpeErrorDetails"),
             // `DbFailure` is backed by `IpeDbFailure`; `Db.UniqueViolation`
             // emits `IpeDbFailure::UniqueViolation`, variant names verbatim.
@@ -4014,6 +4014,10 @@ impl<'a> EmitCtx<'a> {
     ) -> DResult<String> {
         let pins = match pin {
             CallPin::User(pins) => pins,
+            CallPin::TaskSuccess(ty) => {
+                let ty = emit_types::render_type(self, ty, generics)?;
+                return Ok(format!("::<{ty}>"));
+            }
             CallPin::None
             | CallPin::DefaultI64
             | CallPin::DefaultDict

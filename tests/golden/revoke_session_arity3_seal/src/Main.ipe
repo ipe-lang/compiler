@@ -16,14 +16,13 @@ module Main exposing (main)
 -- can be assembled and the SEAL proof is that the emitted crate builds under
 -- `IPE_E2E=1`.
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Auth.Revocation as Revocation
 import Ipe.Error exposing (Error)
 import Ipe.Http.Server as Server
 import Ipe.Http.Server exposing (Request, Response)
 import Ipe.Io as Io
-import Ipe.Secret as Secret
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 
 
@@ -53,7 +52,7 @@ handleRevoke _ principal =
 authCfg : Server.AuthConfig
 authCfg =
     Server.authConfig
-        (Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"))
+        (App.fromEnvRequired "SIGNING_KEY")
         Server.bearerToken
 
 

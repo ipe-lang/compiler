@@ -133,7 +133,8 @@ type AuthConfig
     = AuthConfig
 
 
--- | Why `Auth.verifyToken` refused a token.
+-- | Why `Auth.verifyToken` refused a token, carried by
+-- `ErrorDetails.Authentication`.
 --
 -- Its constructors are `Auth.`-qualified, so a program's own constructor of the
 -- same name is never shadowed.

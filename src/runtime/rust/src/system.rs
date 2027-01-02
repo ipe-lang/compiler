@@ -54,7 +54,7 @@ pub(crate) fn env_entry_is_valid(key: &str, val: &str) -> bool {
 /// reads as unset: the temp root is a base other users can write, resolved only
 /// by the scratch primitive behind its ownership checks, so no Ipê program or
 /// runtime path builds a temporary name from it. `System.getenv "TMPDIR"` is
-/// therefore `Err` and `getenvOr` yields its default, whatever the environ holds.
+/// therefore fails and `getenvOr` yields its default, whatever the environ holds.
 pub(crate) fn read_env_var(key: &str) -> Result<String, std::env::VarError> {
     if super::scratch_core::is_temp_root_key(key) {
         return Err(std::env::VarError::NotPresent);
@@ -4377,13 +4377,19 @@ pub fn exit_process(status: ProcessStatus) -> ! {
     std::process::exit(status.code());
 }
 
-/// The `System.exit` kernel: ends the process through `exit_process`.
+/// The `System.exit` kernel: a task that ends the process when it runs.
 ///
-/// The request is parsed by [`ProcessStatus::requested`], so a code outside
-/// `0..=125` ends the process with status `1`, never with a wrapped `0`.
+/// Building the task does nothing; running it ends the process through
+/// `exit_process` and never completes. The request is parsed by
+/// [`ProcessStatus::requested`], so a code outside `0..=125` ends the process
+/// with status `1`, never with a wrapped `0`.
 #[deny(clippy::as_conversions)]
-pub fn system_exit(code: i64) -> ! {
-    exit_process(ProcessStatus::requested(code))
+pub fn system_exit<E: 'static, A: 'static>(code: i64) -> IpeTask<E, A> {
+    Box::pin(std::future::poll_fn(
+        move |_| -> std::task::Poll<IpeResult<E, A>> {
+            exit_process(ProcessStatus::requested(code))
+        },
+    ))
 }
 
 /// Ends the process with `status` at once, running no pre-exit stage.
@@ -4439,8 +4445,8 @@ impl StopSignal {
 /// (never `Ok("")`) so a chained `Task.andThen` short-circuits. The failure
 /// carries its kind: `NotFound` for an absent variable or a temp-root key,
 /// `InvalidInput` for a variable set to a value that is not valid Unicode. The
-/// message names the key, never the value. `getenvOr` stays a bare `String`:
-/// its default answers every failure.
+/// message names the key, never the value. `getenvOr` never fails: its default
+/// answers every failure.
 #[must_use]
 pub fn system_getenv<E: Send + From<IpeError> + 'static>(key: String) -> IpeTask<E, String> {
     Box::pin(async move {
@@ -4451,14 +4457,20 @@ pub fn system_getenv<E: Send + From<IpeError> + 'static>(key: String) -> IpeTask
     })
 }
 
-/// `Ipe.System.getenvOr key default` — the env var, or `default` when it cannot
-/// be read.
+/// The env var `key`, or `default` when it cannot be read.
 ///
 /// A variable set to a value that is not valid Unicode answers `default`, the
-/// same as an absent one: the bare `String` return has no failure channel.
+/// same as an absent one.
 #[must_use]
-pub fn system_getenv_or(key: String, default: String) -> String {
+pub fn env_text_or(key: String, default: String) -> String {
     read_env_var(&key).unwrap_or(default)
+}
+
+/// `Ipe.System.getenvOr key default : Task Error String` — [`env_text_or`] read
+/// each time the task runs, never when it is built.
+#[must_use]
+pub fn system_getenv_or<E: Send + 'static>(key: String, default: String) -> IpeTask<E, String> {
+    Box::pin(async move { ok_res(env_text_or(key, default)) })
 }
 
 /// `System.getenvInt key : String -> Task Error Int`.
@@ -4570,13 +4582,6 @@ pub fn system_cwd<E: Send + From<IpeError> + 'static>(_: ()) -> IpeTask<E, Strin
             Err(e) => IpeResult::Err(e.into()),
         }
     })
-}
-
-/// `System.getcwd : () -> Task Error String` — backward-compat alias for `cwd`.
-/// Wraps `System_cwd` with a unit arg.
-#[must_use]
-pub fn system_getcwd<E: Send + From<IpeError> + 'static>(unit: ()) -> IpeTask<E, String> {
-    system_cwd(unit)
 }
 
 /// Blocking half of `system_load_env`: read + parse `.env` in the CWD and set
@@ -6672,7 +6677,7 @@ mod getenv_kind_tests {
                 IpeErrorKind::InvalidInput
             ));
             assert_eq!(
-                super::system_getenv_or(NOT_UNICODE_PROBE.to_owned(), "fallback".to_owned()),
+                super::env_text_or(NOT_UNICODE_PROBE.to_owned(), "fallback".to_owned()),
                 "fallback",
                 "`getenvOr` answers its default for a non-Unicode value"
             );
@@ -9677,7 +9682,8 @@ mod system_exit_status_tests {
     const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Each child's name and the status the OS must report for it.
-    const CASES: [(&str, i32); 8] = [
+    const CASES: [(&str, i32); 9] = [
+        ("exit_unrun", 0),
         ("exit_256", 1),
         ("exit_two_pow_32", 1),
         ("exit_minus_256", 1),
@@ -9738,10 +9744,23 @@ mod system_exit_status_tests {
         }
     }
 
-    /// Prints the marker, then exits with `code`.
+    /// Prints the marker, then runs the task that exits with `code`.
+    #[allow(clippy::panic)] // a task that returns failed to end the process
     fn mark_and_exit(code: i64) -> ! {
         println!("{MARKER}");
-        system_exit(code)
+        let mut task = system_exit::<(), ()>(code);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = task.as_mut().poll(&mut cx);
+        panic!("the exit task did not end the process");
+    }
+
+    /// Building the task ends nothing: the marker prints after it is built.
+    #[ignore = "run as a child process by system_exit_status_reaches_the_os"]
+    #[test]
+    fn exit_unrun() {
+        let task = system_exit::<(), ()>(7);
+        println!("{MARKER}");
+        drop(task);
     }
 
     #[ignore = "run as a child process by system_exit_status_reaches_the_os"]

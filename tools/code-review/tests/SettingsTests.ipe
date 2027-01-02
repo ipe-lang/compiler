@@ -604,7 +604,7 @@ systemImportAdmitted line =
 
 
 -- The scan refuses each way around it: a reader behind an alias or an
--- `exposing` import, `getcwd` beside `cwd`, a wrapper that calls an admitted
+-- `exposing` import, a second `cwd` beside the admitted one, a wrapper that calls an admitted
 -- parser from a request path, a reader in a module outside `src/Lib`, a
 -- listen or server import outside `Main`, a listen that is not `main`'s
 -- tail or not over the proof-taking `mounts`, a second listen or mount, and a
@@ -623,9 +623,9 @@ startupScanRefusesEvasions =
                     )
         Task.succeed
             (sitesAdmitted sources
-                && evaded sources "Lib/Queue.ipe" "import Ipe.System as Sys\nroot = Sys.getcwd ()"
+                && evaded sources "Lib/Queue.ipe" "import Ipe.System as Sys\nroot = Sys.cwd ()"
                 && evaded sources "Lib/Queue.ipe" "import Ipe.System exposing (getenvOr)\nraw = getenvOr \"X\" \"\""
-                && evaded sources "Lib/RepoPath.ipe" "again = System.getcwd ()"
+                && evaded sources "Lib/RepoPath.ipe" "again = System.cwd ()"
                 && evaded sources "Lib/RepoPath.ipe" "reparse raw = parseRoot raw"
                 && evaded sources "Lib/Settings.ipe" "again raw = RepoPath.absolutize raw"
                 && evaded sources "Lib/Queue.ipe" "reload = Settings.parseIndexSettings"

@@ -337,8 +337,6 @@ Ipe.Io.writeStdout
 Ipe.Jwt.audience
 Ipe.Jwt.claims
 Ipe.Jwt.decode
-Ipe.Jwt.decodeHs256
-Ipe.Jwt.decodeRs256
 Ipe.Jwt.encode
 Ipe.Jwt.encodeHs256
 Ipe.Jwt.encodeRs256
@@ -372,7 +370,6 @@ Ipe.Money.fromMinor
 Ipe.Money.fromString
 Ipe.Money.gt
 Ipe.Money.gte
-Ipe.Money.hasRate
 Ipe.Money.isNegative
 Ipe.Money.isPositive
 Ipe.Money.isZero

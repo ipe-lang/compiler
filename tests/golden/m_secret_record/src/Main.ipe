@@ -1,4 +1,5 @@
 module Main exposing (main)
+import Ipe.Task as Task
 import Ipe.Io as Io
 import Ipe.Secret
 import Ipe.System as System
@@ -16,17 +17,9 @@ import Ipe.System as System
 type alias Config =
     { apiKey : Secret, label : String }
 
-cfg1 : Config
-cfg1 =
-    { apiKey = Secret.fromString (System.getenvOr "API_KEY" "k1"), label = "prod" }
-
-cfg2 : Config
-cfg2 =
-    { apiKey = Secret.fromString (System.getenvOr "API_KEY" "k1"), label = "prod" }
-
-cfg3 : Config
-cfg3 =
-    { cfg1 | label = "staging" }
+config : String -> String -> Config
+config raw label =
+    { apiKey = Secret.fromString raw, label = label }
 
 boolStr : Bool -> String
 boolStr flag =
@@ -35,5 +28,20 @@ boolStr flag =
     else
         "F"
 
+report : String -> String
+report raw =
+    let
+        cfg1 =
+            config raw "prod"
+
+        cfg2 =
+            config raw "prod"
+
+        cfg3 =
+            { cfg1 | label = "staging" }
+    in
+    boolStr (cfg1 == cfg2) ++ boolStr (cfg1 == cfg3) ++ cfg3.label
+
 main =
-    Io.println (boolStr (cfg1 == cfg2) ++ boolStr (cfg1 == cfg3) ++ cfg3.label)
+    System.getenvOr "API_KEY" "k1"
+        |> Task.andThen (\raw -> Io.println (report raw))

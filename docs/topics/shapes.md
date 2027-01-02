@@ -285,7 +285,8 @@ Combine keys with other events through `Sub.batch` (e.g.
 `onKey` subscription is ignored. Passing `onKey` as a `Tui.tea` config field is
 **IPE-N0052**.
 
-An app ends itself through `System.exit` from `update`. Ctrl-C always ends it
+An app ends itself by performing `System.exit` from `update`
+(`Cmd.perform (System.exit 0) (\_ -> NoOp)`). Ctrl-C always ends it
 too, with the terminal restored and exit status 130; it never reaches `onKey`.
 
 The scaffolded counter (`Up` +, `Down` -, `q` quit) renders as:

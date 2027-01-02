@@ -27,7 +27,7 @@
 //! across both surfaces. See `docs/architecture/divergence-policy.md`
 //! ("Ipe.Jwt API surface") for the recorded interim limitation.
 
-use super::IpeResult;
+use super::{IpeResult, IpeTask};
 
 use super::{JsonMap, JsonVal};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -295,7 +295,7 @@ fn verified_claims(
     data.claims.to_serde().map_err(|_| MALFORMED_TOKEN)
 }
 
-/// Ipê `Jwt_decodeHs256 : String -> String -> Result Error String`
+/// The `decodeHs256` verification; generated code calls [`ipe_jwt_decode_hs256`].
 pub fn jwt_decode_hs256<E: From<String>>(secret: String, token: String) -> IpeResult<E, String> {
     // Reject verification under a sub-32-byte HMAC key — see jwt_encode_hs256.
     // A token "verified" with a low-entropy key carries no real authenticity
@@ -394,7 +394,7 @@ pub fn jwt_encode_rs256<E: crate::DecodeErrorSink>(
     IpeResult::Ok(format!("{}.{}", signing_input, sig))
 }
 
-/// Ipê `Jwt_decodeRs256 : String -> String -> Result Error String`
+/// The `decodeRs256` verification; generated code calls [`ipe_jwt_decode_rs256`].
 pub fn jwt_decode_rs256<E: From<String>>(key_pem: String, token: String) -> IpeResult<E, String> {
     // Pre-reject on the full RFC 7519 NumericDate domain — mirrors the HS256
     // path; see `jwt_decode_hs256` for the detailed rationale.
@@ -470,12 +470,14 @@ pub fn ipe_jwt_encode_hs256(
     jwt_encode_hs256(secret, claims_json)
 }
 
-/// Generated-code alias for `jwt_decode_hs256` with `E = String`.
+/// Ipê `decodeHs256`: `jwt_decode_hs256` as a task.
+///
+/// The clock that judges `exp` and `nbf` is read when the task runs.
 pub fn ipe_jwt_decode_hs256(
     secret: String,
     token: String,
-) -> IpeResult<crate::error::IpeError, String> {
-    jwt_decode_hs256(secret, token)
+) -> IpeTask<crate::error::IpeError, String> {
+    Box::pin(async move { jwt_decode_hs256(secret, token) })
 }
 
 /// Generated-code alias for `jwt_encode_rs256` with `E = String`.
@@ -486,12 +488,14 @@ pub fn ipe_jwt_encode_rs256(
     jwt_encode_rs256(key_pem, claims_json)
 }
 
-/// Generated-code alias for `jwt_decode_rs256` with `E = String`.
+/// Ipê `decodeRs256`: `jwt_decode_rs256` as a task.
+///
+/// The clock that judges `exp` and `nbf` is read when the task runs.
 pub fn ipe_jwt_decode_rs256(
     key_pem: String,
     token: String,
-) -> IpeResult<crate::error::IpeError, String> {
-    jwt_decode_rs256(key_pem, token)
+) -> IpeTask<crate::error::IpeError, String> {
+    Box::pin(async move { jwt_decode_rs256(key_pem, token) })
 }
 
 // ── Builder API (D-00) ─────────────────────────────────────────────────

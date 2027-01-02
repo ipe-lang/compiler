@@ -88,9 +88,13 @@ import Ipe.Time as Time
 
 connect : Task Error Db
 connect =
-    Path.fromString (System.getenvOr "STORE_DB" "shutdown-e2e.db")
-        |> Result.andThen (Location.file CreateIfMissing)
-        |> Task.fromResult
+    System.getenvOr "STORE_DB" "shutdown-e2e.db"
+        |> Task.andThen
+            (\raw ->
+                Path.fromString raw
+                    |> Result.andThen (Location.file CreateIfMissing)
+                    |> Task.fromResult
+            )
         |> Task.andThen (\location -> Db.open location)
 
 
@@ -166,7 +170,7 @@ handleRows _ =
 main : Task Error ()
 main =
     Server.listen
-        (Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080")))
+        8080
         [ Server.get "/write" handleWrite
         , Server.get "/slow/:ms" handleSlow
         , Server.get "/check" handleCheck
@@ -180,13 +184,10 @@ const PLAIN_SERVER: &str = r#"module Main exposing (main)
 import Ipe.Http.Server as Server
 import Ipe.Maybe
 import Ipe.String
-import Ipe.System
 import Ipe.Task
 
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/" (\req -> Task.succeed (Server.text "plain")) ]
 "#;
 
@@ -198,7 +199,6 @@ import Ipe.Error exposing (Error)
 import Ipe.Http.Server as Server
 import Ipe.Maybe as Maybe
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 import Ipe.Time as Time
 
@@ -207,7 +207,7 @@ main =
     Task.andThen
         (\_ ->
             Server.listen
-                (Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080")))
+                8080
                 [ Server.get "/" (\req -> Task.succeed (Server.text "late")) ]
         )
         (Time.sleep (Duration.millis 5000))
@@ -222,7 +222,6 @@ import Ipe.Http.Server exposing (Request, Response)
 import Ipe.Http.Server.WebSocket as Ws
 import Ipe.Maybe as Maybe
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 
 handleWs : Request -> Task Error Response
@@ -232,7 +231,7 @@ handleWs req =
 main : Task Error ()
 main =
     Server.listen
-        (Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080")))
+        8080
         [ Server.get "/ws" handleWs ]
 "#;
 
@@ -312,9 +311,13 @@ type alias Model = { count : Int }
 
 openStoreFile : Task Error ()
 openStoreFile =
-    Path.fromString (System.getenvOr "IPE_WEB_STORE_PATH" "sessions.db")
-        |> Result.andThen (Location.file CreateIfMissing)
-        |> Task.fromResult
+    System.getenvOr "IPE_WEB_STORE_PATH" "sessions.db"
+        |> Task.andThen
+            (\raw ->
+                Path.fromString raw
+                    |> Result.andThen (Location.file CreateIfMissing)
+                    |> Task.fromResult
+            )
         |> Task.andThen (\location -> Db.open location)
         |> Task.andThen (\db -> Unsafe.unsafeQuery db "SELECT name FROM sqlite_master" [])
         |> Task.andThen (\_ -> Log.info "store file in WAL")
@@ -380,9 +383,13 @@ type alias Model = { count : Int }
 
 openStoreFile : Task Error ()
 openStoreFile =
-    Path.fromString (System.getenvOr "IPE_WEB_STORE_PATH" "sessions.db")
-        |> Result.andThen (Location.file CreateIfMissing)
-        |> Task.fromResult
+    System.getenvOr "IPE_WEB_STORE_PATH" "sessions.db"
+        |> Task.andThen
+            (\raw ->
+                Path.fromString raw
+                    |> Result.andThen (Location.file CreateIfMissing)
+                    |> Task.fromResult
+            )
         |> Task.andThen (\location -> Db.open location)
         |> Task.andThen (\db -> Unsafe.unsafeQuery db "SELECT name FROM sqlite_master" [])
         |> Task.andThen (\_ -> Log.info "store file in WAL")
@@ -450,9 +457,13 @@ type alias Model = { count : Int }
 
 connect : Task Error Db
 connect =
-    Path.fromString (System.getenvOr "STORE_DB" "shutdown-e2e.db")
-        |> Result.andThen (Location.file CreateIfMissing)
-        |> Task.fromResult
+    System.getenvOr "STORE_DB" "shutdown-e2e.db"
+        |> Task.andThen
+            (\raw ->
+                Path.fromString raw
+                    |> Result.andThen (Location.file CreateIfMissing)
+                    |> Task.fromResult
+            )
         |> Task.andThen (\location -> Db.open location)
 
 setup : Db -> Task Error Db

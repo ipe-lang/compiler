@@ -291,7 +291,7 @@ mod tests {
         // kernel (`System.getenvOr`) in one def, so the scan must infer both
         // capabilities.
         let caps = caps_of(
-            "module Lib exposing (run)\nimport Ipe.Process\nimport Ipe.System\nrun =\n    Process.run (System.getenvOr \"SHELL\" \"sh\")\n",
+            "module Lib exposing (run)\nimport Ipe.Process\nimport Ipe.System\nimport Ipe.Task as Task\nrun =\n    Task.andThen (\\shell -> Process.run shell []) (System.getenvOr \"SHELL\" \"sh\")\n",
         );
         assert_eq!(
             caps,

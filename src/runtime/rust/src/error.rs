@@ -258,7 +258,8 @@ impl IpeDbFailure {
 /// Ipê's `AuthError` — the closed, payload-free reason `Auth.verifyToken`
 /// refused a token.
 ///
-/// Spelled `Auth.<Ctor>` in Ipê source. No variant carries the token, the key
+/// Spelled `Auth.<Ctor>` in Ipê source and carried as
+/// `ErrorDetails.Authentication`. No variant carries the token, the key
 /// or a parser's text, so a refusal has nothing to leak. `Expired` and
 /// `NotYetValid` are judged before the signature check: they do not prove the
 /// token was authentic, so a client must never see them as different from
@@ -328,6 +329,22 @@ impl IpeAuthError {
         }
     }
 
+    /// The `ErrorKind` an `Error` carrying this refusal is classified under.
+    #[must_use]
+    pub const fn kind(self) -> IpeErrorKind {
+        match self {
+            Self::RevocationUnavailable => IpeErrorKind::Unavailable,
+            Self::Malformed
+            | Self::BadSignature
+            | Self::Expired
+            | Self::NotYetValid
+            | Self::MissingClaim
+            | Self::Revoked
+            | Self::TooManyCredentials
+            | Self::SecretTooShort => IpeErrorKind::PermissionDenied,
+        }
+    }
+
     /// The fixed human phrase for this refusal; it names no token content.
     #[must_use]
     pub const fn phrase(self) -> &'static str {
@@ -345,11 +362,12 @@ impl IpeAuthError {
     }
 }
 
-/// Ipê's `ErrorDetails` — the 6-variant enrichment union. Constructor names
+/// Ipê's `ErrorDetails` — the 7-variant enrichment union. Constructor names
 /// match Ipê source verbatim
 /// (`ipe_backend_rust`'s `builtin_runtime_enum("ErrorDetails")` routes
 /// `FfiPanic` / `TypeMismatch` / `HttpStatus` / `JsonDecode` / `Custom` /
-/// `Database` straight to these variants — no synthetic `EnumDef`).
+/// `Database` / `Authentication` straight to these variants — no synthetic
+/// `EnumDef`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IpeErrorDetails {
@@ -359,6 +377,7 @@ pub enum IpeErrorDetails {
     JsonDecode(String),
     Custom(String),
     Database(IpeDbFailure),
+    Authentication(IpeAuthError),
 }
 
 crate::stringify::show_row!("ErrorDetails", Value, [] IpeErrorDetails, |d| match d {
@@ -378,6 +397,7 @@ crate::stringify::show_row!("ErrorDetails", Value, [] IpeErrorDetails, |d| match
         format!("Custom {}", crate::stringify::IpeStringify::ipe_argument(s))
     }
     IpeErrorDetails::Database(f) => format!("Database {}", f.ctor_name()),
+    IpeErrorDetails::Authentication(a) => format!("Authentication {}", a.ctor_name()),
 });
 
 /// Ipê's `ErrorInfo` — `{ message : String, details : Maybe ErrorDetails }`.
@@ -502,6 +522,28 @@ impl IpeError {
             IpeErrorInfo {
                 message,
                 details: IpeMaybe::Just(IpeErrorDetails::Database(failure)),
+            },
+        )
+    }
+
+    /// An authentication refusal, classified under the refusal's own kind.
+    ///
+    /// Sets `details = Just (Authentication refusal)`. The message depends on
+    /// the kind alone, so a client shown it cannot tell one denial from
+    /// another, and no token, key or parser text can reach it.
+    #[must_use]
+    pub fn authentication(refusal: IpeAuthError) -> Self {
+        let kind = refusal.kind();
+        let message = if matches!(kind, IpeErrorKind::Unavailable) {
+            "authentication unavailable"
+        } else {
+            "authentication failed"
+        };
+        Self::Error(
+            kind,
+            IpeErrorInfo {
+                message: message.to_owned(),
+                details: IpeMaybe::Just(IpeErrorDetails::Authentication(refusal)),
             },
         )
     }
@@ -1518,11 +1560,32 @@ mod tests {
             IpeErrorDetails::JsonDecode("unexpected token".to_owned()),
             IpeErrorDetails::Custom("custom detail".to_owned()),
             IpeErrorDetails::Database(IpeDbFailure::UniqueViolation),
+            IpeErrorDetails::Authentication(IpeAuthError::Revoked),
         ];
         for details in cases {
             let e = IpeError::unexpected("boom".to_owned()).with_details(details.clone());
             let IpeError::Error(_, info) = &e;
             assert_eq!(info.details, IpeMaybe::Just(details));
+        }
+    }
+
+    /// A client-visible kind and message never separate the permission refusals.
+    #[test]
+    fn an_authentication_error_tells_a_client_only_its_kind() {
+        for refusal in IpeAuthError::ALL {
+            let IpeError::Error(kind, info) = IpeError::authentication(refusal);
+            let (expected_kind, expected_message) =
+                if refusal == IpeAuthError::RevocationUnavailable {
+                    (IpeErrorKind::Unavailable, "authentication unavailable")
+                } else {
+                    (IpeErrorKind::PermissionDenied, "authentication failed")
+                };
+            assert_eq!(kind, expected_kind, "{refusal:?}");
+            assert_eq!(info.message, expected_message, "{refusal:?}");
+            assert_eq!(
+                info.details,
+                IpeMaybe::Just(IpeErrorDetails::Authentication(refusal))
+            );
         }
     }
 

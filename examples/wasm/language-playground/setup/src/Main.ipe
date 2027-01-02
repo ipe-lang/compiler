@@ -66,7 +66,7 @@ missingTool tool installHint =
         Io.eprintln (tool ++ " was not found on your PATH.")
         Io.eprintln installHint
         Io.eprintln ("Re-run this script once " ++ tool ++ " is installed.")
-        Task.succeed (System.exit 1)
+        System.exit 1
 
 
 repoRoot : Task Error String
@@ -219,4 +219,4 @@ reportFailure err =
     do
         Io.eprintln ""
         Io.eprintln ("Setup failed: " ++ Error.toString err)
-        Task.succeed (System.exit 1)
+        System.exit 1

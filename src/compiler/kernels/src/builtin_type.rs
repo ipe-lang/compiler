@@ -516,7 +516,7 @@ pub const BUILTIN_TYPES: &[BuiltinRow] = &[
         .via(&["Server"])
         .tagged(BuiltinTag::AuthConfig)
         .compares(HeadEq::Never),
-    // `Ipe.Auth`'s closed token-refusal ADT, the error of `Auth.verifyToken`; its constructors are `Auth.`-qualified.
+    // `Ipe.Auth`'s closed token-refusal ADT, carried by `ErrorDetails.Authentication`; its constructors are `Auth.`-qualified.
     bare("AuthError", LoweredBelowGuard, Opaque, Exact(0))
         .via(&["Auth"])
         .tagged(BuiltinTag::AuthError)

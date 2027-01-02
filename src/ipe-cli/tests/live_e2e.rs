@@ -3106,6 +3106,38 @@ fn get_page(
     })
 }
 
+/// `GET path` until the page contains `marker`.
+///
+/// `cookie` must name a live session, so every poll rejoins it.
+///
+/// # Errors
+///
+/// Returns an error when a request fails or no page shows `marker` within
+/// [`CAP_POLL_CEILING`].
+fn await_page(
+    test_name: &str,
+    addr: &str,
+    path: &str,
+    cookie: &str,
+    marker: &str,
+) -> Result<Page, BoxError> {
+    let deadline = Instant::now() + CAP_POLL_CEILING;
+    loop {
+        let page = get_page(test_name, addr, path, Some(cookie))?;
+        if page.body.contains(marker) {
+            return Ok(page);
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "{test_name}: GET {path} never showed `{marker}`\n--- body ---\n{}",
+                head(&page.body, 2000)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// POST one `+` click against `page` and return `(raw_headers, body)`.
 ///
 /// # Errors
@@ -3137,12 +3169,14 @@ fn post_click(
 
 /// A `Server` that issues a token for `alice`, revokes its bearer's subject,
 /// and mounts a single-page `Web.embed` app whose `init` verifies the `auth`
-/// cookie and shows who it admitted.
+/// cookie in a `Cmd` and shows who it admitted: `unsigned` until the verdict
+/// arrives, `anon` once it is a refusal.
 ///
 /// The program never calls `Server.withRevocation`: the revocation gate is
 /// armed only by the operator env floor, so one binary runs armed and unarmed.
 const IPE_SERVER_REVOCATION_MOUNT: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Auth.Revocation as Revocation
 import Ipe.Dict as Dict
@@ -3153,7 +3187,6 @@ import Ipe.Maybe as Maybe exposing (Maybe(..))
 import Ipe.Result as Result exposing (Result(..))
 import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 import Ipe.Tea.Web as Web
 import Ipe.Tea.Web.Cmd
@@ -3163,11 +3196,12 @@ import Ipe.Ui as Ui
 
 signingKey : Secret.Secret
 signingKey =
-    Secret.fromString (System.getenvOr "LIVE_E2E_SIGNING_KEY" "live-e2e-revocation-signing-key-of-32-bytes-or-more")
+    App.fromEnvRequired "LIVE_E2E_SIGNING_KEY"
 
 
 type Msg
     = Increment
+    | Verified (Result Error (Dict String String))
 
 
 type alias Model =
@@ -3176,19 +3210,11 @@ type alias Model =
     }
 
 
-userOf : String -> String
-userOf token =
-    case Auth.verifyToken signingKey token of
-        Ok claims ->
-            Maybe.withDefault "anon" (Dict.get "sub" claims)
-
-        Err _ ->
-            "anon"
-
-
 init : WebReq -> ( Model, Cmd Msg )
 init req =
-    ( { user = userOf (Maybe.withDefault "" (Dict.get "auth" req.cookies)), count = 0 }, Cmd.none )
+    ( { user = "unsigned", count = 0 }
+    , Cmd.perform (Auth.verifyToken signingKey (Maybe.withDefault "" (Dict.get "auth" req.cookies))) Verified
+    )
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -3196,6 +3222,12 @@ update msg model =
     case msg of
         Increment ->
             ( { model | count = model.count + 1 }, Cmd.none )
+
+        Verified (Ok claims) ->
+            ( { model | user = Maybe.withDefault "anon" (Dict.get "sub" claims) }, Cmd.none )
+
+        Verified (Err _) ->
+            ( { model | user = "anon" }, Cmd.none )
 
 
 htmlView : Model -> Html Msg
@@ -3220,12 +3252,12 @@ subscriptions _model =
 
 issueToken : Request -> Task Error Response
 issueToken _req =
-    case Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600 of
-        Ok token ->
-            Task.succeed (Server.text token)
-
-        Err e ->
-            Task.succeed (Server.text (String.concat [ "token-error:", Error.message e ]))
+    Task.onError
+        (\e -> Task.succeed (Server.text (String.concat [ "token-error:", Error.message e ])))
+        (Task.map
+            (\token -> Server.text token)
+            (Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600)
+        )
 
 
 revoke : Request -> Auth.Principal -> Task Error Response
@@ -3240,9 +3272,7 @@ revoke _req principal =
 
 main : Task Error ()
 main =
-    let port = Maybe.withDefault 8080 (String.toInt (System.getenvOr "IPE_SERVER_PORT" "8080"))
-    in
-    Server.listen port
+    Server.listen 8080
         [ Server.get "/token" issueToken
         , Server.postAuthed "/revoke" (Server.authConfig signingKey Server.bearerToken) revoke
         , Server.mountApp "/app"
@@ -3347,13 +3377,13 @@ fn revoke_during_session(test_name: &str, addr: &str) -> Result<RevokedRun, BoxE
     }
     let auth_cookie = format!("auth={token}");
 
-    let (path, page) = first_mounted_page(test_name, addr, &auth_cookie)?;
-    if !page.body.contains(">user:alice<") {
-        return Err(format!(
-            "{test_name}: the mounted page did not admit alice's verified token\n--- body ---\n{}",
-            head(&page.body, 2000)
-        )
-        .into());
+    let (path, opened) = first_mounted_page(test_name, addr, &auth_cookie)?;
+    let cookie = format!("{}; {auth_cookie}", opened.cookie);
+    let page = await_page(test_name, addr, &path, &cookie, ">user:alice<")?;
+    if page.sid != opened.sid {
+        return Err(
+            format!("{test_name}: a reload before revocation must keep the session").into(),
+        );
     }
 
     let event_path = "/app/_ipe/event";
@@ -3403,6 +3433,10 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
         let armed_env = [
             ("IPE_HTTP_BIND", "127.0.0.1"),
             ("IPE_AUTH_REVOCATION", "store"),
+            (
+                "LIVE_E2E_SIGNING_KEY",
+                "live-e2e-revocation-signing-key-of-32-bytes-or-more",
+            ),
         ];
         let _guard = spawn_ready_with(test_name, &exe, port, &server_launch(&armed_env))?;
         let addr = format!("127.0.0.1:{port}");
@@ -3424,17 +3458,25 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
             reload.sid, run.page.sid,
             "{test_name}: the reload must not rejoin the revoked session"
         );
+        let fresh_cookie = format!("{}; {}", reload.cookie, run.auth_cookie);
+        let refused = await_page(test_name, &addr, &run.path, &fresh_cookie, ">user:anon<")?;
         assert!(
-            reload.body.contains(">user:anon<") && !reload.body.contains(">user:alice<"),
+            !refused.body.contains(">user:alice<"),
             "{test_name}: the reload must not admit the revoked token\n--- body ---\n{}",
-            head(&reload.body, 2000)
+            head(&refused.body, 2000)
         );
     }
 
     // ── Unarmed control: the same binary keeps the session ───────────────────
     {
         let port = pick_ephemeral_port()?;
-        let off_env = [("IPE_HTTP_BIND", "127.0.0.1")];
+        let off_env = [
+            ("IPE_HTTP_BIND", "127.0.0.1"),
+            (
+                "LIVE_E2E_SIGNING_KEY",
+                "live-e2e-revocation-signing-key-of-32-bytes-or-more",
+            ),
+        ];
         let _guard = spawn_ready_with(test_name, &exe, port, &server_launch(&off_env))?;
         let addr = format!("127.0.0.1:{port}");
 
@@ -3451,17 +3493,17 @@ fn web_session_revoked_through_mounted_server_is_session_lost() -> Result<(), Bo
 }
 
 /// A standalone `Web.appWith` app armed by `Web.withRevocation` whose `init`
-/// signs and verifies its own token, so every session carries a credential
-/// whose cap the operator sets.
+/// signs a token that `update` verifies in a `Cmd`, so every session carries a
+/// credential whose cap the operator sets.
 const IPE_WEB_CAPPED_SESSION: &str = r#"module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Dict as Dict
 import Ipe.Maybe as Maybe exposing (Maybe(..))
 import Ipe.Result as Result exposing (Result(..))
 import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Tea.Web as Web
 import Ipe.Tea.Web.Cmd
 import Ipe.Tea.Web.Sub
@@ -3470,11 +3512,13 @@ import Ipe.Ui as Ui
 
 signingKey : Secret.Secret
 signingKey =
-    Secret.fromString (System.getenvOr "LIVE_E2E_SIGNING_KEY" "live-e2e-capped-session-signing-key-of-32-bytes-or-more")
+    App.fromEnvRequired "LIVE_E2E_SIGNING_KEY"
 
 
 type Msg
     = Increment
+    | Signed (Result Error String)
+    | Verified (Result Error (Dict String String))
 
 
 type alias Model =
@@ -3483,24 +3527,11 @@ type alias Model =
     }
 
 
-userOf : String -> String
-userOf token =
-    case Auth.verifyToken signingKey token of
-        Ok claims ->
-            Maybe.withDefault "anon" (Dict.get "sub" claims)
-
-        Err _ ->
-            "anon"
-
-
 init : WebReq -> ( Model, Cmd Msg )
 init _req =
-    case Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600 of
-        Ok token ->
-            ( { user = userOf token, count = 0 }, Cmd.none )
-
-        Err _ ->
-            ( { user = "unsigned", count = 0 }, Cmd.none )
+    ( { user = "unsigned", count = 0 }
+    , Cmd.perform (Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600) Signed
+    )
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -3508,6 +3539,18 @@ update msg model =
     case msg of
         Increment ->
             ( { model | count = model.count + 1 }, Cmd.none )
+
+        Signed (Ok token) ->
+            ( model, Cmd.perform (Auth.verifyToken signingKey token) Verified )
+
+        Signed (Err _) ->
+            ( model, Cmd.none )
+
+        Verified (Ok claims) ->
+            ( { model | user = Maybe.withDefault "anon" (Dict.get "sub" claims) }, Cmd.none )
+
+        Verified (Err _) ->
+            ( { model | user = "anon" }, Cmd.none )
 
 
 htmlView : Model -> Html Msg
@@ -3581,6 +3624,10 @@ fn standalone_web_tea_session_ends_at_cap() -> Result<(), BoxError> {
         ("IPE_AUTH_SLIDE_WINDOW", "1"),
         ("IPE_WEB_STORE", "file"),
         ("IPE_WEB_STORE_PATH", store_path),
+        (
+            "LIVE_E2E_SIGNING_KEY",
+            "live-e2e-capped-session-signing-key-of-32-bytes-or-more",
+        ),
     ];
     let launch = Launch {
         extra_env: &env,
@@ -3593,10 +3640,17 @@ fn standalone_web_tea_session_ends_at_cap() -> Result<(), BoxError> {
         let _guard = spawn_ready_with(test_name, &exe, port, &launch)?;
         let addr = format!("127.0.0.1:{port}");
 
-        let page = get_page(test_name, &addr, "/", None)?;
+        // `init`'s token is signed and verified by `Cmd`s, so the admitted user
+        // shows on a render after the first.
+        let opened = get_page(test_name, &addr, "/", None)?;
+        let page = await_page(test_name, &addr, "/", &opened.cookie, ">user:alice<")?;
+        assert_eq!(
+            page.sid, opened.sid,
+            "{test_name}: a reload must keep the session"
+        );
         assert!(
-            page.body.contains(">user:alice<") && page.body.contains(">0<"),
-            "{test_name}: `init` did not admit its own token\n--- body ---\n{}",
+            page.body.contains(">0<"),
+            "{test_name}: the counter must start at zero\n--- body ---\n{}",
             head(&page.body, 2000)
         );
         let (raw_headers, body) = post_click(test_name, &addr, "/_ipe/event", &page, 1)?;

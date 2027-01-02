@@ -1,14 +1,14 @@
 //! Seal — a recorded `Cli.tea` session is dumped however the process ends.
 //!
 //! Builds the `console_app_exit_record` fixture with the debugger compiled in,
-//! then ends a recording run two ways, each from inside `update`:
+//! then ends a recording run two ways:
 //!
-//! * `quit` calls `System.exit 0`: the run exits 0, the trace holds the
-//!   settled `hello` step then `Quit` as the message in flight, the typed log
-//!   (settled steps only) replays byte-identically twice, and stdout carries
-//!   the piped frames with nothing after them;
-//! * `boom` calls `Debug.todo`: the run exits non-zero, and the trace holds
-//!   the same `hello` step then `Boom` as the message in flight.
+//! * `quit` performs `System.exit 0`: the run exits 0, the trace holds the
+//!   settled `hello` and `Quit` steps, the typed log replays byte-identically
+//!   twice, and stdout carries the piped frames with nothing after them;
+//! * `boom` calls `Debug.todo` inside `update`: the run exits non-zero, and
+//!   the trace holds the same `hello` step then `Boom` as the message in
+//!   flight.
 //!
 //! An in-flight line is `<msg> => ` + `ipe_runtime_rust::TRACE_IN_FLIGHT`.
 //!
@@ -21,8 +21,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The piped frames of a run that echoes `hello` and then exits.
-const EXPECTED_STDOUT: &str = "echoed 0 [] > \nechoed 1 [hello] > \n";
+/// The piped frames of a run that echoes `hello` and then quits: one per
+/// settled step, the exit running after the `Quit` frame.
+const EXPECTED_STDOUT: &str = "echoed 0 [] > \nechoed 1 [hello] > \nechoed 1 [hello] > \n";
 
 fn repo_root() -> PathBuf {
     let joined = e2e_support::manifest_dir!().join("..").join("..");
@@ -124,8 +125,13 @@ fn a_session_is_recorded_through_system_exit_and_debug_todo() {
     );
     let quit_trace = trace_lines(&trace);
     assert!(
-        hello_then_in_flight(quit_trace.as_ref(), "Quit"),
-        "the trace of a `System.exit` run holds the `hello` step then `Quit` in flight: \
+        quit_trace.as_ref().is_some_and(|lines| matches!(
+            lines.as_slice(),
+            [hello, quit] if hello.starts_with("Echo hello => ")
+                && quit.starts_with("Quit => ")
+                && !quit.contains(ipe_runtime_rust::TRACE_IN_FLIGHT)
+        )),
+        "the trace of a `System.exit` run holds the settled `hello` and `Quit` steps: \
          {quit_trace:?}"
     );
     assert!(typed.is_file(), "the typed log is written beside the trace");

@@ -44,6 +44,9 @@ describeDetails maybeDetails =
         Just (Database _) ->
             "Database"
 
+        Just (Authentication _) ->
+            "Authentication"
+
 
 describe : Error -> String
 describe err =

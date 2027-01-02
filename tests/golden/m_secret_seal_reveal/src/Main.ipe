@@ -14,10 +14,15 @@ import Ipe.System as System
 -- un-parse now lives in `Ipe.Secret.Unsafe.unsafeReveal` (discloses `unsafe`);
 -- the scoped `Secret.use` covers this common case off the `unsafe` axis.
 
-secretVal =
-    Secret.fromString (System.getenvOr "TEST_SECRET" "sk_live_zx9K3_MARKER")
-
-main =
+announce raw =
+    let
+        secretVal =
+            Secret.fromString raw
+    in
     do
         Io.println (Secret.redacted secretVal)
         Secret.use secretVal Io.println
+
+main =
+    System.getenvOr "TEST_SECRET" "sk_live_zx9K3_MARKER"
+        |> Task.andThen announce

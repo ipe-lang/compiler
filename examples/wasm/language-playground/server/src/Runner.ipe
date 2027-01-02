@@ -59,10 +59,12 @@ runEmittedRust emittedRust =
 
 stageProject : String -> Task Error Project
 stageProject emittedRust =
-    let
-        home =
-            System.getenvOr "HOME" "."
-    in
+    System.getenvOr "HOME" "."
+        |> Task.andThen (\home -> stageUnder home emittedRust)
+
+
+stageUnder : String -> String -> Task Error Project
+stageUnder home emittedRust =
     Crypto.randomToken 8
         |> Task.andThen
             (\token ->
@@ -83,15 +85,11 @@ stageProject emittedRust =
 
 runJail : Project -> Task Error RawOutcome
 runJail project =
-    let
-        runner =
-            System.getenvOr "IPE_PLAYGROUND_JAIL_RUNNER" "jail-runner"
-
-        warmDir =
-            System.getenvOr "IPE_PLAYGROUND_WARM_DIR" (project.home ++ "/.cache/ipe/playground-warm")
-    in
-    Process.run runner [ "run", project.baseDir, "--wall", "300", "--warm", warmDir ]
-        |> Task.andThenResult decodeOutcome
+    do
+        runner <- System.getenvOr "IPE_PLAYGROUND_JAIL_RUNNER" "jail-runner"
+        warmDir <- System.getenvOr "IPE_PLAYGROUND_WARM_DIR" (project.home ++ "/.cache/ipe/playground-warm")
+        output <- Process.run runner [ "run", project.baseDir, "--wall", "300", "--warm", warmDir ]
+        Task.fromResult (decodeOutcome output)
 
 
 decodeOutcome : String -> Result Error RawOutcome

@@ -104,7 +104,6 @@ Every `IPE_*` variable the runtime, CLI, and compiler read. The table is grouped
 |----------|---------|--------|-------|
 | `IPE_CSV_MAX_BYTES` | 536870912 | Maximum total decoded field bytes parsed from a single CSV input. Bounds heap use when rows fit the row cap but carry oversized fields. | `Tunable` |
 | `IPE_CSV_MAX_ROWS` | 10000000 | Maximum rows parsed from a single CSV input. Prevents OOM from unbounded CSV streams. | `Tunable` |
-| `IPE_CSV_SANITIZE_FORMULAS` | on | Prefix a CSV output cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return with a single quote, so a spreadsheet does not run it as a formula. On by default, so attacker-supplied cell text never reaches a spreadsheet as a formula; the prefix changes the data (`-5` becomes `'-5`), so turn it off when the output must round-trip through `Csv.parse` and never reaches a spreadsheet. `1`, `true`, `on`, `0`, `false` or `off`, ASCII case-insensitive; any other value, an empty one included, refuses startup. Read once at process start. | `SecurityTunable` |
 
 ## Regex
 

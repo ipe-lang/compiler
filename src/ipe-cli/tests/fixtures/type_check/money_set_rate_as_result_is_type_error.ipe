@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Decimal as Decimal exposing (Decimal)
+import Ipe.Io as Io
+import Ipe.Money as Money exposing (Money, Currency(..))
+import Ipe.Task as Task
+
+-- Registering a rate writes a shared table, so it is never a pure value.
+
+store : Decimal -> Result Error ()
+store value =
+    Money.setRate USD EUR value
+
+main : Task ()
+main =
+    Io.println "unreachable"

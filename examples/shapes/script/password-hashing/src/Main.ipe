@@ -8,23 +8,15 @@ import Ipe.Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.Secret as Secret
 import Ipe.System as System
+import Ipe.Task as Task exposing (Task)
 
 
 -- Seal the password where it enters the program. A `Secret` cannot be printed,
 -- logged or serialised.
-password : Secret.Secret
-password =
-    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern")
-
-
-shortPassword : Secret.Secret
-shortPassword =
-    Secret.fromString (System.getenvOr "DEMO_SHORT_PASSWORD" "tulip42")
-
-
-wrongPassword : Secret.Secret
-wrongPassword =
-    Secret.fromString (System.getenvOr "DEMO_WRONG_PASSWORD" "quiet-violet-harbor-lanterns")
+sealed : String -> String -> Task Error Secret.Secret
+sealed name fallback =
+    System.getenvOr name fallback
+        |> Task.map (\raw -> Secret.fromString raw)
 
 
 -- The policy alone, without hashing.
@@ -39,34 +31,27 @@ policy candidate =
 
 
 -- Verify a candidate against a stored hash of either scheme.
-verdict : Secret.Secret -> Result Error String -> String
-verdict candidate hashed =
-    case hashed of
-        Ok stored ->
-            case Auth.verifyPassword candidate stored of
-                Ok matched ->
-                    if matched then
-                        "match"
+verdict : Secret.Secret -> String -> String
+verdict candidate stored =
+    case Auth.verifyPassword candidate stored of
+        Ok matched ->
+            if matched then
+                "match"
 
-                    else
-                        "no match"
-
-                Err _ ->
-                    "verification failed"
+            else
+                "no match"
 
         Err _ ->
-            "hashing failed"
+            "verification failed"
 
 
 main =
-    let
-        current =
-            Auth.hashPassword password
-
-        legacy =
-            Auth.hashPasswordBcrypt password 12
-    in
     do
+        password <- sealed "DEMO_PASSWORD" "quiet-violet-harbor-lantern"
+        shortPassword <- sealed "DEMO_SHORT_PASSWORD" "tulip42"
+        wrongPassword <- sealed "DEMO_WRONG_PASSWORD" "quiet-violet-harbor-lanterns"
+        current <- Auth.hashPassword password
+        legacy <- Auth.hashPasswordBcrypt password 12
         Io.println ("policy, short password: " ++ policy shortPassword)
         Io.println ("policy, long password: " ++ policy password)
         Io.println ("argon2id, right password: " ++ verdict password current)

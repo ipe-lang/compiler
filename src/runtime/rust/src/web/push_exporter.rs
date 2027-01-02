@@ -1311,7 +1311,7 @@ mod tests {
         enable_to_console(port, token).await;
         offer_log(1, "info", MARKER);
         let exit = crate::threads::raw_for_tests::spawn(async {
-            crate::system::system_exit(0);
+            let _ = crate::system::system_exit::<(), ()>(0).await;
         });
         let _ = exit.await;
     }

@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Task as Task
 import Ipe.Io as Io
 import Ipe.Db.Dsn as Dsn exposing (Dsn, Driver(..), TlsMode(..))
 import Ipe.Net as Net
@@ -98,8 +99,8 @@ parseDefault =
 
 
 -- `build` from typed parts, running the same validators.
-buildTyped : String
-buildTyped =
+buildTyped : String -> String
+buildTyped rawPassword =
     case
         Dsn.build
             { driver = Postgres
@@ -107,7 +108,7 @@ buildTyped =
             , port = Net.fromInt 5432 |> Result.withDefault Net.min
             , database = "metrics"
             , user = "etl"
-            , password = Secret.fromString (System.getenvOr "DB_PASSWORD" "hunter2SENTINEL")
+            , password = Secret.fromString rawPassword
             , tls = VerifyFull
             }
     of
@@ -118,13 +119,17 @@ buildTyped =
             "build: UNEXPECTED-ERR"
 
 
+report : String -> String
+report rawPassword =
+    String.join "\n"
+        [ parseValid
+        , parseDisable
+        , parseRequire
+        , parseDefault
+        , buildTyped rawPassword
+        ]
+
+
 main =
-    Io.println
-        (String.join "\n"
-            [ parseValid
-            , parseDisable
-            , parseRequire
-            , parseDefault
-            , buildTyped
-            ]
-        )
+    System.getenvOr "DB_PASSWORD" "hunter2SENTINEL"
+        |> Task.andThen (\rawPassword -> Io.println (report rawPassword))

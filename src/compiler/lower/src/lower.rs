@@ -1201,7 +1201,8 @@ fn list_arg_bug() -> Diagnostic {
 }
 
 /// context suppression (let-bound shape). Recursively clear a
-/// [`CallPin::DefaultI64`] from any `task_fail(…)` call that is the VALUE of a
+/// [`CallPin::DefaultI64`] from any `task_fail(…)` call (and the
+/// [`CallPin::TaskSuccess`] of a `system_exit(…)` call) that is the VALUE of a
 /// `let` / `Destructure` binding: the binding slot's type (emitted as an
 /// explicit `let eta_N: IpeTask<T> = …` annotation) already fixes the phantom
 /// success, so an `::<i64>` turbofish there would be an E0308 conflict (the
@@ -1212,7 +1213,7 @@ fn list_arg_bug() -> Diagnostic {
 /// host a `task_fail` value is a compile error here, not a silent miss.
 #[allow(clippy::too_many_lines)] // one arm per Expr variant; exhaustive by design
 fn clear_let_bound_task_fail_pins(expr: Expr) -> Expr {
-    // Clear the pin on a `task_fail` sitting directly in a binding value; every
+    // Clear the pin on a pinned task sitting directly in a binding value; every
     // other value shape is returned unchanged (then still recursed into).
     fn declaw_binding_value(value: Expr) -> Expr {
         match value {
@@ -1223,6 +1224,20 @@ fn clear_let_bound_task_fail_pins(expr: Expr) -> Expr {
                 on_form,
             } => Expr::Call {
                 callee: Callee::Kernel(KernelFn::TaskFail),
+                args: args
+                    .into_iter()
+                    .map(clear_let_bound_task_fail_pins)
+                    .collect(),
+                pin: CallPin::None,
+                on_form,
+            },
+            Expr::Call {
+                callee: Callee::Kernel(KernelFn::SystemExit),
+                args,
+                pin: CallPin::TaskSuccess(_),
+                on_form,
+            } => Expr::Call {
+                callee: Callee::Kernel(KernelFn::SystemExit),
                 args: args
                     .into_iter()
                     .map(clear_let_bound_task_fail_pins)
@@ -22817,8 +22832,8 @@ impl<'a> Lowerer<'a> {
                 // concrete Rust type is irrelevant to correctness.  When the
                 // solver leaves the argument type as a free `Ty::Var` — the
                 // common case for callbacks like `\_ -> Task.succeed x` after
-                // `Task.fail` (which never produces a value) or `\_ -> NoOp`
-                // after `System.exit` (which diverges) — map the free variable
+                // `Task.fail` or `System.exit` (neither produces a value), as in
+                // `\_ -> NoOp` — map the free variable
                 // to `IrType::Json` (`JsonVal` / `any`) instead of raising
                 // `IPE-L0102`.  A wildcard parameter is never inspected, so
                 // the opaque JSON carrier is a sound concrete stand-in for any
@@ -26012,6 +26027,36 @@ impl<'a> Lowerer<'a> {
     ///   empty literal in an unconstrained position). A concrete-element list
     ///   (`[1, 2, 3]`, or any non-empty literal) is left unpinned so the real
     ///   element type flows through — pinning it would be a wrong `i64` cast.
+    /// The pin of a `System.exit` call whose success type nothing need fix.
+    ///
+    /// The task never completes, so no use of it constrains its success type in
+    /// the emitted Rust when the solved type holds an open variable. The pin is
+    /// the carrier lowering gives that type, which is the one a consumer (a
+    /// wildcard `\_` continuation) is emitted with. A fixed type stays
+    /// unpinned: rustc infers it from the use.
+    ///
+    /// # Errors
+    ///
+    /// The refusal [`Self::ir_type_from_ty_json`] returns for the success type.
+    fn exit_success_pin(&self, call_span: Span) -> DResult<CallPin> {
+        let Some(Ty::Con { name, args, .. }) = self.region_ty(call_span) else {
+            return Ok(CallPin::None);
+        };
+        if self.interner.resolve(*name) != Some("Task") {
+            return Ok(CallPin::None);
+        }
+        match args.first() {
+            Some(success)
+                if self.ty_is_unbound_free(success)
+                    || self.ty_mentions_position_read_var(success) =>
+            {
+                let carried = self.ir_type_from_ty_json(success, call_span)?;
+                Ok(CallPin::TaskSuccess(Box::new(carried)))
+            }
+            _ => Ok(CallPin::None),
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one match arm per covered kernel; splitting hurts locality
     fn kernel_turbofish_pin(
         &self,
@@ -26755,6 +26800,9 @@ impl<'a> Lowerer<'a> {
                         // already pin it — see `kernel_turbofish_pin`).
                         let pin = match &resolved {
                             Callee::Func(_) => self.user_func_pin(callee),
+                            Callee::Kernel(KernelFn::SystemExit) => {
+                                self.exit_success_pin(call_span)?
+                            }
                             Callee::Kernel(_) | Callee::Ffi { .. } => {
                                 self.kernel_turbofish_pin(&resolved, args, call_span)
                             }

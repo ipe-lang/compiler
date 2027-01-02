@@ -15,6 +15,10 @@ never handles the plaintext or picks hashing parameters.
   digit or symbol rules. `register`, `hashPassword`, `hashPasswordBcrypt` and
   `checkPassword` enforce it. `login` and `verifyPassword` do not: an older,
   shorter password still signs in.
+- **Hashing is a task.** `hashPassword` and `hashPasswordBcrypt` give a
+  `Task Error String`, not a `Result`, because each run draws a fresh salt:
+  chain it with `Task.andThen` or a `do` block, or run it with `Cmd.perform` in
+  an app.
 - **The stored string names its scheme.** New hashes are Argon2id (19 MiB, 2
   passes, 1 lane). bcrypt hashes still verify.
 - **Characters, not encodings.** Argon2id works on the Unicode NFC form, so an
@@ -33,9 +37,10 @@ never handles the plaintext or picks hashing parameters.
 needs no database. The password is sealed as it is read:
 
 ```ipe ipe:excerpt examples/shapes/script/password-hashing/src/Main.ipe
-password : Secret.Secret
-password =
-    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern")
+sealed : String -> String -> Task Error Secret.Secret
+sealed name fallback =
+    System.getenvOr name fallback
+        |> Task.map (\raw -> Secret.fromString raw)
 ```
 
 `checkPassword` applies the policy without hashing, which suits a form that
@@ -52,19 +57,18 @@ policy candidate =
             "refused"
 ```
 
-`hashPassword` returns the string to store. `verifyPassword` reads the scheme and
-parameters from it, so one call serves both kinds of hash:
+`hashPassword` gives the string to store. It is a task, because every run draws
+a fresh salt. `verifyPassword` reads the scheme and parameters from the string,
+so one call serves both kinds of hash:
 
 ```ipe ipe:excerpt examples/shapes/script/password-hashing/src/Main.ipe
 main =
-    let
-        current =
-            Auth.hashPassword password
-
-        legacy =
-            Auth.hashPasswordBcrypt password 12
-    in
     do
+        password <- sealed "DEMO_PASSWORD" "quiet-violet-harbor-lantern"
+        shortPassword <- sealed "DEMO_SHORT_PASSWORD" "tulip42"
+        wrongPassword <- sealed "DEMO_WRONG_PASSWORD" "quiet-violet-harbor-lanterns"
+        current <- Auth.hashPassword password
+        legacy <- Auth.hashPasswordBcrypt password 12
         Io.println ("policy, short password: " ++ policy shortPassword)
         Io.println ("policy, long password: " ++ policy password)
         Io.println ("argon2id, right password: " ++ verdict password current)

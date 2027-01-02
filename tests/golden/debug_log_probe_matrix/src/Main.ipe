@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Bytes as Bytes
 import Ipe.Char as Char
@@ -11,10 +12,8 @@ import Ipe.Io as Io
 import Ipe.Maybe as Maybe
 import Ipe.Regex as Regex
 import Ipe.Result as Result exposing (Result(..))
-import Ipe.Secret as Secret
 import Ipe.Set as Set
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 
 
@@ -70,7 +69,7 @@ handleWhoami request principal =
 authCfg : Server.AuthConfig
 authCfg =
     Server.authConfig
-        (Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"))
+        (App.fromEnvRequired "SIGNING_KEY")
         Server.bearerToken
 
 

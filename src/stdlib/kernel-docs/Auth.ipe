@@ -31,19 +31,21 @@ import Ipe.Ffi.Kernel as Kernel
 
 -- | Hash a new password with Argon2id, giving the string to store.
 --
--- `Auth.hashPassword password` refuses a password that the policy of
--- `checkPassword` refuses. The string names its scheme and parameters, so
--- `verifyPassword` needs nothing else.
+-- `Auth.hashPassword password` gives a `Task Error String`, not a `Result`,
+-- because each run draws a fresh salt: chain it with `Task.andThen` in a
+-- handler, or run it with `Cmd.perform` in an app. The task fails on a password
+-- that the policy of `checkPassword` refuses. The string names its scheme and
+-- parameters, so `verifyPassword` needs nothing else.
 hashPassword =
     Kernel.kernel "Auth_hashPassword"
 
 
 -- | Hash a new password with bcrypt, for a system that reads only bcrypt.
 --
--- `Auth.hashPasswordBcrypt password cost` holds `cost` within 10 to 15. It
--- applies the policy of `checkPassword` and refuses a password over 72 bytes,
--- which bcrypt would otherwise cut short. Prefer `hashPassword` for everything
--- else.
+-- `Auth.hashPasswordBcrypt password cost` is a `Task Error String`, like
+-- `hashPassword`, and holds `cost` within 10 to 15. It applies the policy of
+-- `checkPassword` and refuses a password over 72 bytes, which bcrypt would
+-- otherwise cut short. Prefer `hashPassword` for everything else.
 hashPasswordBcrypt =
     Kernel.kernel "Auth_hashPasswordBcrypt"
 
@@ -71,25 +73,33 @@ checkPassword =
 -- | Sign a set of claims into an HS256 token.
 --
 -- `Auth.signToken secret claims expirySeconds`: `secret` is at least 32 bytes,
--- `claims` is a `Dict String String`, and `expirySeconds` is not negative. The
--- runtime sets `exp` and `iat`. It also sets `cap`, the absolute end of the
--- token's life (8 hours after issue unless `IPE_AUTH_MAX_LIFETIME` or
--- `Web.authMaxLifetime` says otherwise), and a random session id `jti`. When
--- `claims` already holds a `cap` or `jti`, as when a token is issued again, the
--- session keeps its id and the cap never moves later. An `nbf` claim is whole
--- Unix seconds.
+-- `claims` is a `Dict String String`, and `expirySeconds` is not negative. It
+-- gives a `Task Error String`, not a `Result`, because signing reads the clock
+-- and draws a random session id: chain it with `Task.andThen` in a handler, or
+-- run it with `Cmd.perform` in an app. The runtime sets `exp` and `iat`. It also
+-- sets `cap`, the absolute end of the token's life (8 hours after issue unless
+-- `IPE_AUTH_MAX_LIFETIME` or `Web.authMaxLifetime` says otherwise), and a random
+-- session id `jti`. When `claims` already holds a `cap` or `jti`, as when a
+-- token is issued again, the session keeps its id and the cap never moves later.
+-- An `nbf` claim is whole Unix seconds.
 signToken =
     Kernel.kernel "Auth_signToken"
 
 
 -- | Check a token and give back its claims.
 --
--- `Auth.verifyToken secret token` checks the signature, `exp`, `nbf` and `cap`.
--- A refusal is an `AuthError`, one of `Auth.Malformed`, `Auth.BadSignature`,
--- `Auth.Expired`, `Auth.NotYetValid`, `Auth.MissingClaim`, `Auth.Revoked`,
+-- `Auth.verifyToken secret token` is a `Task` that checks the signature, `exp`,
+-- `nbf` and `cap` against the clock at the time it runs. A task built while
+-- serving a session or a request runs only for that session or request.
+--
+-- A refusal is an `Error` whose details are `Authentication e`, where `e` is an
+-- `AuthError`: one of `Auth.Malformed`, `Auth.BadSignature`, `Auth.Expired`,
+-- `Auth.NotYetValid`, `Auth.MissingClaim`, `Auth.Revoked`,
 -- `Auth.RevocationUnavailable`, `Auth.TooManyCredentials` or
--- `Auth.SecretTooShort`. When revocation checking is on, a revoked token and a
--- token without `sub` or `jti` are refused too.
+-- `Auth.SecretTooShort`. The error kind is `PermissionDenied`, or `Unavailable`
+-- for `Auth.RevocationUnavailable`. The message does not tell one refusal from
+-- another, so keep `e` out of what a client sees. When revocation checking is
+-- on, a revoked token and a token without `sub` or `jti` are refused too.
 verifyToken =
     Kernel.kernel "Auth_verifyToken"
 

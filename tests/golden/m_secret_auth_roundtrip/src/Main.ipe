@@ -5,6 +5,7 @@ import Ipe.Dict
 import Ipe.Maybe
 import Ipe.Secret
 import Ipe.System as System
+import Ipe.Task as Task
 
 -- golden: `Auth.signToken` / `Auth.verifyToken` take `Secret` (not `String`)
 -- at the signing-key position — "secrets are typed, never `fmt`-stringified"
@@ -16,18 +17,19 @@ import Ipe.System as System
 -- The key is sealed from a runtime `String` (`System.getenvOr` with a
 -- test-default fallback), never a committed literal (IPE-L0150).
 
-signingKey =
-    Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value")
-
 main =
-    case Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600 of
-        Ok token ->
-            case Auth.verifyToken signingKey token of
-                Ok claims ->
-                    Io.println (Maybe.withDefault "?" (Dict.get "sub" claims))
+    System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"
+        |> Task.andThen (\raw -> roundTrip (Secret.fromString raw))
 
-                Err _ ->
-                    Io.println "verify-failed"
-
-        Err _ ->
-            Io.println "sign-failed"
+roundTrip signingKey =
+    Auth.signToken signingKey (Dict.fromList [ ( "sub", "alice" ) ]) 3600
+        |> Task.andThen
+            (\token ->
+                Auth.verifyToken signingKey token
+                    |> Task.andThen
+                        (\claims ->
+                            Io.println (Maybe.withDefault "?" (Dict.get "sub" claims))
+                        )
+                    |> Task.onError (\_ -> Io.println "verify-failed")
+            )
+        |> Task.onError (\_ -> Io.println "sign-failed")

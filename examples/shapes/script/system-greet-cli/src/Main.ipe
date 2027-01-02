@@ -1,11 +1,12 @@
 module Main exposing (main)
 
+import Ipe.Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.List as List
 import Ipe.Maybe as Maybe
 import Ipe.String as String
 import Ipe.System as System
-import Ipe.Task as Task
+import Ipe.Task as Task exposing (Task)
 
 
 -- A tiny CLI that reads its inputs from the two process-global sources and writes
@@ -13,8 +14,8 @@ import Ipe.Task as Task
 -- `Ipe.Io` apart:
 --   • Reads that touch mutable process state are effects — `System.args` returns a
 --     `Task Error (List String)`, sequenced with `do`.
---   • `System.getenvOr key default` is the ONE sync read: because the default
---     resolves the missing case, it can't fail, so it returns a bare `String`.
+--   • `System.getenvOr key default` is a `Task Error String` like every read;
+--     the default resolves the missing case, so it never fails.
 --   • `Io.println` goes to stdout (the program's result); `Io.eprintln` goes to
 --     stderr (diagnostics), so a caller can pipe one without the other.
 --
@@ -30,9 +31,8 @@ firstName argv =
         |> Maybe.withDefault "world"
 
 
--- `getenvOr` is the sync read: the default resolves the missing case, so the
--- result is a bare `String` needing no `<-`.
-greeting : String
+-- `getenvOr` reads when the task runs; the default resolves the missing case.
+greeting : Task Error String
 greeting =
     System.getenvOr "GREETING" "Hello"
 
@@ -40,5 +40,6 @@ greeting =
 main =
     do
         argv <- System.args ()
+        word <- greeting
         Io.eprintln ("user args: " ++ String.fromInt (List.length argv))
-        Io.println (greeting ++ ", " ++ firstName argv ++ "!")
+        Io.println (word ++ ", " ++ firstName argv ++ "!")

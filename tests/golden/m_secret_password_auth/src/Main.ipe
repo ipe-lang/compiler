@@ -4,6 +4,7 @@ import Ipe.Io as Io
 import Ipe.Auth
 import Ipe.Secret
 import Ipe.System as System
+import Ipe.Task as Task
 
 
 -- golden: every Db-free `Ipe.Auth` password function takes a `Secret`. The
@@ -11,11 +12,7 @@ import Ipe.System as System
 -- hashed by both writers and verified against each stored hash.
 
 
-password =
-    Secret.fromString (System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern-golden")
-
-
-verified hash =
+verified password hash =
     case Auth.verifyPassword password hash of
         Ok ok ->
             if ok then
@@ -29,19 +26,21 @@ verified hash =
 
 
 main =
+    System.getenvOr "DEMO_PASSWORD" "quiet-violet-harbor-lantern-golden"
+        |> Task.andThen (\raw -> run (Secret.fromString raw))
+
+
+run password =
     case Auth.checkPassword password of
         Ok _ ->
-            case Auth.hashPassword password of
-                Ok current ->
-                    case Auth.hashPasswordBcrypt password 10 of
-                        Ok legacy ->
-                            Io.println (verified current ++ " " ++ verified legacy)
-
-                        Err _ ->
-                            Io.println "bcrypt-failed"
-
-                Err _ ->
-                    Io.println "hash-failed"
+            Task.map2
+                (\current legacy ->
+                    verified password current ++ " " ++ verified password legacy
+                )
+                (Auth.hashPassword password)
+                (Auth.hashPasswordBcrypt password 10)
+                |> Task.andThen Io.println
+                |> Task.onError (\_ -> Io.println "hash-failed")
 
         Err _ ->
             Io.println "refused"

@@ -110,6 +110,9 @@ causeOf e =
                 Just (Custom _) ->
                     causeOfKind e
 
+                Just (Authentication _) ->
+                    causeOfKind e
+
                 Just (FfiPanic _) ->
                     causeOfKind e
 

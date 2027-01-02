@@ -1,4 +1,5 @@
 module Main exposing (main)
+import Ipe.Task as Task
 import Ipe.Io as Io
 import Ipe.Secret
 import Ipe.System as System
@@ -11,11 +12,6 @@ import Ipe.System as System
 -- test-default fallback), never a committed literal — a bare literal argument
 -- to `Secret.fromString` is rejected by the committed-literal ban (IPE-L0150).
 
-a = Secret.fromString (System.getenvOr "S_A" "same-value")
-b = Secret.fromString (System.getenvOr "S_B" "same-value")
-c = Secret.fromString (System.getenvOr "S_C" "different-value-longer")
-d = Secret.fromString (System.getenvOr "S_D" "short")
-
 boolStr : Bool -> String
 boolStr flag =
     if flag then
@@ -23,5 +19,26 @@ boolStr flag =
     else
         "F"
 
+compareAll rawA rawB rawC rawD =
+    let
+        a =
+            Secret.fromString rawA
+
+        b =
+            Secret.fromString rawB
+
+        c =
+            Secret.fromString rawC
+
+        d =
+            Secret.fromString rawD
+    in
+    boolStr (a == b) ++ boolStr (a == c) ++ boolStr (a == d)
+
 main =
-    Io.println (boolStr (a == b) ++ boolStr (a == c) ++ boolStr (a == d))
+    Task.map4 compareAll
+        (System.getenvOr "S_A" "same-value")
+        (System.getenvOr "S_B" "same-value")
+        (System.getenvOr "S_C" "different-value-longer")
+        (System.getenvOr "S_D" "short")
+        |> Task.andThen Io.println

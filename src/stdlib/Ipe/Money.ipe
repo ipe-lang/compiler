@@ -4,6 +4,10 @@
 -- so an amount cannot be read without knowing its currency. The module offers
 -- arithmetic, comparison, percentages, formatting, splitting an amount fairly
 -- with `allocate`, and exchange rates you register yourself.
+--
+-- The rate table is one mutable table shared by the whole program, so every
+-- function that writes or reads it (`setRate`, `getRate`, `hasRate`,
+-- `clearRates`, `convert`) is a `Task`: it acts when the task runs.
 module Ipe.Money exposing
     ( Money(..), Currency(..)
     , fromMinor, fromMajor, fromString
@@ -25,6 +29,7 @@ import Ipe.List as List
 import Ipe.Error as Error exposing (Error)
 import Ipe.Decimal as Dec exposing (Decimal)
 import Ipe.String as String
+import Ipe.Task as Task
 
 
 -- ─── Currency enum ────────────────────────────────────────────────
@@ -505,54 +510,53 @@ toMinor m =
 -- auto-registered inverse, bounded to prevent unbounded growth). Multi-
 -- instance deployments need a shared source for consistency.
 
-setRateForCodes : String -> String -> Decimal -> Result Error ()
+setRateForCodes : String -> String -> Decimal -> Task Error ()
 setRateForCodes = Kernel.kernel "Money_setRate"
 
 
-getRateForCodes : String -> String -> Result Error Decimal
+getRateForCodes : String -> String -> Task Error Decimal
 getRateForCodes = Kernel.kernel "Money_getRate"
 
 
-hasRateForCodes : String -> String -> Bool
+hasRateForCodes : String -> String -> Task Error Bool
 hasRateForCodes = Kernel.kernel "Money_hasRate"
 
 
 -- | Register an FX rate. Rejects a non-positive rate; auto-registers the
 -- inverse, rounded to 16 decimal places, so consumers need not set both
 -- directions. An inverse that rounds to zero is not registered.
-setRate : Currency -> Currency -> Decimal -> Result Error ()
+setRate : Currency -> Currency -> Decimal -> Task Error ()
 setRate from to rate =
     setRateForCodes (currencyCode from) (currencyCode to) rate
 
 
--- | Look up a registered rate (identity for from == to; missing → Err).
-getRate : Currency -> Currency -> Result Error Decimal
+-- | Look up a registered rate (identity for from == to; a missing rate fails
+-- the task).
+getRate : Currency -> Currency -> Task Error Decimal
 getRate from to =
     getRateForCodes (currencyCode from) (currencyCode to)
 
 
-hasRate : Currency -> Currency -> Bool
+-- | Whether a rate is registered for the pair when the task runs.
+hasRate : Currency -> Currency -> Task Error Bool
 hasRate from to =
     hasRateForCodes (currencyCode from) (currencyCode to)
 
 
 -- | Drop every registered rate (test / admin).
-clearRates : () -> Result Error ()
+clearRates : () -> Task Error ()
 clearRates = Kernel.kernel "Money_clearRates"
 
 
 -- | Convert Money to a target currency using the registered rate, quantizing the rated amount to the target currency's minor units.
 -- Rounds half-away-from-zero (matching `format`), so the result already
 -- satisfies that currency's precision invariant — a converted value never
--- carries sub-minor-unit precision.
-convert : Currency -> Money -> Result Error Money
+-- carries sub-minor-unit precision. The rate is read when the task runs.
+convert : Currency -> Money -> Task Error Money
 convert to m =
     if eqCurrency (currency m) to then
-        Ok m
+        Task.succeed m
     else
-        case getRate (currency m) to of
-            Ok rate ->
-                Ok (Money (Dec.roundHalfUp (minorUnits to) (Dec.mul rate (amount m))) to)
-
-            Err e ->
-                Err e
+        getRate (currency m) to
+            |> Task.map
+                (\rate -> Money (Dec.roundHalfUp (minorUnits to) (Dec.mul rate (amount m))) to)

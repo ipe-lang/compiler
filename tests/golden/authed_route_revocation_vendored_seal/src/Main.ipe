@@ -6,14 +6,13 @@ module Main exposing (main)
 -- emitted `ipe_runtime/mod.rs` whenever an authed route is present, or the
 -- emitted crate fails to build (E0433).
 
+import Ipe.App as App
 import Ipe.Auth as Auth
 import Ipe.Error exposing (Error)
 import Ipe.Http.Server as Server
 import Ipe.Http.Server exposing (Request, Response)
 import Ipe.Io as Io
-import Ipe.Secret as Secret
 import Ipe.String as String
-import Ipe.System as System
 import Ipe.Task as Task exposing (Task)
 
 
@@ -25,7 +24,7 @@ handlePing _ principal =
 authCfg : Server.AuthConfig
 authCfg =
     Server.authConfig
-        (Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"))
+        (App.fromEnvRequired "SIGNING_KEY")
         Server.bearerToken
 
 

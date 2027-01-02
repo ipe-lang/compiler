@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Decimal as Decimal exposing (Decimal)
+import Ipe.Io as Io
+import Ipe.Money as Money exposing (Money, Currency(..))
+import Ipe.Task as Task
+
+-- Clearing the rates writes a shared table, so it is never a pure value.
+
+reset : Result Error ()
+reset =
+    Money.clearRates ()
+
+main : Task ()
+main =
+    Io.println "unreachable"

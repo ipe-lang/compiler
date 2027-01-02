@@ -39,13 +39,13 @@ fn piped_console_app_ends_every_frame_before_system_exit() {
         built.err()
     );
 
-    // `hello` renders frame 1; `quit` ends the process through `System.exit 0`
-    // before any further frame.
+    // `hello` renders frame 1; `quit` renders its frame, then performs
+    // `System.exit 0`, which ends the process.
     let outcome =
         crate::support::build_and_run_emitted_with_stdin("cli_exit_path", &out, b"hello\nquit\n");
 
     assert_eq!(outcome.exit_code, Some(0));
-    let expected = "echoed 0 [] > \nechoed 1 [hello] > \n";
+    let expected = "echoed 0 [] > \nechoed 1 [hello] > \nechoed 1 [hello] > \n";
     assert_eq!(
         outcome.stdout, expected,
         "a piped Cli.tea must end every frame before System.exit and add nothing after: {:?}",

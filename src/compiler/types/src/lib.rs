@@ -8788,7 +8788,7 @@ mod tests {
         let ok_src = "module Main exposing (sign)\n\n\
              import Ipe.Auth as Auth\n\
              import Ipe.Secret as Secret\n\n\
-             sign : Dict String String -> Result Error String\n\
+             sign : Dict String String -> Task Error String\n\
              sign claims =\n    Auth.signToken (Secret.fromString \"s\") claims 3600\n";
         let (m, mut i) = canon_src(ok_src).expect("the Dict-claims fixture must canonicalise");
         let solved = infer(&m, &mut i);
@@ -8800,7 +8800,7 @@ mod tests {
         let bad_src = "module Main exposing (bad)\n\n\
              import Ipe.Auth as Auth\n\
              import Ipe.Secret as Secret\n\n\
-             bad : Result Error String\n\
+             bad : Task Error String\n\
              bad =\n    Auth.signToken (Secret.fromString \"s\") { sub = \"x\" } 3600\n";
         let (m2, mut i2) = canon_src(bad_src).expect("the record-claims fixture must canonicalise");
         let solved = infer(&m2, &mut i2);
@@ -8810,6 +8810,105 @@ mod tests {
              (a flexible claims variable would accept a shape the emitted \
              HashMap<String,String>-pinned wrapper cannot build): {solved:?}"
         );
+    }
+
+    /// `Auth.signToken` draws entropy and reads the clock, so it is a `Task`:
+    /// annotating or matching it as a `Result` is refused at type-check.
+    #[test]
+    fn auth_sign_token_used_as_a_result_is_refused() {
+        let annotated = "module Main exposing (sign)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Secret as Secret\n\n\
+             sign : Dict String String -> Result Error String\n\
+             sign claims =\n    Auth.signToken (Secret.fromString \"s\") claims 3600\n";
+        let matched = "module Main exposing (sign)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Secret as Secret\n\n\
+             sign : Dict String String -> String\n\
+             sign claims =\n    \
+             case Auth.signToken (Secret.fromString \"s\") claims 3600 of\n        \
+             Ok token ->\n            token\n\n        \
+             Err _ ->\n            \"\"\n";
+        for src in [annotated, matched] {
+            let (m, mut i) = canon_src(src).expect("the Result-use fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "Auth.signToken used as a Result must be rejected at type-check: {solved:?}"
+            );
+        }
+    }
+
+    /// The password hash kernels and the flat `Jwt` decoders are `Task`s: each
+    /// type-checks as one and is refused annotated or matched as a `Result`.
+    #[test]
+    fn hash_and_decode_kernels_used_as_a_result_are_refused() {
+        let secret = "(Secret.fromString \"s\")";
+        let calls = [
+            format!("Auth.hashPassword {secret}"),
+            format!("Auth.hashPasswordBcrypt {secret} 12"),
+            "Jwt.decodeHs256 \"s\" \"t\"".to_owned(),
+            "Jwt.decodeRs256 \"k\" \"t\"".to_owned(),
+        ];
+        let head = "module Main exposing (run)\n\n\
+             import Ipe.Auth as Auth\n\
+             import Ipe.Jwt as Jwt\n\
+             import Ipe.Secret as Secret\n\n";
+        for call in &calls {
+            let task = format!("{head}run : Task Error String\nrun =\n    {call}\n");
+            let (m, mut i) = canon_src(&task).expect("the Task fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                solved.is_ok(),
+                "`{call}` must type-check as a Task: {solved:?}"
+            );
+
+            let annotated = format!("{head}run : Result Error String\nrun =\n    {call}\n");
+            let matched = format!(
+                "{head}run : String\nrun =\n    case {call} of\n        \
+                 Ok value ->\n            value\n\n        \
+                 Err _ ->\n            \"\"\n"
+            );
+            for src in [annotated, matched] {
+                let (m, mut i) = canon_src(&src).expect("the Result-use fixture must canonicalise");
+                let solved = infer(&m, &mut i);
+                assert!(
+                    matches!(solved, Err(Diagnostic::Type { .. })),
+                    "`{call}` used as a Result must be rejected at type-check: {solved:?}"
+                );
+            }
+        }
+    }
+
+    /// `RateLimit.allow` consumes a token from a process-global bucket, so it is
+    /// a `Task`: a limit decision never type-checks as a pure `Bool`.
+    #[test]
+    fn rate_limit_allow_used_as_a_bool_is_refused() {
+        let head = "module Main exposing (run)\n\n\
+             import Ipe.Server.RateLimit as RateLimit\n\n";
+        let call = "RateLimit.allow \"login\" \"user\" 5 1";
+
+        let task = format!("{head}run : Task Error Bool\nrun =\n    {call}\n");
+        let (m, mut i) = canon_src(&task).expect("the Task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            solved.is_ok(),
+            "`{call}` must type-check as a Task: {solved:?}"
+        );
+
+        let annotated = format!("{head}run : Bool\nrun =\n    {call}\n");
+        let branched = format!(
+            "{head}run : String\nrun =\n    if {call} then\n        \
+             \"in\"\n\n    else\n        \"out\"\n"
+        );
+        for src in [annotated, branched] {
+            let (m, mut i) = canon_src(&src).expect("the Bool-use fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "`{call}` used as a Bool must be rejected at type-check: {solved:?}"
+            );
+        }
     }
 
     /// Reference-parity semantics (Boundary Scheme Promotion, class-1
@@ -9711,39 +9810,126 @@ mod tests {
         );
     }
 
-    /// `Auth.verifyToken`'s error is the closed `AuthError`, not text: matching
-    /// its `Err` against a `String` literal is a type error, and the
-    /// constructor match is the control. CI job: `test` (nextest `ipe_types`).
+    /// `Auth.verifyToken` is a `Task`, never a value a `case` reads as a
+    /// `Result`, and its refusal is the closed `AuthError` in the error's
+    /// details, not text. CI job: `test` (nextest `ipe_types`).
     #[test]
-    fn verify_token_error_is_auth_error_not_text() {
-        let program = |arm: &str| {
+    fn verify_token_is_a_task_refusing_with_auth_error() {
+        let program = |body: &str| {
             [
                 "module Main exposing (check)\n\n\
                  import Ipe.Auth as Auth exposing (AuthError(..))\n\
-                 import Ipe.Secret as Secret\n\n\
-                 check : String -> Int\n\
-                 check token =\n    \
-                 case Auth.verifyToken (Secret.fromString \"s\") token of\n        \
-                 Ok _ -> 0\n        ",
-                arm,
-                " -> 1\n        _ -> 2\n",
+                 import Ipe.Error as Error\n\
+                 import Ipe.Secret as Secret\n\
+                 import Ipe.Task as Task\n\n\
+                 verify token =\n    \
+                 Auth.verifyToken (Secret.fromString \"s\") token\n\n\
+                 check : String -> ",
+                body,
             ]
             .concat()
         };
-        let typed = program("Err Expired");
+        let handled = |arm: &str| {
+            program(&[
+                "Task Error Int\n\
+                 check token =\n    \
+                 verify token\n        \
+                 |> Task.map (\\_ -> 0)\n        \
+                 |> Task.onError\n            \
+                 (\\err ->\n                \
+                 case err of\n                    \
+                 Error _ info ->\n                        \
+                 case info.details of\n                            ",
+                arm,
+                " -> Task.succeed 1\n                            _ -> Task.succeed 2\n            )\n",
+            ]
+            .concat())
+        };
+        let typed = handled("Just (Authentication Expired)");
         let (m, mut i) = canon_src(&typed).expect("the AuthError-arm fixture must canonicalise");
         let solved = infer(&m, &mut i);
         assert!(
             solved.is_ok(),
-            "an `Err Expired` arm must type-check: {solved:?}"
+            "an `Authentication Expired` arm must type-check: {solved:?}"
         );
 
-        let text = program("Err \"text\"");
-        let (m2, mut i2) = canon_src(&text).expect("the text-arm fixture must canonicalise");
-        let solved = infer(&m2, &mut i2);
+        for refused in [
+            handled("Just (Authentication \"text\")"),
+            program(
+                "Int\n\
+                 check token =\n    \
+                 case verify token of\n        \
+                 Ok _ -> 0\n        \
+                 Err _ -> 1\n",
+            ),
+        ] {
+            let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+            let solved = infer(&m, &mut i);
+            assert!(
+                matches!(solved, Err(Diagnostic::Type { .. })),
+                "must be a type error: {solved:?}\n{refused}"
+            );
+        }
+    }
+
+    /// `System.exit` is a `Task`, so it never stands for a value of another
+    /// type. CI job: `test` (nextest `ipe_types`).
+    #[test]
+    fn system_exit_is_a_task_never_a_bare_value() {
+        let program = |result: &str| {
+            [
+                "module Main exposing (check)\n\n\
+                 import Ipe.Error exposing (Error)\n\
+                 import Ipe.System as System\n\n\
+                 check : Int -> ",
+                result,
+                "\ncheck code =\n    System.exit code\n",
+            ]
+            .concat()
+        };
+        let (m, mut i) =
+            canon_src(&program("Task Error Int")).expect("the task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(solved.is_ok(), "an exit task must type-check: {solved:?}");
+
+        let refused = program("Int");
+        let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+        let solved = infer(&m, &mut i);
         assert!(
             matches!(solved, Err(Diagnostic::Type { .. })),
-            "an `Err \"text\"` arm against `Auth.verifyToken` must be a type error: {solved:?}"
+            "`System.exit` as an `Int` must be a type error: {solved:?}"
+        );
+    }
+
+    /// `System.getenvOr` is a `Task`, so an environment read never stands for a
+    /// bare `String`. CI job: `test` (nextest `ipe_types`).
+    #[test]
+    fn system_getenv_or_is_a_task_never_a_bare_string() {
+        let program = |result: &str| {
+            [
+                "module Main exposing (greeting)\n\n\
+                 import Ipe.Error exposing (Error)\n\
+                 import Ipe.System as System\n\n\
+                 greeting : ",
+                result,
+                "\ngreeting =\n    System.getenvOr \"GREETING\" \"Hello\"\n",
+            ]
+            .concat()
+        };
+        let (m, mut i) =
+            canon_src(&program("Task Error String")).expect("the task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            solved.is_ok(),
+            "an environment task must type-check: {solved:?}"
+        );
+
+        let refused = program("String");
+        let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            matches!(solved, Err(Diagnostic::Type { .. })),
+            "`System.getenvOr` as a `String` must be a type error: {solved:?}"
         );
     }
 

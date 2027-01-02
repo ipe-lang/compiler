@@ -1722,8 +1722,7 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 /// Concrete wrappers appended to `main.rs` when the program uses Ipe.Auth
 /// kernels.  Each wrapper specialises the generic `E` type parameter to
 /// `IpeError` so call sites in user function bodies compile without requiring
-/// a turbofish annotation. `auth_verify_token` is the exception: its error is
-/// the closed, payload-free `ipe_runtime::IpeAuthError`.
+/// a turbofish annotation.
 ///
 /// Every password and signing key crosses this boundary as a Ipê-typed
 /// `ipe_runtime::secret::Secret`, never a `String` ("secrets are typed, never
@@ -1735,10 +1734,10 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 ///
 /// The db-backed wrappers live in [`AUTH_DB_WRAPPERS`], chosen at emit time.
 const AUTH_WRAPPERS: &str = "\
-pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_hash_password(pw)\n\
 }\n\n\
-pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_hash_password_bcrypt(pw, cost)\n\
 }\n\n\
 pub fn auth_verify_password(pw: ipe_runtime::secret::Secret, hash: String) -> IpeResult<IpeError, bool> {\n    \
@@ -1749,10 +1748,10 @@ pub fn auth_check_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeErro
 }\n\n\
 pub fn auth_sign_token(\n    \
     secret: ipe_runtime::secret::Secret, claims: HashMap<String, String>, expiry_seconds: i64,\n\
-) -> IpeResult<IpeError, String> {\n    \
+) -> IpeTask<String> {\n    \
     ipe_runtime::auth::auth_sign_token(ipe_runtime::secret::secret_reveal(secret), claims, expiry_seconds)\n\
 }\n\n\
-pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> IpeResult<ipe_runtime::IpeAuthError, HashMap<String, String>> {\n    \
+pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> IpeTask<HashMap<String, String>> {\n    \
     ipe_runtime::auth::auth_verify_token(ipe_runtime::secret::secret_reveal(secret), token)\n\
 }\n\
 ";
