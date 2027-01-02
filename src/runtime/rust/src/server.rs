@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::encoding::{EndpointMethod, EndpointMethodRefusal, WireMethod};
 use crate::entropy::EntropyError;
@@ -6652,27 +6653,48 @@ where
 /// request while still reclaiming expired entries (memory stays bounded).
 const RL_SWEEP_EVERY: u64 = 256;
 
-fn unix_secs_f64() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+/// One client's fixed window.
+///
+/// A limiter's clock is [`Instant`]: it never steps, so no change of the host's
+/// wall clock refills or stalls a limit.
+struct WindowEntry {
+    start: Instant,
+    window: Duration,
+    count: i64,
 }
 
-struct WindowEntry {
-    start: f64,
-    count: i64,
+impl WindowEntry {
+    /// Whether this entry's window is over at `now`.
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.window
+    }
+
+    /// Count one request at `now`, `false` when the window holds `limit`.
+    fn admit(&mut self, now: Instant, limit: i64, window: Duration) -> bool {
+        self.window = window;
+        if self.expired(now) {
+            self.start = now;
+            self.count = 0;
+        }
+        if self.count < limit.max(0) {
+            self.count += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn fixed_window_allow(key: &str, client: &str, limit: i64, window_secs: i64) -> bool {
     static W: OnceLock<Mutex<HashMap<(String, String), WindowEntry>>> = OnceLock::new();
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = unix_secs_f64();
-    let window = window_secs.max(1) as f64;
+    let window = Duration::from_secs(window_secs.max(1).unsigned_abs());
     let mut m = W
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // Read under the lock, so entries are stamped in the order they are written.
+    let now = Instant::now();
     // Evict fully-expired entries so the map can't grow without bound (distinct
     // clients/keys would otherwise accumulate forever → memory-DoS). The O(n) scan
     // is AMORTIZED to every RL_SWEEP_EVERY calls so an attacker can't force a
@@ -6683,29 +6705,45 @@ fn fixed_window_allow(key: &str, client: &str, limit: i64, window_secs: i64) -> 
         .fetch_add(1, Ordering::Relaxed)
         .is_multiple_of(RL_SWEEP_EVERY)
     {
-        m.retain(|_, ent| now - ent.start < window);
+        m.retain(|_, ent| !ent.expired(now));
     }
-    let e = m
-        .entry((key.to_string(), client.to_string()))
+    m.entry((key.to_string(), client.to_string()))
         .or_insert(WindowEntry {
             start: now,
+            window,
             count: 0,
-        });
-    if now - e.start >= window {
-        e.start = now;
-        e.count = 0;
-    }
-    if e.count < limit.max(0) {
-        e.count += 1;
-        true
-    } else {
-        false
-    }
+        })
+        .admit(now, limit, window)
 }
 
+/// One (name, key) token bucket, on the monotonic clock.
 struct Bucket {
     tokens: f64,
-    last: f64,
+    last: Instant,
+    cap: f64,
+    refill: f64,
+}
+
+impl Bucket {
+    /// The tokens held at `now`, at most the bucket's capacity.
+    fn refilled(&self, now: Instant) -> f64 {
+        let idle = now.saturating_duration_since(self.last).as_secs_f64();
+        (self.tokens + idle * self.refill).min(self.cap)
+    }
+
+    /// Refill to `now` and consume one token, `false` when none is left.
+    fn take(&mut self, now: Instant, cap: f64, refill: f64) -> bool {
+        self.cap = cap;
+        self.refill = refill;
+        self.tokens = self.refilled(now);
+        self.last = self.last.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// `RateLimit.allow : String -> String -> Int -> Int -> Task Error Bool`.
@@ -6729,12 +6767,14 @@ fn take_token(name: String, key: String, capacity: i64, refill_per_sec: i64) -> 
     static B: OnceLock<Mutex<HashMap<(String, String), Bucket>>> = OnceLock::new();
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let cap = capacity.max(0) as f64;
-    let now = unix_secs_f64();
     let refill = refill_per_sec.max(0) as f64;
     let mut m = B
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // Read under the lock: an earlier instant written after a later one would
+    // credit the time between them twice.
+    let now = Instant::now();
     // Evict an entry if EITHER it has refilled back to full (indistinguishable
     // from a fresh bucket) OR it has been idle longer than RL_IDLE_TTL. The
     // idle bound is refill-INDEPENDENT: with refill_per_sec == 0 a partially-drained
@@ -6743,27 +6783,75 @@ fn take_token(name: String, key: String, capacity: i64, refill_per_sec: i64) -> 
     // (memory-DoS). The O(n) scan is AMORTIZED to every RL_SWEEP_EVERY calls so an
     // attacker supplying many distinct keys can't force a full-map scan per request
     // (CPU amplification). Either way the current entry is re-created below if swept.
-    const RL_IDLE_TTL: f64 = 3600.0; // 1 h with no access → reclaim
+    const RL_IDLE_TTL: Duration = Duration::from_secs(3600); // 1 h with no access → reclaim
     if TICK
         .fetch_add(1, Ordering::Relaxed)
         .is_multiple_of(RL_SWEEP_EVERY)
     {
         m.retain(|_, bk| {
-            let refilled = (bk.tokens + (now - bk.last) * refill).min(cap);
-            refilled < cap && (now - bk.last) < RL_IDLE_TTL
+            bk.refilled(now) < bk.cap && now.saturating_duration_since(bk.last) < RL_IDLE_TTL
         });
     }
-    let b = m.entry((name, key)).or_insert(Bucket {
-        tokens: cap,
-        last: now,
-    });
-    b.tokens = (b.tokens + (now - b.last) * refill).min(cap);
-    b.last = now;
-    if b.tokens >= 1.0 {
-        b.tokens -= 1.0;
-        true
-    } else {
-        false
+    m.entry((name, key))
+        .or_insert(Bucket {
+            tokens: cap,
+            last: now,
+            cap,
+            refill,
+        })
+        .take(now, cap, refill)
+}
+
+#[cfg(test)]
+mod rate_limit_clock_tests {
+    use super::*;
+
+    /// A limit is refused until real elapsed time restores it, and an instant
+    /// before the last one neither refills nor stalls it.
+    #[test]
+    fn only_elapsed_monotonic_time_restores_a_limit() {
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+        let later = t0 + second * 10;
+
+        let mut bucket = Bucket {
+            tokens: 1.0,
+            last: later,
+            cap: 1.0,
+            refill: 1.0,
+        };
+        assert!(bucket.take(later, 1.0, 1.0));
+        assert!(!bucket.take(later, 1.0, 1.0));
+        assert!(!bucket.take(t0, 1.0, 1.0), "an earlier instant refilled");
+        assert!(bucket.take(later + second, 1.0, 1.0), "the bucket stalled");
+
+        let mut window = WindowEntry {
+            start: later,
+            window: second,
+            count: 0,
+        };
+        assert!(window.admit(later, 1, second));
+        assert!(!window.admit(later, 1, second));
+        assert!(!window.admit(t0, 1, second), "an earlier instant reset");
+        assert!(window.admit(later + second, 1, second));
+    }
+
+    /// A sweep run for one limit never reclaims another limit's spent state.
+    #[test]
+    fn a_sweep_never_restores_another_limit() {
+        let spend = || take_token("sweep-victim".to_owned(), "k".to_owned(), 1, 0);
+        let visit = || fixed_window_allow("sweep-victim", "c", 1, 3600);
+        assert!(spend());
+        assert!(!spend());
+        assert!(visit());
+        assert!(!visit());
+        std::thread::sleep(Duration::from_millis(1100));
+        for _ in 0..=RL_SWEEP_EVERY {
+            take_token("sweep-other".to_owned(), "k".to_owned(), 0, 0);
+            fixed_window_allow("sweep-other", "c", 1, 1);
+        }
+        assert!(!spend(), "another bucket's sweep refilled this one");
+        assert!(!visit(), "another window's sweep reset this one");
     }
 }
 
