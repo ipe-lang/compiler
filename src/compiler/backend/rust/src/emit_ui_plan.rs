@@ -1502,6 +1502,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CsvParseWithDelimiter
         | KernelFn::CsvEncode
         | KernelFn::CsvEncodeWithDelimiter
+        | KernelFn::CsvEncodeRaw
+        | KernelFn::CsvEncodeRawWithDelimiter
         | KernelFn::CsvParseStreamFromFile
         | KernelFn::CacheNewRaw
         | KernelFn::CacheGet

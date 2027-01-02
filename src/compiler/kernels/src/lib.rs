@@ -4909,6 +4909,10 @@ pub enum StdlibKernel {
     CsvEncode,
     /// `Csv.encodeWithDelimiter : String -> Csv -> String`.
     CsvEncodeWithDelimiter,
+    /// `Csv.encodeRaw : Csv -> String`.
+    CsvEncodeRaw,
+    /// `Csv.encodeRawWithDelimiter : String -> Csv -> String`.
+    CsvEncodeRawWithDelimiter,
     /// `Csv.parseStreamFromFile : String -> Task Error (List (List String))`.
     CsvParseStreamFromFile,
 
@@ -6420,6 +6424,8 @@ impl StdlibKernel {
         Self::CsvParseWithDelimiter,
         Self::CsvEncode,
         Self::CsvEncodeWithDelimiter,
+        Self::CsvEncodeRaw,
+        Self::CsvEncodeRawWithDelimiter,
         Self::CsvParseStreamFromFile,
         // ── Ipe.Cache ─────────────────────────────────────────────────
         Self::CacheNewRaw,
@@ -7681,7 +7687,7 @@ impl StdlibKernel {
 
     /// `true` when this variant belongs to the `Ipe.Csv` kernel family
     /// (`Csv.parse` / `parseWithDelimiter` / `encode` / `encodeWithDelimiter` /
-    /// `parseStreamFromFile`).
+    /// `encodeRaw` / `encodeRawWithDelimiter` / `parseStreamFromFile`).
     ///
     /// The `csv` runtime module is the sole consumer of the `csv` crate. Used by
     /// `ipe_lower` to detect `uses_csv` and by the backend to declare `csv` in
@@ -7699,6 +7705,8 @@ impl StdlibKernel {
                 | Self::CsvParseWithDelimiter
                 | Self::CsvEncode
                 | Self::CsvEncodeWithDelimiter
+                | Self::CsvEncodeRaw
+                | Self::CsvEncodeRawWithDelimiter
                 | Self::CsvParseStreamFromFile
         )
     }

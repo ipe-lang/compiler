@@ -134,7 +134,18 @@ text becomes a typed `Csv` at one point, and the rest of the program works with
 hand-joining is [security][principles] and [correctness][principles] together — a
 value with an embedded comma or quote is a classic injection/corruption vector for
 a hand-rolled CSV writer; the library's RFC-4180 quoting closes it by
-construction, and guarantees the output parses back to the same rows.
+construction.
+
+## Spreadsheet formulas
+
+A spreadsheet runs a cell starting with `=`, `+`, `-`, `@` (or their full-width
+forms), a tab, a carriage return or a line feed as a formula. `Csv.encode` and
+`Csv.encodeWithDelimiter` always write such a cell with a leading `'`, so a value
+an attacker supplied cannot execute when someone opens the file. The prefix is
+part of the data: `-5` is written `'-5`.
+
+When no spreadsheet opens the output and it must parse back to the same rows,
+use `Csv.encodeRaw` or `Csv.encodeRawWithDelimiter`, which keep the exact text.
 
 [principles]: https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md
 
@@ -145,7 +156,7 @@ Two env vars tune CSV limits at runtime. Use `ipe doc <VAR>` for the full entry.
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `IPE_CSV_MAX_ROWS` | 10000000 (10 M) | Maximum rows parsed from a single CSV input. |
-| `IPE_CSV_SANITIZE_FORMULAS` | on | Prefix formula-injection characters in output to block spreadsheet injection; `off` keeps output byte-exact for a parse/encode round trip. |
+| `IPE_CSV_MAX_BYTES` | 536870912 (512 MiB) | Maximum decoded field bytes parsed from a single CSV input. |
 
 See the [**CSV** subsystem](https://github.com/ipe-lang/compiler/blob/main/docs/reference/env.md#csv) in the
 environment variable reference.

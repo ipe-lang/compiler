@@ -8,7 +8,6 @@
 //! record constructor resolve straight onto these `pub` fields.
 
 use super::*;
-use crate::env_grammar::EnvFlag;
 
 // ── shared blocking-pool helper ───────────────────────────────────────
 //
@@ -185,35 +184,32 @@ fn record_refusal<E: FromIpeError>(error: &::csv::Error) -> E {
     E::from_ipe_error(IpeError::decode(format!("Csv.parse: {error}")))
 }
 
-/// Spreadsheet formula-injection guard (CWE-1236 / OWASP). A cell beginning with
-/// `=`, `+`, `-`, `@`, TAB, or CR is interpreted as a FORMULA by Excel/Sheets when
-/// the CSV is opened — an injection vector for attacker-controlled cell data.
-/// On by default (fail closed); `IPE_CSV_SANITIZE_FORMULAS=off` turns it off. The
-/// mitigation (prefix the cell with `'`) is lossy: it alters exported data (e.g.
-/// `-5` → `'-5`) and breaks the parse↔encode round trip, so an app whose CSV never
-/// reaches a spreadsheet opts out explicitly.
-/// Read from the process's security posture, fixed before the program's first
-/// line.
-fn csv_formula_guard() -> EnvFlag {
-    crate::env_registry::security::security_posture().csv_formula_guard
+/// How an encode writes a cell a spreadsheet would run as a formula.
+#[derive(Clone, Copy)]
+enum Cells {
+    /// Prefixed with `'`, so a spreadsheet shows it as text.
+    Neutralised,
+    /// Written as it is, for output no spreadsheet opens.
+    Exact,
 }
 
+/// Spreadsheet formula-injection guard (CWE-1236 / OWASP).
+///
+/// A spreadsheet reads a cell as a formula when it begins with `=`, `+`, `-`,
+/// `@`, their full-width forms, or a TAB, CR or LF. Such a cell gets a leading
+/// `'`, so the exported text differs from the input (`-5` becomes `'-5`).
 fn guard_formula(cell: &str) -> std::borrow::Cow<'_, str> {
-    match cell.as_bytes().first() {
-        Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@') | Some(b'\t') | Some(b'\r') => {
-            std::borrow::Cow::Owned(format!("'{}", cell))
+    match cell.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r' | '\n' | '＝' | '＋' | '－' | '＠') => {
+            std::borrow::Cow::Owned(format!("'{cell}"))
         }
         _ => std::borrow::Cow::Borrowed(cell),
     }
 }
 
-fn encode_delim(doc: &CsvDoc, delim: AsciiDelimiter) -> String {
-    encode_delim_guarded(doc, delim, csv_formula_guard())
-}
-
-/// Encodes `doc` with `delim`, prefixing formula-leading cells while `guard` is on.
+/// Encodes `doc` with `delim`, writing formula-leading cells as `cells` says.
 #[allow(clippy::disallowed_methods)] // writer fed only String cells and an AsciiDelimiter: UTF-8 by construction
-fn encode_delim_guarded(doc: &CsvDoc, delim: AsciiDelimiter, guard: EnvFlag) -> String {
+fn encode_delim(doc: &CsvDoc, delim: AsciiDelimiter, cells: Cells) -> String {
     // flexible(true): a parsed-then-encoded doc may carry ragged rows (row width ≠
     // header width) since the reader is flexible. Without this the writer errors on
     // the first mismatch and the swallowed error silently DROPS that row — breaking
@@ -223,12 +219,12 @@ fn encode_delim_guarded(doc: &CsvDoc, delim: AsciiDelimiter, guard: EnvFlag) -> 
         .flexible(true)
         .from_writer(vec![]);
     for row in std::iter::once(&doc.header).chain(doc.rows.iter()) {
-        if matches!(guard, EnvFlag::On) {
-            let safe: Vec<String> = row.iter().map(|c| guard_formula(c).into_owned()).collect();
-            let _ = wtr.write_record(&safe);
-        } else {
-            let _ = wtr.write_record(row);
-        }
+        let _ = match cells {
+            Cells::Neutralised => {
+                wtr.write_record(row.iter().map(|c| guard_formula(c).into_owned()))
+            }
+            Cells::Exact => wtr.write_record(row),
+        };
     }
     let bytes = wtr.into_inner().unwrap_or_default();
     String::from_utf8_lossy(&bytes).into_owned()
@@ -253,20 +249,32 @@ pub fn csv_parse_with_delimiter<E: FromLimitExceeded + FromIpeError>(
 
 /// Csv.encode : Csv -> String
 pub fn csv_encode(doc: CsvDoc) -> String {
-    encode_delim(&doc, AsciiDelimiter::COMMA)
+    encode_delim(&doc, AsciiDelimiter::COMMA, Cells::Neutralised)
+}
+
+/// Csv.encodeRaw : Csv -> String
+pub fn csv_encode_raw(doc: CsvDoc) -> String {
+    encode_delim(&doc, AsciiDelimiter::COMMA, Cells::Exact)
 }
 
 /// Csv.encodeWithDelimiter : String -> Csv -> String
 pub fn csv_encode_with_delimiter(delim: String, doc: CsvDoc) -> String {
-    // Ipê's `encodeWithDelimiter` returns `String` (no Result), so on an
-    // invalid delimiter we fall back to the standard comma rather than
-    // silently taking a partial/wrong byte. This matches  behaviour
-    // (a non-ASCII Comma degrades gracefully).
-    let delim = match validated_delimiter::<String>(&delim) {
+    encode_delim(&doc, delimiter_or_comma(&delim), Cells::Neutralised)
+}
+
+/// Csv.encodeRawWithDelimiter : String -> Csv -> String
+pub fn csv_encode_raw_with_delimiter(delim: String, doc: CsvDoc) -> String {
+    encode_delim(&doc, delimiter_or_comma(&delim), Cells::Exact)
+}
+
+/// The delimiter of an encode, the comma when `delim` is not one ASCII byte.
+///
+/// An encode returns `String`, so it has no channel to refuse the argument.
+fn delimiter_or_comma(delim: &str) -> AsciiDelimiter {
+    match validated_delimiter::<String>(delim) {
         IpeResult::Ok(delim) => delim,
         IpeResult::Err(_) => AsciiDelimiter::COMMA,
-    };
-    encode_delim(&doc, delim)
+    }
 }
 
 /// A refused CSV record: a host read failure keeps its I/O kind, anything else is `Decode`.
@@ -383,26 +391,42 @@ mod tests {
         );
     }
 
+    /// Every guarded encode prefixes a formula-leading cell, whatever the
+    /// delimiter.
     #[test]
-    fn formula_guard_is_opt_in() {
+    fn encode_always_neutralises_formula_cells() {
+        let leads = ["=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠"];
+        for lead in leads {
+            let cell = format!("{lead}SUM(A1)");
+            let doc = CsvDoc {
+                header: vec![cell.clone()],
+                rows: vec![vec![cell.clone()]],
+            };
+            let guarded = format!("'{cell}");
+            let outputs = [
+                csv_encode(doc.clone()),
+                csv_encode_with_delimiter(";".to_owned(), doc.clone()),
+                csv_encode_with_delimiter("\t".to_owned(), doc.clone()),
+                csv_encode_with_delimiter("not one byte".to_owned(), doc),
+            ];
+            for out in outputs {
+                assert_eq!(out.matches(&guarded).count(), 2, "{lead:?}: {out:?}");
+            }
+        }
+    }
+
+    /// The raw encodes write each cell as it is.
+    #[test]
+    fn encode_raw_keeps_exact_text() {
         let doc = CsvDoc {
-            header: vec!["a".into()],
-            rows: vec![vec!["=SUM(A1)".into()]],
+            header: vec!["a".into(), "b".into()],
+            rows: vec![vec!["=SUM(A1)".into(), "-5".into()]],
         };
-        // Off: lossless (formula cell emitted verbatim, just CSV-quoted).
-        let off = encode_delim_guarded(&doc, AsciiDelimiter::COMMA, EnvFlag::Off);
-        assert!(off.contains("=SUM(A1)") && !off.contains("'=SUM(A1)"));
-        // On: dangerous-leading cell is prefixed with a single quote.
-        assert!(
-            encode_delim_guarded(&doc, AsciiDelimiter::COMMA, EnvFlag::On).contains("'=SUM(A1)")
+        assert_eq!(csv_encode_raw(doc.clone()), "a,b\n=SUM(A1),-5\n");
+        assert_eq!(
+            csv_encode_raw_with_delimiter(";".to_owned(), doc),
+            "a;b\n=SUM(A1);-5\n"
         );
-        // Default on, and a value written after the posture is fixed is not read.
-        crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
-        crate::env_registry::security::fix_posture();
-        crate::system::locked_set_var("IPE_CSV_SANITIZE_FORMULAS", "0");
-        let after = encode_delim(&doc, AsciiDelimiter::COMMA);
-        crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
-        assert!(after.contains("'=SUM(A1)"), "{after}");
     }
 
     /// Bounded by construction (PRINCIPLES §3): a CSV whose decoded field bytes

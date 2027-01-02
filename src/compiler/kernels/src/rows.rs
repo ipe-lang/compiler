@@ -11283,6 +11283,29 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::CSV_ENCODE_WITH_DELIMITER),
             ),
+            Self::CsvEncodeRaw => row!(
+                d("Csv", "encodeRaw", 1, Pure, "csv_encode_raw", IpeOrder),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CSV_ENCODE),
+            ),
+            Self::CsvEncodeRawWithDelimiter => row!(
+                d(
+                    "Csv",
+                    "encodeRawWithDelimiter",
+                    2,
+                    Pure,
+                    "csv_encode_raw_with_delimiter",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CSV_ENCODE_WITH_DELIMITER),
+            ),
             Self::CsvParseStreamFromFile => row!(
                 d(
                     "Csv",
