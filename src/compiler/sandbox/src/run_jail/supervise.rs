@@ -178,8 +178,8 @@ impl Relay {
 
 /// [`wait_exited`] on a waiter thread, this thread blocked joining it.
 ///
-/// A stop signal sent to this process is handed to this, its first, thread.
-/// Blocked in the C library's `pthread_join` it runs the handler at once; the
+/// A stop signal handed to this thread while it is blocked in the C library's
+/// `pthread_join` runs the handler at once; the
 /// raw `waitid` system call is invisible to a runtime that defers signal
 /// handlers to its next library call (the thread sanitizer), and `SA_RESTART`
 /// restarts it, so waiting there would hold the signal back from the relay
@@ -325,11 +325,16 @@ mod tests {
             }
         }
 
-        /// Run the ignored child half `name`, calling `armed` with its pid once
-        /// it prints `READY`, and wait for it to end.
+        /// Run the ignored child half `name`, calling `armed` with the id of its
+        /// supervising thread once it prints `READY`, and wait for it to end.
+        /// A signal sent to that id is handed to that thread, as the launcher's
+        /// own thread receives it, not to the test harness's first thread.
         #[allow(clippy::panic)] // a hung child half is the test's failure
         #[allow(clippy::disallowed_methods)] // the test binary re-runs itself as the child half
-        fn run_child(name: &str, armed: impl FnOnce(u32) + Send + 'static) -> Ended {
+        fn run_child(
+            name: &str,
+            armed: impl FnOnce(rustix::process::Pid) + Send + 'static,
+        ) -> Ended {
             let exe = std::env::current_exe().expect("this test binary");
             let test = format!("run_jail::supervise::tests::ends::{name}");
             let mut child = Command::new(exe)
@@ -346,17 +351,21 @@ mod tests {
                 .spawn()
                 .expect("the child half runs");
             let stdout = child.stdout.take().expect("piped stdout");
-            let pid = child.id();
             let reader = std::thread::Builder::new()
                 .spawn(move || {
                     let mut armed = Some(armed);
+                    let mut supervisor = None;
                     let mut seen = String::new();
                     for line in std::io::BufReader::new(stdout).lines() {
                         let Ok(line) = line else { break };
+                        if let Some(tid) = line.strip_prefix("SUPERVISOR=") {
+                            supervisor = tid.parse().ok().and_then(rustix::process::Pid::from_raw);
+                        }
                         if line.trim() == "READY"
+                            && let Some(tid) = supervisor
                             && let Some(armed) = armed.take()
                         {
-                            armed(pid);
+                            armed(tid);
                         }
                         seen.push_str(&line);
                         seen.push('\n');
@@ -410,6 +419,9 @@ mod tests {
             writeln!(out).expect("print");
             writeln!(out, "SCRATCH={}", scratch.path().display()).expect("print");
             writeln!(out, "OUTSIDE={}", outside.display()).expect("print");
+            let thread = std::fs::read_link("/proc/thread-self").expect("this thread");
+            let tid = thread.file_name().expect("a thread id");
+            writeln!(out, "SUPERVISOR={}", tid.display()).expect("print");
             out.flush().expect("flush");
             drop(out);
             let argv = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
@@ -467,11 +479,8 @@ mod tests {
 
         #[test]
         fn a_stop_request_reaches_the_app_and_its_scratch_is_still_removed() {
-            let ended = run_child("relayed_child", |pid| {
-                let pid =
-                    rustix::process::Pid::from_raw(i32::try_from(pid).expect("a pid fits an i32"))
-                        .expect("a positive pid");
-                rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+            let ended = run_child("relayed_child", |supervisor| {
+                rustix::process::kill_process(supervisor, rustix::process::Signal::TERM)
                     .expect("signal the supervisor");
             });
             assert_eq!(
