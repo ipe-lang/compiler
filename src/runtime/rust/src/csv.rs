@@ -193,23 +193,52 @@ enum Cells {
     Exact,
 }
 
+/// Characters a spreadsheet may split a line on: the list separator of any
+/// common locale or import setting, and a line break.
+const SPREADSHEET_SPLITS: [char; 6] = [',', ';', '\t', '|', '\r', '\n'];
+
+/// Whether `c` starts a formula when it leads a spreadsheet field.
+const fn is_formula_sign(c: char) -> bool {
+    matches!(c, '=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠')
+}
+
 /// Spreadsheet formula-injection guard (CWE-1236 / OWASP).
 ///
-/// A spreadsheet reads a cell as a formula when it begins with `=`, `+`, `-`,
-/// `@`, their full-width forms, or a TAB, CR or LF. Such a cell gets a leading
-/// `'`, so the exported text differs from the input (`-5` becomes `'-5`).
+/// A spreadsheet may split a line on another separator than the one it was
+/// written with, and then ignores the quoting of any cell that does not open a
+/// field. So a formula sign gets a leading `'` wherever it could lead a field:
+/// at the cell start or after any of [`SPREADSHEET_SPLITS`], with only quotes
+/// and spaces between. A cell starting with a TAB, CR or LF gets one too. The
+/// exported text then differs from the input (`-5` becomes `'-5`).
 fn guard_formula(cell: &str) -> std::borrow::Cow<'_, str> {
-    match cell.chars().next() {
-        Some('=' | '+' | '-' | '@' | '\t' | '\r' | '\n' | '＝' | '＋' | '－' | '＠') => {
-            std::borrow::Cow::Owned(format!("'{cell}"))
-        }
-        _ => std::borrow::Cow::Borrowed(cell),
+    let control_led = cell.starts_with(['\t', '\r', '\n']);
+    if !control_led && !cell.contains(is_formula_sign) {
+        return std::borrow::Cow::Borrowed(cell);
     }
+    let mut guarded = String::with_capacity(cell.len().saturating_add(1));
+    if control_led {
+        guarded.push('\'');
+    }
+    let mut field_start = true;
+    for c in cell.chars() {
+        if field_start && is_formula_sign(c) {
+            guarded.push('\'');
+        }
+        guarded.push(c);
+        field_start = SPREADSHEET_SPLITS.contains(&c) || (field_start && matches!(c, '"' | ' '));
+    }
+    std::borrow::Cow::Owned(guarded)
 }
 
 /// Encodes `doc` with `delim`, writing formula-leading cells as `cells` says.
 #[allow(clippy::disallowed_methods)] // writer fed only String cells and an AsciiDelimiter: UTF-8 by construction
 fn encode_delim(doc: &CsvDoc, delim: AsciiDelimiter, cells: Cells) -> String {
+    // A formula sign as the delimiter would itself lead a field after a split,
+    // so a guarded encode writes the comma in its place.
+    let delim = match cells {
+        Cells::Neutralised if is_formula_sign(char::from(delim.byte())) => AsciiDelimiter::COMMA,
+        Cells::Neutralised | Cells::Exact => delim,
+    };
     // flexible(true): a parsed-then-encoded doc may carry ragged rows (row width ≠
     // header width) since the reader is flexible. Without this the writer errors on
     // the first mismatch and the swallowed error silently DROPS that row — breaking
@@ -413,6 +442,68 @@ mod tests {
                 assert_eq!(out.matches(&guarded).count(), 2, "{lead:?}: {out:?}");
             }
         }
+    }
+
+    /// However a spreadsheet splits a guarded output, no field it gets starts
+    /// with a formula sign.
+    #[test]
+    fn encode_leaves_no_formula_field_under_any_split() {
+        let signs = ["=", "+", "-", "@", "＝", "＋", "－", "＠"];
+        let splits = [",", ";", "\t", "|", "\r", "\n", "\r\n"];
+        let pads = ["", "\"", "\"\"", " ", " \"", "\t"];
+        for sign in signs {
+            for split in splits {
+                for pad in pads {
+                    let cell = format!("a{split}{pad}{sign}1");
+                    let doc = CsvDoc {
+                        header: vec!["x".into(), cell.clone()],
+                        rows: vec![vec!["y".into(), cell.clone()]],
+                    };
+                    let outputs = [
+                        csv_encode(doc.clone()),
+                        csv_encode_with_delimiter(";".to_owned(), doc.clone()),
+                        csv_encode_with_delimiter("\t".to_owned(), doc.clone()),
+                        csv_encode_with_delimiter("|".to_owned(), doc),
+                    ];
+                    for out in outputs {
+                        let exposed = out.split([',', ';', '\t', '|', '\r', '\n']).any(|field| {
+                            field
+                                .trim_start_matches(['"', ' '])
+                                .starts_with(is_formula_sign)
+                        });
+                        assert!(!exposed, "{cell:?}: {out:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A formula sign is no delimiter of a guarded encode.
+    #[test]
+    fn encode_refuses_a_formula_sign_delimiter() {
+        let doc = CsvDoc {
+            header: vec![String::new(), "SUM(A1)".into()],
+            rows: vec![],
+        };
+        for sign in ["=", "+", "-", "@"] {
+            assert_eq!(
+                csv_encode_with_delimiter(sign.to_owned(), doc.clone()),
+                ",SUM(A1)\n",
+                "{sign:?}"
+            );
+        }
+    }
+
+    /// A cell no split can turn into a formula keeps its text, and guarding a
+    /// guarded cell changes nothing.
+    #[test]
+    fn guard_formula_keeps_safe_text_and_is_a_fixpoint() {
+        for safe in ["a;b", "well-known, x=1", "line1\r\nline2", "'=1;'+2"] {
+            assert_eq!(guard_formula(safe), safe);
+        }
+        let once = guard_formula("\t=1;-2").into_owned();
+        assert_eq!(once, "'\t'=1;'-2");
+        assert_eq!(guard_formula(&once), once.as_str());
     }
 
     /// The raw encodes write each cell as it is.
