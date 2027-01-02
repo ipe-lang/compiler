@@ -4377,13 +4377,19 @@ pub fn exit_process(status: ProcessStatus) -> ! {
     std::process::exit(status.code());
 }
 
-/// The `System.exit` kernel: ends the process through `exit_process`.
+/// The `System.exit` kernel: a task that ends the process when it runs.
 ///
-/// The request is parsed by [`ProcessStatus::requested`], so a code outside
-/// `0..=125` ends the process with status `1`, never with a wrapped `0`.
+/// Building the task does nothing; running it ends the process through
+/// `exit_process` and never completes. The request is parsed by
+/// [`ProcessStatus::requested`], so a code outside `0..=125` ends the process
+/// with status `1`, never with a wrapped `0`.
 #[deny(clippy::as_conversions)]
-pub fn system_exit(code: i64) -> ! {
-    exit_process(ProcessStatus::requested(code))
+pub fn system_exit<E: 'static, A: 'static>(code: i64) -> IpeTask<E, A> {
+    Box::pin(std::future::poll_fn(
+        move |_| -> std::task::Poll<IpeResult<E, A>> {
+            exit_process(ProcessStatus::requested(code))
+        },
+    ))
 }
 
 /// Ends the process with `status` at once, running no pre-exit stage.
@@ -9677,7 +9683,8 @@ mod system_exit_status_tests {
     const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Each child's name and the status the OS must report for it.
-    const CASES: [(&str, i32); 8] = [
+    const CASES: [(&str, i32); 9] = [
+        ("exit_unrun", 0),
         ("exit_256", 1),
         ("exit_two_pow_32", 1),
         ("exit_minus_256", 1),
@@ -9738,10 +9745,23 @@ mod system_exit_status_tests {
         }
     }
 
-    /// Prints the marker, then exits with `code`.
+    /// Prints the marker, then runs the task that exits with `code`.
+    #[allow(clippy::panic)] // a task that returns failed to end the process
     fn mark_and_exit(code: i64) -> ! {
         println!("{MARKER}");
-        system_exit(code)
+        let mut task = system_exit::<(), ()>(code);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = task.as_mut().poll(&mut cx);
+        panic!("the exit task did not end the process");
+    }
+
+    /// Building the task ends nothing: the marker prints after it is built.
+    #[ignore = "run as a child process by system_exit_status_reaches_the_os"]
+    #[test]
+    fn exit_unrun() {
+        let task = system_exit::<(), ()>(7);
+        println!("{MARKER}");
+        drop(task);
     }
 
     #[ignore = "run as a child process by system_exit_status_reaches_the_os"]

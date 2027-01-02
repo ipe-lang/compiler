@@ -1,9 +1,9 @@
 module Main exposing (main)
 
--- Exit-record fixture: the `Main.cli.ipe` prompt view, whose update ends the
--- process through `System.exit 0` on the line `quit` and through `Debug.todo`
--- on the line `boom`. A debugger build records the session, and both exits
--- still dump it.
+-- Exit-record fixture: the `Main.cli.ipe` prompt view, whose update performs
+-- `System.exit 0` on the line `quit` and calls `Debug.todo` on the line
+-- `boom`. A debugger build records the session, and both exits still dump
+-- it.
 
 import Ipe.Debug as Debug
 import Ipe.String as String

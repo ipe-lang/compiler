@@ -273,7 +273,7 @@ pub fn system_load_env(_: ()) -> IpeTask<()> {
     ipe_runtime::system::system_load_env(())
 }
 
-pub fn system_exit(code: i64) -> ! {
+pub fn system_exit<A: 'static>(code: i64) -> IpeTask<A> {
     ipe_runtime::system::system_exit(code)
 }
 

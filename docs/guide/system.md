@@ -97,7 +97,7 @@ handle, never an index that falls off the end.
 
 - **Per-symbol reference:** `ipe doc Ipe.System` — every function with a verified
   example. `ipe doc Ipe.System.getenvInt` and `ipe doc Ipe.System.getenvBool`
-  parse-and-fetch in one step; `ipe doc Ipe.System.exit` terminates with a code.
+  parse-and-fetch in one step; `ipe doc Ipe.System.exit` is the task that ends the process with a code.
   For a *wasm* build with no process environment, `ipe doc Ipe.Env` covers
   `Env.public` — the build-time, allowlisted public-config substitute.
 - **Sibling guides:** [Io](io.md) — the stdout/stderr/stdin effects the example

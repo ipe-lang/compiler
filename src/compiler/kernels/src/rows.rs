@@ -4154,7 +4154,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::INT_TO_A),
+                Schemed(&s::INT_TO_TASK_A),
             ),
             Self::RandomInt => row!(
                 d("Random", "int", 2, Pure, "random_int", IpeOrder),

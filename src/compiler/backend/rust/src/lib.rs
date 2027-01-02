@@ -4014,6 +4014,10 @@ impl<'a> EmitCtx<'a> {
     ) -> DResult<String> {
         let pins = match pin {
             CallPin::User(pins) => pins,
+            CallPin::TaskSuccess(ty) => {
+                let ty = emit_types::render_type(self, ty, generics)?;
+                return Ok(format!("::<{ty}>"));
+            }
             CallPin::None
             | CallPin::DefaultI64
             | CallPin::DefaultDict

@@ -1224,17 +1224,17 @@ fn alias_gate_flags_an_over_specific_annotation() {
     let m = ProbeModule {
         dotted: "Ipe.System".to_owned(),
         replacement: None,
-        imports: String::new(),
+        imports: "import Ipe.Error exposing (Error)\n".to_owned(),
         own_types: BTreeSet::new(),
         members: vec![AliasMember {
             name: "exit".to_owned(),
-            annotation: "Int -> Int".to_owned(),
+            annotation: "Int -> Task Error Int".to_owned(),
         }],
     };
     let drifts = module_drifts(&m);
     assert!(
         drifts.len() == 1 && drifts.iter().all(|d| d.contains("Ipe.System.exit")),
-        "`exit : Int -> Int` over `Int -> a` must be one drift: {drifts:?}",
+        "`exit : Int -> Task Error Int` over `Int -> Task Error a` must be one drift: {drifts:?}",
     );
 }
 
@@ -1529,13 +1529,13 @@ fn unprobeable_gate_refuses_a_stale_entry() {
     let m = ProbeModule {
         dotted: "Ipe.System".to_owned(),
         replacement: None,
-        imports: String::new(),
+        imports: "import Ipe.Error exposing (Error)\n".to_owned(),
         own_types: BTreeSet::new(),
         members: Vec::new(),
     };
     let member = AliasMember {
         name: "exit".to_owned(),
-        annotation: "Int -> a".to_owned(),
+        annotation: "Int -> Task Error a".to_owned(),
     };
     let entry = Unprobeable {
         path: "Ipe.System.exit",

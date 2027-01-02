@@ -611,8 +611,8 @@ pub const STRING_TO_MAYBE_STRING: TyShape = TyShape::Fun(&STRING, &MAYBE_STRING)
 // ── Miscellaneous arrow-only polymorphic / primitive schemes. ──
 // Debug.log : String -> a -> a   (base scheme; STRINGIFY obligation layered)
 pub const STRING_TO_A_TO_A: TyShape = TyShape::Fun(&STRING, &A_TO_A);
-// System.exit : Int -> a
-pub const INT_TO_A: TyShape = TyShape::Fun(&INT, &A);
+// System.exit : Int -> Task Error a
+pub const INT_TO_TASK_A: TyShape = TyShape::Fun(&INT, &TASK_A);
 pub const DICT_STRING_STRING: TyShape = TyShape::Con(BuiltinTag::Dict, &[STRING, STRING]);
 // A raw Db row as every row-returning read gives it: column name → cell
 // text, SQL `NULL` as `Nothing` (`Ipe.Db.Store.Row`).
@@ -867,7 +867,7 @@ pub const PATH_TO_TASK_LIST_PATH: TyShape = TyShape::Fun(&PATH, &TASK_LIST_PATH)
 pub const PATH_TO_BOOL_TO_TASK_LIST_PATH: TyShape =
     TyShape::Fun(&PATH, &TyShape::Fun(&PATH_TO_BOOL, &TASK_LIST_PATH));
 // `Int -> a` (system.exit).
-// (INT_TO_A already defined above.)
+// (INT_TO_TASK_A already defined above.)
 
 // ── Task combinator shapes. ──
 // `a -> Task a` (succeed).

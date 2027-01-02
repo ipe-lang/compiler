@@ -9872,6 +9872,35 @@ mod tests {
         }
     }
 
+    /// `System.exit` is a `Task`, so it never stands for a value of another
+    /// type. CI job: `test` (nextest `ipe_types`).
+    #[test]
+    fn system_exit_is_a_task_never_a_bare_value() {
+        let program = |result: &str| {
+            [
+                "module Main exposing (check)\n\n\
+                 import Ipe.Error exposing (Error)\n\
+                 import Ipe.System as System\n\n\
+                 check : Int -> ",
+                result,
+                "\ncheck code =\n    System.exit code\n",
+            ]
+            .concat()
+        };
+        let (m, mut i) =
+            canon_src(&program("Task Error Int")).expect("the task fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(solved.is_ok(), "an exit task must type-check: {solved:?}");
+
+        let refused = program("Int");
+        let (m, mut i) = canon_src(&refused).expect("the refused fixture must canonicalise");
+        let solved = infer(&m, &mut i);
+        assert!(
+            matches!(solved, Err(Diagnostic::Type { .. })),
+            "`System.exit` as an `Int` must be a type error: {solved:?}"
+        );
+    }
+
     /// The `ConstructorNotFound` name and suggestion count of `r`, if any.
     fn ctor_not_found(r: &DResult<SolvedTypes>) -> Option<(&str, usize, Span)> {
         match r {

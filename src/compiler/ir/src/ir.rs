@@ -3838,6 +3838,10 @@ pub enum CallPin {
     /// callee [`Func::type_params`] symbol; every other parameter renders `_`.
     /// Only a [`Callee::Func`] call carries it.
     User(BTreeMap<Symbol, UserPin>),
+    /// The success type of a kernel task that never completes, as lowering
+    /// carries it. Used by `system_exit<A>` when nothing in the program fixes
+    /// `A`: a consumer of the task reads the same carrier.
+    TaskSuccess(Box<IrType>),
 }
 
 /// How a use pins one type parameter of a user generic callee.
@@ -3910,8 +3914,8 @@ impl CallPin {
     /// The turbofish suffix this pin renders immediately after a kernel's name
     /// (before its `(` argument list): `dict_empty::<String, i64>(…)`, etc.
     /// [`Self::None`] renders the empty string, so an unpinned call emits no
-    /// turbofish. [`Self::User`] has no fixed suffix — its rendering needs
-    /// the callee's generic layout — so it is `None`.
+    /// turbofish. [`Self::User`] and [`Self::TaskSuccess`] have no fixed suffix
+    /// (their rendering needs the emit context), so they are `None`.
     ///
     /// The concrete default types (`i64` / `String` / `IpeError`) mirror the
     /// polymorphic-kernel defaults: a genuinely
@@ -3927,25 +3931,29 @@ impl CallPin {
             Self::DefaultDict => Some("::<String, i64>"),
             Self::DefaultResultMapErr => Some("::<_, _, i64>"),
             Self::ErrIpeError => Some("::<IpeError>"),
-            Self::User(_) => None,
+            Self::User(_) | Self::TaskSuccess(_) => None,
         }
     }
 
     /// Every type this pin may render, the one source the type-mention walkers
     /// read so a pinned type keeps its definitions and features alive.
     pub fn pinned_types(&self) -> impl Iterator<Item = &IrType> {
-        let pins = match self {
-            Self::User(pins) => Some(pins.values()),
+        let (pins, success) = match self {
+            Self::User(pins) => (Some(pins.values()), None),
+            Self::TaskSuccess(ty) => (None, Some(ty.as_ref())),
             Self::None
             | Self::DefaultI64
             | Self::DefaultDict
             | Self::DefaultResultMapErr
-            | Self::ErrIpeError => None,
+            | Self::ErrIpeError => (None, None),
         };
-        pins.into_iter().flatten().filter_map(|pin| match pin {
-            UserPin::Instance(ty) => Some(ty),
-            UserPin::Unit | UserPin::Unlowered(_) | UserPin::Open(..) => None,
-        })
+        pins.into_iter()
+            .flatten()
+            .filter_map(|pin| match pin {
+                UserPin::Instance(ty) => Some(ty),
+                UserPin::Unit | UserPin::Unlowered(_) | UserPin::Open(..) => None,
+            })
+            .chain(success)
     }
 }
 

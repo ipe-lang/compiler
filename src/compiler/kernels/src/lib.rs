@@ -1997,7 +1997,7 @@ const _: () = assert!(
 ///
 /// A kernel whose [`StdlibKernel::reaches_process_state`] holds answers through
 /// a `Task` or a `Sub`, so no pure expression reads or writes a value that
-/// outlives the call; an unschemed one is refused.
+/// outlives the call, or ends the process; an unschemed one is refused.
 #[must_use]
 pub const fn process_state_result_agrees(reaches: bool, shape: Option<&TyShape>) -> bool {
     let deferred = match shape {
@@ -8000,16 +8000,18 @@ impl StdlibKernel {
         )
     }
 
-    /// `true` when this kernel's runtime reads or writes a process-global mutable registry.
+    /// `true` when this kernel's runtime touches state of the whole process.
     ///
     /// The `RateLimit` buckets, the `Money` rate table and the `Cache` instances
-    /// outlive the call, so one call observes another. A new kernel over such a
-    /// registry is listed here; a build-time check then refuses a pure scheme.
+    /// outlive the call, so one call observes another; `System.exit` ends the
+    /// process. A new kernel of either sort is listed here; a build-time check
+    /// then refuses a pure scheme.
     #[must_use]
     pub const fn reaches_process_state(self) -> bool {
         matches!(
             self,
-            Self::RateLimitAllow
+            Self::SystemExit
+                | Self::RateLimitAllow
                 | Self::MoneySetRate
                 | Self::MoneyGetRate
                 | Self::MoneyHasRate
