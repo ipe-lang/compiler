@@ -533,7 +533,7 @@ code! {
     /// a type unfolds to more nodes than the type size ceiling
     IPE_T0023 = "IPE-T0023", "this type is too large", "IPE-T0023";
     /// a custom type refers to itself with a parameter wrapped in a larger type
-    IPE_T0024 = "IPE-T0024", "this type grows every time it refers to itself", "IPE-T0024";
+    IPE_T0024 = "IPE-T0024", "this recursion needs a bigger type every time round", "IPE-T0024";
 
     // -----------------------------------------------------------------------
     // Lower / not-yet-supported (IPE-L####)

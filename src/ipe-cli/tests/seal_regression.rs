@@ -1832,3 +1832,67 @@ main =
         assert_refused(name, &SOURCE.replace("__ARG__", arg), "IPE-L0107");
     }
 }
+
+/// A function that reaches itself at a growing type names one Rust generic
+/// instance per round, without end: `ipe` refuses the call.
+#[test]
+fn a_function_recursing_at_a_growing_type_is_refused() {
+    for (name, defs) in [
+        (
+            "grows_through_a_list",
+            "nest : Int -> a -> Int\nnest n x =\n    if n == 0 then\n        0\n\n    else\n        1 + nest (n - 1) [ x ]",
+        ),
+        (
+            "grows_through_a_second_function",
+            "nest : Int -> a -> Int\nnest n x =\n    if n == 0 then\n        0\n\n    else\n        back (n - 1) ( x, x )\n\n\nback : Int -> b -> Int\nback n y =\n    nest n y",
+        ),
+    ] {
+        let source = format!(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String as String\n\n\n{defs}\n\n\nmain : Task Error ()\nmain =\n    Io.writeStdout (String.fromInt (nest 3 \"a\"))\n"
+        );
+        assert_refused(name, &source, "IPE-T0024");
+    }
+}
+
+/// Recursion that permutes its type variables, or restarts them at a fixed
+/// type, has finitely many instances.
+#[test]
+fn recursion_at_a_finite_set_of_types_builds_and_runs() {
+    assert_accepted(
+        "finite_instantiations",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+
+swap : Int -> a -> b -> Int
+swap n a b =
+    if n == 0 then
+        0
+
+    else
+        1 + swap (n - 1) b a
+
+
+reset : Int -> a -> Int
+reset n x =
+    if n == 0 then
+        0
+
+    else
+        1 + reset (n - 1) [ "q" ]
+
+
+outer : Int -> c -> Int
+outer n x =
+    swap n [ x ] ( x, n ) + reset n [ x ]
+
+
+main : Task Error ()
+main =
+    Io.writeStdout (String.fromInt (swap 3 "a" 1 + reset 2 True + outer 2 'c'))
+"#,
+        "9",
+    );
+}

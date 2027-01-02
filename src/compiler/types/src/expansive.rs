@@ -21,6 +21,12 @@
 //!   (`type P a b = E a b | S (P b a)`) instantiates a member once per
 //!   arrangement its references reach, and each is charged.
 //!
+//! Typed bindings obey the same rule, checked on the solved store:
+//!
+//! * [`check_instantiations`] — a function that reaches itself with a type
+//!   variable wrapped in a larger type (`nest : Int -> a -> Int` calling
+//!   `nest n [ x ]`) is one Rust generic per level, without end.
+//!
 //! [`check_declarations`] runs both before inference, and also measures every
 //! top-level annotation, so a declared type past [`TYPE_DEPTH_LIMIT`] is
 //! refused where it is written even when nothing uses it.
@@ -32,6 +38,9 @@ use ipe_diagnostics::nesting::{TYPE_DEPTH_LIMIT, TYPE_LEVELS_PER_ARROW, TYPE_SIZ
 use ipe_diagnostics::{DResult, Diagnostic, Span, TypeError, TypeSizeOrigin};
 use ipe_intern::{Interner, Symbol};
 
+use crate::constrain::{PolyVarEntry, SchemeApp, WildcardEntry, zonk_emitted};
+use crate::ty::{Content, RowTail, Ty, tag_solver_var};
+use crate::unionfind::UnionFind;
 use crate::{Budget, InferError};
 
 /// The stage named by an internal invariant failure of these walks.
@@ -349,6 +358,153 @@ pub fn expansive_cycle<'u>(
         }
     }
     Ok(None)
+}
+
+/// The generic slots of one typed binding, as expansion-graph nodes.
+#[derive(Default)]
+struct BindingSlots {
+    /// Annotation variable raw id → node.
+    vars: BTreeMap<u32, usize>,
+    /// One node per wildcard `any` occurrence, in signature order.
+    wildcards: Vec<usize>,
+}
+
+/// Every solver variable in `ty`, each with whether a type former wraps it.
+fn occurrences(ty: &Ty, budget: &mut Budget) -> DResult<Vec<(u32, bool)>> {
+    let mut found = Vec::new();
+    let mut pending: Vec<(&Ty, bool)> = vec![(ty, false)];
+    while let Some((node, wrapped)) = pending.pop() {
+        budget.tick()?;
+        match node {
+            Ty::Var(raw) => found.push((*raw, wrapped)),
+            Ty::Wildcard | Ty::Unit => {}
+            Ty::Fun(arg, result) => pending.extend([(&**arg, true), (&**result, true)]),
+            Ty::Con { args, .. } | Ty::Tuple(args) => {
+                pending.extend(args.iter().map(|a| (a, true)));
+            }
+            Ty::Record(fields, tail) => {
+                pending.extend(fields.values().map(|f| (f, true)));
+                if let RowTail::Open(raw) = tail {
+                    found.push((*raw, true));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Refuse a typed binding that reaches itself at a growing instantiation.
+///
+/// A node is a `(binding, type variable)` pair; a reference adds an edge from
+/// each of the enclosing binding's variables to the referenced variable its
+/// type instantiates, *expanding* when the type strictly contains it. A cycle
+/// through an expanding edge names no finite set of Rust instances. Untyped
+/// bindings are monomorphic inside their own recursive group, so only typed
+/// bindings carry nodes.
+///
+/// # Errors
+/// [`InferError::Sited`] with [`TypeError::ExpansiveCall`] at the reference;
+/// [`InferError::Program`] on step-budget exhaustion or an internal failure.
+pub fn check_instantiations(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    interner: &Interner,
+    typed_rigids: &[PolyVarEntry],
+    typed_wildcards: &[WildcardEntry],
+    apps: &[SchemeApp],
+) -> Result<(), InferError> {
+    // `None` names a wildcard `any`.
+    let mut names: Vec<Option<Symbol>> = Vec::new();
+    let mut owner_of: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut slots: BTreeMap<(&[Symbol], Symbol), BindingSlots> = BTreeMap::new();
+    for ((home, name), vars) in typed_rigids {
+        for (sym, rigid) in vars {
+            let rep = uf.find(*rigid).map_err(InferError::unsited)?;
+            owner_of.insert(tag_solver_var(rep), names.len());
+            slots
+                .entry((home.as_slice(), *name))
+                .or_default()
+                .vars
+                .insert(sym.as_raw(), names.len());
+            names.push(Some(*sym));
+        }
+    }
+    for entry in typed_wildcards {
+        let (home, name) = &entry.key;
+        for wildcard in &entry.wildcards {
+            let rep = uf.find(*wildcard).map_err(InferError::unsited)?;
+            owner_of.entry(tag_solver_var(rep)).or_insert(names.len());
+            slots
+                .entry((home.as_slice(), *name))
+                .or_default()
+                .wildcards
+                .push(names.len());
+            names.push(None);
+        }
+    }
+
+    let mut edges: Vec<(ExpansionEdge, &SchemeApp)> = Vec::new();
+    for app in apps {
+        let Some(callee) = slots.get(&(app.home.as_slice(), app.name)) else {
+            continue;
+        };
+        let by_var = app
+            .vars
+            .iter()
+            .filter_map(|(raw, fresh)| callee.vars.get(raw).map(|to| (*fresh, *to)));
+        let wild = app
+            .wildcards
+            .iter()
+            .copied()
+            .zip(callee.wildcards.iter().copied());
+        for (fresh, to) in by_var.chain(wild) {
+            let ty = zonk_emitted(uf, budget, fresh).map_err(InferError::unsited)?;
+            for (raw, expanding) in occurrences(&ty, budget).map_err(InferError::unsited)? {
+                if let Some(from) = owner_of.get(&raw).copied() {
+                    edges.push((
+                        ExpansionEdge {
+                            from,
+                            to,
+                            expanding,
+                        },
+                        app,
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    for (edge, _) in &edges {
+        succ.get_mut(edge.from)
+            .ok_or_else(|| InferError::unsited(walk_bug()))?
+            .push(edge.to);
+    }
+    let components = components(&succ, budget).map_err(InferError::unsited)?;
+    let cyclic = edges.iter().find(|(edge, _)| {
+        edge.expanding && components.of.get(edge.from) == components.of.get(edge.to)
+    });
+    let Some((edge, app)) = cyclic else {
+        return Ok(());
+    };
+    let resolve = |s: Symbol| {
+        interner
+            .resolve(s)
+            .map(Box::<str>::from)
+            .ok_or_else(|| InferError::unsited(unresolved(s)))
+    };
+    let var = match names.get(edge.from).copied().flatten() {
+        Some(sym) => resolve(sym)?,
+        None => Box::from("any"),
+    };
+    let diag = Diagnostic::Type {
+        span: app.span,
+        msg: TypeError::ExpansiveCall {
+            binding: resolve(app.name)?,
+            var,
+        },
+    };
+    Err(InferError::sited(diag, &app.use_home))
 }
 
 /// How a custom type named inside a type is charged.

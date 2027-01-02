@@ -2012,6 +2012,12 @@ pub enum TypeError {
     /// `union` names the custom type refused and `param` the parameter that
     /// grows on the way around the cycle.
     ExpansiveRecursion { union: Box<str>, param: Box<str> },
+    /// A function reaches itself with one of its type variables wrapped in a
+    /// larger type, so its calls nest without bound. [IPE-T0024]
+    ///
+    /// `binding` names the function called and `var` the type variable that
+    /// grows on the way around the cycle.
+    ExpansiveCall { binding: Box<str>, var: Box<str> },
 }
 
 /// Which step budget a setting names, under [`TypeError::BudgetSettingMalformed`].
@@ -3764,7 +3770,8 @@ impl Diagnostic {
                 | TypeError::WildcardNotIndependent { .. }
                 | TypeError::TypeTooDeep { .. }
                 | TypeError::TypeTooLarge { .. }
-                | TypeError::ExpansiveRecursion { .. } => Severity::Error,
+                | TypeError::ExpansiveRecursion { .. }
+                | TypeError::ExpansiveCall { .. } => Severity::Error,
             },
             Self::CompilerBug { .. } => Severity::Bug,
         }
@@ -4050,7 +4057,7 @@ const fn type_code(msg: &TypeError) -> Code {
         TypeError::WildcardNotIndependent { .. } => IPE_T0021,
         TypeError::TypeTooDeep { .. } => IPE_T0022,
         TypeError::TypeTooLarge { .. } => IPE_T0023,
-        TypeError::ExpansiveRecursion { .. } => IPE_T0024,
+        TypeError::ExpansiveRecursion { .. } | TypeError::ExpansiveCall { .. } => IPE_T0024,
     })
 }
 
@@ -4550,6 +4557,12 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
              are (`List a` inside `type List a`). Hold the growing part in a \
              field of its own type instead, such as a `List` of the values one \
              level down."
+                .into(),
+        )],
+        TypeError::ExpansiveCall { .. } => vec![HelpLine::Note(
+            "a function that calls itself does so at its own type variables. \
+             Keep the value that changes at one type, such as a list that gets \
+             longer, or put the growing shape in a custom type."
                 .into(),
         )],
         TypeError::TypeTooLarge {

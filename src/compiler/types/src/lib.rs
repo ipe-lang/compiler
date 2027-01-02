@@ -1235,6 +1235,16 @@ fn infer_core(
             ));
         }
     }
+    // A typed binding that calls itself at a growing type is refused: the Rust
+    // build would instantiate its generics without end.
+    expansive::check_instantiations(
+        &mut uf,
+        budget,
+        interner,
+        &generated.typed_rigids,
+        &generated.typed_wildcards,
+        &generated.scheme_apps,
+    )?;
     // A higher-order kernel's callback result is judged on its solved type: a
     // function, or the wildcard (no known type), fails; a variable still
     // generic passes, its instances reaching lowering's carrier check.

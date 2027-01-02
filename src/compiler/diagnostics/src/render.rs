@@ -1376,6 +1376,10 @@ fn type_prose(msg: &TypeError) -> String {
             "The type `{union}` refers to itself with its parameter `{param}` wrapped in a \
              larger type, so every level of it is a bigger type than the last."
         ),
+        TypeError::ExpansiveCall { binding, var } => format!(
+            "This call runs `{binding}` with `{var}` wrapped in a larger type, and the \
+             calls come back around, so every round runs at a bigger type than the last."
+        ),
     }
 }
 
@@ -3063,6 +3067,9 @@ fn type_label(msg: &TypeError) -> Option<String> {
         TypeError::ExpansiveRecursion { param, .. } => Some(format!(
             "`{param}` grows each time this type refers to itself, which the generated \
              Rust cannot build"
+        )),
+        TypeError::ExpansiveCall { var, .. } => Some(format!(
+            "`{var}` grows on each round, which the generated Rust cannot build"
         )),
         TypeError::Mismatch
         | TypeError::BudgetExceeded
