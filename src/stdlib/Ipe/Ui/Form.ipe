@@ -68,6 +68,20 @@
 -- problems, and `SignIn (Ok login)` carries the typed value. A model starts
 -- with `Form.blank`.
 --
+-- In a terminal the same `Form` reads the answers one at a time. `answer` and
+-- `answerSecret` name the field they fill, `runAnswers` checks the set as `run`
+-- checks a submit, and `describe` words a `Problem` as `input` does:
+--
+--     signIn : String -> Secret -> Result Form.State Login
+--     signIn email secret =
+--         Form.runAnswers loginForm
+--             [ Form.answer emailField email
+--             , Form.answerSecret passwordField secret
+--             ]
+--
+-- `Io.readSecret` reads the password with nothing shown, and hands it over as a
+-- `Secret`.
+--
 -- `strength` rates a password against its field's rules by length: refused,
 -- `Good` below 20 characters, `Strong` from 20. For a `newPassword` field
 -- `secretInput` also shows the same rating in the browser while the user types,
@@ -116,7 +130,8 @@ module Ipe.Ui.Form exposing
     , State, Problem(..), PasswordRule(..), Strength(..)
     , text, password, newPassword, check
     , fields, field, secretField, map, map2
-    , run, blank, strength
+    , run, blank, strength, describe
+    , Answer, answer, answerSecret, runAnswers
     , input, secretInput, onSubmit
     )
 
@@ -733,6 +748,113 @@ blank =
     }
 
 
+{-| One field's answer, read on its own, for `runAnswers`.
+-}
+type Answer
+    = TextAnswer String String
+    | SecretAnswer String Secret
+
+
+{-| `answer field text` — `text` as the answer to the text field `field`.
+-}
+answer : Field a -> String -> Answer
+answer declared raw =
+    case declared of
+        Field name _ _ ->
+            TextAnswer name raw
+
+
+{-| `answerSecret input secret` — `secret` as the answer to the password field
+`input`.
+-}
+answerSecret : SecretField -> Secret -> Answer
+answerSecret declared secret =
+    case declared of
+        SecretField name _ ->
+            SecretAnswer name secret
+
+
+{-| `runAnswers form answers` — check answers read one at a time against
+`form`, with the checks `run` makes on a submit.
+
+`Ok` carries the typed value. `Err` carries the `State`, which never holds a
+password. A field with no answer is `Missing`. An answer to a field `form` does
+not declare, or a second answer to the same field, sets `unexpected` and refuses
+the whole form.
+-}
+runAnswers : Form a -> List Answer -> Result State a
+runAnswers form given =
+    case form of
+        Form slots build ->
+            let
+                collected =
+                    List.foldl (collect slots) { answers = noAnswers, unexpected = False } given
+            in
+            settle slots
+                collected.answers
+                collected.unexpected
+                (build collected.answers)
+
+
+-- The answers filed so far, and whether one could not be filed.
+type alias Collected =
+    { answers : Answers
+    , unexpected : Bool
+    }
+
+
+-- The first answer of a field stands; any other answer refuses the form.
+collect : List Slot -> Answer -> Collected -> Collected
+collect slots next collected =
+    if takes slots next && not (answered (answerName next) collected.answers) then
+        { collected | answers = file next collected.answers }
+
+    else
+        { collected | unexpected = True }
+
+
+-- A password is taken only as a `Secret`, and a `Secret` only by a password.
+takes : List Slot -> Answer -> Bool
+takes slots next =
+    let
+        secretNames =
+            List.filterMap hiddenName slots
+    in
+    case next of
+        TextAnswer name _ ->
+            List.member name (List.map slotName slots) && not (List.member name secretNames)
+
+        SecretAnswer name _ ->
+            List.member name secretNames
+
+
+answerName : Answer -> String
+answerName next =
+    case next of
+        TextAnswer name _ ->
+            name
+
+        SecretAnswer name _ ->
+            name
+
+
+answered : String -> Answers -> Bool
+answered name answers =
+    case answers of
+        Answers texts secrets ->
+            Dict.member name texts || Dict.member name secrets
+
+
+file : Answer -> Answers -> Answers
+file next answers =
+    case next of
+        TextAnswer name raw ->
+            addText name raw answers
+
+        SecretAnswer name secret ->
+            addSecret name secret answers
+
+
 {-| `onSubmit form toMsg` — on submit, run `form` over the fields and send the
 result. Put it on the `Ui.form` that holds the inputs.
 -}
@@ -900,6 +1022,8 @@ control label attributes =
         ]
 
 
+{-| `describe problem` — the sentence `input` shows for `problem`.
+-}
 describe : Problem -> String
 describe problem =
     case problem of

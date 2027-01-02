@@ -40,6 +40,8 @@ mod golden_stdui_cubic_bezier_seal;
 mod golden_stdui_dualattr;
 #[path = "g_stdui/golden_stdui_event_illtyped.rs"]
 mod golden_stdui_event_illtyped;
+#[path = "g_stdui/golden_stdui_form_answers.rs"]
+mod golden_stdui_form_answers;
 #[path = "g_stdui/golden_stdui_form_fields.rs"]
 mod golden_stdui_form_fields;
 #[path = "g_stdui/golden_stdui_form_run.rs"]
