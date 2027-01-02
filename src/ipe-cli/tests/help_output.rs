@@ -410,6 +410,48 @@ fn dev_mistyped_verb_suggests_the_nearest_member() {
 }
 
 #[test]
+fn check_group_bare_refuses_and_lists_every_subcommand() {
+    let r = run(&["check"]);
+    assert!(!r.ok, "a bare `ipe check` must exit non-zero");
+    assert!(r.stdout.is_empty(), "misuse must not write to stdout");
+    assert!(
+        r.stderr.contains("a subcommand is required"),
+        "the reason must lead the page, got:\n{}",
+        r.stderr
+    );
+    for sub in [
+        "types",
+        "format",
+        "lint",
+        "docs",
+        "health",
+        "capabilities",
+        "all",
+    ] {
+        assert!(
+            r.stderr.contains(&format!("ipe check {sub}")),
+            "the group page must list `{sub}`, got:\n{}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn check_group_refuses_a_token_that_names_no_subcommand() {
+    for token in ["foo", "--fix"] {
+        let r = run(&["check", token]);
+        assert!(!r.ok, "`ipe check {token}` must exit non-zero");
+        assert!(r.stdout.is_empty(), "nothing runs:\n{}", r.stdout);
+        assert!(
+            r.stderr
+                .contains(&format!("unknown `ipe check` verb `{token}`")),
+            "got:\n{}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
 fn release_is_not_a_dev_verb_so_a_hot_reloaded_release_is_unrepresentable() {
     // The dev/release posture is a namespace, not a flag: `release` is its own
     // group with no `watch` member, so no spelling reaches a hot-reloaded

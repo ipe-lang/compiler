@@ -368,6 +368,36 @@ fn deny_gate_exits_nonzero() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn check_lint_without_fix_writes_nothing() -> TestResult {
+    let dir = fixture_project("read-only", "prefer_pipeline.ipe")?;
+    let main = dir.join("src").join("Main.ipe");
+    let before = std::fs::read(&main)?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint"])?;
+    assert!(ok, "a warn-only lint exits 0:\n{stdout}{stderr}");
+    assert_eq!(std::fs::read(&main)?, before);
+    assert!(!dir.join(".ipe-backup").exists(), "no backup without --fix");
+    Ok(())
+}
+
+#[test]
+fn check_lint_fix_exits_nonzero_while_a_denied_finding_is_left() -> TestResult {
+    let dir = project(
+        "fix-gate",
+        &[(
+            "Main.ipe",
+            "module Main exposing (render)\n\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n",
+        )],
+    )?;
+    std::fs::write(
+        dir.join("lint.ipe"),
+        "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"adjacent-bools\"\n",
+    )?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["check", "lint", "--fix"])?;
+    assert!(!ok, "the exit status is the check's:\n{stdout}{stderr}");
+    Ok(())
+}
+
 /// A tripped gate under `--json` is one record, its status `error`: the verdict
 /// is the record, so nothing else is written on either stream.
 #[test]

@@ -1438,3 +1438,66 @@ fn the_source_dir_remedy_clears() -> TestResult {
     );
     Ok(())
 }
+
+/// A program whose one error carries a machine-applicable fix.
+const MISSPELT: &str = "module Main exposing (main)\n\nlength : Int\nlength = 2\n\nmain = lenght\n";
+
+/// A program whose error no fix applies to.
+const UNFIXABLE: &str = "module Main exposing (main)\n\nmain : Int\nmain = \"two\"\n";
+
+/// Run `ipe check types <flags>` in a fresh project whose `src/Main.ipe` is
+/// `source`, returning `(success, stderr, source afterwards, backup written)`.
+fn check_types_over(
+    name: &str,
+    source: &str,
+    flags: &[&str],
+) -> Result<(bool, String, String, bool), Box<dyn Error>> {
+    let root = support::scratch_root().join(name);
+    e2e_support::scratch::fresh(&root);
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(root.join("package.ipe"), support::package_ipe("app"))?;
+    let main = root.join("src").join("Main.ipe");
+    std::fs::write(&main, source)?;
+    let out = Command::new(support::ipe_bin())
+        .args(["check", "types"])
+        .args(flags)
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()?;
+    let after = std::fs::read_to_string(&main)?;
+    let backed_up = root.join(".ipe-backup").exists();
+    let _ = std::fs::remove_dir_all(&root);
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        after,
+        backed_up,
+    ))
+}
+
+#[test]
+fn check_types_without_fix_writes_nothing() -> TestResult {
+    let (ok, stderr, after, backed_up) = check_types_over("check_types_read_only", MISSPELT, &[])?;
+    assert!(!ok, "a fixable error still fails the check:\n{stderr}");
+    assert_eq!(after, MISSPELT);
+    assert!(!backed_up, "no backup without --fix");
+    Ok(())
+}
+
+#[test]
+fn check_types_fix_fails_while_an_error_is_left() -> TestResult {
+    let (ok, stderr, after, _) =
+        check_types_over("check_types_unfixable", UNFIXABLE, &["--fix", "--yes"])?;
+    assert!(!ok, "the exit status is the check's:\n{stderr}");
+    assert_eq!(after, UNFIXABLE);
+    Ok(())
+}
+
+#[test]
+fn check_types_yes_needs_fix() -> TestResult {
+    let (ok, stderr, after, _) = check_types_over("check_types_bare_yes", MISSPELT, &["--yes"])?;
+    assert!(!ok, "`--yes` without `--fix` is misuse");
+    assert!(stderr.contains("--yes only applies with --fix"), "{stderr}");
+    assert_eq!(after, MISSPELT);
+    Ok(())
+}

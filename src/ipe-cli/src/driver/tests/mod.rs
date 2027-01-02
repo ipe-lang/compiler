@@ -1185,6 +1185,7 @@ fn another_toolchains_word_suggests_the_command_that_does_it() {
     for (word, command) in [
         ("new", "init"),
         ("format", "check format"),
+        ("docs", "doc"),
         ("install", "add"),
         ("uninstall", "remove"),
         ("publish", "package publish"),

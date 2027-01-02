@@ -230,6 +230,21 @@ fn check_with_library(tag: &str, extra: &str, modules: &[(&str, &str)], main: &s
     r
 }
 
+/// `check types --fix` over a project never rewrites a dependency's module,
+/// even when that module holds a fixable error.
+#[test]
+fn check_types_fix_never_writes_a_dependency_module() {
+    const BROKEN: &str = "module SLib exposing (value)\n\n\nlength : Int\nlength =\n    2\n\n\nvalue : Int\nvalue =\n    lenght\n";
+    let base = fresh_dir("fix_dependency");
+    library(&base, "", &[("SLib", BROKEN)]);
+    let dir = project(&base, PATH_FIELD, USING_MAIN);
+    let r = run(&["check", "types", &dir.to_string_lossy(), "--fix", "--yes"]);
+    let after = std::fs::read_to_string(base.join("s-lib").join("src").join("SLib.ipe"));
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "the dependency's error is left:\n{}", r.stderr);
+    assert_eq!(after.ok().as_deref(), Some(BROKEN));
+}
+
 /// A present `depPath` library compiles: the project type-checks against its
 /// exposed module, which reaches its own internal module.
 #[test]

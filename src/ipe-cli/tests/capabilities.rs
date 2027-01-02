@@ -2350,3 +2350,26 @@ fn the_android_push_fixture_grants_exactly_what_it_discloses() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn check_capabilities_has_no_fix_and_takes_one_path() -> TestResult {
+    let project = fixture_project("pure_string.ipe")?;
+    let dir = project.root().path();
+    let manifest = std::fs::read(dir.join("package.ipe"))?;
+    for (args, reason) in [
+        (&["--fix"][..], "there is no --fix"),
+        (&["a", "b"][..], "unexpected argument `b`"),
+    ] {
+        let out = Command::new(support::ipe_bin())
+            .args(["check", "capabilities"])
+            .args(args)
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        assert!(stderr.contains(reason), "{args:?}:\n{stderr}");
+        assert_eq!(std::fs::read(dir.join("package.ipe"))?, manifest);
+    }
+    Ok(())
+}
