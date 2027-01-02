@@ -1176,7 +1176,7 @@ jobs:
   # `remote_ingest` tests of `ipe` there. The build directory handed to a
   # Windows linker and the classification of a link step that cannot open an
   # input are host-dependent too, so their `target_dir` and
-  # `driver_error::link_failure` tests run here as well. Windows has no file
+  # `build_failure::tests` tests run here as well. Windows has no file
   # ownership to prove the shared runtime directory by, so the
   # `runtime_embed::shared` refusal that keeps every build bundled runs here.
   # The compile stack is declared rather than inherited from a 1 MiB Windows
@@ -1199,7 +1199,7 @@ jobs:
           tool: nextest@0.9.146
       - name: Test the transfer containment and linkable build directory on Windows
         shell: bash
-        run: cargo nextest run --locked -p ipe --lib --profile ci -E 'test(remote_ingest::) | test(target_dir::) | test(driver_error::link_failure) | test(compile_stack::) | test(agents_guide::) | test(output_dir::held::) | test(init::tests::managed_write_) | test(runtime_embed::shared::)'
+        run: cargo nextest run --locked -p ipe --lib --profile ci -E 'test(remote_ingest::) | test(target_dir::) | test(build_failure::) | test(compile_stack::) | test(agents_guide::) | test(output_dir::held::) | test(init::tests::managed_write_) | test(runtime_embed::shared::)'
       - name: Test the SQLite location proof on Windows
         shell: bash
         run: cargo nextest run --locked -p ipe-runtime-rust --features db --lib --profile ci -E 'test(trusted_db_path)'
