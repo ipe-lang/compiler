@@ -40,6 +40,8 @@ mod golden_stdui_cubic_bezier_seal;
 mod golden_stdui_dualattr;
 #[path = "g_stdui/golden_stdui_event_illtyped.rs"]
 mod golden_stdui_event_illtyped;
+#[path = "g_stdui/golden_stdui_form_answers.rs"]
+mod golden_stdui_form_answers;
 #[path = "g_stdui/golden_stdui_form_fields.rs"]
 mod golden_stdui_form_fields;
 #[path = "g_stdui/golden_stdui_form_run.rs"]
@@ -68,3 +70,5 @@ mod golden_ui_html_wiring_batch;
 mod golden_ui_length_color_json;
 #[path = "g_stdui/golden_ui_mediaquery.rs"]
 mod golden_ui_mediaquery;
+#[path = "g_stdui/tea_terminal_secret.rs"]
+mod tea_terminal_secret;

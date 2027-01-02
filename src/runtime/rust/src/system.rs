@@ -3979,8 +3979,8 @@ pub mod pre_exit {
     /// One teardown a driver owes the exit. Declaration order is run order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StageKind {
-        /// The Tui driver's terminal restore (raw mode, alternate screen,
-        /// cursor, mouse reporting).
+        /// A terminal restore: the Tui driver's (raw mode, alternate screen,
+        /// cursor, mouse reporting), or a hidden line read's (echo).
         TerminalRestore,
         /// The `Cli.tea` driver's end of an open prompt line.
         LineClose,

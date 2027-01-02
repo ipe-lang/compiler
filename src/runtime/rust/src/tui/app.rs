@@ -8,6 +8,11 @@
 //! raw mode delivers Ctrl-C as a key, so the key reader ends the app on it with
 //! the terminal restored and exit status 130, before any `onKey` handler sees it.
 //!
+//! The app owns stdin: `Io.readLine` and `Io.readSecret` run from a `Cmd` are
+//! asked of the loop, which draws a prompt line over the view and hands the
+//! keys typed there to the request instead of the app, until Enter answers it
+//! or Escape or Ctrl-C cancels it. A hidden line shows only its prompt.
+//!
 //! No panic vectors: a `TuiGuard` restores the TTY (cooked mode, cursor, main
 //! screen) on Drop — normal exit AND panic unwind — so no path leaves the
 //! terminal wedged. Missing an interactive terminal (piped stdio, `TERM=dumb`,
@@ -17,20 +22,23 @@
 use super::super::core::{IpeResult, IpeTask};
 #[cfg(all(feature = "debugger", not(target_arch = "wasm32")))]
 use super::super::debugger::tui::TuiDebugger;
+use super::super::io::{LINE_CAP_BYTES, LineRefusal, LineRequest};
 use super::super::stringify::IpeStringify;
 use super::super::tea::{
     CliEvent, InputBudget, IpeCmd, IpeSub, MAX_QUEUED_INPUT, SubManager, cli_run_cmd, loop_ends,
     next_cli_event, run_result,
 };
 use super::CellsView;
-use super::cell::sanitize_frame;
+use super::cell::{char_width, sanitize_frame, sanitize_text};
 use super::focus::{
     Focusable, InputRegistry, clamp_focus, edit_input, ensure_focus_visible, extract_click_msg,
     extract_input_msg, extract_msg_named, hit_test, parse_mouse,
 };
 use super::key::{TuiKey, decode_key, is_back_tab, wire_key};
 use super::layout::render_with_focus;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::{Mutex, PoisonError};
 
 const ALT_SCREEN_ON: &str = "\x1b[?1049h";
 const ALT_SCREEN_OFF: &str = "\x1b[?1049l";
@@ -223,7 +231,168 @@ impl Drop for TuiGuard {
 
 fn paint(frame: &str) {
     let mut out = std::io::stdout().lock();
-    paint_to(&mut out, &TUI_RESTORE_ACTIVE, frame);
+    let prompt = PROMPT_LINE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    match prompt {
+        Some(line) => {
+            let (cols, rows) = term_size();
+            let mut framed = String::from(frame);
+            framed.push_str(&overlay_sequence(cols, rows, &line));
+            paint_to(&mut out, &TUI_RESTORE_ACTIVE, &framed);
+        }
+        None => paint_to(&mut out, &TUI_RESTORE_ACTIVE, frame),
+    }
+}
+
+/// The prompt line drawn over the last terminal row while a request waits.
+/// Locked only while the stdout lock is held.
+static PROMPT_LINE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether a request waits, so the key reader hands Ctrl-C to the loop to
+/// cancel it instead of ending the app.
+static PROMPT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// The bytes that clear the last row and draw `line` on it, keeping the end of
+/// a line wider than the terminal.
+fn overlay_sequence(cols: usize, rows: usize, line: &str) -> String {
+    let mut width = 0usize;
+    let mut tail: Vec<char> = line
+        .chars()
+        .rev()
+        .take_while(|&c| {
+            width += usize::from(char_width(c));
+            width < cols
+        })
+        .collect();
+    tail.reverse();
+    let shown: String = tail.into_iter().collect();
+    format!("\x1b[{rows};1H\x1b[2K{shown}")
+}
+
+/// Draw `line` as the prompt, or clear the prompt row on `None`.
+fn set_prompt_line(line: Option<String>) {
+    let mut out = std::io::stdout().lock();
+    PROMPT_PENDING.store(line.is_some(), Ordering::SeqCst);
+    let (cols, rows) = term_size();
+    let drawn = overlay_sequence(cols, rows, line.as_deref().unwrap_or(""));
+    *PROMPT_LINE.lock().unwrap_or_else(PoisonError::into_inner) = line;
+    if TUI_RESTORE_ACTIVE.load(Ordering::SeqCst) {
+        let _ = out.write_all(drawn.as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// The typed text of the waiting request; wiped on drop when the program can
+/// hold a `Secret`.
+#[cfg(feature = "secret")]
+type Typed = zeroize::Zeroizing<String>;
+#[cfg(not(feature = "secret"))]
+type Typed = String;
+
+/// The most characters of a shown line the prompt row is built from.
+const PROMPT_ECHO_CHARS: usize = 512;
+
+/// The requests waiting for a typed line, oldest first, and the text typed for
+/// the oldest. Keys go here, never to the app, while one waits.
+#[derive(Default)]
+struct PromptOverlay {
+    waiting: VecDeque<LineRequest>,
+    typed: Typed,
+    /// The line ran past [`LINE_CAP_BYTES`]: the rest is consumed and the
+    /// request is refused on Enter.
+    over_long: bool,
+}
+
+impl PromptOverlay {
+    fn push(&mut self, request: LineRequest) {
+        self.waiting.push_back(request);
+    }
+
+    /// Take one key for the oldest request; `false` when none waits.
+    fn handle_key(&mut self, kind: &str, value: &str) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        match kind {
+            "enter" => self.submit(),
+            "escape" => self.cancel(),
+            "ctrl" if value == "c" => self.cancel(),
+            "ctrl" if value == "u" => {
+                self.typed = Typed::default();
+                self.over_long = false;
+            }
+            "backspace" => {
+                self.typed.pop();
+            }
+            "space" => self.insert(" "),
+            "tab" => self.insert("\t"),
+            "char" => self.insert(value),
+            _ => {}
+        }
+        true
+    }
+
+    fn insert(&mut self, text: &str) {
+        let fits = self.typed.len().saturating_add(text.len()) as u64 <= LINE_CAP_BYTES;
+        if self.over_long || !fits {
+            self.over_long = true;
+            return;
+        }
+        // One allocation for the whole line, so no partial copy is left behind.
+        if self.typed.capacity() == 0 {
+            self.typed.reserve_exact(LINE_CAP_BYTES as usize);
+        }
+        self.typed.push_str(text);
+    }
+
+    fn cancel(&mut self) {
+        self.typed = Typed::default();
+        self.over_long = false;
+        if let Some(request) = self.waiting.pop_front() {
+            request.answer_ended(Err(LineRefusal::Cancelled));
+        }
+    }
+
+    fn submit(&mut self) {
+        let typed = std::mem::take(&mut self.typed);
+        let over_long = std::mem::take(&mut self.over_long);
+        let Some(request) = self.waiting.pop_front() else {
+            return;
+        };
+        if over_long {
+            request.answer_ended(Err(LineRefusal::TooLong {
+                cap: LINE_CAP_BYTES,
+            }));
+            return;
+        }
+        // A send fails only when the asking task is gone, and then nothing waits.
+        match request {
+            LineRequest::Shown(reply) => {
+                let _ = reply.send(Ok(typed.as_str().to_owned()));
+            }
+            #[cfg(feature = "secret")]
+            LineRequest::Hidden { reply, .. } => {
+                let secret = crate::secret::secret_from_string(typed.as_str().to_owned());
+                let _ = reply.send(Ok(secret));
+            }
+        }
+    }
+
+    /// The prompt row's text; a hidden request shows its prompt alone.
+    fn line(&self) -> Option<String> {
+        match self.waiting.front()? {
+            LineRequest::Shown(_) => {
+                let mut end: Vec<char> = self.typed.chars().rev().take(PROMPT_ECHO_CHARS).collect();
+                end.reverse();
+                let end: String = end.into_iter().collect();
+                Some(format!("> {}", sanitize_text(&end)))
+            }
+            #[cfg(feature = "secret")]
+            LineRequest::Hidden { prompt, .. } => Some(prompt.as_str().to_owned()),
+        }
+    }
 }
 
 /// Write one frame to `out`, the stdout lock's holder, only while the session
@@ -350,7 +519,8 @@ fn deliver_key<Msg>(
     budget: &InputBudget,
     tx: &tokio::sync::mpsc::UnboundedSender<CliEvent<Msg>>,
 ) -> KeyFlow {
-    if k.is_interrupt() {
+    // While a request waits, Ctrl-C reaches the loop as a key and cancels it.
+    if k.is_interrupt() && !PROMPT_PENDING.load(Ordering::SeqCst) {
         let _ = tx.send(CliEvent::Interrupt);
         return KeyFlow::Stop;
     }
@@ -581,6 +751,16 @@ where
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CliEvent<Msg>>();
 
+        // Claimed before the key reader starts, so stdin has one reader. A
+        // request the loop can no longer take is dropped, and its read refuses.
+        let asks = tx.clone();
+        let claimed = super::super::io::claim_stdin(move |request| {
+            let _ = asks.send(CliEvent::Request(request));
+        });
+        if let Err(taken) = claimed {
+            return IpeResult::Err(E::from_ipe_error(taken));
+        }
+
         // A refused key reader ends the app with an `Unavailable` error; the
         // guard restores the terminal.
         let key_tx = tx.clone();
@@ -626,6 +806,7 @@ where
         paint(&render_frame(&model));
 
         let mut ended = None;
+        let mut prompts = PromptOverlay::default();
         while let Some(ev) = next_cli_event(&mut rx, &owner).await {
             let msgs: Vec<Msg> = match ev {
                 CliEvent::Ended(end) => {
@@ -634,6 +815,15 @@ where
                 }
                 // The permit returns to the reader's budget as the key is taken.
                 CliEvent::Key(kind, value, _permit) => {
+                    if prompts.handle_key(&kind, &value) {
+                        set_prompt_line(prompts.line());
+                        continue;
+                    }
+                    // A Ctrl-C queued while a request waited, answered since.
+                    if kind == "ctrl" && value == "c" {
+                        submgr.stop_all();
+                        crate::system::exit_process(crate::system::ProcessStatus::INTERRUPTED)
+                    }
                     #[cfg(all(feature = "debugger", not(target_arch = "wasm32")))]
                     {
                         // Ctrl-T: toggle time-travel mode.
@@ -676,6 +866,11 @@ where
                     crate::system::exit_process(crate::system::ProcessStatus::INTERRUPTED)
                 }
                 CliEvent::Msg(m) | CliEvent::PerformDone(m) => vec![m],
+                CliEvent::Request(request) => {
+                    prompts.push(request);
+                    set_prompt_line(prompts.line());
+                    continue;
+                }
                 CliEvent::Line(..) | CliEvent::LineClosed(..) => continue,
                 CliEvent::Eof => break,
             };
@@ -1201,6 +1396,14 @@ where
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CliEvent<Msg>>();
+        // Stdin is claimed as in `tui_app`.
+        let asks = tx.clone();
+        let claimed = super::super::io::claim_stdin(move |request| {
+            let _ = asks.send(CliEvent::Request(request));
+        });
+        if let Err(taken) = claimed {
+            return IpeResult::Err(E::from_ipe_error(taken));
+        }
         // A refused key reader ends the app as in `tui_app`.
         let key_tx = tx.clone();
         let started = crate::threads::spawn_named(KEY_READER_THREAD, move || {
@@ -1245,6 +1448,7 @@ where
             render_and_paint(&view, &model, &mut inputs, &mut focus_idx, &mut scroll_y);
 
         let mut ended = None;
+        let mut prompts = PromptOverlay::default();
         loop {
             // Fold the control channel into the run loop's event select so an
             // incoming frame is applied on THIS thread — the only writer of
@@ -1358,12 +1562,27 @@ where
                 CliEvent::Msg(m) | CliEvent::PerformDone(m) => produced = Some(m),
                 CliEvent::Eof => break,
                 CliEvent::Line(..) | CliEvent::LineClosed(..) => continue,
+                CliEvent::Request(request) => {
+                    prompts.push(request);
+                    set_prompt_line(prompts.line());
+                    continue;
+                }
                 CliEvent::Interrupt => {
                     submgr.stop_all();
                     crate::system::exit_process(crate::system::ProcessStatus::INTERRUPTED)
                 }
                 // The permit returns to the reader's budget as the key is taken.
                 CliEvent::Key(kind, value, _permit) => {
+                    // A waiting request takes the key before the app does.
+                    if prompts.handle_key(&kind, &value) {
+                        set_prompt_line(prompts.line());
+                        continue;
+                    }
+                    // A Ctrl-C queued while a request waited, answered since.
+                    if kind == "ctrl" && value == "c" {
+                        submgr.stop_all();
+                        crate::system::exit_process(crate::system::ProcessStatus::INTERRUPTED)
+                    }
                     // Debugger key intercept — must come before any app key handling.
                     #[cfg(all(feature = "debugger", not(target_arch = "wasm32")))]
                     {
@@ -2351,6 +2570,7 @@ mod key_reader_tests {
                 | CliEvent::LineClosed(..)
                 | CliEvent::Msg(())
                 | CliEvent::PerformDone(())
+                | CliEvent::Request(_)
                 | CliEvent::Ended(_) => ("other".to_owned(), String::new()),
             });
         }
@@ -2572,5 +2792,108 @@ mod enter_tests {
             !RAW_ENTERED.load(Ordering::SeqCst),
             "raw mode is never entered once the exit has begun"
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_overlay_tests {
+    use super::{LINE_CAP_BYTES, LineRefusal, LineRequest, PromptOverlay, overlay_sequence};
+    use tokio::sync::oneshot;
+
+    type Answer = oneshot::Receiver<Result<String, LineRefusal>>;
+
+    fn asked() -> (PromptOverlay, Answer) {
+        let (reply, answer) = oneshot::channel();
+        let mut prompts = PromptOverlay::default();
+        prompts.push(LineRequest::Shown(reply));
+        (prompts, answer)
+    }
+
+    // With no request waiting every key is the app's.
+    #[test]
+    fn keys_belong_to_the_app_when_nothing_is_asked() {
+        let mut prompts = PromptOverlay::default();
+        assert!(!prompts.handle_key("char", "a"));
+        assert!(!prompts.handle_key("enter", ""));
+        assert_eq!(prompts.line(), None);
+    }
+
+    // A waiting request takes every key, named or not, until Enter answers it.
+    #[test]
+    fn a_waiting_request_takes_every_key_until_enter() {
+        let (mut prompts, mut answer) = asked();
+        for (kind, value) in [
+            ("char", "a"),
+            ("up", ""),
+            ("mouse", "0;1;1"),
+            ("space", ""),
+            ("char", "b"),
+            ("char", "c"),
+            ("backspace", ""),
+            ("enter", ""),
+        ] {
+            assert!(prompts.handle_key(kind, value), "{kind} reaches the app");
+        }
+        assert_eq!(answer.try_recv(), Ok(Ok("a b".to_owned())));
+        assert!(!prompts.handle_key("char", "d"));
+    }
+
+    // Escape and Ctrl-C answer with a typed refusal, never with the partial line.
+    #[test]
+    fn escape_and_ctrl_c_cancel_the_request() {
+        for (kind, value) in [("escape", ""), ("ctrl", "c")] {
+            let (mut prompts, mut answer) = asked();
+            assert!(prompts.handle_key("char", "a"));
+            assert!(prompts.handle_key(kind, value));
+            assert_eq!(answer.try_recv(), Ok(Err(LineRefusal::Cancelled)));
+            assert_eq!(prompts.line(), None);
+        }
+    }
+
+    // A line past the ceiling is refused whole, and its rest never reaches the app.
+    #[test]
+    fn an_over_long_line_is_refused_and_still_consumed() {
+        let (mut prompts, mut answer) = asked();
+        let full = "x".repeat(LINE_CAP_BYTES as usize);
+        assert!(prompts.handle_key("char", &full));
+        assert!(prompts.handle_key("char", "y"));
+        assert!(prompts.handle_key("char", "z"));
+        assert!(prompts.handle_key("enter", ""));
+        assert_eq!(
+            answer.try_recv(),
+            Ok(Err(LineRefusal::TooLong {
+                cap: LINE_CAP_BYTES
+            }))
+        );
+    }
+
+    // A hidden request's prompt row never changes with what is typed.
+    #[cfg(feature = "secret")]
+    #[test]
+    fn a_hidden_line_shows_its_prompt_alone() {
+        let (reply, mut answer) = oneshot::channel();
+        let mut prompts = PromptOverlay::default();
+        prompts.push(LineRequest::Hidden {
+            prompt: super::super::super::io::Prompt::new("Password: "),
+            reply,
+        });
+        let before = prompts.line();
+        assert!(prompts.handle_key("char", "s"));
+        assert!(prompts.handle_key("char", "3"));
+        assert_eq!(prompts.line(), before);
+        assert_eq!(before.as_deref(), Some("Password: "));
+        assert!(prompts.handle_key("enter", ""));
+        let typed = answer
+            .try_recv()
+            .ok()
+            .and_then(Result::ok)
+            .map(crate::secret::secret_reveal);
+        assert_eq!(typed.as_deref(), Some("s3"));
+    }
+
+    #[test]
+    fn a_wide_prompt_keeps_its_end_within_the_row() {
+        assert_eq!(overlay_sequence(5, 3, "abcdefgh"), "\x1b[3;1H\x1b[2Kefgh");
+        assert_eq!(overlay_sequence(80, 24, ""), "\x1b[24;1H\x1b[2K");
     }
 }

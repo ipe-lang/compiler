@@ -10,16 +10,31 @@ module Ipe.Io exposing
 import Ipe.Ffi.Kernel as Kernel
 
 
+{-| `readLine ()` — read one line from stdin, without its newline. End of input
+is the empty string. A line over 1 MiB is refused, never cut short.
+
+While a `Cli.tea` or `Tui.tea` app runs, the app owns stdin and reads the line
+for this task, run from a `Cmd`: no `onLine` or `onKey` handler sees it.
+-}
 readLine : () -> Task Error String
 readLine = Kernel.kernel "Io_readLine"
 
-{-| Write a prompt to stdout, then read one line from stdin with terminal echo
-suppressed — a password read. The prior terminal mode is always restored, even
-if the read fails. On a non-tty stdin this behaves as a plain line read.
+{-| `readSecret prompt` — write `prompt` to stdout, then read one line from stdin
+with nothing shown: a password read. Control characters in `prompt` are written
+as spaces.
+
+When stdin is a terminal whose echo cannot be turned off, the task fails and
+nothing is read. Echo is restored when the read ends, also when Ctrl-C or a stop
+signal ends the program. When stdin is not a terminal, this is a plain line
+read. On a Windows console the read works inside `Tui.tea` and is refused
+anywhere else.
+
+While a `Cli.tea` or `Tui.tea` app runs, the app reads the line for this task,
+run from a `Cmd`: no `onLine` or `onKey` handler sees it.
 
 The line is returned as an opaque `Secret`, not a bare `String`: the plaintext
 is reachable only through the scoped `Secret.use` (or `Secret.reveal`) API, so a
-freshly-read secret cannot flow into a log, an error, or a serialized payload by
+freshly read secret cannot flow into a log, an error, or a serialized payload by
 accident. Consume it with `Secret.use secret (\plain -> …)`.
 -}
 readSecret : String -> Task Error Secret
