@@ -25,6 +25,7 @@ fn d(s: &str) -> ipe_runtime_rust::decimal::Decimal {
 }
 
 /// Whether the registry holds a rate for the pair, read by running the task.
+#[cfg(not(target_arch = "wasm32"))]
 fn has_rate(from: String, to: String) -> bool {
     matches!(
         block_on(money_has_rate::<IpeError>(from, to)),
@@ -221,12 +222,14 @@ fn money_add_and_format_golden() {
 // The rate registry is process-global; tests that mutate it must be
 // serialised to avoid flaky cross-test contamination.
 
+#[cfg(not(target_arch = "wasm32"))]
 fn rate_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn fx_rate_round_trip_matches_go() {
     let _g = rate_test_lock();
@@ -270,6 +273,7 @@ fn fx_rate_round_trip_matches_go() {
     let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn fx_auto_inverse_rate_capped_to_16_dp_matches_go() {
     let _g = rate_test_lock();
@@ -299,6 +303,7 @@ fn fx_auto_inverse_rate_capped_to_16_dp_matches_go() {
     let _: IpeResult<IpeError, ()> = block_on(money_clear_rates(()));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn set_rate_zero_and_negative_rejected_matches_go() {
     let _g = rate_test_lock();

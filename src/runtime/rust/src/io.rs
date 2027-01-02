@@ -384,7 +384,6 @@ fn hide_echo<F: std::os::fd::AsFd, A>(
     arm: impl FnOnce(std::os::fd::BorrowedFd<'_>, &rustix::termios::Termios) -> Result<A, LineRefusal>,
 ) -> Result<Option<EchoGuard<F, A>>, LineRefusal> {
     use rustix::termios::LocalModes;
-    use std::os::fd::AsFd as _;
     if !rustix::termios::isatty(&fd) {
         return Ok(None);
     }
@@ -958,7 +957,7 @@ mod line_reader_tests {
 // are gated the same way.
 #[cfg(all(test, unix, feature = "secret"))]
 mod echo_guard_tests {
-    use super::{EchoGuard, LineRefusal, Prompt, STDIN_CAPS, hide_echo, read_hidden};
+    use super::{LineRefusal, Prompt, STDIN_CAPS, hide_echo, read_hidden};
     use std::io::Cursor;
     use std::os::fd::{BorrowedFd, OwnedFd};
     use std::sync::atomic::AtomicBool;

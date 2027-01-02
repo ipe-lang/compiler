@@ -2533,9 +2533,13 @@ mod tests {
     #[cfg(feature = "server")]
     #[tokio::test]
     async fn a_verify_task_built_for_a_request_refuses_any_other_owner() {
-        let build = || async {
-            let token = session_token("p1-subject", "p1-jti");
-            auth_verify_token::<IpeError>(SECRET.to_owned(), token)
+        // A future whose output is the task: the task is built, and reads its
+        // owner, where the outer future is polled.
+        let build = || {
+            std::future::poll_fn(|_| {
+                let token = session_token("p1-subject", "p1-jti");
+                std::task::Poll::Ready(auth_verify_token::<IpeError>(SECRET.to_owned(), token))
+            })
         };
         let refused = Err(Some(IpeAuthError::RevocationUnavailable));
 
@@ -2561,9 +2565,13 @@ mod tests {
     #[tokio::test]
     async fn a_verify_task_built_for_a_session_refuses_any_other_owner() {
         use crate::web::pubsub::SessionScope;
-        let build = || async {
-            let token = session_token("p2-subject", "p2-jti");
-            auth_verify_token::<IpeError>(SECRET.to_owned(), token)
+        // A future whose output is the task: the task is built, and reads its
+        // owner, where the outer future is polled.
+        let build = || {
+            std::future::poll_fn(|_| {
+                let token = session_token("p2-subject", "p2-jti");
+                std::task::Poll::Ready(auth_verify_token::<IpeError>(SECRET.to_owned(), token))
+            })
         };
         let refused = Err(Some(IpeAuthError::RevocationUnavailable));
 
