@@ -1661,3 +1661,49 @@ main =
         "ok",
     );
 }
+
+#[test]
+fn undetermined_constructions_name_their_type_builds_and_runs() {
+    assert_accepted(
+        "undetermined_constructions",
+        r#"module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+
+
+type Box a
+    = Empty
+    | Full a
+
+
+main : Task Error ()
+main =
+    let
+        none =
+            Nothing
+
+        good =
+            Ok 1
+
+        bad =
+            Err "x"
+
+        empty =
+            []
+
+        nested =
+            [ Nothing ]
+
+        pair =
+            ( [], Nothing )
+
+        box =
+            Empty
+    in
+    Io.writeStdout (String.fromInt (List.length nested))
+"#,
+        "1",
+    );
+}

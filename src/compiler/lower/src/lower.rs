@@ -13748,6 +13748,24 @@ fn normalize_enum_payload_fun_carrier(ty: IrType) -> IrType {
     }
 }
 
+/// Whether `ty` mentions a wildcard anywhere.
+fn ty_mentions_wildcard(ty: &Ty) -> bool {
+    let mut stack: Vec<&Ty> = vec![ty];
+    while let Some(t) = stack.pop() {
+        match t {
+            Ty::Wildcard => return true,
+            Ty::Fun(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Ty::Con { args, .. } | Ty::Tuple(args) => stack.extend(args),
+            Ty::Record(fields, _) => stack.extend(fields.values()),
+            Ty::Unit | Ty::Var(_) => {}
+        }
+    }
+    false
+}
+
 /// Flip a bare function type sitting in a COLLECTION/composite ELEMENT position
 /// (a `List`/`Set` element, a `Dict` value, a `Maybe`/`Result` payload, a
 /// `Tuple` component) to the `Clone` `Arc<dyn Fn>` carrier ([`IrType::SharedFun`]).
@@ -21348,6 +21366,7 @@ impl<'a> Lowerer<'a> {
         name: Symbol,
         args: &[Ty],
         span: Span,
+        read_arg: impl Fn(&Ty) -> DResult<IrType>,
     ) -> DResult<IrType> {
         // A use-site enum type carries its solved type arguments, so
         // `Opt Int` → `Enum { Opt, [Int] }` (rendered `MainOpt<i64>`).
@@ -21366,7 +21385,7 @@ impl<'a> Lowerer<'a> {
             // [`Self::ir_type_from_canon`]; both spellings of the enum
             // type argument must agree or the emitted slot is an
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
-            let arg = self.ir_type_from_ty(a, span)?;
+            let arg = read_arg(a)?;
             self.refuse_decoder_held_function(module, name, position, &arg, span)?;
             self.refuse_codomain_function(module, name, position, &arg, span)?;
             ir_args.push(normalize_enum_payload_fun_carrier(arg));
@@ -22960,7 +22979,11 @@ impl<'a> Lowerer<'a> {
             Ty::Unit => Ok(IrType::Unit),
             // Twin of the annotation path: one head table ([`Self::head_kind`]).
             Ty::Con { name, args, module } => match self.head_kind(module, *name, args, span)? {
-                HeadKind::ProgramUnion => self.program_enum_from_ty(module, *name, args, span),
+                HeadKind::ProgramUnion => {
+                    self.program_enum_from_ty(module, *name, args, span, |a| {
+                        self.ir_type_from_ty(a, span)
+                    })
+                }
                 HeadKind::Erased(ir) => Ok(ir),
                 HeadKind::Ui(ctor, msg) => Ok(IrType::Ui {
                     ctor,
@@ -23816,11 +23839,65 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    // `lower_expr` is a large dispatch function that covers every canon AST
-    // variant in one place for readability; split would add indirection without
-    // clarity.
-    #[allow(clippy::too_many_lines)]
     fn lower_expr(&self, e: &canon::Expr) -> DResult<Expr> {
+        let lowered = self.lower_expr_node(e)?;
+        self.anchor_construction(e, lowered)
+    }
+
+    /// Name the type of a construction whose own contents do not determine it.
+    ///
+    /// A variable no argument mentions and no binding keeps generic reads as
+    /// `JsonVal` wherever it is consumed, and rustc has nothing to infer it
+    /// from when no consumer exists, so the constructor or empty list that
+    /// introduces it names that reading.
+    fn anchor_construction(&self, e: &canon::Expr, lowered: Expr) -> DResult<Expr> {
+        let empty_list = matches!(&lowered, Expr::List { items, .. } if items.is_empty());
+        if !empty_list && !matches!(lowered, Expr::Ctor { .. }) {
+            return Ok(lowered);
+        }
+        let Some(ty) = self.region_ty(e.span) else {
+            return Ok(lowered);
+        };
+        let mut unanchored = self.position_read_vars(ty);
+        if let canon::Expr_::Call(_, args) = &e.value {
+            for arg in args.iter().filter_map(|a| self.region_ty(a.span)) {
+                for var in self.position_read_vars(arg) {
+                    unanchored.remove(&var);
+                }
+            }
+        }
+        if unanchored.is_empty() {
+            return Ok(lowered);
+        }
+        // A program union keeps its arguments, each read as its consumers read it.
+        let named = match ty {
+            Ty::Con { module, name, args }
+                if matches!(
+                    self.head_kind(module, *name, args, e.span)?,
+                    HeadKind::ProgramUnion
+                ) =>
+            {
+                self.program_enum_from_ty(module, *name, args, e.span, |a| {
+                    self.ir_type_from_ty_json(a, e.span)
+                })?
+            }
+            _ => self.ir_type_from_ty_json(ty, e.span)?,
+        };
+        if !ir_type_mentions(&named, &|t| matches!(t, IrType::Json)) {
+            return Ok(lowered);
+        }
+        Ok(Expr::Call {
+            callee: Callee::Kernel(KernelFn::BasicsIdentity),
+            args: vec![lowered],
+            pin: CallPin::Kernel(vec![Some(named)]),
+            on_form: OnFormKind::NotForm,
+        })
+    }
+
+    // A large dispatch function that covers every canon AST variant in one place
+    // for readability; split would add indirection without clarity.
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr_node(&self, e: &canon::Expr) -> DResult<Expr> {
         self.reject_function_through_type_var(e)?;
         match &e.value {
             // A "number"-polymorphic Int literal (`canon::Expr_::Int`, per
@@ -25562,38 +25639,42 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Whether `ty` names a variable each position reads its own way: one
-    /// [`Self::owned_var_read`] reads [`OwnedVarRead::Lenient`] (`()` in a UI
-    /// message slot, `JsonVal` elsewhere), or a wildcard. A variable erased to
-    /// `()`, a generic, or a refused one reads one way at every position.
+    /// Whether `ty` names a variable each position reads its own way: one of
+    /// [`Self::position_read_vars`], or a wildcard.
     fn ty_mentions_position_read_var(&self, ty: &Ty) -> bool {
-        let lenient = |raw: u32| matches!(self.owned_var_read(raw), OwnedVarRead::Lenient);
+        !self.position_read_vars(ty).is_empty() || ty_mentions_wildcard(ty)
+    }
+
+    /// The variables of `ty` that [`Self::owned_var_read`] reads
+    /// [`OwnedVarRead::Lenient`] (`()` in a UI message slot, `JsonVal`
+    /// elsewhere). A variable erased to `()`, a generic, or a refused one
+    /// reads one way at every position.
+    fn position_read_vars(&self, ty: &Ty) -> BTreeSet<u32> {
+        let mut vars = BTreeSet::new();
+        let mut keep = |raw: u32| {
+            if matches!(self.owned_var_read(raw), OwnedVarRead::Lenient) {
+                vars.insert(raw);
+            }
+        };
         let mut stack: Vec<&Ty> = vec![ty];
         while let Some(t) = stack.pop() {
             match t {
-                Ty::Wildcard => return true,
-                Ty::Var(raw) => {
-                    if lenient(*raw) {
-                        return true;
-                    }
-                }
+                Ty::Var(raw) => keep(*raw),
                 Ty::Fun(a, b) => {
                     stack.push(a);
                     stack.push(b);
                 }
                 Ty::Con { args, .. } | Ty::Tuple(args) => stack.extend(args),
                 Ty::Record(fields, tail) => {
-                    if let RowTail::Open(raw) = tail
-                        && lenient(*raw)
-                    {
-                        return true;
+                    if let RowTail::Open(raw) = tail {
+                        keep(*raw);
                     }
                     stack.extend(fields.values());
                 }
-                Ty::Unit => {}
+                Ty::Unit | Ty::Wildcard => {}
             }
         }
-        false
+        vars
     }
 
     /// The [`ui_msg_slots::UI_MSG_SLOTS`] row of the constructor
