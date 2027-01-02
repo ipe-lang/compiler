@@ -929,7 +929,7 @@ mod self_run_tests {
     /// Whether `outcome` is a failure naming the self-run's crossed ceiling.
     fn refused_at_its_ceiling(outcome: &StageOutcome) -> bool {
         let source = LocalSource::SelfRun.to_string();
-        matches!(outcome, StageOutcome::Failed { code: None, message } if message.contains(&source))
+        matches!(outcome, StageOutcome::Failed { code: None, seal: None, message } if message.contains(&source))
     }
 
     #[test]
@@ -983,7 +983,7 @@ mod self_run_tests {
     fn a_self_run_exiting_non_zero_fails_with_its_stderr() {
         let failed = outcome("echo boom >&2; exit 3", SELF_RUN_LIMITS);
         assert!(
-            matches!(&failed, StageOutcome::Failed { code: None, message } if message.contains("boom")),
+            matches!(&failed, StageOutcome::Failed { code: None, seal: None, message } if message.contains("boom")),
             "a non-zero self-run fails with its stderr, got {failed:?}"
         );
         assert!(
