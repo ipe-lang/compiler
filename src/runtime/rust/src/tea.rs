@@ -1682,8 +1682,8 @@ where
         // before any input is read.
         // This loop owns stdin from here on: `Io.readLine` and `Io.readSecret`
         // ask its reader, and no other code reads the descriptor.
-        let requests = match claim_line_requests() {
-            Ok(requests) => requests,
+        let line_asks = match claim_line_requests() {
+            Ok(claimed) => claimed,
             Err(refused) => return IpeResult::Err(E::from_ipe_error(refused)),
         };
         let line_tx = tx.clone();
@@ -1696,11 +1696,11 @@ where
                 MAX_LINE_BYTES,
                 &budget,
                 &line_tx,
-                Some(&requests),
+                Some(&line_asks),
             );
             drop(reader);
-            while let Ok(request) = requests.rx.recv() {
-                request.answer_ended(ended);
+            while let Ok(ask) = line_asks.rx.recv() {
+                ask.answer_ended(ended);
             }
         });
         if let Err(e) = started {
